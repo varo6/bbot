@@ -14,7 +14,7 @@ pub struct Config {
 }
 
 @derive(std.Json, Eq, Show)
-pub struct ChatState {
+pub struct Chat {
     pub chat: i64
     pub thread: i64 = 0
     pub engine: str = ""
@@ -28,9 +28,11 @@ pub struct ChatState {
 pub struct State {
     /// The next Telegram update to ask for.
     pub offset: i64 = 0
-    pub chats: Vec<ChatState> = []
+    pub chats: Vec<Chat> = []
     /// The newest release already announced, so a restart does not post it twice.
     pub announced: str = ""
+    /// The version that ran last, to tell the owner about an update that worked.
+    pub version: str = ""
 }
 
 @derive(Show)
@@ -73,7 +75,7 @@ pub fn State.chat(mut s: State, chat: i64, thread: i64) -> u64 {
         if c.chat == chat && c.thread == thread { return at }
         at += 1
     }
-    s.chats.push(ChatState { chat, thread })
+    s.chats.push(Chat { chat, thread })
     at
 }
 

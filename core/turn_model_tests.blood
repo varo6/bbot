@@ -48,10 +48,10 @@ pub struct TurnModelState {
 pub enum TurnModelAct {
     SendNext
     SendOverflow
-    FinishCurrent { sess: u8 }
-    FailCurrent
-    StaleFinish { id: u8 }
-    StaleFail { id: u8 }
+    BeginCurrent { sess: u8 }
+    EndCurrent
+    StaleBegin { id: u8 }
+    StaleEnd { id: u8 }
     Stop
     New
     Restarted
@@ -84,12 +84,12 @@ pub enum TurnMutant {
     AllowTwoRunning
     /// Drops the oldest queued message when a new message arrives on a full queue.
     DropOldestOnFull
-    /// Lets a stale `Finished` overwrite the session.
+    /// Lets a stale `Began` overwrite the session.
     StaleOverwritesSession
     /// Forgets to clear the queue after starting queued messages, so they start twice.
     DoubleStartQueue
-    /// Ignores `Failed` when messages are waiting, starving accepted messages without breaking safety.
-    StarveQueueOnFail
+    /// Ignores `Ended` when messages are waiting, starving accepted messages without breaking safety.
+    StarveQueueOnEnd
 }
 
 @derive(Copy)
@@ -199,7 +199,7 @@ priv fn run_real_or_mutant_step(m: TurnModel, mut chat: ChatState, input: TurnIn
             step(mut chat, input)
         }
         .StaleOverwritesSession => {
-            if input is .Finished { id, session } {
+            if input is .Began { id, session } {
                 let is_cur = chat.phase is .Running { id: cur } && cur == id
                 if !is_cur {
                     chat.session = session.clone()
@@ -211,13 +211,13 @@ priv fn run_real_or_mutant_step(m: TurnModel, mut chat: ChatState, input: TurnIn
         .DoubleStartQueue => {
             let saved_q = chat.queue.clone()
             let fx = step(mut chat, input)
-            if input is .Finished { .. } && !saved_q.is_empty() {
+            if input is .Ended { .. } && !saved_q.is_empty() {
                 chat.queue = saved_q
             }
             fx
         }
-        .StarveQueueOnFail => {
-            if input is .Failed { .. } && !chat.queue.is_empty() {
+        .StarveQueueOnEnd => {
+            if input is .Ended { .. } && !chat.queue.is_empty() {
                 return []
             }
             step(mut chat, input)
@@ -230,10 +230,10 @@ impl verify.Named<TurnModelAct> for TurnModel {
         match a {
             .SendNext => "send_next"
             .SendOverflow => "send_overflow"
-            .FinishCurrent { sess } => "finish_${sess}"
-            .FailCurrent => "fail"
-            .StaleFinish { id } => "stale_finish_${id}"
-            .StaleFail { id } => "stale_fail_${id}"
+            .BeginCurrent { sess } => "begin_${sess}"
+            .EndCurrent => "end"
+            .StaleBegin { id } => "stale_begin_${id}"
+            .StaleEnd { id } => "stale_end_${id}"
             .Stop => "stop"
             .New => "new"
             .Restarted => "restarted"
@@ -270,16 +270,15 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
             out.push(.SendOverflow)
         }
         if s.running_id != 0 {
-            out.push(.FinishCurrent { sess: SESS_EMPTY })
-            out.push(.FinishCurrent { sess: SESS_1 })
-            out.push(.FinishCurrent { sess: SESS_2 })
-            out.push(.FailCurrent)
+            out.push(.BeginCurrent { sess: SESS_1 })
+            out.push(.BeginCurrent { sess: SESS_2 })
+            out.push(.EndCurrent)
         }
         for tid: u8 in 1u8..5u8 {
             let bit: u8 = 1u8 << (tid - 1u8)
             if (s.stale_mask & bit) != 0 && tid != s.running_id {
-                out.push(.StaleFinish { id: tid })
-                out.push(.StaleFail { id: tid })
+                out.push(.StaleBegin { id: tid })
+                out.push(.StaleEnd { id: tid })
             }
         }
         out.push(.Stop)
@@ -306,10 +305,10 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
         let input: TurnInput = match a {
             .SendNext => .Message { text: msg_text(s.next_msg) }
             .SendOverflow => .Message { text: "overflow" }
-            .FinishCurrent { sess } => .Finished { id: s.running_id.to_u64(), session: sess_to_str(sess) }
-            .FailCurrent => .Failed { id: s.running_id.to_u64() }
-            .StaleFinish { id } => .Finished { id: id.to_u64(), session: "s_stale" }
-            .StaleFail { id } => .Failed { id: id.to_u64() }
+            .BeginCurrent { sess } => .Began { id: s.running_id.to_u64(), session: sess_to_str(sess) }
+            .EndCurrent => .Ended { id: s.running_id.to_u64() }
+            .StaleBegin { id } => .Began { id: id.to_u64(), session: "s_stale" }
+            .StaleEnd { id } => .Ended { id: id.to_u64() }
             .Stop => .Stop
             .New => .New
             .Restarted => .Restarted
@@ -380,37 +379,15 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
                     viol = viol | VIOL_DROPPED_ACCEPTED
                 }
             }
-            .FinishCurrent { sess } => {
-                if prev_running >= 1 && prev_running <= MAX_MSGS {
-                    stale = stale | (1u8 << (prev_running - 1u8))
-                }
-                let want_sess = if sess == SESS_EMPTY { prev_session } else { sess }
-                if str_to_sess(chat.session) != want_sess {
+            .BeginCurrent { sess } => {
+                if str_to_sess(chat.session) != sess || saw_save != (sess != prev_session) {
                     viol = viol | VIOL_BAD_CONTROL
                 }
-                if prev_q_len > 0 && starts == 1 {
-                    if started_prompt != expected_join(s) {
-                        viol = viol | VIOL_BAD_JOIN_ORDER
-                    }
-                    if prev_q_len >= 1 && prev_q0 != EMPTY_SLOT {
-                        if msg_get(bits, prev_q0) == MSG_ACCEPTED {
-                            bits = msg_set(bits, prev_q0, MSG_STARTED)
-                        } else {
-                            viol = viol | VIOL_MSG_TWICE_OR_BAD
-                        }
-                    }
-                    if prev_q_len >= 2 && prev_q1 != EMPTY_SLOT {
-                        if msg_get(bits, prev_q1) == MSG_ACCEPTED {
-                            bits = msg_set(bits, prev_q1, MSG_STARTED)
-                        } else {
-                            viol = viol | VIOL_MSG_TWICE_OR_BAD
-                        }
-                    }
-                } else if prev_q_len == 0 && starts > 0 {
-                    viol = viol | VIOL_MSG_TWICE_OR_BAD
+                if starts > 0 || cancels > 0 || chat.queue.len() != prev_q_len.to_u64() {
+                    viol = viol | VIOL_BAD_CONTROL
                 }
             }
-            .FailCurrent => {
+            .EndCurrent => {
                 if prev_running >= 1 && prev_running <= MAX_MSGS {
                     stale = stale | (1u8 << (prev_running - 1u8))
                 }
@@ -439,7 +416,7 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
                     viol = viol | VIOL_MSG_TWICE_OR_BAD
                 }
             }
-            .StaleFinish { .. } | .StaleFail { .. } => {
+            .StaleBegin { .. } | .StaleEnd { .. } => {
                 if saw_save || starts > 0 || cancels > 0 || str_to_sess(chat.session) != prev_session {
                     viol = viol | VIOL_STALE_SESSION
                 }
@@ -585,7 +562,7 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
 impl verify.Temporal<TurnModelState, TurnModelAct, TurnPred, TurnLaw> for TurnModel {
     fn law(_m: Self, a: TurnModelAct) -> Option<TurnLaw> {
         match a {
-            .FinishCurrent { .. } | .FailCurrent => .Some(.TurnEnds)
+            .EndCurrent => .Some(.TurnEnds)
             _ => .None
         }
     }
@@ -620,14 +597,19 @@ test "turn model exhaustive safety and liveness with restarts" {
     let explored = sp.try_explore(.{ name: "turn_full", deadlock: true })
     explored.verdict.assert_proved()
     if explored.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
-        assert states == 93u64 && edges == 889u64 && depth == 9u32
+        assert states == 115u64
+        assert edges == 1010u64
+        assert depth == 10u32
     } else {
         assert false
     }
 
     let live = sp.try_liveness(explored.space, .{ name: "turn_full" })
     if live is .Proved { stats: .Graph { states, edges, sccs, fair, .. } } {
-        assert states == 93u64 && edges == 889u64 && sccs == 21u64 && fair == 0u64
+        assert states == 115u64
+        assert edges == 1010u64
+        assert sccs == 22u64
+        assert fair == 0u64
     } else {
         assert false
     }
@@ -641,14 +623,19 @@ test "turn model exhaustive safety and liveness without restarts" {
     let explored = sp.try_explore(.{ name: "turn_no_restart", deadlock: true })
     explored.verdict.assert_proved()
     if explored.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
-        assert states == 93u64 && edges == 796u64 && depth == 9u32
+        assert states == 115u64
+        assert edges == 895u64
+        assert depth == 10u32
     } else {
         assert false
     }
 
     let live = sp.try_liveness(explored.space, .{ name: "turn_no_restart" })
     if live is .Proved { stats: .Graph { states, edges, sccs, fair, .. } } {
-        assert states == 93u64 && edges == 796u64 && sccs == 21u64 && fair == 0u64
+        assert states == 115u64
+        assert edges == 895u64
+        assert sccs == 22u64
+        assert fair == 0u64
     } else {
         assert false
     }
@@ -672,7 +659,7 @@ test "turn model mutation gates catch every planted safety and liveness bug" {
         TurnModel { queue_limit: 2, allow_restart: false, mutant: .DoubleStartQueue }
     ).try_explore(.{ name: "mut_double", deadlock: true }).verdict
 
-    let starve_model = TurnModel { queue_limit: 2, allow_restart: false, mutant: .StarveQueueOnFail }
+    let starve_model = TurnModel { queue_limit: 2, allow_restart: false, mutant: .StarveQueueOnEnd }
     let starve_sp = verify.spec<TurnModel, TurnModelState, TurnModelAct>(starve_model)
     let starve_ex = starve_sp.try_explore(.{ name: "mut_starve", deadlock: true })
     // Safety passes on the starvation mutant; liveness must catch it.
@@ -684,6 +671,6 @@ test "turn model mutation gates catch every planted safety and liveness bug" {
         verify.breaks("drop_oldest_on_full", p_drop, op: .Some("queue"), kind: .Some(.Custom("dropped-accepted-message"))),
         verify.breaks("stale_overwrites_session", p_stale, op: .Some("session"), kind: .Some(.Custom("stale-result-mutated-session"))),
         verify.breaks("double_start_queue", p_double, op: .Some("message"), kind: .Some(.Custom("not-started-exactly-once"))),
-        verify.breaks("starve_queue_on_fail", p_starve, op: .Some("~>"), kind: .Some(.Liveness)),
+        verify.breaks("starve_queue_on_end", p_starve, op: .Some("~>"), kind: .Some(.Liveness)),
     ])
 }

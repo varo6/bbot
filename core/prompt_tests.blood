@@ -1,0 +1,18 @@
+namespace core
+
+test "the system prompt lists tools only when there are some" {
+    let bare = system_prompt("/w", "/b/bbot", "")
+    assert bare.contains("/w/AGENTS.md")
+    assert bare.contains("`/b/bbot send [--file PATH] TEXT`")
+    assert !bare.contains("Installed plugin tools")
+    assert system_prompt("/w", "/b/bbot", "bbot call a b '{}'").ends_with("\nbbot call a b '{}'")
+}
+
+test "the guide's example manifest is valid" {
+    let guide = workspace_guide("bbot")
+    let start = (guide.find("```json\n") ?? 0) + 8
+    let rest = guide[start..guide.len()]
+    let manifest = parse_manifest(rest[0..rest.find("```") ?? 0])?
+    assert manifest.name == "weather"
+    assert manifest.tools.len() == 1
+}

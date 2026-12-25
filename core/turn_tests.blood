@@ -15,14 +15,12 @@ test "messages during running turn queue in order and join with blank lines" {
     assert step(mut s, .Message { text: "third" }) == []
     assert s.queue == ["second", "third"]
 
-    let fx = step(mut s, .Finished { id: 1, session: "sess-1" })
+    assert step(mut s, .Began { id: 1, session: "sess-1" }) == [.SaveSession { session: "sess-1" }]
+    let fx = step(mut s, .Ended { id: 1 })
     assert s.phase == .Running { id: 2 }
     assert s.session == "sess-1"
     assert s.queue.is_empty()
-    assert fx == [
-        .SaveSession { session: "sess-1" },
-        .StartTurn { id: 2, prompt: "second\n\nthird", session: "sess-1" },
-    ]
+    assert fx == [.StartTurn { id: 2, prompt: "second\n\nthird", session: "sess-1" }]
 }
 
 test "full queue notifies user and preserves accepted messages" {
@@ -33,7 +31,7 @@ test "full queue notifies user and preserves accepted messages" {
     assert step(mut s, .Message { text: "q3" }) == [.Tell { key: .QueueFull }]
     assert s.queue == ["q1", "q2"]
 
-    let fx = step(mut s, .Failed { id: 1 })
+    let fx = step(mut s, .Ended { id: 1 })
     assert s.phase == .Running { id: 2 }
     assert fx == [.StartTurn { id: 2, prompt: "q1\n\nq2", session: "" }]
 }
@@ -48,7 +46,8 @@ test "zero queue limit rejects messages while running without trapping" {
 test "stop cancels running turn, clears queue, and keeps session" {
     let s = ChatState.new()
     let _ = step(mut s, .Message { text: "one" })
-    let _ = step(mut s, .Finished { id: 1, session: "keep-me" })
+    let _ = step(mut s, .Began { id: 1, session: "keep-me" })
+    let _ = step(mut s, .Ended { id: 1 })
     let _ = step(mut s, .Message { text: "two" })
     let _ = step(mut s, .Message { text: "queued" })
 
@@ -56,7 +55,7 @@ test "stop cancels running turn, clears queue, and keeps session" {
     assert s.phase == .Idle
     assert s.queue.is_empty()
     assert s.session == "keep-me"
-    assert fx == [.CancelTurn { id: 2 }, .Tell { key: .Stopped }]
+    assert fx == [.CancelTurn { id: 2 }]
 
     let fx_idle = step(mut s, .Stop)
     assert fx_idle == [.Tell { key: .NothingRunning }]
@@ -65,7 +64,8 @@ test "stop cancels running turn, clears queue, and keeps session" {
 test "new cancels running turn, clears queue, and forgets session" {
     let s = ChatState.new()
     let _ = step(mut s, .Message { text: "one" })
-    let _ = step(mut s, .Finished { id: 1, session: "old-sess" })
+    let _ = step(mut s, .Began { id: 1, session: "old-sess" })
+    let _ = step(mut s, .Ended { id: 1 })
     let _ = step(mut s, .Message { text: "two" })
     let _ = step(mut s, .Message { text: "queued" })
 
@@ -83,40 +83,39 @@ test "new cancels running turn, clears queue, and forgets session" {
     assert fx_next == [.StartTurn { id: 3, prompt: "fresh", session: "" }]
 }
 
-test "stale finish and fail never mutate state or session" {
+test "stale results never mutate state or session" {
     let s = ChatState.new()
     let _ = step(mut s, .Message { text: "one" })
     let _ = step(mut s, .Stop)
 
     // Stale result arriving while Idle.
-    assert step(mut s, .Finished { id: 1, session: "stale" }) == []
-    assert step(mut s, .Failed { id: 1 }) == []
+    assert step(mut s, .Began { id: 1, session: "stale" }) == []
+    assert step(mut s, .Ended { id: 1 }) == []
     assert s.phase == .Idle
     assert s.session == ""
 
     // Stale result arriving while a newer turn is Running.
     let _ = step(mut s, .Message { text: "two" })
-    assert step(mut s, .Finished { id: 1, session: "stale" }) == []
-    assert step(mut s, .Failed { id: 1 }) == []
+    assert step(mut s, .Began { id: 1, session: "stale" }) == []
+    assert step(mut s, .Ended { id: 1 }) == []
     assert s.phase == .Running { id: 2 }
     assert s.session == ""
 }
 
-test "empty session on finish preserves existing session" {
+test "stopping a turn keeps the conversation it had begun" {
     let s = ChatState.new()
     let _ = step(mut s, .Message { text: "one" })
-    let _ = step(mut s, .Finished { id: 1, session: "saved" })
-    let _ = step(mut s, .Message { text: "two" })
-    let fx = step(mut s, .Finished { id: 2, session: "" })
-    assert fx == []
-    assert s.phase == .Idle
-    assert s.session == "saved"
+    let _ = step(mut s, .Began { id: 1, session: "saved" })
+    assert step(mut s, .Began { id: 1, session: "saved" }) == []
+    let _ = step(mut s, .Stop)
+    assert step(mut s, .Message { text: "two" }) == [.StartTurn { id: 2, prompt: "two", session: "saved" }]
 }
 
 test "restarted leaves chat idle, keeps session, and stays usable" {
     let s = ChatState.new()
     let _ = step(mut s, .Message { text: "one" })
-    let _ = step(mut s, .Finished { id: 1, session: "persisted" })
+    let _ = step(mut s, .Began { id: 1, session: "persisted" })
+    let _ = step(mut s, .Ended { id: 1 })
     let _ = step(mut s, .Message { text: "two" })
     let _ = step(mut s, .Message { text: "queued" })
 
@@ -126,7 +125,7 @@ test "restarted leaves chat idle, keeps session, and stays usable" {
     assert s.session == "persisted"
 
     // Stale completion from before restart is ignored.
-    assert step(mut s, .Finished { id: 2, session: "stale" }) == []
+    assert step(mut s, .Began { id: 2, session: "stale" }) == []
     assert s.session == "persisted"
 
     // Chat is immediately usable.
@@ -139,7 +138,7 @@ test "turn id allocation wraps past u64 max without trapping" {
     let s = ChatState { next_turn: std.u64.MAX }
     let fx1 = step(mut s, .Message { text: "max" })
     assert fx1 == [.StartTurn { id: std.u64.MAX, prompt: "max", session: "" }]
-    let _ = step(mut s, .Finished { id: std.u64.MAX, session: "" })
+    let _ = step(mut s, .Ended { id: std.u64.MAX })
     let fx2 = step(mut s, .Message { text: "wrapped" })
     assert fx2 == [.StartTurn { id: 1, prompt: "wrapped", session: "" }]
 }
@@ -155,9 +154,9 @@ test "random event traces preserve turn invariants" {
             let prev_sess = s.session.clone()
             let input: TurnInput = match op {
                 0 => .Message { text: "msg" }
-                1 => .Finished { id: cur_id, session: "s${t.pick(3)}" }
-                2 => .Finished { id: cur_id + 99, session: "stale" }
-                3 => .Failed { id: cur_id }
+                1 => .Began { id: cur_id, session: "s${t.pick(3)}" }
+                2 => .Began { id: cur_id + 99, session: "stale" }
+                3 => .Ended { id: cur_id }
                 4 => .Stop
                 5 => .New
                 _ => .Restarted

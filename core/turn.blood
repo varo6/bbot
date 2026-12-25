@@ -24,8 +24,10 @@ pub struct ChatState {
 @derive(Eq, Show)
 pub enum TurnInput {
     Message { text: str }
-    Finished { id: u64, session: str }
-    Failed { id: u64 }
+    /// The agent said which conversation this is. It comes early in a turn, so stopping the turn
+    /// does not lose the conversation.
+    Began { id: u64, session: str }
+    Ended { id: u64 }
     Stop
     New
     Restarted
@@ -35,7 +37,6 @@ pub enum TurnInput {
 @derive(Copy, Eq, Hash, Show)
 pub enum TellKey {
     QueueFull
-    Stopped
     NothingRunning
     NewSession
 }
@@ -103,19 +104,14 @@ pub fn step(mut state: ChatState, input: TurnInput) -> Vec<TurnEffect> {
                 }
             }
         }
-        .Finished { id, session } => {
-            if state.phase is .Running { id: cur } && cur == id {
-                if !session.is_empty() {
-                    state.session = session.clone()
-                    effects.push(.SaveSession { session: state.session.clone() })
-                }
-                start_next_from_queue(mut state, mut effects)
+        .Began { id, session } => {
+            if state.running_id() == .Some(id) && state.session != session {
+                state.session = session.clone()
+                effects.push(.SaveSession { session: session.clone() })
             }
         }
-        .Failed { id } => {
-            if state.phase is .Running { id: cur } && cur == id {
-                start_next_from_queue(mut state, mut effects)
-            }
+        .Ended { id } => {
+            if state.running_id() == .Some(id) { start_next_from_queue(mut state, mut effects) }
         }
         .Stop => {
             match state.phase {
@@ -123,7 +119,6 @@ pub fn step(mut state: ChatState, input: TurnInput) -> Vec<TurnEffect> {
                     state.phase = .Idle
                     state.queue.clear()
                     effects.push(.CancelTurn { id })
-                    effects.push(.Tell { key: .Stopped })
                 }
                 .Idle => {
                     state.queue.clear()

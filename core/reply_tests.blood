@@ -1,7 +1,7 @@
 namespace core
 
 fn shown(events: Vec<EngineEvent>, streaming: bool) -> Vec<str> {
-    let r = Reply {}
+    let r = Reply.new()
     for e in events { r.apply(e) }
     r.parts(streaming)
 }
@@ -27,7 +27,7 @@ test "a failure keeps the text written before it" {
 
 test "every part fits in a message, streaming or not" {
     verify.property(seed: 7, trials: 60) { mut t =>
-        let r = Reply {}
+        let r = Reply.new()
         for _ in 0..t.pick(6) {
             let text = "${t.utf8(3000)}\n```\n${t.ascii(3000)}"
             r.apply(if t.bool() { .Delta { text } } else { .Message { text } })
