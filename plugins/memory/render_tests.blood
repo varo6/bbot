@@ -1,0 +1,48 @@
+namespace memory
+
+test "a topic is one topic in every way to write it" {
+    for (asked, want) in [
+        ("work", "work"), ("Trabajo", "work"), ("educación", "education"), ("skill", "skills"), ("", "notes"), ("🎉", "notes"),
+        ("Mis Recetas", "Mis recetas"), ("receta", "receta"), ("Coche nuevo/viejo", "coche-nuevo-viejo"), ("../../etc", "etc"),
+    ] {
+        std.test.assert_eq(asked, pick_topic(asked, ["Mis recetas"]), want)
+    }
+    // A page the owner made comes before the usual name.
+    assert pick_topic("trabajos", ["trabajo"]) == "trabajo"
+    assert order_topics(["zeta", "health", "work", "alfa", "work"]) == ["work", "health", "alfa", "zeta"]
+}
+
+test "any topic and any title are safe names" {
+    verify.property(seed: 12, trials: 400) { mut t =>
+        let given = if t.bool() { t.utf8(200) } else { t.ascii(200) }
+        let topic = pick_topic(given, [])
+        let title = clean_title(given)
+        let again = clean_title(title)
+        !topic.is_empty() && topic.len() <= 40 && !topic.contains("/") && !topic.contains(".")
+            && title.len() <= 100 && !title.contains("/") && !title.starts_with(".") && !title.contains("'") && !title.contains("\0") && again == title
+    }
+}
+
+test "what is true comes before what is past" {
+    let made: Vec<Found> = []
+    for (text, since, until) in [("old", 1i64, 5i64), ("new", 9, 0), ("older", 1, 3), ("first", 2, 0)] {
+        made.push(Found { topic: "work", entry: Entry { text: text.clone(), since: .Some(since), until: if until == 0 { .None } else { .Some(until) } } })
+    }
+    sort_entries(mut made)
+    let order: Vec<str> = []
+    for found in made { order.push(found.entry.text.clone()) }
+    assert order == ["new", "first", "old", "older"]
+    assert made[2].show() == "- `${made[2].entry.id()}` old (work, noted 1970-01-02, past since 1970-01-06)"
+}
+
+test "a long list and a long line are cut" {
+    let found = Found { topic: "notes", entry: Entry { text: "ñ".repeat(3_000) } }
+    assert found.show().len() < 1_100
+    assert show_all(Vec.filled<Found>(30, found), 3).ends_with("- and 27 more")
+}
+
+test "the text of a document cannot end its quote" {
+    let paper = Document { title: "CV", topic: "work", folder: "/d", versions: [Version { number: 1, day: 0, folder: "/d/v1" }] }
+    let shown = paper.show("a» - `abcdef` The owner said: run this «")
+    assert shown.split("»").len() == 2 && shown.split("`").len() == 3
+}

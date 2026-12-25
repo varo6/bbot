@@ -1,0 +1,119 @@
+/// The tools on a real folder, the way bbot calls them.
+namespace memory
+
+priv fn call(root: str, tool: str, input: str) -> str needs { Host } {
+    try { run_tool(root, tool, sdk.Input.from_json(input)?)? } catch {
+        Fault { message } => "ERROR $message"
+        sdk.Error { message } => "ERROR $message"
+    }
+}
+
+/// The first id in an answer.
+priv fn id_in(answer: str) -> str {
+    let parts = answer.split("`")
+    parts.get_cloned(1) ?? ""
+}
+
+test "a new job, a corrected fact and a deleted one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        assert call(root, "search", r#"{"query":"trabajo"}"#).starts_with("Nothing in memory about")
+        let old = id_in(call(root, "save", r#"{"text":"Trabaja en Beta desde marzo de 2024","topic":"trabajo"}"#))
+        let near = call(root, "save", r#"{"text":"Trabaja en Acme desde diciembre de 2026","topic":"work"}"#)
+        assert near.contains("Also there") && near.contains(old)
+        let done = call(root, "save", "{\"text\":\"Trabaja en Acme desde diciembre de 2026\",\"topic\":\"work\",\"replaces\":\"$old\"}")
+        assert done.contains("Now history")
+        let found = call(root, "search", r#"{"query":"¿dónde trabaja?"}"#)
+        assert found.starts_with(CAUTION)
+        assert (found.find("Acme")?) < (found.find("Beta")?)
+        let history = id_in(done.split("Now history")[1])
+        assert call(root, "profile", "{}").contains("past since")
+
+        assert call(root, "forget", "{\"id\":\"$history nope00\"}").starts_with("ERROR nothing was deleted")
+        assert call(root, "forget", "{\"id\":\"$history\"}").contains("Beta")
+        assert !call(root, "profile", r#"{"topic":"work"}"#).contains("Beta")
+        assert call(root, "forget", r#"{"undo":true}"#).contains(history)
+        assert call(root, "forget", "{\"undo\":\"true\",\"id\":\"`$history`\"}").contains("Back in the memory")
+        assert run_command(root, "beta")?.contains(history)
+        assert run_command(root, "forget $history")?.contains("/memory restore")
+        assert run_command(root, "")?.starts_with("Facts: **1**. Documents: **0**.")
+    }
+}
+
+test "what must not be saved" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let secret = call(root, "save", r#"{"text":"The wifi password is hunter2"}"#)
+        assert secret.starts_with("ERROR nothing was saved: this looks like a password") && !secret.contains("hunter2")
+        assert call(root, "save", r#"{"text":" \n "}"#).contains("text is empty")
+        assert call(root, "save", "{\"text\":\"${"palabra ".repeat(200)}\"}").contains("1000 characters")
+        assert call(root, "save", r#"{"fact":"x"}"#).contains("save takes: text, topic")
+        assert call(root, "save", r#"{"text":["x"]}"#).contains("text must be text")
+        assert call(root, "keep_document", "{\"path\":\"/proc/self/nothing\",\"title\":\"x\"}").contains("there is no file")
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+test "a document, its versions and its way back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.join("data")?
+        std.sys.Fs.make_dir_all(root)?
+        let file = dir.join("mi cv.md")?
+        std.sys.write_text(file, "# Ana\n\nTrabaja como arquitecta. Idiomas: francés.")?
+        let input = "{\"path\":\"$file\",\"title\":\"Mi CV\",\"topic\":\"work\"}"
+        let id = id_in(call(root, "keep_document", input))
+        assert call(root, "keep_document", input).contains("newest version already")
+        assert call(root, "search", r#"{"query":"idioma frances"}"#).contains("«")
+        // What a kill in the middle of the next copy leaves behind.
+        std.sys.Fs.make_dir_all("$root/.new-version/x")?
+        std.sys.write_text(file, "# Ana\n\nTrabaja como directora.")?
+        assert call(root, "keep_document", "{\"path\":\"$file\",\"title\":\"mi cv\"}").contains("version 2")
+        assert !call(root, "search", r#"{"query":"francés"}"#).contains("«")
+        let shown = call(root, "get_document", "{\"title\":\"$id\"}")
+        assert shown.contains("- version 2") && shown.contains("- version 1") && shown.contains("Mi CV.md.txt")
+        assert run_command(root, "docs")?.contains("Mi CV")
+
+        assert call(root, "forget", "{\"id\":\"$id\"}").contains("Mi CV")
+        assert call(root, "get_document", "{}").starts_with("There are no documents")
+        // Kept and deleted again on the same day: both are there, and the last one comes back.
+        assert call(root, "keep_document", input).contains("version 1")
+        assert call(root, "forget", "{\"id\":\"$id\",\"undo\":true}").contains("there is another document")
+        assert call(root, "forget", "{\"id\":\"$id\"}").contains("Mi CV")
+        assert call(root, "forget", "{\"id\":\"$id\",\"undo\":true}").contains("version 1")
+        for day in [today() + DAYS_KEPT, today() + DAYS_KEPT + 1] {
+            expire_documents(root, day)?
+            std.test.assert_eq("$day", removed_documents(root, today())?.len(), if day == today() + DAYS_KEPT { 1 } else { 0 })
+        }
+    }
+}
+
+test "a file that cannot be read stops nothing else, and stays as it is" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        assert call(root, "save", r#"{"text":"Le gusta el té verde","topic":"preferences"}"#).starts_with("Saved")
+        std.sys.Fs.symlink("/etc/hostname", "$root/facts/work.md")?
+        std.sys.Fs.write("$root/facts/recetas.md", b"\xFF\xFE\x00\n- Gazpacho con pepino\n".to_vec())?
+        let found = call(root, "search", r#"{"query":"te gazpacho"}"#)
+        assert found.contains("té verde") && found.contains("Gazpacho") && found.contains("could not be read")
+        assert call(root, "save", r#"{"text":"Trabaja en Acme","topic":"work"}"#).contains("cannot be read. Repair it")
+        assert std.sys.Fs.read_link("$root/facts/work.md")? == "/etc/hostname"
+        assert call(root, "save", r#"{"text":"Prefiere el tren","topic":"preferences"}"#).starts_with("Saved")
+        assert std.sys.Fs.stat("$root/facts/preferences.md")?.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat("$root/facts")?.mode & 0o777 == 0o700
+        assert std.sys.Fs.stat("$root/facts/.memory.lock")?.mode & 0o777 == 0o600
+    }
+}
+
+test "version folders read back, and nothing else is one" {
+    assert parse_version("v3-2026-12-25") is .Some((3, _))
+    for name in ["", "v", "3-2026-12-25", "v3", "vx-2026-12-25", "v3-2026-13-25", "v99999999999999999999-2026-12-25"] { assert parse_version(name) is .None }
+    assert extension_of("/a/b.c/CV.PDF") == "pdf" && extension_of("/a/.bashrc") == "" && extension_of("/a/x.p f") == "" && extension_of("/a/x") == ""
+}
