@@ -1,0 +1,40 @@
+namespace memory
+
+priv fn archive_with(path: str, xml: str) -> Vec<u8> {
+    let archive = zip.Archive.new()
+    let _ = try archive.put(path, xml, .Deflated)
+    archive.to_bytes()
+}
+
+test "each format gives its text" {
+    let docx = archive_with("word/document.xml", "<w:p><w:t>Currículum de Ana</w:t></w:p>")
+    let odt = archive_with("content.xml", "<text:p>Título</text:p>")
+    for (bytes, extension, want) in [
+        (docx, "docx", "Currículum de Ana"), (odt, "odt", "Título"), (archive_with("a.txt", "x"), "zip", ""),
+        (std.bytes.of_str("<p>Hola</p>"), "html", "Hola"), (std.bytes.of_str("# Hola\r\n\r\nmundo"), "md", "# Hola\nmundo"),
+        (b"caf\xE9".to_vec(), "txt", "café"), (b"\x89PNG\x00\x01".to_vec(), "png", ""), (b"\xFF\xD8\xFF".to_vec(), "jpg", ""),
+        (b"%PDF-1.4 x".to_vec(), "txt", ""),
+    ] {
+        let format = detect_format(bytes, extension)
+        std.test.assert_eq("$extension: $format", tidy(extract_text(format, bytes), MAX_TEXT), want)
+    }
+}
+
+test "any bytes with any name give bounded text" {
+    verify.property(seed: 10, trials: 300) { mut t =>
+        let bytes = std.bytes.Bytes.new()
+        let starts: [[u8]; 4] = [b"", b"%PDF-", b"PK\x03\x04", b"<p>"]
+        bytes.push_bytes(starts[t.pick(4)])
+        bytes.push_bytes(t.bytes(300))
+        let extension = ["html", "txt", "docx", "bin"][t.pick(4)]
+        let text = tidy(extract_text(detect_format(bytes, extension), bytes), 80)
+        text.len() <= 80 && !text.contains("\r")
+    }
+}
+
+test "passages keep every word in order" {
+    verify.property(seed: 11, trials: 200) { mut t =>
+        let text = t.utf8(1500)
+        std.text.join(passages(text), " ") == std.text.join(text.split_whitespace(), " ")
+    }
+}

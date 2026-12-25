@@ -1,0 +1,73 @@
+/// The text of a document, so that search finds it.
+namespace memory
+
+/// About a hundred pages. Search reads all of it every time.
+pub const MAX_TEXT: u64 = 200_000
+
+/// How much a compressed part of a Word or LibreOffice file may grow to.
+priv const MAX_INFLATED: u64 = 16_000_000
+
+/// Lines without what cannot be seen and without empty ones, in at most `max` bytes.
+pub fn tidy(text: str, max: u64) -> str {
+    let out: str = ""
+    for line in text.replace("\r", "\n").replace("\u{c}", "\n").lines_views() {
+        let shown = clean(line)
+        if shown.is_empty() { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(shown)
+        if out.len() > max { return out[..out.floor_char_boundary(max)].clone() }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Format { Pdf, Archive, Markup, Plain, Unknown }
+
+/// The content decides, and the name only when the content does not.
+pub fn detect_format(bytes: [u8], extension: str) -> Format {
+    if bytes.starts_with(b"%PDF-") { return .Pdf }
+    if bytes.starts_with(b"PK\x03\x04") { return .Archive }
+    // Text does not have these bytes, and nearly every other format does.
+    if bytes.len() == 0 || bytes.find_byte(0, bytes.len(), 0) < bytes.len() { return .Unknown }
+    match extension {
+        "html" | "htm" | "xhtml" => .Markup
+        "txt" | "md" | "markdown" | "text" | "csv" | "tex" | "" => .Plain
+        _ => if bytes.is_valid_utf8() { .Plain } else { .Unknown }
+    }
+}
+
+/// The body of a Word or LibreOffice file. Nothing when it is another kind of archive.
+priv fn read_archive(bytes: [u8]) -> str {
+    let options = zip.Options { max_entry_bytes: MAX_INFLATED, max_inflated_bytes: MAX_INFLATED }
+    let .Ok(archive) = try zip.Archive.from_bytes_with(bytes, options) else { return "" }
+    for part in ["word/document.xml", "content.xml"] {
+        if (try archive.bytes(part, options)) is .Ok(xml) { return markup_to_text(std.text.from_utf8_lossy(xml), MAX_TEXT * 4) }
+    }
+    ""
+}
+
+/// The text of every format but PDF, which needs another program. Empty when there is none.
+pub fn extract_text(format: Format, bytes: [u8]) -> str {
+    match format {
+        .Pdf | .Unknown => ""
+        .Archive => read_archive(bytes)
+        .Markup | .Plain => {
+            let start = bytes[..std.num.min<u64>(bytes.len(), MAX_TEXT * 4)]
+            let text = if bytes.is_valid_utf8() { std.text.from_utf8_lossy(start) } else { std.text.from_windows_1252(start) }
+            if format is .Markup { markup_to_text(text, MAX_TEXT * 4) } else { text }
+        }
+    }
+}
+
+/// A document in pieces the size of a fact, which is what a search can rank and show.
+pub fn passages(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let piece: str = ""
+    for word in text.split_whitespace() {
+        if !piece.is_empty() && piece.len() + word.len() > 240 { out.push(std.mem.take(mut piece)) }
+        if !piece.is_empty() { piece.push(" ") }
+        piece.push(word)
+    }
+    if !piece.is_empty() { out.push(piece) }
+    out
+}

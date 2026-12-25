@@ -1,0 +1,273 @@
+/// Documents and their versions. A version is a folder that appears whole, by a rename, and is
+/// never changed after that, except for its text.
+namespace memory
+
+/// As much as Telegram lets a bot send.
+priv const MAX_FILE: u64 = 50_000_000
+priv const PDF_SECONDS: u64 = 25
+/// Pages of a PDF that are read.
+priv const PDF_PAGES: str = "300"
+
+@derive(Eq, Show)
+pub struct Version {
+    pub number: u64
+    pub day: i64
+    /// The path of its folder.
+    pub folder: str
+}
+
+@derive(Eq, Show)
+pub struct Document {
+    pub title: str
+    pub topic: str
+    pub folder: str
+    /// Newest first, and never empty.
+    pub versions: Vec<Version>
+}
+
+/// The same for every way to write a title, so that `CV` and `cv` are one document.
+pub fn title_key(title: str) -> str { std.text.join(words(title), " ") }
+
+pub fn Document.id(d: Document) -> str { make_id("document ${title_key(d.title)}") }
+
+/// A title that is safe as the name of a file, also on other systems.
+pub fn clean_title(text: str) -> str {
+    let out: str = ""
+    for c in clean(text).chars() {
+        if c == '\'' { out.push("’") }
+        else if c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { out.push("-") }
+        else { std.text.push_char(mut out, c) }
+    }
+    while out.starts_with(".") || out.starts_with("-") || out.starts_with(" ") { out = out[1..].clone() }
+    out[..out.floor_char_boundary(std.num.min<u64>(out.len(), 100))].trim()
+}
+
+/// Reads `v3-2026-12-25`.
+pub fn parse_version(name: str) -> Option<(u64, i64)> {
+    if !name.starts_with("v") { return .None }
+    let parts = std.text.split_once(name[1..], "-") catch { NotFound => return .None }
+    let number = std.text.parse_u64(parts.before) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    match read_day(parts.after) { .Some(day) => .Some((number, day)), .None => .None }
+}
+
+/// The ending of a file name in small letters, if it is a usual one.
+pub fn extension_of(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    let parts = std.text.rsplit_once(name, ".") catch { NotFound => return "" }
+    let ending = std.text.ascii_lower_str(parts.after)
+    let plain = ending.len() <= 8 && std.text.trim_matches(ending, "abcdefghijklmnopqrstuvwxyz0123456789").is_empty()
+    if plain && !parts.before.is_empty() { ending } else { "" }
+}
+
+/// The documents below `folder`, by topic and title.
+priv fn list_below(folder: str) -> Vec<Document> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<Document> = []
+    for topic in list_folder(folder)? {
+        if !(topic.kind is .Dir) { continue }
+        let shelf = std.path.join(folder, topic.name)
+        for title in list_folder(shelf)? {
+            if !(title.kind is .Dir) { continue }
+            let place = std.path.join(shelf, title.name)
+            let versions: Vec<Version> = []
+            for entry in list_folder(place)? {
+                if entry.kind is .Dir && parse_version(entry.name) is .Some((number, day)) {
+                    versions.push(Version { number, day, folder: std.path.join(place, entry.name) })
+                }
+            }
+            versions.sort_by { a, b => b.number.cmp(a.number) }
+            if !versions.is_empty() { out.push(Document { title: title.name.clone(), topic: topic.name.clone(), folder: place, versions }) }
+        }
+    }
+    out
+}
+
+pub fn list_documents(root: str) -> Vec<Document> needs { std.sys.Fs } fails { Fault } { list_below(std.path.join(root, "documents"))? }
+
+/// The path of the document in a version, and of its text, which may be empty.
+@derive(Eq, Show)
+pub struct Files {
+    pub document: str
+    pub text: str
+}
+
+pub fn Version.files(v: Version) -> Files needs { std.sys.Fs } fails { Fault } {
+    let names: Vec<str> = []
+    for entry in list_folder(v.folder)? { if entry.kind is .File { names.push(entry.name.clone()) } }
+    // The text is called like the document, and `.txt`.
+    names.sort_by { a, b => a.len().cmp(b.len()) }
+    let .Some(name) = names.get_cloned(0) else { fail Fault { message: "the folder ${v.folder} has no document in it any more" } }
+    let text = "$name.txt"
+    Files {
+        document: std.path.join(v.folder, name),
+        text: if names.contains(text) { std.path.join(v.folder, text) } else { "" },
+    }
+}
+
+/// The text of a version. Empty when there is none, or it cannot be read.
+pub fn Version.text(v: Version) -> str needs { std.sys.Fs } {
+    let files = v.files() catch { Fault { .. } => return "" }
+    if files.text.is_empty() { return "" }
+    match try std.sys.Fs.read_regular_bounded_nofollow(files.text, MAX_TEXT * 4) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes)
+        .Err(_) => ""
+    }
+}
+
+pub fn find_document(documents: Vec<Document>, asked: str) -> Option<Document> {
+    let id = std.text.ascii_lower_str(asked.trim())
+    let key = title_key(clean_title(asked))
+    for document in documents { if document.id() == id || title_key(document.title) == key { return .Some(document.clone()) } }
+    .None
+}
+
+/// Why a document has no text of its own.
+@derive(Copy, Eq, Show)
+pub enum Reading { Read, NoText, NoProgram }
+
+/// `pdftotext` is on most machines, and bbot does not need it for anything else.
+priv fn read_pdf(path: str) -> (str, Reading) needs { std.sys.Process } {
+    let command = std.sys.command("pdftotext")
+    for word in ["-q", "-enc", "UTF-8", "-l", PDF_PAGES, path.clone(), "-"] { std.sys.arg(mut command, word) }
+    std.sys.timeout(mut command, PDF_SECONDS * 1_000_000_000)
+    let output = std.sys.run_bytes(command, MAX_TEXT * 4) catch {
+        std.sys.IoError { kind, .. } => return ("", if kind is .TimedOut { .NoText } else { .NoProgram })
+    }
+    if output.spawn is .Some(_) { return ("", .NoProgram) }
+    let text = tidy(std.text.from_utf8_lossy(output.stdout), MAX_TEXT)
+    let reading = if words(text).is_empty() { Reading.NoText } else { Reading.Read }
+    (text, reading)
+}
+
+priv fn read_source(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fault } {
+    if !path.starts_with("/") { fail Fault { message: "path must be the whole path of the file, starting with /" } }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE) catch {
+        e => fail Fault { message: match e.kind {
+            .NotFound => "there is no file at $path"
+            .Invalid => "$path is not a file, or is over ${MAX_FILE / 1_000_000} MB"
+            other => "$path cannot be read: $other"
+        } }
+    }
+    if bytes.is_empty() { fail Fault { message: "$path is empty" } }
+    if has_private_key(std.text.from_utf8_lossy(bytes.view_of()[..std.num.min<u64>(bytes.len(), 65_536)])) {
+        fail Fault { message: "not kept: the file is a private key, and the memory is readable by every agent" }
+    }
+    bytes
+}
+
+pub struct Kept {
+    pub document: Document
+    pub reading: Reading
+    /// The newest version was this same file already.
+    pub known: bool
+}
+
+pub struct Incoming {
+    pub path: str
+    pub title: str
+    /// Only for a new document: the others stay where they are.
+    pub topic: str
+    /// What the agent read in it, for photos and scans.
+    pub text: str
+}
+
+/// Keeps a copy of a file, as a new version if there is a document with its title.
+pub fn keep(root: str, incoming: Incoming, today: i64) -> Kept needs { Host } fails { Fault } {
+    let bytes = read_source(incoming.path)?
+    let extension = extension_of(incoming.path)
+    let format = detect_format(bytes, extension)
+    // Before the lock: a big PDF takes seconds, and other changes need not wait for it.
+    let given = tidy(incoming.text, MAX_TEXT)
+    let read = if !given.is_empty() { (given.clone(), Reading.Read) }
+        else if format is .Pdf { read_pdf(incoming.path) }
+        else {
+            let found = tidy(extract_text(format, bytes), MAX_TEXT)
+            let reading = if words(found).is_empty() { Reading.NoText } else { Reading.Read }
+            (found, reading)
+        }
+
+    let held = lock(root)?
+    defer std.sys.Fs.Lock.release(move held)
+    let old = find_document(list_documents(root)?, incoming.title)
+    if old is .Some(document) {
+        let last = document.versions[0].files()?
+        let same = (try std.sys.Fs.read_regular_bounded_nofollow(last.document, MAX_FILE)).ok()
+        if same is .Some(other) && other.view_of() == bytes.view_of() {
+            if !given.is_empty() { replace_file(document.versions[0].folder, "${std.path.file_name(last.document) ?? "document"}.txt", given)? }
+            let reading = if given.is_empty() && last.text.is_empty() { read.1 } else { Reading.Read }
+            return Kept { document: document.clone(), reading, known: true }
+        }
+    }
+
+    let name = match old { .Some(document) => document.title.clone(), .None => clean_title(incoming.title) }
+    let place = match old { .Some(document) => document.topic.clone(), .None => incoming.topic.clone() }
+    let number = match old { .Some(document) => document.versions[0].number.saturating_add(1), .None => 1 }
+    let file = if extension.is_empty() { name.clone() } else { "$name.$extension" }
+    let coming = std.path.join(root, ".new-version")
+    let folder = std.path.join(std.path.join(std.path.join(root, "documents"), place), name)
+    let version = Version { number, day: today, folder: std.path.join(folder, "v$number-${show_day(today)}") }
+    make_folder(root, "documents/$place/$name")?
+    try {
+        std.sys.Fs.remove_tree(coming)?
+        std.sys.Fs.create_dir_mode(coming, 0o700u32)?
+        write_new(std.path.join(coming, file), bytes)?
+        if !read.0.is_empty() { write_new(std.path.join(coming, "$file.txt"), read.0)? }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(coming))?
+        std.sys.Fs.rename(coming, version.folder)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+    } catch { e => fail io_fault(e) }
+    let versions: Vec<Version> = [version]
+    if old is .Some(document) { for v in document.versions { versions.push(v.clone()) } }
+    Kept { document: Document { title: name, topic: place, folder, versions }, reading: read.1, known: false }
+}
+
+/// A deleted document.
+pub struct Removed {
+    pub day: i64
+    pub document: Document
+}
+
+/// The day in a name such as `2026-12-25` or `2026-12-25.2`.
+priv fn day_of(name: str) -> Option<i64> { read_day(std.text.splitn(name, ".", 2)[0]) }
+
+pub fn removed_documents(root: str, today: i64) -> Vec<Removed> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<Removed> = []
+    let folder = std.path.join(root, "forgotten/documents")
+    for entry in list_folder(folder)? {
+        let .Some(day) = day_of(entry.name) else { continue }
+        if is_expired(day, today) { continue }
+        for document in list_below(std.path.join(folder, entry.name))? { out.push(Removed { day, document: document.clone() }) }
+    }
+    out
+}
+
+/// Deletes a document with all its versions. The lock must be held.
+pub fn remove_document(root: str, document: Document, today: i64) needs { std.sys.Fs } fails { Fault } {
+    let day = show_day(today)
+    let taken: u64 = 1
+    let bin = "forgotten/documents/$day/${document.topic}"
+    while (try std.sys.Fs.exists(std.path.join(std.path.join(root, bin), document.title))).ok() ?? false {
+        taken += 1
+        bin = "forgotten/documents/$day.$taken/${document.topic}"
+    }
+    make_folder(root, bin)?
+    std.sys.Fs.rename(document.folder, std.path.join(std.path.join(root, bin), document.title)) catch { e => fail io_fault(e) }
+}
+
+/// Brings a deleted document back. The lock must be held.
+pub fn restore_document(root: str, document: Document) needs { std.sys.Fs } fails { Fault } {
+    if find_document(list_documents(root)?, document.title) is .Some(_) {
+        fail Fault { message: "there is another document called \"${document.title}\" now. Delete that one first, or copy the old one from ${document.folder}" }
+    }
+    make_folder(root, "documents/${document.topic}")?
+    std.sys.Fs.rename(document.folder, std.path.join(std.path.join(root, "documents/${document.topic}"), document.title)) catch { e => fail io_fault(e) }
+}
+
+/// Deletes for good what was deleted long ago. The lock must be held.
+pub fn expire_documents(root: str, today: i64) needs { std.sys.Fs } fails { Fault } {
+    let folder = std.path.join(root, "forgotten/documents")
+    for entry in list_folder(folder)? {
+        if day_of(entry.name) is .Some(day) && is_expired(day, today) {
+            std.sys.Fs.remove_tree(std.path.join(folder, entry.name)) catch { e => fail io_fault(e) }
+        }
+    }
+}
