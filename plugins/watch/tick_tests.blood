@@ -15,7 +15,8 @@ test "an alert stays due until bbot has sent it" {
     provide { std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.MemFs() } {
         let now = unix_now()
         prepare(now)?
-        // `false` stands for a bbot that cannot reach Telegram, and `true` for one that can.
+        // `false` stands for a bbot that cannot reach Telegram, and `awk` for one that can: to it `send`
+        // is a program that reads all of its input and prints nothing.
         let ctx = sdk.Context.for_test("{}", "/data", "false")
         for _ in 0..2u64 {
             tick(ctx)?
@@ -23,7 +24,7 @@ test "an alert stays due until bbot has sent it" {
             assert state.unsent == "false failed" && state.troubles[0].alarm.tried
             assert state.message(now, load_book(ctx)?.open()?, load_book(ctx)?).starts_with("🔴 **Memory** is ")
         }
-        ctx.bbot_bin = "true"
+        ctx.bbot_bin = "awk"
         tick(ctx)?
         let state = load_state(ctx)?
         assert state.unsent == "" && state.troubles[0].alarm.phase is .Ill { told: .Some(_), .. }
