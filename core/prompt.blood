@@ -84,7 +84,7 @@ Declare them in `config`. The owner sets them in a terminal with `$bbot plugin c
 
 ## Blood
 
-Run `blood guide` before writing any: the language is new and changes often. `blood check`, `blood test` and `blood lint` tell you what is wrong. A plugin that uses the network or starts processes has to list those capabilities in its `package.blood`.
+Run `blood guide` before writing any: the language is new and changes often. `blood check`, `blood test` and `blood lint` tell you what is wrong. The handler of a starter reaches files, the clock, chance or processes only if it says so: `layer Handler: sdk.Plugin needs { std.sys.Fs, std.sys.Clock }`, with `.Fs` and `.Clock` in `caps` in `package.blood`.
 """.trim()
 }
 

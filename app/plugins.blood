@@ -1043,6 +1043,9 @@ priv struct GreetInput {
     pub name: str = "world"
 }
 
+/// The host is out of reach in here until the layer names it: `layer Handler: sdk.Plugin needs { std.sys.Fs }`,
+/// and the same for `std.sys.Clock`, `Random`, `Process` and others. List it in `caps` in package.blood too,
+/// and let the tests `provide { std.sys.Host, Handler }`.
 priv layer Handler: sdk.Plugin {
     fn check(_ctx: sdk.Context) -> sdk.Reply {
         sdk.Reply.ok()

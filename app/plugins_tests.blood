@@ -492,7 +492,7 @@ test "per-plugin config writes 0600 files and masks secrets when listed" {
     }
 }
 
-test "a starter refers to the release of this version and installs unchanged" {
+test "a starter refers to the release of this version and installs unchanged, and can reach the host as it says" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bbot-plug-new-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -551,6 +551,20 @@ test "a starter refers to the release of this version and installs unchanged" {
             core.PluginRequest { kind: .Tool, name: "greet", input: tool_input },
         )?
         assert tool_reply == core.PluginReply { text: "Hola, Ada!", ask: "", error: "" }
+
+        // 3. What the starter says about reaching the host has to be true.
+        for (file, from, to) in [
+            ("main.blood", "priv layer Handler: sdk.Plugin {", "priv layer Handler: sdk.Plugin needs { std.sys.Random } {")
+            ("main.blood", "sdk.Reply.ok()", "if (try std.sys.Random.bytes(1)).is_ok() { sdk.Reply.ok() } else { sdk.Reply.err(\"\") }")
+            ("package.blood", ".Stdio]", ".Stdio, .Random]")
+            ("main_tests.blood", "provide { Handler }", "provide { std.sys.Host, Handler }")
+        ] {
+            let path = std.path.join(hello_dir, file)
+            let before = std.sys.Fs.read_text(path)?
+            assert before.contains(from)
+            std.sys.write_text(path, before.replace(from, to))?
+        }
+        assert local_store.install(hello_dir)?.active_version == 2
     }
 }
 
