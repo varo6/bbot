@@ -2,6 +2,10 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- memory 0.2.1: finds much more, because the agent now also looks for words that mean the same. A document found by its title shows the piece that answers.
+
 ## 0.1.6
 
 - The agent finds the files you sent it, also in a new conversation and in scheduled work. Before, it could look in the wrong folder.

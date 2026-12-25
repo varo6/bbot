@@ -112,6 +112,19 @@ test "a preference reaches the note for every conversation, and leaves it when f
     }
 }
 
+test "a document found by its title shows the piece that answers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let file = "$root/rent.txt"
+        std.sys.Fs.write(file, std.bytes.of_str("${"Clause about the garden and the stairs. ".repeat(60)}\n\nThe deposit is 900 euros.\n"))?
+        assert call(root, "keep_document", "{\"path\":\"$file\",\"title\":\"Rent contract\",\"topic\":\"home\"}").contains("version 1")
+        assert call(root, "search", r#"{"query":"rent contract deposit"}"#).contains("900 euros")
+        assert call(root, "search", r#"{"query":"rent contract"}"#).contains("Rent contract")
+    }
+}
+
 test "a file that cannot be read stops nothing else, and stays as it is" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("memory")?

@@ -145,6 +145,14 @@ priv const WORTH_OF_PAST: f64 = 0.7
 /// The lines that answer `query`, best first, and how many there are in all.
 priv struct Hits { pub lines: Vec<str>, pub total: u64, pub unread: Vec<str> }
 
+/// A title says which document it is, and not what it answers.
+priv fn best_passage(items: Vec<Item>, scores: Vec<Score>, document: u64) -> str {
+    for score in scores {
+        if items[score.item] is .Paper { at, passage } && at == document && !passage.is_empty() { return passage.clone() }
+    }
+    ""
+}
+
 priv fn find(root: str, query: str) -> Hits needs { Host } fails { Fault } {
     let question = Question.new(query)
     if question.words.is_empty() { fail refuse("say which words to look for") }
@@ -168,13 +176,14 @@ priv fn find(root: str, query: str) -> Hits needs { Host } fails { Fault } {
     let lines: Vec<str> = []
     let total: u64 = 0
     let shown: Set<u64> = Set.new()
-    for score in ranking.finish() {
+    let scores = ranking.finish()
+    for score in scores {
         let line = match items[score.item] {
             .Fact { found } => found.show()
             .Paper { at, passage } => {
                 // The best piece of a document stands for all of it.
                 if !shown.insert(at) { continue }
-                documents[at].show(shorten(passage, 400))
+                documents[at].show(shorten(if passage.is_empty() { best_passage(items, scores, at) } else { passage }, 400))
             }
         }
         total += 1

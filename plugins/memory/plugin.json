@@ -1,7 +1,7 @@
 {
   "api": 1,
   "name": "memory",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Remembers facts about the owner and keeps their documents",
   "run": ["./memory"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o memory"],
@@ -24,7 +24,7 @@
     {
       "name": "search",
       "description": "Search what is known about your owner and the text of their documents. Do it before you say that you do not know something about them, and before a task that depends on who they are or what they like.",
-      "input": { "query": "a few words, best the ones they would use" }
+      "input": { "query": "the words they would use and others that mean the same, in their language and in English, 16 at most: only words that are there are found" }
     },
     {
       "name": "profile",
