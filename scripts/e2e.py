@@ -224,6 +224,8 @@ def main():
             subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(root / "Library/LaunchAgents/bbot.plist")], check=True)
         else:
             daemon = subprocess.Popen([str(home / "bin/bbot"), "run"], env=env)
+        until("a new bbot offers to recommend plugins", lambda: any("recommend a few" in said for said in world.said))
+        ask(world, "recommend", "Good ones to start with", button=True)
         ask(world, "hello", "you said hello")
         ask(world, "INSTALL", "LOUD HI")
         ask(world, "/echo again", "LOUD AGAIN")

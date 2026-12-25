@@ -16,42 +16,29 @@ bbot puts **Claude Code**, **Codex** and **Antigravity** in your Telegram. It ru
 <img src="docs/assets/chat.svg" alt="An example chat: a voice note becomes a reminder, bbot writes a plugin when asked, sends back an updated CV and warns that a service failed" width="640">
 </div>
 
-## Why bbot
+## A small core, and plugins
 
-<table>
-<tr>
-<td width="50%" valign="top">
+What you install is a skeleton. It connects Telegram with your agents, keeps each conversation, runs plugins and updates itself, and that is all it does. **Everything else is a plugin**, and a new bbot has none.
 
-### 🩸 Tiny
+So the first thing your bot asks you is this:
 
-One program of 2.5 MB that uses about 6 MB of memory while it waits. Agents and plugins run only when they have something to do.
+> Do you want me to recommend a few to start with? Or describe what you would like me to do, and we will build your own.
 
-</td>
-<td width="50%" valign="top">
+| | The core | Plugins |
+|---|---|---|
+| What it is | One program of 2.6 MB that waits with under 10 MB of memory | Small programs, in any language, that run only when there is something to do |
+| What it does | The chat, the agents, updates | Reminders, memory, calendar, voice notes, whatever you ask for |
+| Where it comes from | The [releases](https://github.com/varo6/bbot/releases) of this repository | The ready ones in [`plugins/`](plugins), your agent, or you |
+| Where it lives | `~/.bbot/bin` | `~/.bbot/plugins`, one folder each, with their versions |
+| Who changes it | You press **Update** | You press **Add** or **Undo**, or ask |
 
-### 🧩 It extends itself
+There are three ways to get a plugin:
 
-Ask for a feature. The agent writes a plugin, tests it and installs it, and you get an **Undo** button.
+1. **Add a ready one.** Send `/plugins` and press it. It comes built and tested.
+2. **Ask for one.** "Add a /disk command, and warn me over 90 %." The agent writes it with its tests, and bbot turns it on only if it builds, passes them and answers a trial request.
+3. **[Write one](docs/plugins.md).** A folder with a `plugin.json` and a program that reads JSON and answers JSON.
 
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-### 💬 Talk to your machine
-
-Send text, files or, with a plugin, voice notes, and watch the answer being written. Each chat and each topic is its own conversation.
-
-</td>
-<td valign="top">
-
-### 🔄 It stays up to date
-
-Everything beyond chat is a plugin, so updating the core leaves what you added alone. An update is one button.
-
-</td>
-</tr>
-</table>
+Because they are apart, an update of the core never touches what you added, and a plugin that breaks takes down only itself.
 
 ## Quick start
 
@@ -75,7 +62,7 @@ systemctl --user enable --now bbot
 loginctl enable-linger "$USER"
 ```
 
-**4.** Write to your bot.
+**4.** Your bot says hello and offers a few plugins. Press the ones you want, or tell it what you need.
 
 <details>
 <summary><b>What you need</b></summary>
@@ -131,7 +118,7 @@ Plugins add their own.
 
 ## Plugins
 
-These are in this repository, and each has a README. None is part of the core:
+The ready ones are in [`plugins/`](plugins), and each has a README:
 
 | Plugin | What it does |
 |---|---|
@@ -143,7 +130,7 @@ These are in this repository, and each has a README. None is part of the core:
 | 🎬&nbsp;[video](plugins/video/README.md) | Downloads the video of a link from YouTube, X, Instagram, TikTok and more, and sends it to you |
 | ✉️&nbsp;[mail](plugins/mail/README.md) | Reads and sends mail over IMAP and SMTP |
 
-The installer does not bring them. Send `/plugins` and press the ones you want, ask the agent for one, or use a terminal:
+Send `/plugins` and press the ones you want, ask the agent for one, or use a terminal:
 
 ```sh
 bbot plugin list             # yours, and the ready ones

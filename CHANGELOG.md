@@ -2,6 +2,10 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- A new bbot says hello and asks whether to recommend a few plugins or to build one with you. You can answer with the button or in your own words.
+
 ## 0.1.10
 
 - Uses about half the memory after turns in which Claude Code reads very large files or outputs.

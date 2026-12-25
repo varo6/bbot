@@ -26,6 +26,15 @@ function Bot({ children }: { children: ReactNode }) {
   return <div className="w-fit max-w-[85%] rounded-2xl rounded-bl-sm bg-fd-muted px-4 py-2.5">{children}</div>;
 }
 
+/** A button under a message, as Telegram shows it. Only a picture of one. */
+function Button({ children }: { children: ReactNode }) {
+  return (
+    <span className="-mx-1.5 mb-0.5 mt-2.5 block rounded-lg bg-fd-background py-1.5 text-center text-sm font-medium">
+      {children}
+    </span>
+  );
+}
+
 /** A piece of the chat, and beside it what happened on the machine. */
 function Exchange({ time, note, children }: { time: string; note: string; children: ReactNode }) {
   return (
@@ -64,7 +73,7 @@ export default function HomePage() {
               A Telegram bot that runs Claude Code, Codex or Antigravity on your computer
             </h1>
             <p className="mt-5 max-w-lg text-pretty text-lg leading-relaxed">
-              Write to it from your phone. It uses the subscription you already pay for.
+              You install a small core that only does the chat. Everything else is a plugin: add the ready ones, or ask for yours.
             </p>
             <div className="mt-8">
               <Install />
@@ -81,7 +90,15 @@ export default function HomePage() {
 
       <main className="mx-auto w-full max-w-5xl px-6 pb-20">
         <section aria-label="An example day" className="flex flex-col gap-14 py-16 md:py-20">
-          <Exchange time="9:12" note="Turned into text on your machine. The reminder needs no agent.">
+          <Exchange time="9:00" note="A new bbot has no plugins. This is its first message.">
+            <Bot>
+              Do you want me to recommend a few plugins to start with? Or describe what you would like me to do, and we
+              will build your own.
+              <Button>Recommend plugins</Button>
+            </Bot>
+          </Exchange>
+
+          <Exchange time="9:12" note="The voice plugin turns it into text on your machine. The remind plugin does the rest.">
             <You>
               <span className="flex items-center gap-3">
                 <svg viewBox="0 0 84 20" className="h-5 w-[5.25rem]" fill="currentColor" role="img" aria-label="Voice note">
@@ -95,19 +112,17 @@ export default function HomePage() {
             <Bot>I will remind you of the laundry at 18:00.</Bot>
           </Exchange>
 
-          <Exchange time="11:40" note="The agent wrote it. bbot tested it before turning it on.">
+          <Exchange time="11:40" note="No plugin did this, so the agent wrote one. bbot tested it before turning it on.">
             <You>Add a /disk command</You>
             <Bot>
               New plugin <b>disk</b> 0.1.0: How full the disks are
               <br />
               /disk Free space on each disk
-              <span className="-mx-1.5 mb-0.5 mt-2.5 block rounded-lg bg-fd-background py-1.5 text-center text-sm font-medium">
-                Undo
-              </span>
+              <Button>Undo</Button>
             </Bot>
           </Exchange>
 
-          <Exchange time="16:05" note="It remembers your documents and what you tell it, whichever agent you use.">
+          <Exchange time="16:05" note="The memory plugin keeps your documents and what you tell it.">
             <You>Put my new job in my CV and send it to me</You>
             <Bot>
               <span className="font-medium">CV.pdf</span>
@@ -116,7 +131,7 @@ export default function HomePage() {
             </Bot>
           </Exchange>
 
-          <Exchange time="3:27" note="It watches your disks, services and websites without spending any of your subscription.">
+          <Exchange time="3:27" note="The watch plugin looks after the machine. No agent runs for it, so it spends none of your subscription.">
             <Bot>nginx.service has failed (exit-code)</Bot>
           </Exchange>
         </section>
@@ -125,7 +140,7 @@ export default function HomePage() {
           <div className="min-w-0">
             <h2 className="text-2xl font-semibold">Plugins</h2>
             <p className="mt-3 text-pretty leading-relaxed text-fd-muted-foreground">
-              Send /plugins to install them. For anything else, ask the agent or{' '}
+              These are ready: send /plugins and press the ones you want. For anything else, ask the agent or{' '}
               <Link href="/docs/write-a-plugin" className={`text-fd-foreground ${link}`}>
                 write your own
               </Link>
@@ -157,7 +172,7 @@ export default function HomePage() {
               </Link>
             </p>
             <p>
-              2.6 MB, under 10 MB of memory, MIT license. Written in{' '}
+              bbot uses the subscription you already pay for. 2.6 MB, MIT license, written in{' '}
               <a href="https://github.com/anomalyco/blood" className={link}>
                 Blood
               </a>

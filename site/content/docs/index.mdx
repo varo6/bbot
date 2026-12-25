@@ -13,7 +13,15 @@ You write to it as you would to a person who has your computer in front of them:
 
 > Add a /disk command, and warn me when one goes over 90 %.
 
-The last one is how bbot grows. The agent writes a plugin, tests it and installs it, and you get an **Undo** button.
+## A small core, and plugins
+
+What you install is a skeleton: it does the chat, runs the agents and updates itself. Everything else is a plugin, and a new bbot has none. The first thing it asks is whether to recommend a few or to build your own.
+
+- **Add a ready one.** Send `/plugins` and press it.
+- **Ask for one**, like the /disk command above. The agent writes it and tests it, and you get an **Undo** button.
+- **[Write one](/docs/write-a-plugin)** yourself, in any language.
+
+An update of the core never touches your plugins, and a plugin that breaks takes down only itself.
 
 ## What it needs
 
@@ -21,7 +29,7 @@ The last one is how bbot grows. The agent writes a plugin, tests it and installs
 - One of `claude`, `codex` or `agy`, installed and signed in.
 - A Telegram account.
 
-bbot itself is one program of 2.6 MB that uses about 6 MB of memory while it waits. Agents and plugins run only when there is something to do.
+bbot itself is one program of 2.6 MB that uses under 10 MB of memory while it waits. Agents and plugins run only when there is something to do.
 
 ## Where to go next
 
