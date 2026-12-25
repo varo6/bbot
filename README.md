@@ -72,6 +72,7 @@ These are in this repository, and each has a README. None is part of the core:
 | 🧠 [memory](plugins/memory/README.md) | Remembers facts about you across conversations, and keeps documents such as your CV with their versions |
 | 🖥️ [watch](plugins/watch/README.md) | Says how the machine is, and warns you when a disk fills up, a service fails or a website goes down |
 | 🎤 [voice](plugins/voice/README.md) | Understands your voice notes, turned into text on your own machine |
+| 🎬 [video](plugins/video/README.md) | Downloads the video of a link from YouTube, X, Instagram, TikTok and more, and sends it to you |
 | ✉️ [mail](plugins/mail/README.md) | Reads and sends mail over IMAP and SMTP |
 
 From a copy of this repository, `bbot plugin install plugins/remind` installs one.
