@@ -53,7 +53,7 @@ priv fn Rig.next_turn(mut r: Rig) -> Option<TurnJob> needs { std.sys.Fs } {
     r.d.outbox.retain { p => !(p is .Start { .. }) }
     let job = r.turns.try_recv().ok() ?? return .None
     // As a worker does.
-    if !job.rest_of.is_empty() { discard_tree(job.rest_of) }
+    for folder in job.rest_of { discard_tree(folder) }
     .Some(job)
 }
 
@@ -325,7 +325,10 @@ test "what was asked for survives a daemon that was killed, in the chat it was m
             let next = rig(dir.path())
             next.d.born = 2
             next.d.state = saved(dir.path())
-            for c in next.d.state.chats { next.d.turns.push(core.ChatState { session: c.session.clone() }) }
+            for c in next.d.state.chats {
+                next.d.turns.push(core.ChatState { session: c.session.clone() })
+                next.d.rests.push([])
+            }
             resume_asked(mut next.d, next.q)
             let c = next.d.state.chats[1]
             assert c.chat == -100 && c.model == "opus" && c.session == "" && next.d.state.chats[0].model == ""
@@ -463,8 +466,8 @@ test "a file arrives even if the owner deleted the inbox" {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
         defer dir.close() ?? ()
         let update = core.Update { update_id: 5, kind: .Message, chat_id: 42, attachment: .Some(core.Attachment { kind: .Document, file_id: "f", file_name: "a.txt" }) }
-        let path = fetch_attachment(Bot.new("1:T"), std.path.join(dir.path(), "inbox"), update)
-        assert std.sys.Fs.read_text(path)? == "hi"
+        let (path, err) = fetch_attachment(Bot.new("1:T"), std.path.join(dir.path(), "inbox"), update)
+        assert err.is_empty() && std.sys.Fs.read_text(path)? == "hi"
     }
 }
 
@@ -586,7 +589,7 @@ test "an old update button does not install what is not newer" {
         let events = std.sync.Channel.unbounded<Event>()
         let _ = jobs.send(.Update { at: Place { chat: 42, thread: .None } })
         jobs.close()
-        work_tasks(Bot.new("1:T").quick(), PluginStore { home: dir.path() }, std.path.join(dir.path(), "bbot"), jobs, events)
+        work_tasks(PluginStore { home: dir.path() }, std.path.join(dir.path(), "bbot"), jobs, events)
         let got = events.try_recv()
         assert got is .Ok(.Checked { asked: .Some(_), .. })
         assert http.ClientStubCtrl.request_count() == 1
@@ -778,7 +781,7 @@ test "an update that fails is named, and the plugin still works" {
         r.d.calls = 1
         let _ = jobs.send(.UpdatePlugins { at: Place { chat: 42, thread: .None } })
         jobs.close()
-        work_tasks(Bot.new("1:T", TELEGRAM_API_BASE), store, "/b/bbot", jobs, events)
+        work_tasks(store, "/b/bbot", jobs, events)
         while events.try_recv() is .Ok(event) { on_event(mut r.d, r.q, move event) }
         assert r.d.calls == 0 && r.sent().contains("**remind** was not updated and works as before: plugin check failed: needs a program")
         assert r.d.plugins.len() == 1 && r.d.plugins[0].active_version == 1
@@ -788,5 +791,84 @@ test "an update that fails is named, and the plugin still works" {
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move events)
         r.close()
+    }
+}
+
+test "task workers report plugin replies through events without touching Telegram" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Connect { detail: "offline" } }))
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let src = std.path.join(dir.path(), "src")
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"echo","version":"1.0","commands":[{"name":"echo"}],"every":15,"run":["sh","-c","cat >/dev/null; echo '{\"text\":\"from plugin\"}'"]}"#)?
+        let r = rig(dir.path())
+        let p = r.d.store.install(src) catch { _ => { assert false; return r.close() } }
+        let (jobs, events) = (std.sync.Channel.unbounded<TaskJob>(), std.sync.Channel.unbounded<Event>())
+        r.d.calls = 2
+        let at = Place { chat: 42, thread: .None }
+        let _ = jobs.send(.Command { plugin: p.clone(), name: "echo", text: "", chat: 0, at })
+        let _ = jobs.send(.Tick { plugin: p, chat: 0, at })
+        jobs.close()
+        work_tasks(r.d.store, "/b/bbot", jobs, events)
+        // Must never touch Telegram directly; all replies go through events -> outbox -> sender.
+        assert http.ClientStubCtrl.request_count() == 0
+        while events.try_recv() is .Ok(event) { on_event(mut r.d, r.q, move event) }
+        assert r.d.calls == 0
+        assert r.sent() == "to 42: from plugin\nto 42: from plugin\n"
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move events)
+        r.close()
+    }
+}
+
+test "recovered rests stay tied to their own chat and are discarded on stop" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        // Two crashed turns with --then for chat 42 and one for chat -100.
+        let f1 = std.path.join(turns_dir(dir.path()), "42_0_1_1_over")
+        let f2 = std.path.join(turns_dir(dir.path()), "42_0_2_1_over")
+        let f3 = std.path.join(turns_dir(dir.path()), "-100_0_1_1_over")
+        for (folder, rest) in [(f1.clone(), "first"), (f2.clone(), "second"), (f3.clone(), "other")] {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.write_text(std.path.join(folder, "model"), "opus\n$rest")?
+        }
+        let r = rig(dir.path())
+        r.d.born = 2
+        resume_asked(mut r.d, r.q)
+        // Two turns start (one for chat 42, one for chat -100), and chat 42's second rest stays queued.
+        let j1 = r.next_turn()
+        let j2 = r.next_turn()
+        assert j1.is_some() && j2.is_some() && r.next_turn().is_none()
+        // Chat -100 starting must NOT have deleted chat 42's queued rest folder.
+        let still_there = (try std.sys.Fs.exists(f1)).ok() == .Some(true) || (try std.sys.Fs.exists(f2)).ok() == .Some(true)
+        assert still_there
+        // Stopping chat 42 discards its queued rest folder so it cannot run again after a restart.
+        r.message(1, "/stop")
+        assert (try std.sys.Fs.exists(f1)).ok() == .Some(false) && (try std.sys.Fs.exists(f2)).ok() == .Some(false)
+        assert (try std.sys.Fs.exists(f3)).ok() == .Some(false)
+        r.close()
+    }
+}
+
+test "run_due waits WAKE_NS before rescanning plugins" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+            defer dir.close() ?? ()
+            let src = std.path.join(dir.path(), "src")
+            std.sys.Fs.make_dir_all(src)?
+            std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"echo","version":"1.0","run":["sh","-c","cat >/dev/null; echo '{}'"]}"#)?
+            let r = rig(dir.path())
+            run_due(mut r.d, r.q)
+            let _ = r.d.store.install(src) catch { _ => { assert false; return r.close() } }
+            run_due(mut r.d, r.q)
+            assert r.d.plugins.is_empty()
+            std.sys.Clock.Test.advance(std.time.nanos(WAKE_NS))
+            run_due(mut r.d, r.q)
+            assert r.d.plugins.len() == 1
+            r.close()
+        }
     }
 }

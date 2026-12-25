@@ -35,6 +35,7 @@ priv enum Event {
     /// `told` is the mark of the instructions the turn was given.
     Began { chat: u64, turn: u64, session: str, told: str }
     Ended { chat: u64, turn: u64 }
+    Say { at: Place, text: str }
     Ask { chat: u64, prompt: str }
     Answered
     Ticked { plugin: str, error: str }
@@ -53,9 +54,9 @@ priv struct TurnJob {
     request: core.TurnRequest
     /// Where the agent leaves what the owner asks about the chat.
     folder: str
-    /// The folder of the turn this one is the rest of. It goes when this one begins, so that a daemon
-    /// killed before that begins it after its restart.
-    rest_of: str = ""
+    /// Folders of turns this one is the rest of. They go when this one begins, so that a daemon
+    /// killed before that begins them after its restart.
+    rest_of: Vec<str> = []
 }
 
 priv enum TaskJob {
@@ -112,8 +113,8 @@ priv struct Daemon {
     config: Config
     state: State
     store: PluginStore
-    /// For the `rest_of` of the turn about to be started.
-    rest_of: str = ""
+    /// Pending rest folders per chat, in the same order as `state.chats`.
+    rests: Vec<Vec<str>> = []
     /// In the order it was said. The loop passes it on after every step.
     outbox: Vec<Post> = []
     /// One per entry of `state.chats`, in the same order.
@@ -123,6 +124,7 @@ priv struct Daemon {
     plugins: Vec<InstalledPlugin> = []
     schedule: Vec<Schedule> = []
     next_check: u64 = 0
+    next_refresh: u64 = 0
     /// Plugin commands and ticks handed to the workers and not finished.
     calls: u64 = 0
     /// The new binary is in place; restart when no agent and no plugin is working.
@@ -158,7 +160,10 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
     let q = Queues { turns: turns.sink(), tasks: tasks.sink(), stopped: stopped.share() }
     let user_home = std.sys.Env.var("HOME") ?? "/"
     let d = Daemon { home: home.clone(), bbot: bbot.clone(), user_home, born: std.sys.Clock.wall().ns, config, state, store: store.clone() }
-    for _ in d.state.chats { d.turns.push(core.ChatState.new()) }
+    for _ in d.state.chats {
+        d.turns.push(core.ChatState.new())
+        d.rests.push([])
+    }
     for i in 0..d.turns.len() { d.turns[i].session = d.state.chats[i].session.clone() }
 
     scope {
@@ -167,7 +172,7 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
             posted.notify_all()
         }]
         for _ in 0..TURN_WORKERS { workers.push(fork { work_turns(quick, store.base_env, turns, events, stopped) }) }
-        for _ in 0..TASK_WORKERS { workers.push(fork { work_tasks(quick, store, bbot, tasks, events) }) }
+        for _ in 0..TASK_WORKERS { workers.push(fork { work_tasks(store, bbot, tasks, events) }) }
         // systemd ends everything a service started. launchd ends only the group of bbot, and agents
         // have groups of their own.
         if std.os.target() is .MacOs { workers.push(fork { await_stop(events) }) }
@@ -261,7 +266,10 @@ priv fn poll(bot: Bot, owner: i64, start: i64, inbox: str, events: std.sync.Chan
                     // Also when it goes down: Telegram may count from another number after a quiet week.
                     offset = std.i64.saturating_add(update.update_id, 1)
                     if update.sender_id != .Some(owner) { continue }
-                    let file = fetch_attachment(bot, inbox, update)
+                    let (file, err) = fetch_attachment(bot, inbox, update)
+                    if !err.is_empty() {
+                        let _ = events.send(.Say { at: Place { chat: update.chat_id, thread: update.thread_id }, text: "⚠️ I could not download the file: $err" })
+                    }
                     let _ = events.send(.Incoming { update, file })
                 }
             }
@@ -269,10 +277,10 @@ priv fn poll(bot: Bot, owner: i64, start: i64, inbox: str, events: std.sync.Chan
     }
 }
 
-priv fn fetch_attachment(bot: Bot, inbox: str, update: core.Update) -> str
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+priv fn fetch_attachment(bot: Bot, inbox: str, update: core.Update) -> (str, str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs }
 {
-    let .Some(attachment) = update.attachment else { return "" }
+    let .Some(attachment) = update.attachment else { return ("", "") }
     let path = std.path.join(inbox, core.inbox_name(update.update_id, attachment))
     let failed: Option<str> = try {
         // Made every time: the owner may empty the inbox by deleting it.
@@ -283,16 +291,17 @@ priv fn fetch_attachment(bot: Bot, inbox: str, update: core.Update) -> str
         std.sys.IoError { kind, path: at } => .Some("$at: $kind")
         e => .Some(e.describe())
     }
-    let .Some(why) = failed else { return path }
-    say(bot.quick(), Place { chat: update.chat_id, thread: update.thread_id }, "⚠️ I could not download the file: $why")
-    ""
+    match failed {
+        .Some(why) => ("", why)
+        .None => (path, "")
+    }
 }
 
 priv fn work_turns(bot: Bot, env: Vec<str>, jobs: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     while (try jobs.recv()).ok() is .Some(job) {
-        if !job.rest_of.is_empty() { discard_tree(job.rest_of) }
+        for folder in job.rest_of { discard_tree(folder) }
         take_turn(bot, job, { req => core.Invocation { env: turn_env(env, job.folder), ..core.invocation(req) } }, events, stopped)
     }
 }
@@ -345,18 +354,18 @@ priv fn is_stopped(stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>, key: 
     std.sync.Shared.with_mutex(stopped) { mut keys => keys.any({ k => k == key }) }
 }
 
-priv fn work_tasks(bot: Bot, store: PluginStore, bbot: str, jobs: std.sync.Channel<TaskJob>, events: std.sync.Channel<Event>)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+priv fn work_tasks(store: PluginStore, bbot: str, jobs: std.sync.Channel<TaskJob>, events: std.sync.Channel<Event>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
     while (try jobs.recv()).ok() is .Some(job) {
         match move job {
             .Command { plugin, name, text, chat, at } => {
-                let error = answer(bot, store, plugin, core.PluginRequest { kind: .Command, name, text, chat: at.chat }, chat, at, events)
-                if !error.is_empty() { say(bot, at, "⚠️ ${plugin.name}: $error") }
+                let error = answer(store, plugin, core.PluginRequest { kind: .Command, name, text, chat: at.chat }, chat, at, events)
+                if !error.is_empty() { let _ = events.send(.Say { at, text: "⚠️ ${plugin.name}: $error" }) }
                 let _ = events.send(.Answered)
             }
             .Tick { plugin, chat, at } => {
-                let error = answer(bot, store, plugin, core.PluginRequest { kind: .Tick }, chat, at, events)
+                let error = answer(store, plugin, core.PluginRequest { kind: .Tick }, chat, at, events)
                 let _ = events.send(.Ticked { plugin: plugin.name, error })
             }
             .Check { asked } => {
@@ -382,7 +391,7 @@ priv fn work_tasks(bot: Bot, store: PluginStore, bbot: str, jobs: std.sync.Chann
             }
             .UpdatePlugins { at } => {
                 let updates = find_offers((try store.survey()).ok() ?? PluginSurvey {}).updates
-                if updates.is_empty() { say(bot, at, "Your plugins are up to date.") }
+                if updates.is_empty() { let _ = events.send(.Say { at, text: "Your plugins are up to date." }) }
                 for u in updates {
                     let result = try store.install_ready(u.name, .Only { active: .Some(u.active) })
                     let _ = events.send(.Added { name: u.name.clone(), result, at })
@@ -394,11 +403,12 @@ priv fn work_tasks(bot: Bot, store: PluginStore, bbot: str, jobs: std.sync.Chann
 }
 
 /// Runs a plugin and passes on what it says. Returns its error, or nothing.
-priv fn answer(bot: Bot, store: PluginStore, plugin: InstalledPlugin, request: core.PluginRequest, chat: u64, at: Place, events: std.sync.Channel<Event>) -> str
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+priv fn answer(store: PluginStore, plugin: InstalledPlugin, request: core.PluginRequest, chat: u64, at: Place, events: std.sync.Channel<Event>) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
     let reply = store.invoke(plugin, request) catch { e => return "$e" }
-    if !reply.text.trim().is_empty() { say(bot, at, reply.text) }
+    // Replies go through the sender so a Telegram outage never blocks the task workers.
+    if !reply.text.trim().is_empty() { let _ = events.send(.Say { at, text: reply.text.clone() }) }
     if !reply.ask.trim().is_empty() {
         let _ = events.send(.Ask { chat, prompt: reply.ask.clone() })
     }
@@ -412,10 +422,11 @@ priv fn Daemon.place(d: Daemon, chat: u64) -> Place {
     Place { chat: c.chat, thread: if c.thread == 0 { .None } else { .Some(c.thread) } }
 }
 
-/// The index of a chat in `state.chats` and `turns`, adding it on first use.
+/// The index of a chat in `state.chats`, `turns` and `rests`, adding it on first use.
 priv fn Daemon.chat_at(mut d: Daemon, at: Place) -> u64 {
     let index = d.state.chat(at.chat, at.thread ?? 0)
     while d.turns.len() < d.state.chats.len() { d.turns.push(core.ChatState.new()) }
+    while d.rests.len() < d.state.chats.len() { d.rests.push([]) }
     index
 }
 
@@ -440,6 +451,7 @@ priv fn Daemon.start(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.S
         d.save()
     }
     d.plugins = d.store.list() catch { e => { log("could not list plugins: $e"); [] } }
+    d.next_refresh = std.u64.saturating_add(std.sys.Clock.now(), WAKE_NS)
     d.publish_commands()
     d.reschedule()
     log("bbot ${core.VERSION} is running")
@@ -485,10 +497,11 @@ priv fn Daemon.reschedule(mut d: Daemon) needs { std.sys.Clock } {
 }
 
 priv fn sleep_for(d: Daemon) -> u64 needs { std.sys.Clock } {
+    // Nothing is started any more, so nothing is due either.
+    if d.restart { return WAKE_NS }
     let now = std.sys.Clock.now()
     let wait = std.num.min<u64>(WAKE_NS, std.u64.saturating_sub(d.next_check, now))
-    // Nothing is started any more, so nothing is due either.
-    if d.restart { return wait }
+    wait = std.num.min<u64>(wait, std.u64.saturating_sub(d.next_refresh, now))
     for s in d.schedule {
         if !s.busy { wait = std.num.min<u64>(wait, std.u64.saturating_sub(s.due, now)) }
     }
@@ -496,12 +509,12 @@ priv fn sleep_for(d: Daemon) -> u64 needs { std.sys.Clock } {
 }
 
 priv fn run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    d.refresh_plugins(d.owner_place())
+    let now = std.sys.Clock.now()
+    if !d.restart && now >= d.next_refresh { d.refresh_plugins(d.owner_place()) }
     // systemd looks after its journal by itself.
     if std.os.target() is .MacOs { trim_log(std.path.join(d.home, "bbot.log")) }
-    let now = std.sys.Clock.now()
-    if now >= d.next_check {
-        d.next_check = now + UPDATE_CHECK_NS
+    if !d.restart && now >= d.next_check {
+        d.next_check = std.u64.saturating_add(now, UPDATE_CHECK_NS)
         sweep_inbox(std.path.join(d.home, "inbox"), std.sys.Clock.wall().ns / 1_000_000_000)
         let _ = q.tasks.send(.Check { asked: .None })
     }
@@ -549,6 +562,7 @@ priv fn sweep_inbox(inbox: str, now: i64) needs { std.sys.Clock, std.sys.Fs, std
 /// Notices plugins that appeared, changed or went away since the last look, whoever did it, and tells
 /// the owner with a way back.
 priv fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.next_refresh = std.u64.saturating_add(std.sys.Clock.now(), WAKE_NS)
     let seen = d.store.survey() catch { e => return log("could not list plugins: $e") }
     let now = seen.plugins
     let changed = false
@@ -621,9 +635,10 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
             // Not in the worker, which may be done with the agent before the owner sends `/stop`.
             q.forget(TurnKey { chat, turn })
             d.refresh_plugins(d.place(chat))
-            let (anew, rest) = d.carry_out(q, chat, close_turn(turn_path(d, chat, turn)))
-            d.feed(q, chat, .Ended { id: turn, anew, rest })
+            let (anew, rest, rest_folder) = d.carry_out(q, chat, close_turn(turn_path(d, chat, turn)))
+            d.feed(q, chat, .Ended { id: turn, anew, rest }, rest_folder)
         }
+        .Say { at, text } => d.say(at, text)
         .Ask { chat, prompt } => d.feed(q, chat, .Message { text: prompt })
         .Answered => d.calls -= 1
         .Ticked { plugin, error } => {
@@ -657,9 +672,10 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
 }
 
 /// Steps one chat's state machine and carries out what it asks for.
-priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput)
+priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput, rest_folder: str = "")
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
+    if !rest_folder.is_empty() { d.rests[chat].push(rest_folder.clone()) }
     for effect in core.step(mut d.turns[chat], input) {
         match effect {
             .StartTurn { id, prompt, session } => {
@@ -668,7 +684,7 @@ priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput)
                 // Without it the agent works as always, and only `bbot chat` fails.
                 open_turn(folder, !core.is_rest_prompt(prompt)) catch { e => log("could not make ${e.path}: ${e.kind}") }
                 d.active += 1
-                let job = TurnJob { chat, turn: id, at: d.place(chat), request, folder, rest_of: std.mem.take(mut d.rest_of) }
+                let job = TurnJob { chat, turn: id, at: d.place(chat), request, folder, rest_of: std.mem.take(mut d.rests[chat]) }
                 if d.outbox.is_empty() { let _ = q.turns.send(job) } else { d.outbox.push(.Start { job }) }
             }
             .CancelTurn { id } => d.cancel(q, chat, id)
@@ -676,13 +692,23 @@ priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput)
                 d.state.chats[chat].session = session.clone()
                 d.save()
             }
-            .Tell { key } => d.say(d.place(chat), match key {
-                .QueueFull => "⚠️ Too many messages are waiting. This one was not added."
-                .NothingRunning => "Nothing is running."
-                .NewSession => NEW_CONVERSATION
-            })
+            .Tell { key } => {
+                if key is .QueueFull && !rest_folder.is_empty() {
+                    if (try d.rests[chat].pop()).ok() is .Some(dropped) { discard_tree(dropped) }
+                }
+                d.say(d.place(chat), match key {
+                    .QueueFull => "⚠️ Too many messages are waiting. This one was not added."
+                    .NothingRunning => "Nothing is running."
+                    .NewSession => NEW_CONVERSATION
+                })
+            }
         }
     }
+    if d.turns[chat].queue.is_empty() && !d.turns[chat].is_running() { d.discard_rests(chat) }
+}
+
+priv fn Daemon.discard_rests(mut d: Daemon, chat: u64) needs { std.sys.Fs } {
+    for folder in std.mem.take(mut d.rests[chat]) { discard_tree(folder) }
 }
 
 priv fn turn_path(d: Daemon, chat: u64, turn: u64) -> str {
@@ -693,6 +719,7 @@ priv fn turn_path(d: Daemon, chat: u64, turn: u64) -> str {
 /// Stops a turn. What its agent asked for goes with it: the owner may since have said something else.
 priv fn Daemon.cancel(mut d: Daemon, q: Queues, chat: u64, turn: u64) needs { std.sys.Fs } {
     q.stop(TurnKey { chat, turn })
+    d.discard_rests(chat)
     let asked = close_turn(turn_path(d, chat, turn))
     asked.discard()
     for ask in asked.asks {
@@ -701,9 +728,9 @@ priv fn Daemon.cancel(mut d: Daemon, q: Queues, chat: u64, turn: u64) needs { st
 }
 
 /// Does what the agent of a finished turn asked for, as the commands do. Returns whether that ends the
-/// conversation, and what is left to do. A daemon killed before the folder is gone does it again, which
-/// changes nothing. Only the rest must not happen twice.
-priv fn Daemon.carry_out(mut d: Daemon, q: Queues, chat: u64, asked: Asked) -> (bool, str)
+/// conversation, what is left to do, and the folder holding that rest (empty when discarded). A daemon
+/// killed before the folder is gone does it again, which changes nothing. Only the rest must not happen twice.
+priv fn Daemon.carry_out(mut d: Daemon, q: Queues, chat: u64, asked: Asked) -> (bool, str, str)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     let at = d.place(chat)
@@ -730,16 +757,16 @@ priv fn Daemon.carry_out(mut d: Daemon, q: Queues, chat: u64, asked: Asked) -> (
         if !ask.rest.is_empty() && !rests.contains(ask.rest) { rests.push(ask.rest.clone()) }
     }
     let rest = std.text.join(rests, "\n\n")
-    if rest.is_empty() || refused { asked.discard() } else { d.rest_of = asked.folder.clone() }
+    if rest.is_empty() || refused { asked.discard() }
     if asked.asks.any({ a => a.name == "update" }) { d.update(q, at) }
-    if rest.is_empty() { return (anew, "") }
+    if rest.is_empty() { return (anew, "", "") }
     if refused {
         // It was meant for another agent or folder than the ones it would get.
         d.say(at, "Not done because of that: ${core.clip(rest, 300)}")
-        return (anew, "")
+        return (anew, "", "")
     }
     d.say(at, "▶️ ${core.clip(rest, 300)}")
-    (anew, core.rest_prompt(rest))
+    (anew, core.rest_prompt(rest), asked.folder.clone())
 }
 
 /// Does what was asked for in turns that ended with the daemon before this one.
@@ -747,9 +774,9 @@ priv fn resume_asked(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.En
     for entry in (try std.sys.Fs.list(turns_dir(d.home))).ok() ?? [] {
         let (chat_id, thread) = core.turn_folder_chat(entry.name) ?? continue
         let chat = d.chat_at(Place { chat: chat_id, thread: if thread == 0 { .None } else { .Some(thread) } })
-        let (anew, rest) = d.carry_out(q, chat, close_turn(std.path.join(turns_dir(d.home), entry.name)))
+        let (anew, rest, rest_folder) = d.carry_out(q, chat, close_turn(std.path.join(turns_dir(d.home), entry.name)))
         if anew { d.forget(q, chat) }
-        if !rest.is_empty() { d.feed(q, chat, .Message { text: rest }) }
+        if !rest.is_empty() { d.feed(q, chat, .Message { text: rest }, rest_folder) }
     }
 }
 
