@@ -1,0 +1,53 @@
+namespace core
+
+fn shown(events: Vec<EngineEvent>, streaming: bool) -> Vec<str> {
+    let r = Reply {}
+    for e in events { r.apply(e) }
+    r.parts(streaming)
+}
+
+test "a reply shows progress while streaming and only the text at the end" {
+    assert shown([], true) == ["<i>Thinking…</i>"]
+    assert shown([.Tool { name: "Bash", detail: "ls <dir>" }], true) == ["<i>⚙ Bash: ls &lt;dir&gt;</i>"]
+    let events: Vec<EngineEvent> = [.Delta { text: "Hel" }, .Delta { text: "lo" }, .Tool { name: "Read", detail: "" }]
+    assert shown(events, true) == ["Hello\n\n<i>⚙ Read</i>"]
+    assert shown(events, false) == ["Hello"]
+}
+
+test "a finished message replaces its own deltas" {
+    let events: Vec<EngineEvent> = [.Delta { text: "one" }, .Message { text: "one" }, .Delta { text: "two" }]
+    assert shown(events, false) == ["one\n\ntwo"]
+}
+
+test "a failure keeps the text written before it" {
+    let events: Vec<EngineEvent> = [.Delta { text: "half" }, .Failed { message: "a < b" }]
+    assert shown(events, false) == ["half\n\n⚠️ a &lt; b"]
+    assert shown([.Done], false) == ["<i>Done, with nothing to say.</i>"]
+}
+
+test "every part fits in a message, streaming or not" {
+    verify.property(seed: 7, trials: 60) { mut t =>
+        let r = Reply {}
+        for _ in 0..t.pick(6) {
+            let text = "${t.utf8(3000)}\n```\n${t.ascii(3000)}"
+            r.apply(if t.bool() { .Delta { text } } else { .Message { text } })
+        }
+        r.apply(.Tool { name: "Bash", detail: t.utf8(120) })
+        r.parts(t.bool()).all { p => telegram_html_len(p) <= TELEGRAM_MAX_MESSAGE_LEN }
+    }
+}
+
+test "commands are told apart from messages and paths" {
+    assert Command.parse("/cd@bbot_varo_bot  /tmp/x ") == .Some(Command { name: "cd", args: "/tmp/x" })
+    assert Command.parse("/new") == .Some(Command { name: "new", args: "" })
+    assert Command.parse("/home/me is full") == .None
+    assert Command.parse("/ hi") == .None
+    assert Command.parse("hello /new") == .None
+}
+
+test "command parsing never traps" {
+    verify.property(seed: 11, trials: 200) { mut t =>
+        let _ = Command.parse("/${t.utf8(40)}")
+        true
+    }
+}

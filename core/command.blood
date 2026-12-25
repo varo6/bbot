@@ -1,0 +1,44 @@
+/// Slash commands typed in Telegram.
+namespace core
+
+@derive(Eq, Show)
+pub struct Command { pub name: str, pub args: str }
+
+/// Reads `/name args` or `/name@bot args`. Anything else is a message for the agent.
+pub fn Command.parse(text: str) -> Option<Command> {
+    let line = text.trim()
+    if !line.starts_with("/") { return .None }
+    let body = line[1..line.len()]
+    let end: u64 = 0
+    while end < body.len() && is_name_byte(body.byte(end)) { end += 1 }
+    if end == 0 { return .None }
+    let rest = body[end..body.len()]
+    if rest.starts_with("@") {
+        let skip: u64 = 1
+        while skip < rest.len() && is_name_byte(rest.byte(skip)) { skip += 1 }
+        rest = rest[skip..rest.len()]
+    }
+    // A path such as `/home/me` is a message, not a command.
+    if !rest.is_empty() && !(rest.starts_with(" ") || rest.starts_with("\n")) { return .None }
+    .Some(Command { name: body[0..end].clone(), args: rest.trim() })
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// The core's entries in Telegram's command menu.
+pub fn core_menu() -> Vec<BotCommand> {
+    [
+        BotCommand { command: "new", description: "Start a new conversation" }
+        BotCommand { command: "stop", description: "Stop the agent" }
+        BotCommand { command: "engine", description: "Choose Claude, Codex or Antigravity" }
+        BotCommand { command: "model", description: "Choose the model" }
+        BotCommand { command: "effort", description: "Choose the reasoning effort" }
+        BotCommand { command: "cd", description: "Choose the working folder" }
+        BotCommand { command: "plugins", description: "List plugins, or undo the last change to one" }
+        BotCommand { command: "update", description: "Update bbot" }
+        BotCommand { command: "status", description: "Show what bbot is doing" }
+        BotCommand { command: "help", description: "Show the commands" }
+    ]
+}

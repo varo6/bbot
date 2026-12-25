@@ -1,0 +1,65 @@
+/// The reply being written: folds engine events into the Telegram messages that show it.
+namespace core
+
+/// Leaves room under Telegram's 4096 for the status line. The same limit is used while streaming
+/// and at the end, so text never moves from one message to another.
+pub const REPLY_PART_LEN: u64 = 3800
+
+pub struct Reply {
+    priv finished: Vec<str> = []
+    priv partial: str = ""
+    priv tool: str = ""
+    priv failure: str = ""
+}
+
+pub fn Reply.apply(mut r: Reply, event: EngineEvent) {
+    match event {
+        .Delta { text } => r.partial.push(text)
+        .Message { text } => {
+            if !text.trim().is_empty() { r.finished.push(text.clone()) }
+            r.partial = ""
+            r.tool = ""
+        }
+        .Tool { name, detail } => r.tool = if detail.is_empty() { name.clone() } else { "$name: $detail" }
+        .Failed { message } => r.failure = message.clone()
+        .Session { .. } | .Done => {}
+    }
+}
+
+/// The messages to show now, as Telegram HTML. While `streaming`, the last one says what the agent
+/// is doing.
+pub fn Reply.parts(r: Reply, streaming: bool) -> Vec<str> {
+    let text = std.text.join(r.finished, "\n\n")
+    if !r.partial.trim().is_empty() {
+        if !text.is_empty() { text.push("\n\n") }
+        text.push(r.partial)
+    }
+    let parts: Vec<str> = if text.trim().is_empty() { [] } else { split_message(text, REPLY_PART_LEN) }
+    let note = if streaming {
+        if r.tool.is_empty() { if parts.is_empty() { "<i>Thinking…</i>" } else { "" } } else { "<i>⚙ ${escape_html(r.tool)}</i>" }
+    } else if !r.failure.is_empty() {
+        "⚠️ ${escape_html(clip(r.failure, 200))}"
+    } else if parts.is_empty() { "<i>Done, with nothing to say.</i>" } else { "" }
+    if !note.is_empty() {
+        if parts.is_empty() { parts.push(note) } else {
+            let last = parts.len() - 1
+            parts[last].push("\n\n$note")
+        }
+    }
+    parts
+}
+
+/// The first `max` characters of `text`, with an ellipsis if some were cut.
+pub fn clip(text: str, max: u64) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for c in text.chars() {
+        if taken == max {
+            out.push("…")
+            break
+        }
+        std.text.push_char(mut out, c)
+        taken += 1
+    }
+    out
+}
