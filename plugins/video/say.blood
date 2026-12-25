@@ -11,7 +11,7 @@ pub fn facts(info: Info, wish: Wish, plan: Plan) -> str {
     } else if plan.lines != 0 {
         out.push("${plan.lines}p${reduced_words(plan)}")
     }
-    if plan.size != 0 { out.push("about ${show_size(plan.size)}") }
+    if plan.size != 0 { out.push(if plan.shrink { "${show_size(plan.size)} at most" } else { "about ${show_size(plan.size)}" }) }
     if info.count > 1 { out.push(if wish.item == 1 { "the first of ${info.count} in the link" } else { "number ${wish.item} of ${info.count} in the link" }) }
     std.text.join(out, ", ")
 }

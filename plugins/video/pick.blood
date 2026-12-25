@@ -244,10 +244,10 @@ pub fn choose(info: Info, wish: Wish) -> Plan fails { Wrong } {
         }
     }
     if fit is .Some(c) && c.lines >= LEAST_LINES { return Plan { format: info.format_of(c), size: c.cost, lines: c.lines, reduced: true } }
-    // The size shows during the download.
-    if best(choices, { c => c.rank[0] > 0 && c.cost == 0 }) is .Some(c) { return Plan { format: info.format_of(c), lines: c.lines } }
+    // The size shows during the download, and so does whether a short one has to be converted.
+    if best(choices, { c => c.cost == 0 && (c.rank[0] > 0 || seconds <= MAX_ENCODE_SECONDS) }) is .Some(c) { return Plan { format: info.format_of(c), lines: c.lines } }
     if choices.is_empty() { fail wrong(Fault { cause: .Unknown }.explain(false)) }
-    if choices.any({ c => c.cost != 0 && c.cost <= FIT && c.rank[0] == 0 }) { fail wrong("The site only has it in a format that phones do not play, and it is too long to convert here. What can be sent: only the audio, or a piece of up to ${show_clock(MAX_ENCODE_SECONDS)}") }
+    if choices.any({ c => c.cost <= FIT && c.rank[0] == 0 }) { fail wrong("The site only has it in a format that phones do not play, and it is too long to convert here. What can be sent: only the audio, or a piece of up to ${show_clock(MAX_ENCODE_SECONDS)}") }
     fail wrong(info.too_big(choices, seconds))
 }
 

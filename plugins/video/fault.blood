@@ -126,7 +126,7 @@ pub fn Fault.explain(f: Fault, has_cookies: bool) -> str {
         .Upcoming => "It has not started yet"
         .Protected => "It is protected against copying (DRM), so it cannot be downloaded"
         .NoVideo => "There is no video in it. Photos do not work"
-        .Unsupported => "No video was found there. What works: YouTube, X, Instagram, TikTok, Facebook, Reddit, Vimeo, Twitch and most sites with videos, with the link of the video itself"
+        .Unsupported => "No video was found there. What works: YouTube, X, Instagram, TikTok, Facebook, Twitch, Dailymotion and most sites with videos, with the link of the video itself"
         .NoRuntime => RUNTIME_HELP
         .Blocked => "The site refuses to serve this server for now. Try again later"
         .Network => "The site could not be reached"

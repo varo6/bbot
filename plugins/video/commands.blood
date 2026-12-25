@@ -50,7 +50,9 @@ pub fn download_command(p: Place, wish: Wish, plan: Plan, seconds: u64) -> Vec<s
         if !plan.audio && seconds != 0 && seconds <= MAX_ENCODE_SECONDS {
             argv.push("--force-keyframes-at-cuts")
             argv.push("--downloader-args")
-            argv.push("ffmpeg_o:-preset veryfast -pix_fmt yuv420p")
+            // Each encoder takes the options that are its own: the last three are those of VP9, which is
+            // four times slower without them.
+            argv.push("ffmpeg_o:-preset veryfast -pix_fmt yuv420p -deadline realtime -cpu-used 8 -row-mt 1")
         }
     }
     argv

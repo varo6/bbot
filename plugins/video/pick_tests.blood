@@ -52,6 +52,13 @@ test "a piece has to be inside the video" {
     assert info.wanted(Wish { from: 50, ..ANY }) == 10
 }
 
+test "a file of an unknown kind is tried, unless it is too long to convert" {
+    let formats = "{\"format_id\":\"webm\",\"ext\":\"webm\"}"
+    assert choose(line(formats, "null"), ANY)? == Plan { format: "webm" }
+    assert choose(line(formats, "null"), Wish { from: 10, to: 20, ..ANY })?.format == "webm"
+    match try choose(line(formats, "1200"), ANY) { .Ok(plan) => std.test.fail_msg("$plan"), .Err(e) => { assert e.message.contains("do not play") } }
+}
+
 test "what a phone does not play is converted when it is short, and refused when it is not" {
     let formats = "${picture("248", 1_080, 20, "vp9")}$SOUND"
     assert choose(line(formats, "60"), ANY)?.shrink

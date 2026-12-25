@@ -194,8 +194,8 @@ priv fn download(ctx: sdk.Context, job: Job, place: Place) -> (Info, Plan, str) 
 
 /// Makes the file that is sent: MP4, with what phones play, and small enough.
 priv fn complete(folder: str, file: str, info: Info, plan: Plan) -> str needs { Host } fails { Fault } {
-    if !(run(Task { argv: probe_command(file), folder: folder.clone(), seconds: LOOK_SECONDS }) is .Well) { fail ours("What arrived is not a video") }
-    let probe = read_probe(read_written(folder, "out", MAX_LOOK)) ?? fail ours("What arrived is not a video")
+    if !(run(Task { argv: probe_command(file), folder: folder.clone(), seconds: LOOK_SECONDS }) is .Well) { fail ours("What the site sent is not a video. Try again later") }
+    let probe = read_probe(read_written(folder, "out", MAX_LOOK)) ?? fail ours("What the site sent is not a video. Try again later")
     let how = finish(probe, plan.audio) catch { e => fail ours(e.message) }
     let out = "$folder/sent"
     std.sys.Fs.make_dir_all(out) catch { e => fail ours(trouble(out, e).message) }

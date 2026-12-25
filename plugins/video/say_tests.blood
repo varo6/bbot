@@ -6,6 +6,7 @@ test "what is coming, in a few words" {
     assert facts(info, Wish { link: "l" }, plan) == "3:33, 1080p, about 24 MB"
     assert facts(Info { count: 11, ..info.clone() }, Wish { link: "l" }, Plan { audio: true, ..plan.clone() }) == "3:33, only audio, about 24 MB, the first of 11 in the link"
     assert facts(info, Wish { link: "l" }, Plan { reduced: true, ..plan.clone() }).contains("does not fit")
+    assert facts(info, Wish { link: "l" }, Plan { shrink: true, ..plan.clone() }).ends_with("24 MB at most")
 }
 
 test "a title cannot format the message or fill the screen" {
