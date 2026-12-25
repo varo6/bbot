@@ -387,7 +387,7 @@ test "an agent can be stopped whatever it is stuck on" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let long = "x"
         while long.len() < 300_000 { long.push(long.clone()) }
-        for script in ["exec sleep 60", "exec >&- 2>&-; exec sleep 60", "exec >&-; exec sleep 60"] {
+        for script in ["exec sleep 60", "exec >&- 2>&-; exec sleep 60", "exec >&-; exec sleep 60", "while echo '{}'; do sleep 0.02; done"] {
             for prompt in ["", long.clone()] {
                 let src = std.tasks.CancelSource.new()
                 let events: Vec<core.EngineEvent> = []
