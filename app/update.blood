@@ -1,0 +1,251 @@
+/// Self-update and rollback for the `bbot` binary.
+namespace app.update
+
+priv const MAX_METADATA_BYTES: u64 = 1_048_576
+priv const MAX_BINARY_BYTES: u64 = 134_217_728
+priv const VERIFY_TIMEOUT_NS: u64 = 15_000_000_000
+priv const EXEC_MODE_0755: u32 = 493
+
+@derive(Eq, Show)
+pub enum UpdateError {
+    Http { status: u16, detail: str }
+    Parse { detail: str }
+    MissingAsset { name: str }
+    ChecksumMismatch { expected: str, actual: str }
+    VersionMismatch { expected: str, actual: str }
+    VerifyExec { detail: str }
+    NoPrevious { path: str }
+    Io { detail: str }
+}
+
+@derive(Eq, Show)
+pub struct UpdateCheck {
+    pub current: core.SemVer
+    pub latest: core.Release
+    pub available: bool
+}
+
+@derive(Eq, Show)
+pub struct UpdateResult {
+    pub installed_path: str
+    pub previous_path: str
+    pub version: core.SemVer
+    pub tag: str
+    pub notes: str
+}
+
+priv fn redirect_config() -> http.RedirectConfig {
+    http.RedirectConfig {
+        max_redirects: 10u32,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+}
+
+priv fn fetch_bytes(url: str, max_bytes: u64, accept: str) -> Vec<u8> needs { http.Client } fails { UpdateError } {
+    let req = http.ClientRequest.get(url)
+        .with_max_response_bytes(max_bytes)
+    let req = try { req.with_header("User-Agent", "bbot/${core.VERSION}")? } catch {
+        _ => fail .Http { status: 0u16, detail: "invalid User-Agent header" }
+    }
+    let req = if !accept.is_empty() {
+        try { req.with_header("Accept", accept)? } catch {
+            _ => fail .Http { status: 0u16, detail: "invalid Accept header" }
+        }
+    } else {
+        req
+    }
+    let resp = try { http.execute_with_redirects(req, redirect_config())? } catch {
+        e => fail .Http { status: http.ClientError.status(e) ?? 0u16, detail: http.ClientError.describe(e) }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail .Http { status: resp.status, detail: "unexpected HTTP status ${resp.status}" }
+    }
+    resp.body
+}
+
+priv fn describe_release_error(e: core.ReleaseError) -> str {
+    match e {
+        .InvalidUtf8 => "invalid UTF-8"
+        .InvalidVersion { detail } => "invalid version: ${detail}"
+        .InvalidJson { detail } => "invalid JSON: ${detail}"
+        .MissingField { field } => "missing field: ${field}"
+        .InvalidChecksum { line, detail } => "invalid checksum at line ${line}: ${detail}"
+        .DuplicateChecksum { filename } => "conflicting duplicate checksum for ${filename}"
+    }
+}
+
+priv fn remove_best_effort(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(path)) is .Err(_) {
+        // Best-effort cleanup of staging files.
+    }
+}
+
+priv fn write_executable(path: str, data: [u8]) needs { std.sys.Fs } fails { UpdateError } {
+    remove_best_effort(path)
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = try { std.sys.Fs.open_mode_os(os_path, .CreateNew, EXEC_MODE_0755)? } catch {
+        e => fail .Io { detail: "create ${path}: ${e.kind.message()}" }
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    if write_res is .Err(e) {
+        remove_best_effort(path)
+        fail .Io { detail: "write ${path}: ${e.kind.message()}" }
+    }
+    if close_res is .Err(e) {
+        remove_best_effort(path)
+        fail .Io { detail: "close ${path}: ${e.kind.message()}" }
+    }
+}
+
+priv fn verify_staged_version(stage_path: str, expected: core.SemVer) needs { std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.command(stage_path)
+    std.sys.arg(mut cmd, "version")
+    std.sys.timeout(mut cmd, VERIFY_TIMEOUT_NS)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        e => fail .VerifyExec { detail: "failed to run staged binary: ${e.kind.message()}" }
+    }
+    if out.timed_out {
+        fail .VerifyExec { detail: "staged binary version check timed out" }
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        fail .VerifyExec { detail: "staged binary exited abnormally during version check" }
+    }
+    let reported = try { core.parse_version_output(out.stdout)? } catch {
+        e => fail .VerifyExec { detail: "unparseable version output: ${describe_release_error(e)}" }
+    }
+    if reported != expected {
+        fail .VersionMismatch { expected: expected.format(), actual: reported.format() }
+    }
+}
+
+/// Checks GitHub for the latest `bbot` release and compares it with `current_version`.
+pub fn check(
+    current_version: str = core.VERSION,
+    release_url: str = core.LATEST_RELEASE_URL,
+) -> UpdateCheck needs { http.Client } fails { UpdateError } {
+    let current = try { core.SemVer.parse(current_version)? } catch {
+        e => fail .Parse { detail: describe_release_error(e) }
+    }
+    let body = fetch_bytes(release_url, MAX_METADATA_BYTES, "application/vnd.github+json")?
+    let latest = try { core.parse_release_json(body.view_of())? } catch {
+        e => fail .Parse { detail: describe_release_error(e) }
+    }
+    let available = latest.version.is_newer_than(current)
+    UpdateCheck { current, latest, available }
+}
+
+/// Downloads, SHA-256 verifies, version-checks, and atomically installs `release` over `installed_path`.
+/// Keeps the prior binary at `<installed_path>.previous`. Any failure leaves `installed_path` untouched.
+pub fn apply(installed_path: str, release: core.Release) -> UpdateResult needs { http.Client, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let .Some(bin_url) = release.asset_url(core.RELEASE_BINARY_ASSET) else {
+        fail .MissingAsset { name: core.RELEASE_BINARY_ASSET }
+    }
+    let .Some(sums_url) = release.asset_url(core.RELEASE_CHECKSUMS_ASSET) else {
+        fail .MissingAsset { name: core.RELEASE_CHECKSUMS_ASSET }
+    }
+
+    let sums_bytes = fetch_bytes(sums_url, MAX_METADATA_BYTES, "")?
+    let entries = try { core.parse_checksums(sums_bytes.view_of())? } catch {
+        e => fail .Parse { detail: describe_release_error(e) }
+    }
+    let .Some(expected_sha) = core.lookup_checksum(entries, core.RELEASE_BINARY_ASSET) else {
+        fail .MissingAsset { name: core.RELEASE_BINARY_ASSET }
+    }
+
+    let bin_bytes = fetch_bytes(bin_url, MAX_BINARY_BYTES, "")?
+    let actual_sha = core.sha256_hex(std.crypto.sha256(bin_bytes.view_of()))
+    if actual_sha != expected_sha {
+        fail .ChecksumMismatch { expected: expected_sha, actual: actual_sha }
+    }
+
+    let dir = try { std.path.parent(installed_path)? } catch { NotFound {} => "." }
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        e => fail .Io { detail: "create directory ${dir}: ${e.kind.message()}" }
+    }
+
+    let pid = std.sys.Process.pid()
+    let stage_path = "${installed_path}.new.${pid}"
+    let previous_path = "${installed_path}.previous"
+    let backup_tmp = "${installed_path}.prev.${pid}"
+
+    write_executable(stage_path, bin_bytes.view_of())?
+    errdefer {
+        remove_best_effort(stage_path)
+        remove_best_effort(backup_tmp)
+    }
+
+    verify_staged_version(stage_path, release.version)?
+
+    // Back up the running binary before renaming the new one in, so `installed_path` is never absent.
+    let had_existing = try { std.sys.Fs.exists(installed_path)? } catch {
+        e => fail .Io { detail: "stat ${installed_path}: ${e.kind.message()}" }
+    }
+    if had_existing {
+        remove_best_effort(backup_tmp)
+        let _ = try { std.sys.Fs.copy_file(installed_path, backup_tmp)? } catch {
+            e => fail .Io { detail: "backup ${installed_path}: ${e.kind.message()}" }
+        }
+        try { std.sys.Fs.rename(backup_tmp, previous_path)? } catch {
+            e => fail .Io { detail: "publish backup ${previous_path}: ${e.kind.message()}" }
+        }
+    }
+
+    try { std.sys.Fs.rename(stage_path, installed_path)? } catch {
+        e => fail .Io { detail: "install ${installed_path}: ${e.kind.message()}" }
+    }
+
+    UpdateResult {
+        installed_path: installed_path.clone(),
+        previous_path,
+        version: release.version.clone(),
+        tag: release.tag.clone(),
+        notes: release.notes.clone(),
+    }
+}
+
+/// Atomically swaps `<installed_path>.previous` back to `installed_path`.
+pub fn rollback(installed_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let previous_path = "${installed_path}.previous"
+    let has_prev = try { std.sys.Fs.exists(previous_path)? } catch {
+        e => fail .Io { detail: "stat ${previous_path}: ${e.kind.message()}" }
+    }
+    if !has_prev {
+        fail .NoPrevious { path: previous_path }
+    }
+
+    let has_cur = try { std.sys.Fs.exists(installed_path)? } catch {
+        e => fail .Io { detail: "stat ${installed_path}: ${e.kind.message()}" }
+    }
+    if !has_cur {
+        try { std.sys.Fs.rename(previous_path, installed_path)? } catch {
+            e => fail .Io { detail: "restore ${installed_path}: ${e.kind.message()}" }
+        }
+        return installed_path.clone()
+    }
+
+    // Prefer kernel atomic exchange when supported; fall back to copy + rename so `installed_path` is never missing.
+    if (try std.sys.Fs.exchange(installed_path, previous_path)) is .Ok(_) {
+        return installed_path.clone()
+    }
+
+    let pid = std.sys.Process.pid()
+    let tmp_cur = "${installed_path}.rollback.${pid}"
+    remove_best_effort(tmp_cur)
+    errdefer { remove_best_effort(tmp_cur) }
+
+    let _ = try { std.sys.Fs.copy_file(installed_path, tmp_cur)? } catch {
+        e => fail .Io { detail: "save current ${installed_path}: ${e.kind.message()}" }
+    }
+    try { std.sys.Fs.rename(previous_path, installed_path)? } catch {
+        e => fail .Io { detail: "swap ${previous_path} -> ${installed_path}: ${e.kind.message()}" }
+    }
+    if (try std.sys.Fs.rename(tmp_cur, previous_path)) is .Err(_) {
+        remove_best_effort(tmp_cur)
+    }
+    installed_path.clone()
+}

@@ -1,0 +1,689 @@
+namespace core
+
+// Exhaustive safety, liveness, and mutation verification for `core.step`.
+// Every transition drives the real `core.step` function rather than a shadow copy.
+
+priv const MSG_NOT_SENT: u8 = 0
+priv const MSG_ACCEPTED: u8 = 1
+priv const MSG_STARTED: u8 = 2
+priv const MSG_CLEARED: u8 = 3
+
+priv const EMPTY_SLOT: u8 = 255
+priv const MAX_MSGS: u8 = 4
+
+priv const VIOL_MULTI_RUNNING: u8 = 1
+priv const VIOL_MSG_TWICE_OR_BAD: u8 = 2
+priv const VIOL_DROPPED_ACCEPTED: u8 = 4
+priv const VIOL_STALE_SESSION: u8 = 8
+priv const VIOL_RESTART_NOT_IDLE: u8 = 16
+priv const VIOL_BAD_JOIN_ORDER: u8 = 32
+priv const VIOL_BAD_CONTROL: u8 = 64
+
+priv const SESS_EMPTY: u8 = 0
+priv const SESS_1: u8 = 1
+priv const SESS_2: u8 = 2
+priv const SESS_STALE: u8 = 3
+
+/// Compact finite projection of `ChatState` plus ghost verification tracking.
+/// With 4 distinct user messages (`m0..m3`) and `queue_limit = 2`, at most 4 turns ever start,
+/// so `next_turn` naturally stays in `1..=5` with no artificial turn cap.
+@derive(Copy, Eq, Ord, Hash)
+pub struct TurnModelState {
+    pub running_id: u8
+    pub next_turn: u8
+    pub session: u8
+    pub q_len: u8
+    pub q0: u8
+    pub q1: u8
+    pub next_msg: u8
+    /// 3 bits per message (m0..m3): NotSent / Accepted / Started / Cleared.
+    pub msg_bits: u16
+    /// Bitmask of turn ids (1..=4) previously started that are no longer current.
+    pub stale_mask: u8
+    /// Bitmask of transition-level invariant violations caught while driving `core.step`.
+    pub violation: u8
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum TurnModelAct {
+    SendNext
+    SendOverflow
+    FinishCurrent { sess: u8 }
+    FailCurrent
+    StaleFinish { id: u8 }
+    StaleFail { id: u8 }
+    Stop
+    New
+    Restarted
+    IdleWait
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum TurnPred {
+    MsgAccepted0
+    MsgResolved0
+    MsgAccepted1
+    MsgResolved1
+    MsgAccepted2
+    MsgResolved2
+    MsgAccepted3
+    MsgResolved3
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum TurnLaw {
+    TurnEnds
+}
+
+/// Planted bugs used exclusively by `verify.breaks` mutation checks.
+/// `None` runs the real `core.step` unmodified.
+@derive(Copy, Eq)
+pub enum TurnMutant {
+    None
+    /// Starts a second turn while one is already running.
+    AllowTwoRunning
+    /// Drops the oldest queued message when a new message arrives on a full queue.
+    DropOldestOnFull
+    /// Lets a stale `Finished` overwrite the session.
+    StaleOverwritesSession
+    /// Forgets to clear the queue after starting queued messages, so they start twice.
+    DoubleStartQueue
+    /// Ignores `Failed` when messages are waiting, starving accepted messages without breaking safety.
+    StarveQueueOnFail
+}
+
+@derive(Copy)
+pub struct TurnModel {
+    pub queue_limit: u8
+    pub allow_restart: bool
+    pub mutant: TurnMutant
+}
+
+priv fn msg_get(bits: u16, idx: u8) -> u8 {
+    ((bits >> (idx.to_u16() * 3u16)) & 7u16).to_u8()
+}
+
+priv fn msg_set(bits: u16, idx: u8, val: u8) -> u16 {
+    let shift: u16 = idx.to_u16() * 3u16
+    (bits & ~(7u16 << shift)) | (val.to_u16() << shift)
+}
+
+priv fn msg_text(idx: u8) -> str {
+    match idx {
+        0 => "m0"
+        1 => "m1"
+        2 => "m2"
+        3 => "m3"
+        _ => "overflow"
+    }
+}
+
+priv fn parse_msg_id(text: str) -> Option<u8> {
+    match text {
+        "m0" => .Some(0)
+        "m1" => .Some(1)
+        "m2" => .Some(2)
+        "m3" => .Some(3)
+        _ => .None
+    }
+}
+
+priv fn sess_to_str(s: u8) -> str {
+    match s {
+        1 => "s1"
+        2 => "s2"
+        3 => "s_stale"
+        _ => ""
+    }
+}
+
+priv fn str_to_sess(s: str) -> u8 {
+    match s {
+        "" => SESS_EMPTY
+        "s1" => SESS_1
+        "s2" => SESS_2
+        _ => SESS_STALE
+    }
+}
+
+priv fn to_chat_state(m: TurnModel, s: TurnModelState) -> ChatState {
+    let q: Vec<str> = []
+    if s.q_len >= 1 && s.q0 != EMPTY_SLOT { q.push(msg_text(s.q0)) }
+    if s.q_len >= 2 && s.q1 != EMPTY_SLOT { q.push(msg_text(s.q1)) }
+    let phase: TurnPhase = if s.running_id == 0 { .Idle } else { .Running { id: s.running_id.to_u64() } }
+    ChatState {
+        phase,
+        next_turn: s.next_turn.to_u64(),
+        session: sess_to_str(s.session),
+        queue: q,
+        queue_limit: m.queue_limit.to_u64(),
+    }
+}
+
+priv fn expected_join(s: TurnModelState) -> str {
+    if s.q_len == 1 {
+        msg_text(s.q0)
+    } else if s.q_len == 2 {
+        "${msg_text(s.q0)}\n\n${msg_text(s.q1)}"
+    } else {
+        ""
+    }
+}
+
+priv fn queue_contains(s: TurnModelState, idx: u8) -> bool {
+    (s.q_len >= 1 && s.q0 == idx) || (s.q_len >= 2 && s.q1 == idx)
+}
+
+priv fn run_real_or_mutant_step(m: TurnModel, mut chat: ChatState, input: TurnInput) -> Vec<TurnEffect> {
+    match m.mutant {
+        .None => step(mut chat, input)
+        .AllowTwoRunning => {
+            if input is .Message { text } && chat.phase is .Running { .. } {
+                let id = chat.next_turn
+                chat.next_turn = id + 1
+                chat.phase = .Running { id }
+                return [.StartTurn { id, prompt: text.clone(), session: chat.session.clone() }]
+            }
+            step(mut chat, input)
+        }
+        .DropOldestOnFull => {
+            if input is .Message { text } && chat.phase is .Running { .. } && chat.queue.len() >= chat.queue_limit && chat.queue.len() > 0 {
+                let kept: Vec<str> = []
+                for i in 1..chat.queue.len() {
+                    if chat.queue.get_cloned(i) is .Some(item) { kept.push(item) }
+                }
+                kept.push(text.clone())
+                chat.queue = kept
+                return []
+            }
+            step(mut chat, input)
+        }
+        .StaleOverwritesSession => {
+            if input is .Finished { id, session } {
+                let is_cur = chat.phase is .Running { id: cur } && cur == id
+                if !is_cur {
+                    chat.session = session.clone()
+                    return [.SaveSession { session: chat.session.clone() }]
+                }
+            }
+            step(mut chat, input)
+        }
+        .DoubleStartQueue => {
+            let saved_q = chat.queue.clone()
+            let fx = step(mut chat, input)
+            if input is .Finished { .. } && !saved_q.is_empty() {
+                chat.queue = saved_q
+            }
+            fx
+        }
+        .StarveQueueOnFail => {
+            if input is .Failed { .. } && !chat.queue.is_empty() {
+                return []
+            }
+            step(mut chat, input)
+        }
+    }
+}
+
+impl verify.Named<TurnModelAct> for TurnModel {
+    fn action_name(_m: Self, a: TurnModelAct) -> str {
+        match a {
+            .SendNext => "send_next"
+            .SendOverflow => "send_overflow"
+            .FinishCurrent { sess } => "finish_${sess}"
+            .FailCurrent => "fail"
+            .StaleFinish { id } => "stale_finish_${id}"
+            .StaleFail { id } => "stale_fail_${id}"
+            .Stop => "stop"
+            .New => "new"
+            .Restarted => "restarted"
+            .IdleWait => "idle_wait"
+        }
+    }
+}
+
+impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
+    fn init(_m: Self, mut out: Vec<TurnModelState>) {
+        out.push(TurnModelState {
+            running_id: 0,
+            next_turn: 1,
+            session: SESS_EMPTY,
+            q_len: 0,
+            q0: EMPTY_SLOT,
+            q1: EMPTY_SLOT,
+            next_msg: 0,
+            msg_bits: 0u16,
+            stale_mask: 0,
+            violation: 0,
+        })
+    }
+
+    fn actions(m: Self, s: TurnModelState, mut out: Vec<TurnModelAct>) {
+        if s.violation != 0 {
+            out.push(.IdleWait)
+            return
+        }
+        if s.next_msg < MAX_MSGS {
+            out.push(.SendNext)
+        }
+        if s.running_id != 0 && s.q_len >= m.queue_limit {
+            out.push(.SendOverflow)
+        }
+        if s.running_id != 0 {
+            out.push(.FinishCurrent { sess: SESS_EMPTY })
+            out.push(.FinishCurrent { sess: SESS_1 })
+            out.push(.FinishCurrent { sess: SESS_2 })
+            out.push(.FailCurrent)
+        }
+        for tid: u8 in 1u8..5u8 {
+            let bit: u8 = 1u8 << (tid - 1u8)
+            if (s.stale_mask & bit) != 0 && tid != s.running_id {
+                out.push(.StaleFinish { id: tid })
+                out.push(.StaleFail { id: tid })
+            }
+        }
+        out.push(.Stop)
+        out.push(.New)
+        if m.allow_restart {
+            out.push(.Restarted)
+        }
+        if s.running_id == 0 {
+            out.push(.IdleWait)
+        }
+    }
+
+    fn step(m: Self, s: TurnModelState, a: TurnModelAct) -> Option<TurnModelState> {
+        if a is .IdleWait {
+            return .Some(s)
+        }
+        let chat = to_chat_state(m, s)
+        let prev_running = s.running_id
+        let prev_session = s.session
+        let prev_q_len = s.q_len
+        let prev_q0 = s.q0
+        let prev_q1 = s.q1
+
+        let input: TurnInput = match a {
+            .SendNext => .Message { text: msg_text(s.next_msg) }
+            .SendOverflow => .Message { text: "overflow" }
+            .FinishCurrent { sess } => .Finished { id: s.running_id.to_u64(), session: sess_to_str(sess) }
+            .FailCurrent => .Failed { id: s.running_id.to_u64() }
+            .StaleFinish { id } => .Finished { id: id.to_u64(), session: "s_stale" }
+            .StaleFail { id } => .Failed { id: id.to_u64() }
+            .Stop => .Stop
+            .New => .New
+            .Restarted => .Restarted
+            .IdleWait => .Restarted
+        }
+
+        let fx = run_real_or_mutant_step(m, mut chat, input)
+
+        let viol = s.violation
+        let bits = s.msg_bits
+        let next_msg = s.next_msg
+        let stale = s.stale_mask
+
+        let starts: u64 = 0
+        let cancels: u64 = 0
+        let cancel_id: u64 = 0
+        let saw_save: bool = false
+        let saw_queue_full: bool = false
+        let started_prompt: str = ""
+        for e in fx {
+            match e {
+                .StartTurn { prompt, .. } => {
+                    starts += 1
+                    started_prompt = prompt.clone()
+                }
+                .CancelTurn { id } => {
+                    cancels += 1
+                    cancel_id = id
+                }
+                .SaveSession { .. } => { saw_save = true }
+                .Tell { key } => {
+                    if key is .QueueFull { saw_queue_full = true }
+                }
+            }
+        }
+        if starts > 1 {
+            viol = viol | VIOL_MULTI_RUNNING
+        }
+
+        match a {
+            .SendNext => {
+                let idx = s.next_msg
+                next_msg = s.next_msg + 1u8
+                if prev_running == 0 {
+                    if starts != 1 || started_prompt != msg_text(idx) {
+                        viol = viol | VIOL_MSG_TWICE_OR_BAD
+                    } else {
+                        bits = msg_set(bits, idx, MSG_STARTED)
+                    }
+                } else {
+                    if starts > 0 {
+                        viol = viol | VIOL_MULTI_RUNNING
+                    }
+                    if prev_q_len >= m.queue_limit {
+                        if !saw_queue_full || chat.queue.len() != prev_q_len.to_u64() {
+                            viol = viol | VIOL_DROPPED_ACCEPTED
+                        }
+                    } else {
+                        bits = msg_set(bits, idx, MSG_ACCEPTED)
+                    }
+                }
+            }
+            .SendOverflow => {
+                if starts > 0 {
+                    viol = viol | VIOL_MULTI_RUNNING
+                }
+                if !saw_queue_full || chat.queue.len() != prev_q_len.to_u64() {
+                    viol = viol | VIOL_DROPPED_ACCEPTED
+                }
+            }
+            .FinishCurrent { sess } => {
+                if prev_running >= 1 && prev_running <= MAX_MSGS {
+                    stale = stale | (1u8 << (prev_running - 1u8))
+                }
+                let want_sess = if sess == SESS_EMPTY { prev_session } else { sess }
+                if str_to_sess(chat.session) != want_sess {
+                    viol = viol | VIOL_BAD_CONTROL
+                }
+                if prev_q_len > 0 && starts == 1 {
+                    if started_prompt != expected_join(s) {
+                        viol = viol | VIOL_BAD_JOIN_ORDER
+                    }
+                    if prev_q_len >= 1 && prev_q0 != EMPTY_SLOT {
+                        if msg_get(bits, prev_q0) == MSG_ACCEPTED {
+                            bits = msg_set(bits, prev_q0, MSG_STARTED)
+                        } else {
+                            viol = viol | VIOL_MSG_TWICE_OR_BAD
+                        }
+                    }
+                    if prev_q_len >= 2 && prev_q1 != EMPTY_SLOT {
+                        if msg_get(bits, prev_q1) == MSG_ACCEPTED {
+                            bits = msg_set(bits, prev_q1, MSG_STARTED)
+                        } else {
+                            viol = viol | VIOL_MSG_TWICE_OR_BAD
+                        }
+                    }
+                } else if prev_q_len == 0 && starts > 0 {
+                    viol = viol | VIOL_MSG_TWICE_OR_BAD
+                }
+            }
+            .FailCurrent => {
+                if prev_running >= 1 && prev_running <= MAX_MSGS {
+                    stale = stale | (1u8 << (prev_running - 1u8))
+                }
+                if str_to_sess(chat.session) != prev_session {
+                    viol = viol | VIOL_BAD_CONTROL
+                }
+                if prev_q_len > 0 && starts == 1 {
+                    if started_prompt != expected_join(s) {
+                        viol = viol | VIOL_BAD_JOIN_ORDER
+                    }
+                    if prev_q_len >= 1 && prev_q0 != EMPTY_SLOT {
+                        if msg_get(bits, prev_q0) == MSG_ACCEPTED {
+                            bits = msg_set(bits, prev_q0, MSG_STARTED)
+                        } else {
+                            viol = viol | VIOL_MSG_TWICE_OR_BAD
+                        }
+                    }
+                    if prev_q_len >= 2 && prev_q1 != EMPTY_SLOT {
+                        if msg_get(bits, prev_q1) == MSG_ACCEPTED {
+                            bits = msg_set(bits, prev_q1, MSG_STARTED)
+                        } else {
+                            viol = viol | VIOL_MSG_TWICE_OR_BAD
+                        }
+                    }
+                } else if prev_q_len == 0 && starts > 0 {
+                    viol = viol | VIOL_MSG_TWICE_OR_BAD
+                }
+            }
+            .StaleFinish { .. } | .StaleFail { .. } => {
+                if saw_save || starts > 0 || cancels > 0 || str_to_sess(chat.session) != prev_session {
+                    viol = viol | VIOL_STALE_SESSION
+                }
+                let after_run: u8 = match chat.phase { .Idle => 0, .Running { id } => id.to_u8() }
+                if after_run != prev_running || chat.queue.len() != prev_q_len.to_u64() {
+                    viol = viol | VIOL_STALE_SESSION
+                }
+            }
+            .Stop => {
+                if prev_running >= 1 && prev_running <= MAX_MSGS {
+                    stale = stale | (1u8 << (prev_running - 1u8))
+                    if cancels != 1 || cancel_id != prev_running.to_u64() {
+                        viol = viol | VIOL_BAD_CONTROL
+                    }
+                } else if cancels != 0 {
+                    viol = viol | VIOL_BAD_CONTROL
+                }
+                if str_to_sess(chat.session) != prev_session {
+                    viol = viol | VIOL_BAD_CONTROL
+                }
+                if prev_q_len >= 1 && prev_q0 != EMPTY_SLOT && msg_get(bits, prev_q0) == MSG_ACCEPTED {
+                    bits = msg_set(bits, prev_q0, MSG_CLEARED)
+                }
+                if prev_q_len >= 2 && prev_q1 != EMPTY_SLOT && msg_get(bits, prev_q1) == MSG_ACCEPTED {
+                    bits = msg_set(bits, prev_q1, MSG_CLEARED)
+                }
+            }
+            .New => {
+                if prev_running >= 1 && prev_running <= MAX_MSGS {
+                    stale = stale | (1u8 << (prev_running - 1u8))
+                    if cancels != 1 || cancel_id != prev_running.to_u64() {
+                        viol = viol | VIOL_BAD_CONTROL
+                    }
+                } else if cancels != 0 {
+                    viol = viol | VIOL_BAD_CONTROL
+                }
+                if !saw_save || str_to_sess(chat.session) != SESS_EMPTY {
+                    viol = viol | VIOL_BAD_CONTROL
+                }
+                if prev_q_len >= 1 && prev_q0 != EMPTY_SLOT && msg_get(bits, prev_q0) == MSG_ACCEPTED {
+                    bits = msg_set(bits, prev_q0, MSG_CLEARED)
+                }
+                if prev_q_len >= 2 && prev_q1 != EMPTY_SLOT && msg_get(bits, prev_q1) == MSG_ACCEPTED {
+                    bits = msg_set(bits, prev_q1, MSG_CLEARED)
+                }
+            }
+            .Restarted => {
+                if prev_running >= 1 && prev_running <= MAX_MSGS {
+                    stale = stale | (1u8 << (prev_running - 1u8))
+                }
+                if prev_q_len >= 1 && prev_q0 != EMPTY_SLOT && msg_get(bits, prev_q0) == MSG_ACCEPTED {
+                    bits = msg_set(bits, prev_q0, MSG_CLEARED)
+                }
+                if prev_q_len >= 2 && prev_q1 != EMPTY_SLOT && msg_get(bits, prev_q1) == MSG_ACCEPTED {
+                    bits = msg_set(bits, prev_q1, MSG_CLEARED)
+                }
+                if !(chat.phase is .Idle) || !chat.queue.is_empty() || str_to_sess(chat.session) != prev_session {
+                    viol = viol | VIOL_RESTART_NOT_IDLE
+                }
+            }
+            .IdleWait => {}
+        }
+
+        let new_running: u8 = match chat.phase {
+            .Idle => 0
+            .Running { id } => id.to_u8()
+        }
+        let new_q_len = chat.queue.len().to_u8()
+        let new_q0 = if chat.queue.len() >= 1 {
+            if chat.queue.get_cloned(0) is .Some(t0) { parse_msg_id(t0) ?? EMPTY_SLOT } else { EMPTY_SLOT }
+        } else { EMPTY_SLOT }
+        let new_q1 = if chat.queue.len() >= 2 {
+            if chat.queue.get_cloned(1) is .Some(t1) { parse_msg_id(t1) ?? EMPTY_SLOT } else { EMPTY_SLOT }
+        } else { EMPTY_SLOT }
+
+        if new_q_len >= 1 && new_q0 != EMPTY_SLOT && msg_get(bits, new_q0) != MSG_ACCEPTED {
+            viol = viol | VIOL_MSG_TWICE_OR_BAD
+        }
+        if new_q_len >= 2 && new_q1 != EMPTY_SLOT && msg_get(bits, new_q1) != MSG_ACCEPTED {
+            viol = viol | VIOL_MSG_TWICE_OR_BAD
+        }
+
+        for idx: u8 in 0u8..MAX_MSGS {
+            if msg_get(bits, idx) == MSG_ACCEPTED {
+                let in_q = (new_q_len >= 1 && new_q0 == idx) || (new_q_len >= 2 && new_q1 == idx)
+                if !in_q {
+                    viol = viol | VIOL_DROPPED_ACCEPTED
+                }
+            }
+        }
+
+        let new_next_turn: u8 = if chat.next_turn > 5 { 5 } else { chat.next_turn.to_u8() }
+        .Some(TurnModelState {
+            running_id: new_running,
+            next_turn: new_next_turn,
+            session: str_to_sess(chat.session),
+            q_len: new_q_len,
+            q0: new_q0,
+            q1: new_q1,
+            next_msg,
+            msg_bits: bits,
+            stale_mask: stale,
+            violation: viol,
+        })
+    }
+
+    fn check(m: Self, s: TurnModelState, mut broken: Vec<verify.FailureId>) {
+        if (s.violation & VIOL_MULTI_RUNNING) != 0 {
+            broken.push(verify.FailureId.invariant("turn", .Custom("multiple-running-turns")))
+        }
+        if (s.violation & VIOL_DROPPED_ACCEPTED) != 0 {
+            broken.push(verify.FailureId.invariant("queue", .Custom("dropped-accepted-message")))
+        }
+        if (s.violation & VIOL_MSG_TWICE_OR_BAD) != 0 {
+            broken.push(verify.FailureId.invariant("message", .Custom("not-started-exactly-once")))
+        }
+        if (s.violation & VIOL_STALE_SESSION) != 0 || s.session == SESS_STALE {
+            broken.push(verify.FailureId.invariant("session", .Custom("stale-result-mutated-session")))
+        }
+        if (s.violation & VIOL_RESTART_NOT_IDLE) != 0 {
+            broken.push(verify.FailureId.invariant("restart", .Custom("not-idle-after-restart")))
+        }
+        if (s.violation & VIOL_BAD_JOIN_ORDER) != 0 {
+            broken.push(verify.FailureId.invariant("queue", .Custom("bad-join-order")))
+        }
+        if (s.violation & VIOL_BAD_CONTROL) != 0 {
+            broken.push(verify.FailureId.invariant("control", .Custom("bad-control-effect")))
+        }
+        if s.q_len > m.queue_limit {
+            broken.push(verify.FailureId.invariant("queue", .Custom("exceeded-queue-limit")))
+        }
+        if s.running_id == 0 && s.q_len > 0 {
+            broken.push(verify.FailureId.invariant("queue", .Custom("queued-while-idle")))
+        }
+        for idx: u8 in 0u8..MAX_MSGS {
+            if msg_get(s.msg_bits, idx) == MSG_ACCEPTED && !queue_contains(s, idx) {
+                broken.push(verify.FailureId.invariant("queue", .Custom("accepted-missing-from-queue")))
+            }
+        }
+    }
+}
+
+impl verify.Temporal<TurnModelState, TurnModelAct, TurnPred, TurnLaw> for TurnModel {
+    fn law(_m: Self, a: TurnModelAct) -> Option<TurnLaw> {
+        match a {
+            .FinishCurrent { .. } | .FailCurrent => .Some(.TurnEnds)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: Self, _law: TurnLaw) -> u8 { 0u8 }
+
+    fn holds(_m: Self, p: TurnPred, s: TurnModelState) -> bool {
+        match p {
+            .MsgAccepted0 => msg_get(s.msg_bits, 0) == MSG_ACCEPTED
+            .MsgResolved0 => msg_get(s.msg_bits, 0) == MSG_STARTED || msg_get(s.msg_bits, 0) == MSG_CLEARED
+            .MsgAccepted1 => msg_get(s.msg_bits, 1) == MSG_ACCEPTED
+            .MsgResolved1 => msg_get(s.msg_bits, 1) == MSG_STARTED || msg_get(s.msg_bits, 1) == MSG_CLEARED
+            .MsgAccepted2 => msg_get(s.msg_bits, 2) == MSG_ACCEPTED
+            .MsgResolved2 => msg_get(s.msg_bits, 2) == MSG_STARTED || msg_get(s.msg_bits, 2) == MSG_CLEARED
+            .MsgAccepted3 => msg_get(s.msg_bits, 3) == MSG_ACCEPTED
+            .MsgResolved3 => msg_get(s.msg_bits, 3) == MSG_STARTED || msg_get(s.msg_bits, 3) == MSG_CLEARED
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<TurnPred>>, mut fair: Vec<verify.Fairness<TurnLaw>>) {
+        props.push(.LeadsTo { trigger: .MsgAccepted0, response: .MsgResolved0 })
+        props.push(.LeadsTo { trigger: .MsgAccepted1, response: .MsgResolved1 })
+        props.push(.LeadsTo { trigger: .MsgAccepted2, response: .MsgResolved2 })
+        props.push(.LeadsTo { trigger: .MsgAccepted3, response: .MsgResolved3 })
+        fair.push(.Weak { law: .TurnEnds })
+    }
+}
+
+test "turn model exhaustive safety and liveness with restarts" {
+    let model = TurnModel { queue_limit: 2, allow_restart: true, mutant: .None }
+    let sp = verify.spec<TurnModel, TurnModelState, TurnModelAct>(model)
+    let explored = sp.try_explore(.{ name: "turn_full", deadlock: true })
+    explored.verdict.assert_proved()
+    if explored.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        assert states == 93u64 && edges == 889u64 && depth == 9u32
+    } else {
+        assert false
+    }
+
+    let live = sp.try_liveness(explored.space, .{ name: "turn_full" })
+    if live is .Proved { stats: .Graph { states, edges, sccs, fair, .. } } {
+        assert states == 93u64 && edges == 889u64 && sccs == 21u64 && fair == 0u64
+    } else {
+        assert false
+    }
+    live.assert_proved()
+}
+
+test "turn model exhaustive safety and liveness without restarts" {
+    // Strictly checks that without Restarted, every accepted message starts exactly once unless Stop or New cleared it.
+    let model = TurnModel { queue_limit: 2, allow_restart: false, mutant: .None }
+    let sp = verify.spec<TurnModel, TurnModelState, TurnModelAct>(model)
+    let explored = sp.try_explore(.{ name: "turn_no_restart", deadlock: true })
+    explored.verdict.assert_proved()
+    if explored.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        assert states == 93u64 && edges == 796u64 && depth == 9u32
+    } else {
+        assert false
+    }
+
+    let live = sp.try_liveness(explored.space, .{ name: "turn_no_restart" })
+    if live is .Proved { stats: .Graph { states, edges, sccs, fair, .. } } {
+        assert states == 93u64 && edges == 796u64 && sccs == 21u64 && fair == 0u64
+    } else {
+        assert false
+    }
+    live.assert_proved()
+}
+
+test "turn model mutation gates catch every planted safety and liveness bug" {
+    let p_multi = verify.spec<TurnModel, TurnModelState, TurnModelAct>(
+        TurnModel { queue_limit: 2, allow_restart: false, mutant: .AllowTwoRunning }
+    ).try_explore(.{ name: "mut_multi", deadlock: true }).verdict
+
+    let p_drop = verify.spec<TurnModel, TurnModelState, TurnModelAct>(
+        TurnModel { queue_limit: 2, allow_restart: false, mutant: .DropOldestOnFull }
+    ).try_explore(.{ name: "mut_drop", deadlock: true }).verdict
+
+    let p_stale = verify.spec<TurnModel, TurnModelState, TurnModelAct>(
+        TurnModel { queue_limit: 2, allow_restart: false, mutant: .StaleOverwritesSession }
+    ).try_explore(.{ name: "mut_stale", deadlock: true }).verdict
+
+    let p_double = verify.spec<TurnModel, TurnModelState, TurnModelAct>(
+        TurnModel { queue_limit: 2, allow_restart: false, mutant: .DoubleStartQueue }
+    ).try_explore(.{ name: "mut_double", deadlock: true }).verdict
+
+    let starve_model = TurnModel { queue_limit: 2, allow_restart: false, mutant: .StarveQueueOnFail }
+    let starve_sp = verify.spec<TurnModel, TurnModelState, TurnModelAct>(starve_model)
+    let starve_ex = starve_sp.try_explore(.{ name: "mut_starve", deadlock: true })
+    // Safety passes on the starvation mutant; liveness must catch it.
+    starve_ex.verdict.assert_proved()
+    let p_starve = starve_sp.try_liveness(starve_ex.space, .{ name: "mut_starve" })
+
+    verify.assert_all_break([
+        verify.breaks("allow_two_running", p_multi, op: .Some("turn"), kind: .Some(.Custom("multiple-running-turns"))),
+        verify.breaks("drop_oldest_on_full", p_drop, op: .Some("queue"), kind: .Some(.Custom("dropped-accepted-message"))),
+        verify.breaks("stale_overwrites_session", p_stale, op: .Some("session"), kind: .Some(.Custom("stale-result-mutated-session"))),
+        verify.breaks("double_start_queue", p_double, op: .Some("message"), kind: .Some(.Custom("not-started-exactly-once"))),
+        verify.breaks("starve_queue_on_fail", p_starve, op: .Some("~>"), kind: .Some(.Liveness)),
+    ])
+}

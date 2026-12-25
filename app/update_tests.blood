@@ -1,0 +1,262 @@
+namespace app.update
+
+priv fn fake_bin_script(version_text: str) -> Vec<u8> {
+    std.bytes.of_str("#!/bin/sh\nif [ \"$1\" = \"version\" ]; then\n  printf '%s\\n' '${version_text}'\n  exit 0\nfi\nexit 2\n")
+}
+
+priv fn failing_bin_script() -> Vec<u8> {
+    std.bytes.of_str("#!/bin/sh\necho broken >&2\nexit 1\n")
+}
+
+priv fn run_version_cmd(bin_path: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin_path)
+    std.sys.arg(mut cmd, "version")
+    let out = std.sys.Process.run_status(cmd)?
+    out.stdout.trim()
+}
+
+priv fn install_fake_bin(path: str, script: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493u32)?
+    let w = try std.sys.Fs.write_all(fd, script.view_of())
+    std.sys.Fs.close(move fd)?
+    if w is .Err(e) { fail e }
+}
+
+priv fn make_release_json(tag: str, notes: str, bin_url: str, sums_url: str) -> Vec<u8> {
+    std.bytes.of_str(
+        "{\"tag_name\":\"${tag}\",\"body\":\"${notes}\",\"assets\":[{\"name\":\"bbot-linux-x86_64\",\"browser_download_url\":\"${bin_url}\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"${sums_url}\"}]}"
+    )
+}
+
+test "check decodes latest release and compares against current version" {
+    let json_body = make_release_json(
+        "v0.2.0",
+        "Bug fixes",
+        "https://github.com/varo6/bbot/releases/download/v0.2.0/bbot-linux-x86_64",
+        "https://github.com/varo6/bbot/releases/download/v0.2.0/SHA256SUMS",
+    )
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: core.LATEST_RELEASE_URL },
+                reply: .Ok { status: 200u16, body: json_body },
+            },
+        ],
+    }
+    provide { http.Client.Stub(move cfg) } {
+        let up = try { check("0.1.0")? } catch { _ => { assert false; return } }
+        assert up.available
+        assert up.current == core.SemVer { major: 0, minor: 1, patch: 0, pre: "" }
+        assert up.latest.tag == "v0.2.0"
+        assert up.latest.notes == "Bug fixes"
+
+        let same = try { check("0.2.0")? } catch { _ => { assert false; return } }
+        assert !same.available
+
+        let newer_local = try { check("0.3.0")? } catch { _ => { assert false; return } }
+        assert !newer_local.available
+    }
+}
+
+test "apply follows cross-host redirects, verifies sha256 and version, swaps and rolls back" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bbot-upd-ok-")? } catch { _ => { assert false; return } }
+        defer { tmp.close_quiet() }
+
+        let installed = std.path.join(tmp.path(), "bbot")
+        let v1_script = fake_bin_script("bbot 0.1.0")
+        try { install_fake_bin(installed, v1_script)? } catch { _ => { assert false; return } }
+
+        let v2_script = fake_bin_script("bbot 0.2.0")
+        let v2_sha = core.sha256_hex(std.crypto.sha256(v2_script.view_of()))
+        let sums_body = std.bytes.of_str("${v2_sha}  bbot-linux-x86_64\n")
+
+        let gh_bin_url = "https://github.com/varo6/bbot/releases/download/v0.2.0/bbot-linux-x86_64"
+        let cdn_bin_url = "https://objects.githubusercontent.com/github-production-release-asset/bbot-linux-x86_64"
+        let gh_sums_url = "https://github.com/varo6/bbot/releases/download/v0.2.0/SHA256SUMS"
+        let cdn_sums_url = "https://objects.githubusercontent.com/github-production-release-asset/SHA256SUMS"
+
+        let bin_redir_hdrs = http.ClientHeaders.new()
+        let _ = try bin_redir_hdrs.set("Location", cdn_bin_url)
+        let sums_redir_hdrs = http.ClientHeaders.new()
+        let _ = try sums_redir_hdrs.set("Location", cdn_sums_url)
+
+        let rel_json = make_release_json("v0.2.0", "Release 0.2.0", gh_bin_url, gh_sums_url)
+        let release = try { core.parse_release_json(rel_json.view_of())? } catch { _ => { assert false; return } }
+
+        let cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Url { url: gh_sums_url },
+                    reply: .Ok { status: 302u16, headers: sums_redir_hdrs },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Url { url: cdn_sums_url },
+                    reply: .Ok { status: 200u16, body: sums_body },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Url { url: gh_bin_url },
+                    reply: .Ok { status: 302u16, headers: bin_redir_hdrs },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Url { url: cdn_bin_url },
+                    reply: .Ok { status: 200u16, body: v2_script },
+                },
+            ],
+        }
+
+        provide { http.Client.Stub(move cfg) } {
+            let res = try { apply(installed, release)? } catch { _ => { assert false; return } }
+            assert res.version == core.SemVer { major: 0, minor: 2, patch: 0, pre: "" }
+            assert res.previous_path == "${installed}.previous"
+
+            let cur_out = try { run_version_cmd(installed)? } catch { _ => { assert false; return } }
+            assert cur_out == "bbot 0.2.0"
+
+            let prev_out = try { run_version_cmd(res.previous_path)? } catch { _ => { assert false; return } }
+            assert prev_out == "bbot 0.1.0"
+
+            // Rollback swaps back cleanly.
+            let _ = try { rollback(installed)? } catch { _ => { assert false; return } }
+            let after_rb = try { run_version_cmd(installed)? } catch { _ => { assert false; return } }
+            assert after_rb == "bbot 0.1.0"
+
+            let prev_after_rb = try { run_version_cmd(res.previous_path)? } catch { _ => { assert false; return } }
+            assert prev_after_rb == "bbot 0.2.0"
+        }
+    }
+}
+
+test "apply failure on bad checksum leaves installed binary working" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bbot-upd-sha-")? } catch { _ => { assert false; return } }
+        defer { tmp.close_quiet() }
+
+        let installed = std.path.join(tmp.path(), "bbot")
+        try { install_fake_bin(installed, fake_bin_script("bbot 0.1.0"))? } catch { _ => { assert false; return } }
+
+        let v2_script = fake_bin_script("bbot 0.2.0")
+        let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        let sums_body = std.bytes.of_str("${wrong_sha}  bbot-linux-x86_64\n")
+
+        let bin_url = "https://example.test/bbot-linux-x86_64"
+        let sums_url = "https://example.test/SHA256SUMS"
+        let rel_json = make_release_json("v0.2.0", "", bin_url, sums_url)
+        let release = try { core.parse_release_json(rel_json.view_of())? } catch { _ => { assert false; return } }
+
+        let cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute { method: .Some(.Get), matcher: .Url { url: sums_url }, reply: .Ok { status: 200u16, body: sums_body } },
+                http.StubRoute { method: .Some(.Get), matcher: .Url { url: bin_url }, reply: .Ok { status: 200u16, body: v2_script } },
+            ],
+        }
+        provide { http.Client.Stub(move cfg) } {
+            let err = try apply(installed, release)
+            assert err is .Err(.ChecksumMismatch { .. })
+        }
+
+        let still_v1 = try { run_version_cmd(installed)? } catch { _ => { assert false; return } }
+        assert still_v1 == "bbot 0.1.0"
+        let has_prev = try { std.sys.Fs.exists("${installed}.previous")? } catch { _ => { assert false; return } }
+        assert !has_prev
+    }
+}
+
+test "apply failure on version mismatch or crashing binary leaves installed binary working" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bbot-upd-ver-")? } catch { _ => { assert false; return } }
+        defer { tmp.close_quiet() }
+
+        let installed = std.path.join(tmp.path(), "bbot")
+        try { install_fake_bin(installed, fake_bin_script("bbot 0.1.0"))? } catch { _ => { assert false; return } }
+
+        // Case 1: binary reports wrong version.
+        let wrong_ver = fake_bin_script("bbot 0.9.9")
+        let wrong_sha = core.sha256_hex(std.crypto.sha256(wrong_ver.view_of()))
+        let sums1 = std.bytes.of_str("${wrong_sha}  bbot-linux-x86_64\n")
+        let bin_url = "https://example.test/bbot-linux-x86_64"
+        let sums_url = "https://example.test/SHA256SUMS"
+        let rel_json = make_release_json("v0.2.0", "", bin_url, sums_url)
+        let release = try { core.parse_release_json(rel_json.view_of())? } catch { _ => { assert false; return } }
+
+        let cfg1 = http.ClientStubConfig {
+            routes: [
+                http.StubRoute { method: .Some(.Get), matcher: .Url { url: sums_url.clone() }, reply: .Ok { status: 200u16, body: sums1 } },
+                http.StubRoute { method: .Some(.Get), matcher: .Url { url: bin_url.clone() }, reply: .Ok { status: 200u16, body: wrong_ver } },
+            ],
+        }
+        provide { http.Client.Stub(move cfg1) } {
+            let err = try apply(installed, release)
+            assert err is .Err(.VersionMismatch { .. })
+        }
+
+        // Case 2: binary exits non-zero on `version`.
+        let crash_bin = failing_bin_script()
+        let crash_sha = core.sha256_hex(std.crypto.sha256(crash_bin.view_of()))
+        let sums2 = std.bytes.of_str("${crash_sha}  bbot-linux-x86_64\n")
+        let cfg2 = http.ClientStubConfig {
+            routes: [
+                http.StubRoute { method: .Some(.Get), matcher: .Url { url: sums_url }, reply: .Ok { status: 200u16, body: sums2 } },
+                http.StubRoute { method: .Some(.Get), matcher: .Url { url: bin_url }, reply: .Ok { status: 200u16, body: crash_bin } },
+            ],
+        }
+        provide { http.Client.Stub(move cfg2) } {
+            let err = try apply(installed, release)
+            assert err is .Err(.VerifyExec { .. })
+        }
+
+        let still_v1 = try { run_version_cmd(installed)? } catch { _ => { assert false; return } }
+        assert still_v1 == "bbot 0.1.0"
+        let entries = try { std.sys.Fs.list(tmp.path())? } catch { _ => { assert false; return } }
+        assert entries.len() == 1
+    }
+}
+
+test "rollback fails cleanly when no previous binary exists" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bbot-upd-rb-")? } catch { _ => { assert false; return } }
+        defer { tmp.close_quiet() }
+
+        let installed = std.path.join(tmp.path(), "bbot")
+        try { install_fake_bin(installed, fake_bin_script("bbot 0.1.0"))? } catch { _ => { assert false; return } }
+
+        let err = try rollback(installed)
+        assert err is .Err(.NoPrevious { .. })
+
+        let still_v1 = try { run_version_cmd(installed)? } catch { _ => { assert false; return } }
+        assert still_v1 == "bbot 0.1.0"
+    }
+}
+
+test "apply failure on HTTP error leaves installed binary working" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bbot-upd-http-")? } catch { _ => { assert false; return } }
+        defer { tmp.close_quiet() }
+
+        let installed = std.path.join(tmp.path(), "bbot")
+        try { install_fake_bin(installed, fake_bin_script("bbot 0.1.0"))? } catch { _ => { assert false; return } }
+
+        let bin_url = "https://example.test/bbot-linux-x86_64"
+        let sums_url = "https://example.test/SHA256SUMS"
+        let rel_json = make_release_json("v0.2.0", "", bin_url, sums_url)
+        let release = try { core.parse_release_json(rel_json.view_of())? } catch { _ => { assert false; return } }
+
+        let cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute { method: .Some(.Get), matcher: .Url { url: sums_url }, reply: .Ok { status: 503u16 } },
+            ],
+        }
+        provide { http.Client.Stub(move cfg) } {
+            let err = try apply(installed, release)
+            assert err is .Err(.Http { status: 503u16, .. })
+        }
+
+        let still_v1 = try { run_version_cmd(installed)? } catch { _ => { assert false; return } }
+        assert still_v1 == "bbot 0.1.0"
+    }
+}
