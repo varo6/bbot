@@ -118,7 +118,8 @@ priv fn refresh_live(mut l: Live, bot: Bot, draft: std.sync.Mutex<Draft>) needs 
     if now >= l.next_typing {
         let typed: Result<(), core.TelegramError> = try bot.typing(l.at.chat, l.at.thread)
         now = std.sys.Clock.now()
-        if typed is .Err(e) {
+        // A refusal says nothing about the answer itself, which is still worth showing.
+        if typed is .Err(e) && (e.retry_after() is .Some(_) || is_transient_retryable(e)) {
             l.back_off(now, e)
             return
         }

@@ -71,6 +71,19 @@ test "a 429 on typing or edit pauses both until retry_after passes" {
     }
 }
 
+test "a chat that refuses typing still shows the answer" {
+    let refused = stub_ok_json(400, r#"{"ok":false,"error_code":400,"description":"Bad Request: not enough rights"}"#)
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies([refused, stub_ok_json(200, SENT)]) } {
+            let draft = std.sync.Mutex.new(Draft.new())
+            let live = Live { at: Place { chat: 42, thread: .None }, started: std.sys.Clock.now() }
+            refresh_live(mut live, Bot.new("1:T").quick(), draft)
+            assert http.ClientStubCtrl.request_count() == 2
+            let _ = std.sync.Mutex.into_inner(move draft)
+        }
+    }
+}
+
 /// A turn that is over as soon as it starts, so that it shows two things: that the agent uses a tool,
 /// and its answer.
 priv fn show_short_turn() needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
