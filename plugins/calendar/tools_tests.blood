@@ -124,3 +124,16 @@ test "what is coming up" {
         assert few.len() == 100 && end == NOW + 3_540
     }
 }
+
+test "a calendar that is not one leaves nothing, and what others left goes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+        at_now()?
+        let kept = put("work", FILE)?
+        change_settings(context()) { mut s => s.next_id += 1 }?
+        write_private(copy_path(context(), kept + 1, "new")?, [1])?
+        // No program can start here, so nothing can be fetched.
+        assert command("add home https://example.com/SECRET").starts_with("ERROR I could not add home: ")
+        for id in [kept + 1, kept + 2] { assert !std.sys.Fs.exists(copy_path(context(), id, "new")?)? }
+        assert std.sys.Fs.exists(copy_path(context(), kept, "ics")?)? && load_settings(context())?.calendars.len() == 1
+    }
+}

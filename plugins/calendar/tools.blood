@@ -170,11 +170,11 @@ priv fn remove_calendar(ctx: sdk.Context, name: str) -> str needs { std.sys.Fs }
         let .Some(source) = s.find(name) else {
             fail wrong("there is no calendar called \"${one_line(name, 40)}\". ${if s.calendars.is_empty() { "There are none" } else { "There are: ${std.text.join(s.calendars.map({ c => c.name.clone() }), ", ")}" }}")
         }
+        // First, so that nothing of it can be left behind. Nobody writes them again: see [[save_copy]].
+        remove_copy(ctx, source.id)?
         s.calendars.retain({ c => c.id != source.id })
         source
     }?
-    // Now nobody writes them again: see [[save_copy]].
-    remove_copy(ctx, gone.id)?
     gone.name
 }
 

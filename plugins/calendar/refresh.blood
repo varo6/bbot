@@ -84,6 +84,8 @@ pub fn add_calendar(ctx: sdk.Context, name: str, link: str) -> Book needs { Host
     // this program that was killed is still writing.
     let id = change_settings(ctx) { mut s =>
         s.check_new(name, link)?
+        // What was left by copies of this program that were killed.
+        for old in 1..s.next_id { if !s.calendars.any({ c => c.id == old }) { remove_copy(ctx, old)? } }
         s.next_id += 1
         s.next_id - 1
     }?

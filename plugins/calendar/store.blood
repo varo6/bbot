@@ -131,7 +131,7 @@ pub fn save_copy(ctx: sdk.Context, id: u64, notes: Notes, is_new: bool) needs { 
 }
 
 pub fn remove_copy(ctx: sdk.Context, id: u64) needs { std.sys.Fs } fails { Wrong } {
-    for end in ["ics", "json", "new"] { remove_quietly(copy_path(ctx, id, end)?) }
+    for end in ["ics", "json", "json.tmp", "new"] { remove_quietly(copy_path(ctx, id, end)?) }
 }
 
 pub fn remove_quietly(path: str) needs { std.sys.Fs } { let _ = (try std.sys.Fs.remove(path)).ok() }
