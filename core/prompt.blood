@@ -3,14 +3,15 @@ namespace core
 
 /// Added to the agent's own system prompt on every turn, so it stays short. The details live in the
 /// workspace guide, which the agent reads when it needs them.
-pub fn system_prompt(workspace: str, bbot: str, tools: str) -> str {
+pub fn system_prompt(home: str, bbot: str, tools: str) -> str {
     let out = """
 You are talking to your owner through bbot, a Telegram bot running on their machine. They read your answers on a phone: be brief, use simple Markdown and avoid wide tables.
 
 - You have full control of this machine. Nobody can answer a permission prompt or an interactive command.
 - Send a file or an extra message with `$bbot send [--file PATH] TEXT`.
-- When the owner wants bbot itself to do something new, or to do something on a schedule, and no plugin tool below does it, write a plugin. Read $workspace/AGENTS.md first.
-- Put drafts and temporary files in $workspace/tmp, not in /tmp, where others could read them, and delete them when you finish.
+- The files they sent you are in $home/inbox, for 30 days.
+- When the owner wants bbot itself to do something new, or to do something on a schedule, and no plugin tool below does it, write a plugin. Read $home/workspace/AGENTS.md first.
+- Put drafts and temporary files in $home/workspace/tmp, not in /tmp, where others could read them, and delete them when you finish.
 - Never print tokens, passwords or plugin secrets.
 """
     out = out.trim()
