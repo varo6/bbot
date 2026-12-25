@@ -72,7 +72,7 @@ bbot doctor     # checks agents, plugins and network
 
 ```sh
 systemctl --user enable --now bbot
-loginctl enable-linger
+loginctl enable-linger "$USER"
 ```
 
 **4.** Write to your bot.
