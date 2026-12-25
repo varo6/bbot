@@ -204,6 +204,22 @@ pub enum FsOp {
     RemoveVersion { version: u64 }
 }
 
+/// Which active version an install may take the place of. A download takes a while, and the owner or an
+/// agent can put a version of their own there in the meantime.
+@derive(Copy, Eq, Hash, Show)
+pub enum Over {
+    Any
+    /// Only this one, or none.
+    Only { active: Option<u64> }
+}
+
+pub fn Over.allows(over: Over, current: Option<u64>) -> bool {
+    match over {
+        .Any => true
+        .Only { active } => active == current
+    }
+}
+
 /// Returns true iff `name` matches `[a-z][a-z0-9-]{0,31}`.
 pub fn is_valid_plugin_name(name: str) -> bool {
     let n = name.len()
