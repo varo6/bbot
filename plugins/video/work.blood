@@ -11,8 +11,8 @@ bundle Reach = { Host, Sockets, http.Client }
 priv const LOOK_SECONDS: u64 = 120
 priv const DOWNLOAD_SECONDS: u64 = 1_200
 priv const ENCODE_SECONDS: u64 = 1_200
-/// Enough for 50 MB over a slow line.
-priv const SEND_SECONDS: u64 = 300
+/// More than bbot gives an upload of 50 MB.
+priv const SEND_SECONDS: u64 = 420
 /// The whole answer of yt-dlp for one video.
 priv const MAX_LOOK: u64 = 33_554_432
 /// In KiB. A server with less has other problems, and this must not add one.
