@@ -131,7 +131,7 @@ priv fn execute_once(b: Bot, req: http.ClientRequest) -> http.ClientResponse
 }
 
 /// Executes `req` with at most one bounded retry:
-/// - Always retries once on 429 after sleeping `min(retry_after, max_retry_after_s)`.
+/// - Always retries once on 429 after sleeping `retry_after`, unless that exceeds `max_retry_after_s`.
 /// - When `safe_to_repeat` is true, also retries once on transient network or 5xx errors.
 priv fn execute_with_retry(b: Bot, req: http.ClientRequest, safe_to_repeat: bool) -> http.ClientResponse
     needs { http.Client, std.sys.Clock }
@@ -142,13 +142,10 @@ priv fn execute_with_retry(b: Bot, req: http.ClientRequest, safe_to_repeat: bool
         .Ok(resp) => move resp
         .Err(err) => {
             if err is .RateLimited { retry_after, .. } {
-                let wait_s: u64 = if retry_after > b.max_retry_after_s {
-                    b.max_retry_after_s
-                } else {
-                    retry_after
-                }
-                if wait_s > 0u64 {
-                    std.time.sleep(std.time.seconds(wait_s.to_i64()))
+                // Retrying before the wait is over only makes Telegram extend it.
+                if retry_after > b.max_retry_after_s { fail move err }
+                if retry_after > 0u64 {
+                    std.time.sleep(std.time.seconds(retry_after.to_i64()))
                 }
                 return execute_once(b, req)?
             }
@@ -245,7 +242,7 @@ pub fn Bot.send(
         .Ok(bytes) => move bytes
         .Err(err) => {
             if err.is_bad_html() && parse_mode.is_some() {
-                let plain_body: str = core.build_send_message(chat_id, text, .None, thread_id, keyboard)
+                let plain_body: str = core.build_send_message(chat_id, core.telegram_html_to_plain(text), .None, thread_id, keyboard)
                 post_json(b, "sendMessage", plain_body, default_api_timeout(), false)?
             } else {
                 fail move err
@@ -279,7 +276,7 @@ pub fn Bot.edit(
         .Err(err) => {
             if err.is_not_modified() { return () }
             if err.is_bad_html() && parse_mode.is_some() {
-                let plain_body: str = core.build_edit_message_text(chat_id, message_id, text, .None, keyboard)
+                let plain_body: str = core.build_edit_message_text(chat_id, message_id, core.telegram_html_to_plain(text), .None, keyboard)
                 let fallback: Result<Vec<u8>, core.TelegramError> =
                     try post_json(b, "editMessageText", plain_body, default_api_timeout(), true)
                 match move fallback {
@@ -562,7 +559,7 @@ pub fn Bot.send_file(
         .Ok(bytes) => move bytes
         .Err(err) => {
             if err.is_bad_html() && !caption.is_empty() && parse_mode.is_some() {
-                send_file_once(b, chat_id, filename, file_bytes.view_of(), caption, .None, thread_id)?
+                send_file_once(b, chat_id, filename, file_bytes.view_of(), core.telegram_html_to_plain(caption), .None, thread_id)?
             } else {
                 fail move err
             }
