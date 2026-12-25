@@ -14,19 +14,36 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.23"
-  BLOOD_ARCHIVE: "blood-0.0.23-linux-x86_64.tar.gz"
-  BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    name: ${{ matrix.host }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            host: linux-x86_64
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - runner: ubuntu-24.04-arm
+            host: linux-arm64
+            sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+          - runner: macos-15
+            host: macos-arm64
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      BLOOD_ARCHIVE: blood-0.0.23-${{ matrix.host }}.tar.gz
+      BLOOD_SHA256: ${{ matrix.sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
+      # Xcode brings clang on macOS.
       - name: Install clang
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -38,7 +55,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.local/blood
-          key: blood-toolchain-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         if: steps.blood-cache.outputs.cache-hit != 'true'
@@ -48,7 +65,7 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${BLOOD_ARCHIVE}"
           curl -fsSL "$url" -o "$tmp/${BLOOD_ARCHIVE}"
-          echo "${BLOOD_SHA256}  $tmp/${BLOOD_ARCHIVE}" | sha256sum -c -
+          echo "${BLOOD_SHA256}  $tmp/${BLOOD_ARCHIVE}" | shasum -a 256 -c -
           mkdir -p "$HOME/.local/blood"
           tar -xzf "$tmp/${BLOOD_ARCHIVE}" -C "$HOME/.local/blood"
           test -x "$HOME/.local/blood/blood"
@@ -68,10 +85,10 @@ jobs:
           path: |
             ~/.blood-store
             ~/.cache/blood
-          key: blood-build-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}-${{ github.sha }}
+          key: blood-build-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}-${{ github.sha }}
           restore-keys: |
-            blood-build-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}-
-            blood-build-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+            blood-build-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}-
+            blood-build-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
 
       - name: Check shell scripts
         run: |
@@ -88,8 +105,17 @@ jobs:
           blood test
           blood lint
 
+      - name: Install it and talk to it
+        run: |
+          set -euo pipefail
+          export BLOOD_DB="$HOME/.blood-store"
+          blood build app.main --release --opt z -o "$RUNNER_TEMP/bbot"
+          ls -l "$RUNNER_TEMP/bbot"
+          python3 scripts/e2e.py "$RUNNER_TEMP/bbot"
+
       # Each plugin is a package of its own, which the commands above do not see.
       - name: Check the plugins
+        if: always()
         run: |
           set -euo pipefail
           for manifest in plugins/*/plugin.json; do

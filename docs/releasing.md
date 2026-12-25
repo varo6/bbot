@@ -25,11 +25,19 @@ The tag must contain `sdk/`: the starters written by that version of bbot refer 
 
 ## What CI does on a `v*` tag
 
-`.github/workflows/release.yml` runs on `ubuntu-22.04` (for broad glibc compatibility; Blood targets x86-64-v3 by default):
+`.github/workflows/release.yml`:
 
 1. Verifies the tag matches `VERSION` in `core/types.blood` and extracts the `## X.Y.Z` section from `CHANGELOG.md`.
-2. Installs Blood `0.0.23` (SHA-256 verified) and `clang`, then runs `blood check`, `blood test`, and `blood lint`.
-3. Builds `bbot-linux-x86_64`, smoke-tests it, generates `SHA256SUMS`, and publishes the GitHub Release with both assets attached.
+2. On each system, installs Blood `0.0.23` (SHA-256 verified) and `clang`, runs `blood check`, `blood test` and `blood lint`, builds the binary, and tries it with `scripts/e2e.py`:
+
+   | Runner | Asset | Built for |
+   |---|---|---|
+   | `ubuntu-22.04` | `bbot-linux-x86_64` | glibc 2.35, x86-64-v3 |
+   | `ubuntu-22.04-arm` | `bbot-linux-arm64` | glibc 2.35, any arm64 processor (`BLOOD_CPU=generic`) |
+   | `macos-15` | `bbot-macos-arm64` | macOS 15, Apple silicon |
+3. Only when all three are there, generates one `SHA256SUMS` for them and publishes the GitHub Release.
+
+`python3 scripts/e2e.py BBOT` also works on your own machine. It installs that binary in a temporary folder and talks to it through a fake Bot API, with a stand-in for Claude Code. On a Mac it uses launchd, and refuses to run while a bbot of yours is running.
 
 Releases are built without a cached Blood store. Pull requests and `main` do cache it, in the folder `ci.yml` names with `BLOOD_DB`.
 

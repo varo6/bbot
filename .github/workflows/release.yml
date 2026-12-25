@@ -14,16 +14,11 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.23"
-  BLOOD_ARCHIVE: "blood-0.0.23-linux-x86_64.tar.gz"
-  BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
 
 jobs:
-  release:
-    # Build on ubuntu-22.04 for wide glibc compatibility (Blood targets x86-64-v3 by default).
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    permissions:
-      contents: write
+  notes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -71,7 +66,44 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: notes
+          path: dist/RELEASE_NOTES.md
+          if-no-files-found: error
+
+  build:
+    name: ${{ matrix.host }}
+    needs: notes
+    strategy:
+      matrix:
+        # Ubuntu 22.04 for wide glibc compatibility. Blood targets x86-64-v3 by default, and on arm64
+        # processors newer than that of a Raspberry Pi 4, where only `generic` runs.
+        include:
+          - runner: ubuntu-22.04
+            host: linux-x86_64
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - runner: ubuntu-22.04-arm
+            host: linux-arm64
+            sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+            cpu: generic
+          - runner: macos-15
+            host: macos-arm64
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      ASSET: bbot-${{ matrix.host }}
+      BLOOD_ARCHIVE: blood-0.0.23-${{ matrix.host }}.tar.gz
+      BLOOD_SHA256: ${{ matrix.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Xcode brings clang on macOS.
       - name: Install clang 18
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           # Blood requires Clang 16+; ubuntu-22.04 default apt ships Clang 14.
@@ -89,7 +121,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.local/blood
-          key: blood-toolchain-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         if: steps.blood-cache.outputs.cache-hit != 'true'
@@ -99,7 +131,7 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${BLOOD_ARCHIVE}"
           curl -fsSL "$url" -o "$tmp/${BLOOD_ARCHIVE}"
-          echo "${BLOOD_SHA256}  $tmp/${BLOOD_ARCHIVE}" | sha256sum -c -
+          echo "${BLOOD_SHA256}  $tmp/${BLOOD_ARCHIVE}" | shasum -a 256 -c -
           mkdir -p "$HOME/.local/blood"
           tar -xzf "$tmp/${BLOOD_ARCHIVE}" -C "$HOME/.local/blood"
           test -x "$HOME/.local/blood/blood"
@@ -119,23 +151,50 @@ jobs:
           blood test
           blood lint
 
-      - name: Build release binary and checksums
+      - name: Build the binary and try it
+        env:
+          CPU: ${{ matrix.cpu }}
         run: |
           set -euo pipefail
-          blood build app.main --release --opt z -o dist/bbot-linux-x86_64
-          chmod 0755 dist/bbot-linux-x86_64
-          ./dist/bbot-linux-x86_64 version
-          (cd dist && sha256sum bbot-linux-x86_64 > SHA256SUMS)
-          cat dist/SHA256SUMS
+          if [ -n "$CPU" ]; then export BLOOD_CPU="$CPU"; fi
+          mkdir -p dist
+          blood build app.main --release --opt z -o "dist/$ASSET"
+          chmod 0755 "dist/$ASSET"
+          ls -l "dist/$ASSET"
+          python3 scripts/e2e.py "dist/$ASSET"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.ASSET }}
+          path: dist/${{ env.ASSET }}
+          if-no-files-found: error
+
+  # Nothing is published unless every system has its binary.
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          cd dist
+          sha256sum bbot-linux-x86_64 bbot-linux-arm64 bbot-macos-arm64 > SHA256SUMS
+          cat SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
-            dist/bbot-linux-x86_64 \
-            dist/SHA256SUMS \
+            bbot-linux-x86_64 \
+            bbot-linux-arm64 \
+            bbot-macos-arm64 \
+            SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "bbot $GITHUB_REF_NAME" \
-            --notes-file dist/RELEASE_NOTES.md
+            --notes-file RELEASE_NOTES.md
