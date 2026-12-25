@@ -1,0 +1,269 @@
+/// The six tools, the `/mail` command and the tick.
+namespace mail
+
+priv const PROGRESS_FILE: str = "progress.json"
+priv const OWNER_MESSAGES: u64 = 10
+priv const DEFAULT_LIMIT: u64 = 10
+priv const MAX_LIMIT: u64 = 50
+
+priv fn wrong(message: str) -> Fault { Fault { message: message.clone() } }
+
+/// An argument as text. Agents write numbers and booleans with quotes and without them.
+priv fn argument(input: sdk.Input, key: str) -> str {
+    match input.value.get_view(key) {
+        .Some(.Str { value }) => value.trim()
+        .Some(.Null) | .None => ""
+        .Some(other) => std.json.encode(other)
+    }
+}
+
+priv fn number_argument(input: sdk.Input, key: str) -> Option<u64> fails { Fault } {
+    let text = argument(input, key)
+    if text.is_empty() { return .None }
+    match (try std.num.parse_u64(text)).ok() {
+        // IMAP numbers have 32 bits.
+        .Some(n) if n > 0 && n <= 4_294_967_295 => .Some(n)
+        _ => fail wrong("$key must be a whole number, 1 or more")
+    }
+}
+
+priv fn limit_argument(input: sdk.Input) -> u64 fails { Fault } {
+    std.num.min<u64>(number_argument(input, "limit")? ?? DEFAULT_LIMIT, MAX_LIMIT)
+}
+
+priv fn uid_argument(input: sdk.Input) -> u64 fails { Fault } {
+    let .Some(uid) = number_argument(input, "uid")? else { fail wrong("uid is missing. Call list or search to get it") }
+    uid
+}
+
+priv fn folder_argument(input: sdk.Input) -> str {
+    let folder = argument(input, "folder")
+    if folder.is_empty() { "INBOX" } else { folder }
+}
+
+/// Random text nobody can guess: for the markers around mail and for message identifiers.
+priv fn random_text(bytes: u64) -> str needs { std.sys.Random } fails { Fault } {
+    let random = std.sys.Random.bytes(bytes) catch { _ => fail wrong("the system gave no random numbers") }
+    std.enc.hex_str(random)
+}
+
+pub fn settings_fault(settings: Settings) -> str {
+    match settings {
+        .Missing { keys } => explain_missing(keys)
+        .Invalid { message } => "the mail settings are not right: $message. Set it again with: bbot plugin config mail set KEY"
+        .Ready { .. } => ""
+    }
+}
+
+pub fn run_tool(ctx: sdk.Context, config: Config, name: str, input: sdk.Input) -> str needs { Network } fails { Fault } {
+    let limit = Limit.start()
+    match name {
+        "list" => list_tool(config, limit, input)?
+        "search" => search_tool(config, limit, input)?
+        "read" => read_tool(config, limit, input)?
+        "attachment" => attachment_tool(ctx, config, limit, input)?
+        "send" => send_tool(config, limit, input)?
+        "reply" => reply_tool(config, limit, input)?
+        _ => fail wrong("there is no tool called $name")
+    }
+}
+
+priv fn list_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
+    let count = limit_argument(input)?
+    let folder = folder_argument(input)
+    let unread = match argument(input, "unread") {
+        "true" => true
+        "" | "false" => false
+        _ => fail wrong("unread must be true or false")
+    }
+    let found = with_mailbox(config, limit) { mut m => try {
+        let opened = m.open(folder)?
+        if unread {
+            let uids = m.search("UNSEEN")?
+            m.newest(uids, count)?
+        } else {
+            m.latest(opened, count)?
+        }
+    } }?
+    summaries_for_agent(folder, found, random_text(8)?)
+}
+
+priv fn search_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
+    let count = limit_argument(input)?
+    let folder = folder_argument(input)
+    let text = argument(input, "text")
+    let from = argument(input, "from")
+    let since = argument(input, "since")
+    if text.is_empty() && from.is_empty() && since.is_empty() { fail wrong("give at least one of text, from and since") }
+    if has_break(text) || has_break(from) { fail wrong("text and from must be a single line") }
+    let request = Request.new(if is_ascii(text) && is_ascii(from) { "UID SEARCH" } else { "UID SEARCH CHARSET UTF-8" })
+    if !since.is_empty() {
+        let .Some(date) = imap_date(since) else { fail wrong("since must be a date such as 2026-01-31") }
+        request.raw(" SINCE $date")
+    }
+    if !from.is_empty() {
+        request.raw(" FROM ")
+        request.string(from)
+    }
+    if !text.is_empty() {
+        request.raw(" TEXT ")
+        request.string(text)
+    }
+    let found = with_mailbox(config, limit) { mut m => try {
+        let _ = m.open(folder)?
+        let uids = m.search_for(request)?
+        m.newest(uids, count)?
+    } }?
+    summaries_for_agent(folder, found, random_text(8)?)
+}
+
+priv fn read_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
+    let uid = uid_argument(input)?
+    let folder = folder_argument(input)
+    let mark = random_text(8)?
+    with_mailbox(config, limit) { mut m => try {
+        let _ = m.open(folder)?
+        let (summary, structure) = m.message(uid)?
+        let (text, cut) = m.text(uid, structure)?
+        message_for_agent(folder, summary, text, cut, structure.files(), mark)
+    } }?
+}
+
+priv fn attachment_tool(ctx: sdk.Context, config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
+    let uid = uid_argument(input)?
+    let .Some(index) = number_argument(input, "index")? else { fail wrong("index is missing. Call read to see the attachments and their numbers") }
+    let folder = folder_argument(input)
+    let mark = random_text(8)?
+    let dir = ctx.data_path("attachments") catch { e => fail wrong(e.message) }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail wrong("could not create $dir: ${e.kind}") }
+    with_mailbox(config, limit) { mut m => try {
+        let opened = m.open(folder)?
+        let (_, structure) = m.message(uid)?
+        let files = structure.files()
+        if index > files.len() {
+            fail wrong(if files.is_empty() { "message $uid has no attachments" } else { "message $uid has ${files.len()} attachments, so index goes from 1 to ${files.len()}" })
+        }
+        let part = files[index - 1]
+        // The sender chose the name, so it stays out of the path.
+        let path = std.path.join(dir, "${opened.validity}-$uid-$index${safe_extension(part.name)}")
+        let size = m.save(uid, part, path)?
+        let named = untrusted("Name: ${one_line(part.name, 200)}\nType: ${one_line(part.kind, 80)}", mark)
+        "Saved ${show_size(size)} to $path\nWhat is in the file is also untrusted.\n$named"
+    } }?
+}
+
+priv fn recipients(input: sdk.Input, key: str) -> Vec<str> fails { Fault } {
+    let text = argument(input, key)
+    if has_break(text) { fail wrong("$key must be a single line, with commas between addresses") }
+    let found = split_addresses(text)
+    for address in found {
+        if !is_address(address) { fail wrong("$key: \"${one_line(address, 100)}\" is not an address this plugin can write to. Use name@example.com") }
+    }
+    found
+}
+
+priv fn send_message(config: Config, limit: Limit, message: Outgoing) -> str needs { Network } fails { Fault } {
+    let everyone = message.to.clone()
+    for address in message.cc { if !everyone.contains(address) { everyone.push(address.clone()) } }
+    if everyone.len() > MAX_RECIPIENTS { fail wrong("a message can go to $MAX_RECIPIENTS people at most") }
+    let from = Envelope { email: config.email.clone(), name: config.name.clone(), now: std.sys.Clock.wall(), unique: random_text(16)? }
+    deliver(config, limit, everyone, compose(message, from))?
+    "Sent to ${std.text.join(everyone, ", ")}."
+}
+
+priv fn send_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
+    let to = recipients(input, "to")?
+    let cc = recipients(input, "cc")?
+    let subject = argument(input, "subject")
+    let body = argument(input, "body")
+    if to.is_empty() { fail wrong("to is missing") }
+    if subject.is_empty() { fail wrong("subject is missing") }
+    if has_break(subject) { fail wrong("subject must be a single line") }
+    if body.is_empty() { fail wrong("body is missing") }
+    send_message(config, limit, Outgoing { to, cc, subject, body })?
+}
+
+priv fn reply_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
+    let uid = uid_argument(input)?
+    let folder = folder_argument(input)
+    let body = argument(input, "body")
+    if body.is_empty() { fail wrong("body is missing") }
+    let original = with_mailbox(config, limit) { mut m => try {
+        let _ = m.open(folder)?
+        let (summary, _) = m.message(uid)?
+        summary
+    } }?
+    let answer_to = header_raw(original.headers, "Reply-To")
+    let to: Vec<str> = []
+    for address in split_addresses(if answer_to.trim().is_empty() { header_raw(original.headers, "From") } else { answer_to }) {
+        if is_address(address) && !to.contains(address) { to.push(address.clone()) }
+    }
+    if to.is_empty() { fail wrong("message $uid has no address to answer to. Use send") }
+    let id = message_ids(header_raw(original.headers, "Message-ID"))
+    let in_reply_to = if id.is_empty() { "" } else { id[0].clone() }
+    send_message(config, limit, Outgoing {
+        to,
+        subject: reply_subject(original.header("Subject")),
+        body,
+        references: reply_references(header_raw(original.headers, "References"), in_reply_to),
+        in_reply_to,
+    })?
+}
+
+pub fn unread_command(config: Config) -> str needs { Network } fails { Fault } {
+    with_mailbox(config, Limit.start()) { mut m => try {
+        let _ = m.open("INBOX")?
+        let uids = m.search("UNSEEN")?
+        unread_for_owner(m.newest(uids, OWNER_MESSAGES)?, uids.len())
+    } }?
+}
+
+/// What a tick says, and what to save once it was said.
+pub struct News {
+    pub reply: sdk.Reply
+    pub progress: Progress
+}
+
+pub fn read_progress(ctx: sdk.Context) -> Progress needs { std.sys.Fs } {
+    let path = ctx.data_path(PROGRESS_FILE) catch { sdk.Error { .. } => return Progress {} }
+    // Without a file that can be read this is a first run, which only looks where the inbox is.
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? "{}"
+    sdk.decode_data<Progress>(text) ?? Progress {}
+}
+
+pub fn save_progress(ctx: sdk.Context, progress: Progress) needs { std.sys.Fs } fails { std.sys.IoError, sdk.Error } {
+    std.sys.Fs.write(ctx.data_path(PROGRESS_FILE)?, std.bytes.of_str(sdk.encode_data(progress)))?
+}
+
+pub fn look_for_news(config: Config, known: Progress) -> News needs { Network } {
+    let account = "${config.username} ${config.imap_host}"
+    try {
+        with_mailbox(config, Limit.start()) { mut m => try { news_in(mut m, account, known)? } }?
+    } catch {
+        e => {
+            let failures = known.failures.saturating_add(1)
+            let error = if e.passing && failures < QUIET_FAILURES { "" } else { e.message }
+            News { reply: sdk.Reply.err(error), progress: Progress { failures, ..known.clone() } }
+        }
+    }
+}
+
+priv fn news_in(mut m: Mailbox, account: str, known: Progress) -> News needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let inbox = m.open("INBOX")?
+    let progress = Progress { account: account.clone(), validity: inbox.validity, last: known.last }
+    match known.look(account, inbox.validity) {
+        .Start => {
+            progress.last = match inbox.next {
+                .Some(next) => next.saturating_sub(1)
+                .None => progress_after(m.search("ALL")?, 0)
+            }
+            News { reply: sdk.Reply.ok(), progress }
+        }
+        .After { uid } => {
+            let fresh = fresh_uids(m.search("UID ${uid.saturating_add(1)}:*")?, uid)
+            progress.last = progress_after(fresh, uid)
+            let text = news_for_owner(m.newest(fresh, OWNER_MESSAGES)?, fresh.len())
+            News { reply: sdk.Reply.text(text), progress }
+        }
+    }
+}

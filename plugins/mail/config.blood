@@ -1,0 +1,130 @@
+/// The plugin's settings.
+namespace mail
+
+@derive(Copy, Eq, Show)
+pub enum SmtpTls {
+    /// TLS from the first byte.
+    Direct
+    /// Plain text first, and then the STARTTLS command. The server must offer it.
+    StartTls
+}
+
+@derive(Eq)
+pub struct Config {
+    pub email: str
+    pub password: str
+    pub username: str
+    pub name: str
+    pub imap_host: str
+    pub imap_port: u16
+    pub smtp_host: str
+    pub smtp_port: u16
+    pub smtp_tls: SmtpTls
+    pub notify: bool
+}
+
+@derive(Eq)
+pub enum Settings {
+    Ready { config: Config }
+    Missing { keys: Vec<str> }
+    Invalid { message: str }
+}
+
+pub struct BadSetting { pub message: str }
+
+priv fn setting(root: std.json.Value, key: str) -> str {
+    match root.get_view(key) {
+        .Some(value) => (value.as_str() ?? "").trim()
+        .None => ""
+    }
+}
+
+priv fn port(root: std.json.Value, key: str, otherwise: u16) -> u16 fails { BadSetting } {
+    let text = setting(root, key)
+    if text.is_empty() { return otherwise }
+    match (try std.num.parse_u64(text)).ok() {
+        .Some(n) if n > 0 && n < 65_536 => n.to_u16()
+        _ => fail BadSetting { message: "${key} must be a number from 1 to 65535" }
+    }
+}
+
+priv fn host(root: std.json.Value, key: str) -> str fails { BadSetting } {
+    let text = setting(root, key)
+    let _ = tls.ServerName.parse(text) catch {
+        _ => fail BadSetting { message: "${key} must be a host name such as ${sample(key)}, without a port or https://" }
+    }
+    text
+}
+
+priv fn read_config(root: std.json.Value) -> Config fails { BadSetting } {
+    let email = setting(root, "email")
+    if !is_address(email) { fail BadSetting { message: "email must be an address such as ${sample("email")}" } }
+    // Only its line end goes: a password may start or end with a blank.
+    let password = match root.get_view("password") { .Some(v) => v.as_str() ?? "", .None => "" }
+    while password.ends_with("\n") || password.ends_with("\r") {
+        password = std.text.from_utf8_lossy(std.bytes.of_str(password)[..password.len() - 1])
+    }
+    let username = setting(root, "username")
+    let name = setting(root, "name")
+    for (key, value) in [("password", password.clone()), ("username", username.clone()), ("name", name.clone())] {
+        if has_break(value) { fail BadSetting { message: "$key must be a single line" } }
+    }
+    let notify = match setting(root, "notify") {
+        "" | "on" => true
+        "off" => false
+        _ => fail BadSetting { message: "notify must be on or off" }
+    }
+    let smtp_port = port(root, "smtp_port", 465)?
+    Config {
+        username: if username.is_empty() { email.clone() } else { username },
+        email,
+        password,
+        name,
+        imap_host: host(root, "imap_host")?,
+        imap_port: port(root, "imap_port", 993)?,
+        smtp_host: host(root, "smtp_host")?,
+        smtp_port,
+        smtp_tls: if smtp_port == 465 { .Direct } else { .StartTls },
+        notify,
+    }
+}
+
+pub fn parse_settings(json: str) -> Settings {
+    let text = json.trim()
+    let root = std.json.Value.parse(if text.is_empty() { "{}" } else { text }) catch {
+        std.json.Bad { .. } => return .Invalid { message: "its config file is not valid JSON" }
+    }
+    let keys: Vec<str> = []
+    for key in ["email", "password", "imap_host", "smtp_host"] {
+        if setting(root, key).is_empty() { keys.push(key.clone()) }
+    }
+    if !keys.is_empty() { return .Missing { keys } }
+    try { .Ready { config: read_config(root)? } } catch { e => .Invalid { message: e.message } }
+}
+
+priv fn sample(key: str) -> str {
+    match key {
+        "email" => "you@example.com"
+        "password" => "APP-PASSWORD"
+        "imap_host" => "imap.gmail.com"
+        _ => "smtp.gmail.com"
+    }
+}
+
+/// Which settings are missing and how to set them.
+pub fn explain_missing(keys: Vec<str>) -> str {
+    let out: str = "the mail account is not set up yet. Missing: ${std.text.join(keys, ", ")}. Set each one like this:"
+    for key in keys { out.push("\necho '${sample(key)}' | bbot plugin config mail set $key") }
+    out.push("\nGmail and iCloud need an app password. The plugin's README says how to get one.")
+    out
+}
+
+/// Takes the password out of a text, also in the form it has on the wire.
+pub fn hide_password(text: str, config: Config) -> str {
+    let plain = "\0${config.username}\0${config.password}"
+    let out = text.clone()
+    for secret in [std.enc.base64_str(plain, .Standard), std.enc.base64_str(config.password, .Standard), config.password.clone()] {
+        if !secret.is_empty() { out = out.replace(secret, "***") }
+    }
+    out
+}

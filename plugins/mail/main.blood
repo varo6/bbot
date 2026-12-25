@@ -1,0 +1,68 @@
+namespace mail
+
+priv fn answer(ctx: sdk.Context, request: sdk.Request) -> sdk.Reply needs { Network } {
+    if request.kind is .Check { return sdk.Reply.ok() }
+    let settings = parse_settings(ctx.config_json)
+    let .Ready { config } = settings else { return sdk.Reply.err(settings_fault(settings)) }
+    try {
+        sdk.Reply.text(if request.kind is .Command { unread_command(config)? } else { run_tool(ctx, config, request.name, request.input)? })
+    } catch { e => sdk.Reply.err(e.message) }
+}
+
+/// The order of these steps is what keeps a notice from being lost or said twice: see
+/// `notice.blood`, and the model in its tests.
+priv fn tick(ctx: sdk.Context) needs { Network, std.sys.Stdio } fails { std.sys.IoError, sdk.Error } {
+    let known = read_progress(ctx)
+    let news = News { reply: sdk.Reply.ok(), progress: known.clone() }
+    match parse_settings(ctx.config_json) {
+        .Ready { config } => news = if config.notify {
+            look_for_news(config, known)
+        } else {
+            // Turning notices on again must not announce everything that came in between.
+            News { reply: sdk.Reply.ok(), progress: Progress {} }
+        }
+        .Missing { .. } => {}
+        invalid => news.reply = sdk.Reply.err(settings_fault(invalid))
+    }
+    say(news.reply)?
+    if news.progress != known { save_progress(ctx, news.progress)? }
+}
+
+priv fn say(reply: sdk.Reply) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${sdk.encode_reply(reply)}\n")?
+}
+
+priv fn run() needs { Network, std.sys.Stdio } fails { std.sys.IoError, sdk.Error } {
+    let config_path = std.sys.Env.var("BBOT_PLUGIN_CONFIG") ?? ""
+    let ctx = sdk.Context {
+        config_json: (try std.sys.Fs.read_text(config_path)).ok() ?? "{}",
+        config_path,
+        data_dir: std.sys.Env.var("BBOT_PLUGIN_DATA") ?? "",
+    }
+    let raw = std.sys.Stdio.read_all_bytes(sdk.MAX_REQUEST_BYTES)?
+    let request = sdk.decode_request_bytes(raw) catch {
+        e => {
+            say(sdk.Reply.err(e.message))?
+            return
+        }
+    }
+    if request.kind is .Tick { tick(ctx)? } else { say(answer(ctx, request))? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run()?
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("mail: $kind")
+                1
+            }
+            sdk.Error { message } => {
+                std.sys.Stdio.eprintln("mail: $message")
+                1
+            }
+        }
+    }
+}

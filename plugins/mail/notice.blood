@@ -1,0 +1,56 @@
+/// Telling the owner about new mail.
+///
+/// The daemon only uses a tick's answer when the plugin ends well, so a tick writes its answer
+/// first and saves how far it got second. If it dies before the save, the daemon drops the
+/// answer and the next tick starts from the same place: nothing is lost and nothing is said twice.
+/// If the machine dies between the save and the message to Telegram, one of the two has to give.
+/// This plugin never says a message twice, so that notice is lost. The mail itself is not.
+namespace mail
+
+/// How far the owner knows. Saved as JSON in the data folder.
+@derive(Eq, Show, std.Json)
+pub struct Progress {
+    /// The account the numbers belong to. Another one starts over.
+    pub account: str = ""
+    /// Zero until the first look at the inbox.
+    pub validity: u64 = 0
+    pub last: u64 = 0
+    /// Ticks in a row that could not reach the server.
+    pub failures: u64 = 0
+}
+
+/// A phone loses its network all the time and so does a laptop. Fewer failures than this in a
+/// row are not worth a message.
+pub const QUIET_FAILURES: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Look {
+    /// Nothing to compare with: remember where the inbox is and say nothing.
+    Start
+    /// Tell about the messages after this one.
+    After { uid: u64 }
+}
+
+/// What to do with an inbox whose UIDs belong to `validity`. When that number changes the server
+/// has renumbered everything, and there is no telling which messages are new.
+pub fn Progress.look(p: Progress, account: str, validity: u64) -> Look {
+    if p.validity == 0 || p.validity != validity || p.account != account { return .Start }
+    .After { uid: p.last }
+}
+
+/// The messages to tell about. A server answers `n:*` with its last message even when that one
+/// is older than `n`.
+pub fn fresh_uids(uids: [u64], after: u64) -> Vec<u64> {
+    let fresh: Vec<u64> = []
+    for uid in uids { if uid > after { fresh.push(uid) } }
+    fresh.sort()
+    fresh.dedup()
+    fresh
+}
+
+/// How far the owner knows once `fresh` was told.
+pub fn progress_after(uids: [u64], after: u64) -> u64 {
+    let last = after
+    for uid in uids { last = std.num.max<u64>(last, uid) }
+    last
+}

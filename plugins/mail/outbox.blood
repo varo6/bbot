@@ -1,0 +1,112 @@
+/// Sending a message: runs [[Dialog]] over a real connection.
+namespace mail
+
+/// Reads one reply. Nothing means the server stopped making sense.
+priv fn next_reply(mut c: Conn) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    while true {
+        match read_reply(c.received) {
+            .Ready { reply, len } => {
+                c.received.consume(len)
+                return .Some(reply)
+            }
+            .Bad => return .None
+            .More => c.read()?
+        }
+    }
+    .None
+}
+
+priv fn perform(mut c: Conn, action: Action, config: Config, recipients: [str], message: str) needs { Network } fails { Fault } {
+    let line = match action {
+        // A plain name is not always known, and this form is valid from any network.
+        .Hello => "EHLO [127.0.0.1]"
+        .Upgrade => {
+            c.secure()?
+            "EHLO [127.0.0.1]"
+        }
+        .StartTls => "STARTTLS"
+        .LoginPlain => {
+            let secret: str = "\0${config.username}\0${config.password}"
+            "AUTH PLAIN ${std.enc.base64_str(secret, .Standard)}"
+        }
+        .LoginAsk => "AUTH LOGIN"
+        .User => std.enc.base64_str(config.username, .Standard)
+        .Password => std.enc.base64_str(config.password, .Standard)
+        .From => "MAIL FROM:<${config.email}>"
+        .To { index } => "RCPT TO:<${recipients[index]}>"
+        .Data => "DATA"
+        .Body => {
+            c.write(dot_stuff(message))?
+            return
+        }
+        .Finish { .. } => return
+    }
+    c.write("$line\r\n")?
+}
+
+/// What the server said, for the person.
+priv fn quote_reply(reply: Reply) -> str { "\"${reply.code} ${one_line(std.text.join(reply.lines, " "), 300)}\"" }
+
+priv fn explain(outcome: Outcome, config: Config, said: str, why: str, recipient: str) -> Fault {
+    let host = config.smtp_host.clone()
+    let message = match outcome {
+        .Sent => ""
+        .Unknown => "UNKNOWN whether the message was sent: $why, right after the message was given to the server. It may have arrived. Do not send it again before the owner has looked in the sent folder or asked the recipient"
+        .NotSent => "the message was not sent: $why"
+        .NoStartTls => "the message was not sent: $host does not offer STARTTLS on port ${config.smtp_port}, and this plugin never signs in without TLS. Try smtp_port 465"
+        .NoLogin => "the message was not sent: $host offers no way to sign in with a password"
+        .Refused { at } => match at {
+            .Login | .LoginUser | .LoginPassword => "the message was not sent: $host did not accept the username and password: $said. Check them. Gmail, iCloud and others need an app password"
+            .To => "the message was not sent to anyone: $host refused the recipient $recipient: $said"
+            .From => "the message was not sent: $host does not let this account send as ${config.email}: $said"
+            _ => "the message was not sent: $host refused it: $said"
+        }
+    }
+    Fault { message: hide_password(message, config), passing: outcome is .NotSent }
+}
+
+/// Sends `message` to everyone in `recipients`, or to nobody.
+pub fn deliver(config: Config, limit: Limit, recipients: [str], message: str) needs { Network } fails { Fault } {
+    let direct = config.smtp_tls is .Direct
+    let opened = if direct {
+        try Conn.open(config.smtp_host, config.smtp_port, limit)
+    } else {
+        try Conn.open_plain(config.smtp_host, config.smtp_port, limit)
+    }
+    let c = match move opened {
+        .Ok(conn) => conn
+        .Err(e) => fail Fault { message: "the message was not sent: ${e.message}", passing: e.passing }
+    }
+    let dialog = Dialog { tls: direct, recipients: recipients.len() }
+    let said: str = ""
+    let why: str = ""
+    let outcome = loop {
+        let heard = try next_reply(mut c)
+        let action: Action = match move heard {
+            .Ok(.Some(reply)) => {
+                said = quote_reply(reply)
+                dialog.on_answer(reply.answer())
+            }
+            .Ok(.None) => {
+                why = "${config.smtp_host} answered with something that is not SMTP"
+                .Finish { outcome: dialog.on_lost() }
+            }
+            .Err(e) => {
+                why = e.message
+                .Finish { outcome: dialog.on_lost() }
+            }
+        }
+        if action is .Finish { outcome: end } { break end }
+        let done = try perform(mut c, action, config, recipients, message)
+        if done is .Err(e) {
+            why = e.message
+            break dialog.on_lost()
+        }
+    }
+    // The message is settled by now, so a server that does not like the goodbye changes nothing.
+    if !(outcome is .Unknown | .NotSent) { c.write("QUIT\r\n") ?? () }
+    c.close()
+    if outcome is .Sent { return }
+    let last = if dialog.named > 0 { recipients[dialog.named - 1] } else { "" }
+    fail explain(outcome, config, said, if why.is_empty() { "it answered $said" } else { why }, last)
+}

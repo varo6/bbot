@@ -1,0 +1,303 @@
+/// One connection to a mail server. Everything on it ends at one deadline, so a server that
+/// stops answering costs a known time.
+namespace mail
+
+/// Why something did not work, in words for the person who has to fix it.
+pub struct Fault {
+    pub message: str
+    /// The network or the server was not there. The same call may work later.
+    pub passing: bool = false
+}
+
+/// The daemon kills a plugin after 60 seconds.
+priv const WORK_NS: u64 = 40_000_000_000
+/// Looking up a name has no time limit of its own and can take 30 seconds when the network is
+/// broken, so no connection starts later than this.
+priv const CONNECT_BEFORE_NS: u64 = 20_000_000_000
+/// One address that does not answer must not use up the time for the others.
+priv const CONNECT_NS: u64 = 8_000_000_000
+priv const READ_SIZE: u64 = 65_536
+
+/// When the work of this process has to be over.
+@derive(Copy)
+pub struct Limit {
+    priv connect_by: u64
+    priv end: u64
+}
+
+pub fn Limit.start() -> Limit needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Limit { connect_by: now + CONNECT_BEFORE_NS, end: now + WORK_NS }
+}
+
+priv linear enum Link {
+    Plain { fd: std.os.Fd }
+    Secure { stream: tls.io.Stream }
+    Closed
+}
+
+pub struct Conn {
+    priv link: Link
+    priv host: str
+    priv limit: Limit
+    /// What arrived and nobody read yet.
+    pub received: std.bytes.Bytes
+}
+
+bundle Network = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs }
+
+priv fn lost(host: str, why: str) -> Fault {
+    Fault { message: "the connection to $host failed: $why", passing: true }
+}
+
+/// Waits until the socket is ready, or fails at the deadline.
+priv fn wait_ready(fd: std.os.BorrowedFd, write: bool, host: str, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let ready = try {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let want = std.sys.Interest.of(.Readable)
+        if write { want = want.with(.Writable) }
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, want)?
+        let events: Vec<std.sys.PollEvent> = []
+        let now = std.sys.Clock.now()
+        now < until && std.sys.Poll.wait(mut poll, mut events, .Some(until - now))? > 0
+    } catch { e => if e.is_interrupted() { true } else { fail lost(host, "${e.kind}") } }
+    if !ready && std.sys.Clock.now() >= until { fail lost(host, "it took too long to answer") }
+}
+
+priv fn dial(host: str, port: u16, limit: Limit) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Fault }
+{
+    let addresses: Vec<str> = match (try std.sys.IpAddr.parse(host)).ok() {
+        .Some(_) => [host.clone()]
+        .None => std.sys.Dns.resolve(host) catch {
+            std.sys.DnsError.NotFound { .. } | std.sys.DnsError.InvalidHost { .. } => fail lost(host, "there is no server with that name")
+            _ => fail lost(host, "its address could not be looked up")
+        }
+    }
+    let why: str = "it has no address"
+    for address in addresses {
+        let .Some(ip) = (try std.sys.IpAddr.parse(address)).ok() else { continue }
+        let now = std.sys.Clock.now()
+        if now >= limit.end { break }
+        let wait = std.num.min<u64>(CONNECT_NS, limit.end - now)
+        let timeout = std.os.Timespec { sec: (wait / 1_000_000_000).to_i64(), nsec: (wait % 1_000_000_000).to_i64() }
+        match move try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(timeout)) {
+            .Ok(fd) => {
+                let blocking = try std.sys.Net.set_nonblocking(fd, true)
+                if blocking is .Err(e) {
+                    std.sys.Net.close_quiet(move fd)
+                    fail lost(host, "${e.kind}")
+                }
+                return fd
+            }
+            .Err(e) => why = if e.kind is .TimedOut { "it did not answer" } else { "${e.kind}" }
+        }
+    }
+    fail lost(host, "port $port: $why")
+}
+
+/// The authorities to trust: those of the system, or those in `SSL_CERT_FILE` as every other
+/// program understands it.
+priv fn trusted_roots() -> tls.TrustStore needs { std.sys.TlsRoots, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let path = std.sys.Env.var("SSL_CERT_FILE") ?? ""
+    try {
+        if path.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(std.sys.Fs.read(path)?)? }
+    } catch {
+        _ => fail Fault { message: "the list of certificate authorities could not be read from ${if path.is_empty() { "the system" } else { path }}" }
+    }
+}
+
+priv fn tls_fault(host: str, e: tls.Error) -> Fault {
+    match e {
+        .Cert { fault, .. } => {
+            let why = match fault {
+                .Expired => "it has expired"
+                .NotYetValid => "it is not valid yet, so check the clock of this machine"
+                .NameMismatch => "it belongs to another name"
+                .UnknownIssuer => "nobody this machine trusts signed it"
+                _ => "$fault"
+            }
+            Fault { message: "the certificate of $host was refused: $why. The password was not sent" }
+        }
+        .Io { fault } => lost(host, "${fault.kind}")
+        .Truncated { .. } => lost(host, "the server closed it")
+        _ => Fault { message: "$host does not speak TLS 1.3 on this port, or the port is wrong. Check the host and the port" }
+    }
+}
+
+/// Connects in plain text. Only a server that upgrades with STARTTLS needs this.
+pub fn Conn.open_plain(host: str, port: u16, limit: Limit) -> Conn needs { Network } fails { Fault } {
+    if std.sys.Clock.now() >= limit.connect_by { fail lost(host, "there was no time left to start it") }
+    let fd = dial(host, port, limit)?
+    Conn { link: .Plain { fd }, host: host.clone(), limit, received: std.bytes.Bytes.new() }
+}
+
+pub fn Conn.open(host: str, port: u16, limit: Limit) -> Conn needs { Network } fails { Fault } {
+    let conn = Conn.open_plain(host, port, limit)?
+    let started = try conn.secure()
+    if started is .Err(e) {
+        conn.close()
+        fail e
+    }
+    conn
+}
+
+/// Starts TLS and checks the certificate. There is no way to skip that check.
+pub fn Conn.secure(mut c: Conn) needs { Network } fails { Fault } {
+    // Whatever came before the handshake came from anyone, so it must not count as an answer.
+    c.received.clear()
+    let link = move c.link
+    match move link {
+        .Plain { fd } => match move try handshake(c.host, move fd, c.limit) {
+            .Ok(stream) => c.link = .Secure { stream }
+            .Err(e) => {
+                c.link = .Closed
+                fail e
+            }
+        }
+        .Secure { stream } => c.link = .Secure { stream }
+        .Closed => {
+            c.link = .Closed
+            fail lost(c.host, "it is closed")
+        }
+    }
+}
+
+/// What a handshake needs besides the socket.
+priv fn client_config(host: str) -> (tls.ClientConfig, [u8; 32]) needs { std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let server_name = tls.ServerName.parse(host) catch { _ => fail Fault { message: "$host is not a valid host name" } }
+    let roots = trusted_roots()?
+    let random = std.sys.Random.bytes(32) catch { _ => fail Fault { message: "the system gave no random numbers" } }
+    let seed: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut seed, random)
+    (tls.ClientConfig { server_name, roots }, seed)
+}
+
+/// Owns the socket: it is inside the stream afterwards, or closed.
+priv fn handshake(host: str, move fd: std.os.Fd, limit: Limit) -> tls.io.Stream needs { Network } fails { Fault } {
+    let (config, seed) = match move try client_config(host) {
+        .Ok(ready) => ready
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let first = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+    loop (current: tls.io.Handshake = first) {
+        let step = current.advance() catch { e => fail tls_fault(host, e) }
+        match move step {
+            .Open { stream } => break stream
+            .Waiting { hs } => {
+                let waited = try wait_ready(hs.borrow_fd(), hs.wants_write(), host, limit.end)
+                if waited is .Err(e) {
+                    hs.close()
+                    fail e
+                }
+                continue(hs)
+            }
+        }
+    }
+}
+
+/// Waits for more bytes and adds them to `received`.
+pub fn Conn.read(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    while true {
+        if std.sys.Clock.now() >= c.limit.end { fail lost(c.host, "it took too long to answer") }
+        let sending = false
+        let link = move c.link
+        match move link {
+            .Closed => {
+                c.link = .Closed
+                fail lost(c.host, "it is closed")
+            }
+            .Plain { fd } => {
+                let got = try std.sys.Net.recv_upto(fd, mut c.received, READ_SIZE)
+                c.link = .Plain { fd }
+                match got {
+                    .Ok(0) => fail lost(c.host, "the server closed it")
+                    .Ok(_) => return
+                    .Err(e) => if !(e.kind is .WouldBlock) && !e.is_interrupted() { fail lost(c.host, "${e.kind}") }
+                }
+            }
+            .Secure { stream } => {
+                let (next, flow) = stream.read(mut c.received)
+                sending = next.wants_write()
+                c.link = .Secure { stream: next }
+                match flow {
+                    .Moved { .. } => return
+                    .Blocked => {}
+                    .Ended => fail lost(c.host, "the server closed it")
+                    .Failed { error } => fail tls_fault(c.host, error)
+                }
+            }
+        }
+        c.wait(sending)?
+    }
+}
+
+priv fn Conn.wait(c: Conn, write: bool) needs { std.sys.Poll, std.sys.Clock } fails { Fault } {
+    match c.link {
+        .Plain { fd } => wait_ready(fd.borrow(), write, c.host, c.limit.end)?
+        .Secure { stream } => wait_ready(stream.borrow_fd(), write, c.host, c.limit.end)?
+        .Closed => {}
+    }
+}
+
+/// Sends all of `data`.
+pub fn Conn.write(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let at: u64 = 0
+    while true {
+        if std.sys.Clock.now() >= c.limit.end { fail lost(c.host, "it took too long to answer") }
+        let blocked = false
+        let link = move c.link
+        match move link {
+            .Closed => {
+                c.link = .Closed
+                fail lost(c.host, "it is closed")
+            }
+            .Plain { fd } => {
+                let sent = try std.sys.Net.send_vectored2(fd, data[at..], [])
+                c.link = .Plain { fd }
+                match sent {
+                    .Ok(n) => at += n
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) && !e.is_interrupted() { fail lost(c.host, "${e.kind}") }
+                        blocked = true
+                    }
+                }
+                if at == data.len() { return }
+            }
+            .Secure { stream } => {
+                if at == data.len() {
+                    let flushed = stream.flush()
+                    c.link = .Secure { stream }
+                    match flushed {
+                        .Done => return
+                        .Pending => blocked = true
+                        .Failed { error } => fail tls_fault(c.host, error)
+                    }
+                } else {
+                    let (next, flow) = stream.write(data[at..std.num.min<u64>(data.len(), at + 16_384)])
+                    c.link = .Secure { stream: next }
+                    match flow {
+                        .Moved { n } => at += n
+                        .Blocked => blocked = true
+                        .Ended => fail lost(c.host, "the server closed it")
+                        .Failed { error } => fail tls_fault(c.host, error)
+                    }
+                }
+            }
+        }
+        if blocked { c.wait(true)? }
+    }
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { link, .. } = move c
+    match move link {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Secure { stream } => { let _ = stream.shutdown_write().close() }
+        .Closed => {}
+    }
+}

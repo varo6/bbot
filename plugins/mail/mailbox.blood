@@ -1,0 +1,309 @@
+/// Reading mail: one signed-in IMAP connection with one folder open. The folder is opened with
+/// EXAMINE and parts are fetched with PEEK, so nothing here marks a message as read.
+namespace mail
+
+pub struct Mailbox {
+    priv conn: Conn
+    priv framer: Framer
+    priv commands: u64 = 0
+    /// For taking the password out of what the server says.
+    priv config: Config
+}
+
+/// What opening a folder told.
+@derive(Copy)
+pub struct Folder {
+    pub exists: u64 = 0
+    pub validity: u64 = 0
+    /// The next UID the server will give, when it says so.
+    pub next: Option<u64> = .None
+}
+
+/// A list of UIDs, a long header or a structure: nothing real is near this.
+priv const MAX_RESPONSE: u64 = 8_388_608
+priv const MAX_ANSWER: u64 = 16_777_216
+/// Attachments come in pieces of this size, so that is all the memory they take.
+priv const PIECE: u64 = 1_048_576
+pub const MAX_ATTACHMENT: u64 = 52_428_800
+/// Text past this is left out. HTML is mostly markup, so more of it is fetched.
+priv const MAX_TEXT: u64 = 60_000
+priv const MAX_TEXT_FETCH: u64 = 524_288
+priv const MAX_TEXT_PARTS: u64 = 10
+
+priv const LIST_HEADERS: str = "BODY.PEEK[HEADER.FIELDS (DATE FROM SUBJECT)]<0.8192>"
+priv const READ_HEADERS: str = "BODY.PEEK[HEADER.FIELDS (DATE FROM REPLY-TO TO CC SUBJECT MESSAGE-ID REFERENCES)]<0.65536>"
+
+/// Signs in, runs `work` and closes the connection whatever happens.
+pub fn with_mailbox<T>(config: Config, limit: Limit, work: (mut Mailbox) -> Result<T, Fault>) -> T needs { Network } fails { Fault } {
+    let conn = Conn.open(config.imap_host, config.imap_port, limit)?
+    let box = Mailbox { conn, framer: Framer {}, config: config.clone() }
+    let signed = try box.sign_in()
+    let result: Result<T, Fault> = match signed {
+        .Ok(_) => work(mut box)
+        .Err(e) => .Err(e)
+    }
+    let Mailbox { conn: done, .. } = move box
+    done.close()
+    match move result {
+        .Ok(value) => value
+        .Err(e) => fail Fault { message: hide_password(e.message, config), passing: e.passing }
+    }
+}
+
+priv fn Mailbox.host(m: Mailbox) -> str { m.config.imap_host.clone() }
+
+/// Reads the next response.
+priv fn Mailbox.next(mut m: Mailbox) -> (Response, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    while true {
+        match m.framer.scan(m.conn.received, MAX_RESPONSE) {
+            .Ready { len } => {
+                let response = read_response(m.conn.received.view_range(0, len))
+                m.conn.received.consume(len)
+                return (response, len)
+            }
+            .TooBig => fail Fault { message: "${m.host()} sent more data than it was asked for" }
+            .More => m.conn.read()?
+        }
+    }
+    (.Other, 0)
+}
+
+priv fn says(status: Status) -> str {
+    let text = one_line(status.text, 300)
+    if text.is_empty() { "it gave no reason" } else { "\"$text\"" }
+}
+
+priv fn Mailbox.sign_in(mut m: Mailbox) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let (greeting, _) = m.next()?
+    match greeting {
+        .Notice { status } => {
+            if status.kind == "PREAUTH" { return }
+            if status.kind != "OK" { fail Fault { message: "${m.host()} is not taking connections: ${says(status)}", passing: true } }
+        }
+        _ => fail Fault { message: "${m.host()} is not an IMAP server. Check imap_host and imap_port" }
+    }
+    for response in m.ask(Request.new("CAPABILITY"))? {
+        if response is .Capabilities { names } && names.contains("LOGINDISABLED") {
+            fail Fault { message: "${m.host()} does not accept passwords, so this plugin cannot use it. Outlook and Microsoft 365 work like that" }
+        }
+    }
+    let login = Request.new("LOGIN ")
+    login.string(m.config.username)
+    login.raw(" ")
+    login.string(m.config.password)
+    let (status, _) = m.exchange(login)?
+    if status.kind != "OK" {
+        fail Fault { message: "${m.host()} did not accept the username and password: ${says(status)}. Check them. Gmail, iCloud and others need an app password" }
+    }
+}
+
+/// Sends a command and collects the answer.
+priv fn Mailbox.exchange(mut m: Mailbox, request: Request) -> (Status, Vec<Response>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+{
+    m.commands += 1
+    let tag = "b${m.commands}"
+    let responses: Vec<Response> = []
+    let size: u64 = 0
+    let chunks = request.chunks()
+    for i in 0..chunks.len() {
+        let line = std.bytes.Bytes.new()
+        if i == 0 { line.push_str("$tag ") }
+        line.push_bytes(chunks[i])
+        line.push_str("\r\n")
+        m.conn.write(line)?
+        while true {
+            let (response, len) = m.next()?
+            size += len
+            if size > MAX_ANSWER { fail Fault { message: "${m.host()} sent more data than it was asked for" } }
+            match move response {
+                .Continue => if i + 1 < chunks.len() { break }
+                .Done { tag: other, status } => if other == tag { return (status, responses) }
+                .Notice { status } => {
+                    if status.kind == "BYE" { fail lost(m.host(), "the server ended it: ${says(status)}") }
+                    responses.push(.Notice { status })
+                }
+                .Other => {}
+                kept => responses.push(kept)
+            }
+        }
+    }
+    fail lost(m.host(), "the server stopped answering")
+}
+
+/// Sends a command that has to work.
+priv fn Mailbox.ask(mut m: Mailbox, request: Request) -> Vec<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let (status, responses) = m.exchange(request)?
+    if status.kind != "OK" { fail Fault { message: "${m.host()} refused: ${says(status)}" } }
+    responses
+}
+
+pub fn Mailbox.open(mut m: Mailbox, name: str) -> Folder needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let request = Request.new("EXAMINE ")
+    request.string(encode_folder(name))
+    let (status, responses) = m.exchange(request)?
+    if status.kind != "OK" {
+        let all = Request.new("LIST \"\" \"*\"")
+        let names: Vec<str> = []
+        for response in m.ask(all)? {
+            if response is .Folder { name: found } && names.len() < 100 { names.push(one_line(found, 100)) }
+        }
+        fail Fault { message: "there is no folder \"${one_line(name, 100)}\". The folders are: ${std.text.join(names, ", ")}" }
+    }
+    let folder = Folder {}
+    for response in responses {
+        match response {
+            .Exists { count } => folder.exists = count
+            .Notice { status: notice } => {
+                if code_number(notice.code, "UIDVALIDITY") is .Some(n) { folder.validity = n }
+                if code_number(notice.code, "UIDNEXT") is .Some(n) { folder.next = .Some(n) }
+            }
+            _ => {}
+        }
+    }
+    folder
+}
+
+/// The UIDs that match `criteria`, which must not hold a value from outside.
+pub fn Mailbox.search(mut m: Mailbox, criteria: str) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    m.search_for(Request.new("UID SEARCH $criteria"))?
+}
+
+pub fn Mailbox.search_for(mut m: Mailbox, request: Request) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let all: Vec<u64> = []
+    for response in m.ask(request)? {
+        if response is .Found { uids } { for uid in uids { all.push(uid) } }
+    }
+    all.sort()
+    all.dedup()
+    all
+}
+
+priv fn read_summary(items: [Item]) -> Option<Summary> {
+    let .Some(uid) = fetched_uid(items) else { return .None }
+    let .Some(raw) = fetched(items, "BODY[HEADER") else { return .None }
+    let (headers, _) = parse_headers(raw.bytes())
+    .Some(Summary { uid, seen: fetched_seen(items), headers })
+}
+
+priv fn Mailbox.summaries(mut m: Mailbox, request: Request) -> Vec<Summary> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let found: Vec<Summary> = []
+    for response in m.ask(request)? {
+        if response is .Fetched { items } && read_summary(items) is .Some(summary) { found.push(summary) }
+    }
+    found.sort_by { a, b => b.uid.cmp(a.uid) }
+    found.dedup_by { a, b => a.uid == b.uid }
+    found
+}
+
+/// The headers of the last `limit` messages of an open folder, newest first.
+pub fn Mailbox.latest(mut m: Mailbox, folder: Folder, limit: u64) -> Vec<Summary> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    if folder.exists == 0 { return [] }
+    let first = folder.exists.saturating_sub(limit) + 1
+    let found = m.summaries(Request.new("FETCH $first:${folder.exists} (UID FLAGS $LIST_HEADERS)"))?
+    found.truncate(limit)
+    found
+}
+
+/// The headers of the newest `limit` of `uids`, which are in order.
+pub fn Mailbox.newest(mut m: Mailbox, uids: [u64], limit: u64) -> Vec<Summary> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    if uids.len() == 0 { return [] }
+    let set: Vec<str> = []
+    for uid in uids[uids.len().saturating_sub(limit)..] { set.push("$uid") }
+    let found = m.summaries(Request.new("UID FETCH ${std.text.join(set, ",")} (UID FLAGS $LIST_HEADERS)"))?
+    found.truncate(limit)
+    found
+}
+
+/// A message's headers and what it is made of.
+pub fn Mailbox.message(mut m: Mailbox, uid: u64) -> (Summary, Structure) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    for response in m.ask(Request.new("UID FETCH $uid (UID FLAGS BODYSTRUCTURE $READ_HEADERS)"))? {
+        let .Fetched { items } = response else { continue }
+        let .Some(summary) = read_summary(items) else { continue }
+        if summary.uid != uid { continue }
+        let described: Option<Structure> = match fetched(items, "BODYSTRUCTURE") {
+            .Some(item) => read_structure(item)
+            .None => .None
+        }
+        let .Some(structure) = described else {
+            fail Fault { message: "${m.host()} did not describe message $uid in a way this plugin understands" }
+        }
+        return (summary, structure)
+    }
+    fail Fault { message: "there is no message with uid $uid in this folder. Call list or search to get the uids, and pass the same folder" }
+}
+
+/// `size` bytes of a part, from `at` on. Fewer means the part ended.
+priv fn Mailbox.piece(mut m: Mailbox, uid: u64, part: Part, at: u64, size: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    for response in m.ask(Request.new("UID FETCH $uid (UID BODY.PEEK[${part.section}]<$at.$size>)"))? {
+        let .Fetched { items } = response else { continue }
+        if fetched_uid(items) != .Some(uid) { continue }
+        if fetched(items, "BODY[${part.section}]") is .Some(item) {
+            let bytes = item.bytes()
+            if bytes.len() > size { fail Fault { message: "${m.host()} sent more data than it was asked for" } }
+            return bytes
+        }
+    }
+    fail Fault { message: "${m.host()} did not send part ${part.section} of message $uid" }
+}
+
+/// The text of a message, and whether something was left out.
+pub fn Mailbox.text(mut m: Mailbox, uid: u64, structure: Structure) -> (str, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let texts: Vec<str> = []
+    let size: u64 = 0
+    let cut = structure.text.len() > MAX_TEXT_PARTS
+    for n in 0..std.num.min<u64>(structure.text.len(), MAX_TEXT_PARTS) {
+        let part = structure.parts[structure.text[n]]
+        let raw = m.piece(uid, part, 0, MAX_TEXT_FETCH)?
+        if raw.len() == MAX_TEXT_FETCH { cut = true }
+        let plain = decode_charset(decode_all(raw, part.transfer), part.charset)
+        let text = if part.kind == "text/html" { html_to_text(plain, MAX_TEXT_FETCH) } else { plain.trim() }
+        if size + text.len() > MAX_TEXT {
+            texts.push(clip(text, MAX_TEXT - size))
+            cut = true
+            break
+        }
+        size += text.len()
+        texts.push(text)
+    }
+    (std.text.join(texts, "\n\n"), cut)
+}
+
+/// Writes a part to `path`, decoded, and returns its size. The file appears whole or not at all.
+pub fn Mailbox.save(mut m: Mailbox, uid: u64, part: Part, path: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let file = std.sys.AtomicFile.create(path, 0o600) catch { e => fail no_file(path, e) }
+    let written: Result<u64, Fault> = try { m.save_into(uid, part, file, path)? }
+    match move written {
+        .Ok(size) => {
+            file.commit() catch { e => fail no_file(path, e) }
+            size
+        }
+        .Err(e) => {
+            file.abort()
+            fail e
+        }
+    }
+}
+
+priv fn no_file(path: str, e: std.sys.IoError) -> Fault { Fault { message: "could not write $path: ${e.kind}" } }
+
+priv fn Mailbox.save_into(mut m: Mailbox, uid: u64, part: Part, file: std.sys.AtomicFile, path: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Fault }
+{
+    let decoder = Decoder.new(part.transfer)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let size: u64 = 0
+    while true {
+        let raw = m.piece(uid, part, at, PIECE)?
+        decoder.push(raw, mut out)
+        if raw.len() < PIECE { decoder.finish(mut out) }
+        file.write_all(out) catch { e => fail no_file(path, e) }
+        size += out.len()
+        if size > MAX_ATTACHMENT { fail Fault { message: "the attachment is larger than ${show_size(MAX_ATTACHMENT)}, which is the limit" } }
+        out.clear()
+        if raw.len() < PIECE { return size }
+        at += PIECE
+    }
+    size
+}
