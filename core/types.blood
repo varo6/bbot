@@ -54,8 +54,9 @@ pub struct TurnRequest {
 }
 
 /// A process to start for one turn. The prompt travels on stdin so it never shows up in `ps`.
+/// An empty `env` is the environment of bbot.
 @derive(Eq, Show)
-pub struct Invocation { pub program: str, pub args: Vec<str>, pub stdin: str, pub cwd: str }
+pub struct Invocation { pub program: str, pub args: Vec<str>, pub stdin: str, pub cwd: str, pub env: Vec<str> = [] }
 
 /// What an agent says while it works, the same for every engine.
 @derive(Eq, Show)

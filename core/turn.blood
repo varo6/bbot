@@ -27,7 +27,9 @@ pub enum TurnInput {
     /// The agent said which conversation this is. It comes early in a turn, so stopping the turn
     /// does not lose the conversation.
     Began { id: u64, session: str }
-    Ended { id: u64 }
+    /// `anew` ends the conversation as well, and `rest` is what is left to do. Both come from the turn
+    /// itself, so what waits was said later: it is kept, and goes after `rest`.
+    Ended { id: u64, anew: bool, rest: str }
     Stop
     New
 }
@@ -109,8 +111,17 @@ pub fn step(mut state: ChatState, input: TurnInput) -> Vec<TurnEffect> {
                 effects.push(.SaveSession { session: session.clone() })
             }
         }
-        .Ended { id } => {
-            if state.running_id() == .Some(id) { start_next_from_queue(mut state, mut effects) }
+        .Ended { id, anew, rest } => {
+            if state.running_id() != .Some(id) { return effects }
+            if anew {
+                state.session = ""
+                effects.push(.SaveSession { session: "" })
+            }
+            if !rest.is_empty() {
+                let waiting = std.mem.replace(mut state.queue, [rest.clone()])
+                state.queue.append_move(move waiting)
+            }
+            start_next_from_queue(mut state, mut effects)
         }
         .Stop => {
             match state.phase {

@@ -48,6 +48,7 @@ priv fn run_turn_bounded(
     if !inv.cwd.is_empty() {
         std.sys.in_dir(mut cmd, inv.cwd)
     }
+    if !inv.env.is_empty() { cmd.env = .Some(inv.env.clone()) }
 
     let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
         .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)

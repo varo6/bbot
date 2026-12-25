@@ -25,7 +25,7 @@ ASSET = "bbot-macos-arm64" if MAC else "bbot-linux-" + ("arm64" if MACHINE == "a
 SERVICE = f"gui/{os.getuid()}/bbot"
 
 CLAUDE = r"""#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+import json, os, shlex, subprocess, sys, time
 from pathlib import Path
 root = Path(__file__).resolve().parents[2]
 prompt = sys.stdin.read()
@@ -43,8 +43,13 @@ elif "INSTALL" in prompt:
     for args in (["plugin", "install", str(root / "echo")], ["call", "echo", "shout", '{"text":"hi"}']):
         done = subprocess.run([bbot, *args], capture_output=True, text=True)
         text(done.stdout + done.stderr)
+elif "CHAT " in prompt:
+    bbot = str(root / ".bbot/bin/bbot")
+    done = subprocess.run([bbot, "chat", *shlex.split(prompt.split("CHAT ")[1])], capture_output=True, text=True)
+    text(done.stdout + done.stderr)
 else:
-    text("you said " + prompt.strip().split()[-1])
+    model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default"
+    text("you said " + prompt.strip().split()[-1] + ", " + model)
 emit({"type": "result", "subtype": "success", "is_error": False})
 """
 
@@ -192,6 +197,12 @@ def main():
         tree = start_tree(world, root)
         ask(world, "/stop", "Stopped")
         until("/stop ended the agent and what it started", lambda: all(map(is_gone, tree)))
+        ask(world, "CHAT engine gemini", "There is no agent")
+        ask(world, "CHAT model opus --then 'how are you'", "you said you, opus")
+        tree = start_tree(world, root)
+        ask(world, "Para!", "Stopped")
+        until("a word stopped the agent too", lambda: all(map(is_gone, tree)))
+        ask(world, "para mañana", "you said mañana, opus")
         pid = service_pid() if MAC else daemon.pid
         print("idle memory, KiB:", subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip())
 

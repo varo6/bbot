@@ -2,6 +2,12 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- What the commands do now also works when you just ask for it, in your own words and language: another model, more thinking, another agent or folder, a new conversation, an update. "Start over and look at my mail" does both. Each change shows in the chat.
+- "stop", "para", "cancel" and the like, alone in a message, stop the agent at work. Before, they waited until it was done.
+- `/engine` says when an agent is not installed. Before, the next message failed.
+
 ## 0.1.7
 
 - bbot runs on Macs with Apple silicon and macOS 15 or later, and on Linux arm64, such as a Raspberry Pi 4 or 5 with a 64-bit system. The installer and the updates choose the right program.

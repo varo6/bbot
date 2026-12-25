@@ -11,6 +11,7 @@ usage: bbot COMMAND
   version                            print the version
   update [--check]                   install the latest release
   rollback                           go back to the version before the update
+  chat [COMMAND]                     for an agent: change the chat it answers in
   call PLUGIN TOOL [JSON]            call a plugin tool
   send [--file PATH] [TEXT]          message the owner; no text reads stdin
   plugin new NAME                    write a starter plugin
@@ -61,7 +62,11 @@ priv fn command_line(args: Vec<str>, telegram_api: str)
         "setup" => setup(store.home, store.bbot_bin, args, telegram_api)?
         "doctor" => doctor(store, telegram_api)?
         "version" | "--version" => print("bbot ${core.VERSION}")
-        "update" => update_binary(store.bbot_bin, second == "--check")?
+        // An agent that restarted bbot would cut itself short, so the daemon does it after the turn.
+        "update" => if second != "--check" && is_in_turn() { chat_command(store, ["update"])? } else {
+            update_binary(store.bbot_bin, second == "--check")?
+        }
+        "chat" => chat_command(store, args.view_of()[1..])?
         "rollback" => {
             let _ = app.update.rollback(store.bbot_bin) catch { e => fail Failure { message: e.describe() } }
             print("Went back to the previous version. Restart the service to use it${restart_hint()}.")

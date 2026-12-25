@@ -33,19 +33,29 @@ priv fn Rig.close(move r: Rig) {
 }
 
 priv fn Rig.message(mut r: Rig, id: i64, text: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Message, chat_id: 42, sender_id: .Some(42), text: text.clone() }, file: "" })
 }
 
 priv fn Rig.press(mut r: Rig, id: i64, data: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Callback, chat_id: 42, sender_id: .Some(42), callback_id: "c", callback_data: data.clone() }, file: "" })
 }
 
 /// The saved state, or an empty one: a `?` would skip `Rig.close`.
 priv fn saved(home: str) -> State needs { std.sys.Fs } { load_state(home) ?? State {} }
+
+/// The next turn for the workers. Those that wait for what was said before them count too.
+priv fn Rig.next_turn(mut r: Rig) -> Option<TurnJob> needs { std.sys.Fs } {
+    for post in r.d.outbox { if post is .Start { job } { let _ = r.turns.send(job.clone()) } }
+    r.d.outbox.retain { p => !(p is .Start { .. }) }
+    let job = r.turns.try_recv().ok() ?? return .None
+    // As a worker does.
+    if !job.rest_of.is_empty() { discard_tree(job.rest_of) }
+    .Some(job)
+}
 
 /// What the loop has for Telegram so far, one post after another.
 priv fn Rig.sent(r: Rig) -> str {
@@ -58,6 +68,7 @@ priv fn Rig.sent(r: Rig) -> str {
             }
             .Menu { commands } => for c in commands { out.push("/${c.command} ") }
             .Pressed { callback } => out.push("pressed $callback")
+            .Start { job } => out.push("start ${job.turn}")
         }
         out.push("\n")
     }
@@ -70,18 +81,18 @@ test "a message becomes a turn, and the conversation and offset are saved" {
         defer dir.close() ?? ()
         let r = rig(dir.path())
         r.message(10, "hello")
-        let job = r.turns.try_recv()
-        assert job is .Ok(j) && j.request.prompt == "hello" && j.request.engine is .Claude && j.request.cwd.ends_with("/workspace")
+        let job = r.next_turn()
+        assert job is .Some(j) && j.request.prompt == "hello" && j.request.engine is .Claude && j.request.cwd.ends_with("/workspace")
         assert saved(dir.path()).offset == 11
 
-        let told = if job is .Ok(j) { core.prompt_mark(j.request.system) } else { "" }
+        let told = if job is .Some(j) { core.prompt_mark(j.request.system) } else { "" }
         on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s1", told })
         assert saved(dir.path()).chats[0].session == "s1"
         r.message(11, "and more")
-        assert r.turns.len() == 0
+        assert r.next_turn() is .None
         on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
-        let next = r.turns.try_recv()
-        assert next is .Ok(j) && j.request.session == "s1" && j.request.prompt == "and more"
+        let next = r.next_turn()
+        assert next is .Some(j) && j.request.session == "s1" && j.request.prompt == "and more"
         assert r.d.active == 1
         r.close()
     }
@@ -96,24 +107,24 @@ test "a conversation that began before a plugin was installed hears of it once" 
         std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"echo","version":"1.0","tools":[{"name":"shout"}],"run":["sh","-c","cat >/dev/null; echo '{}'"]}"#)?
         let r = rig(dir.path())
         r.message(1, "hello")
-        let first = r.turns.try_recv()
-        let old = if first is .Ok(j) { core.prompt_mark(j.request.system) } else { "" }
+        let first = r.next_turn()
+        let old = if first is .Some(j) { core.prompt_mark(j.request.system) } else { "" }
         on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s", told: old })
         on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
 
         let _ = r.d.store.install(src) catch { _ => { assert false; return r.close() } }
         r.message(2, "/plugins")
         r.message(3, "shout for me")
-        let second = r.turns.try_recv()
-        assert second is .Ok(j) && j.request.prompt.contains("bbot call echo shout") && j.request.prompt.ends_with("shout for me")
-        let new = if second is .Ok(j) { core.prompt_mark(j.request.system) } else { "" }
+        let second = r.next_turn()
+        assert second is .Some(j) && j.request.prompt.contains("bbot call echo shout") && j.request.prompt.ends_with("shout for me")
+        let new = if second is .Some(j) { core.prompt_mark(j.request.system) } else { "" }
         on_event(mut r.d, r.q, .Began { chat: 0, turn: 2, session: "s", told: new.clone() })
         on_event(mut r.d, r.q, .Ended { chat: 0, turn: 2 })
         assert saved(dir.path()).chats[0].told == new
 
         r.message(4, "again")
-        let third = r.turns.try_recv()
-        assert third is .Ok(j) && j.request.prompt == "again"
+        let third = r.next_turn()
+        assert third is .Some(j) && j.request.prompt == "again"
         r.close()
     }
 }
@@ -124,8 +135,8 @@ test "stop reaches the worker, and unknown commands go to the agent" {
         defer dir.close() ?? ()
         let r = rig(dir.path())
         r.message(1, "/compact")
-        let job = r.turns.try_recv()
-        assert job is .Ok(j) && j.request.prompt == "/compact"
+        let job = r.next_turn()
+        assert job is .Some(j) && j.request.prompt == "/compact"
         r.message(2, "/stop")
         assert is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 })
         r.message(3, "/stop")
@@ -141,8 +152,8 @@ test "a forwarded command is not obeyed" {
         let r = rig(dir.path())
         on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 1, kind: .Message, chat_id: 42, sender_id: .Some(42), text: "/model evil", forwarded: true }, file: "" })
         assert r.d.state.chats[0].model == ""
-        let job = r.turns.try_recv()
-        assert job is .Ok(j) && j.request.prompt.contains("> /model evil")
+        let job = r.next_turn()
+        assert job is .Some(j) && j.request.prompt.contains("> /model evil")
         r.close()
     }
 }
@@ -161,28 +172,228 @@ test "a stop that comes as the turn ends leaves nothing behind" {
     }
 }
 
-test "changing the agent or the folder starts a new conversation" {
+/// A PATH with programs of these names and nothing else.
+priv fn path_with(home: str, programs: [str]) -> std.sys.EnvMap needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bin = std.path.join(home, "bin")
+    std.sys.Fs.make_dir_all(bin)?
+    for name in programs {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(bin, name)), .CreateNew, 0o755u32)?
+        std.sys.Fs.close(move fd)?
+    }
+    std.sys.EnvMap.from([("PATH", bin)])?
+}
+
+/// Does as the agent of a turn that is running: `bbot chat ARGS`. Returns why not, or nothing.
+priv fn Rig.ask(r: Rig, chat: u64, turn: u64, args: [str]) -> str
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let env = std.sys.EnvPatch.new().set("BBOT_TURN", turn_path(r.d, chat, turn)) catch { std.Malformed { .. } => return "bad name" }
+    provide { std.sys.Env.Overlay(move env) } {
+        let failed: Option<str> = try { chat_command(r.d.store, args)?; .None } catch { e => .Some(e.message) }
+        failed ?? ""
+    }
+}
+
+test "what an agent is asked for in words happens after its turn, before what waits" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let path = path_with(dir.path(), ["claude", "codex"])?
+        let r = rig(dir.path())
+        provide { std.sys.Env.Fixed(move path) } {
+            r.message(1, "use codex, think hard, work at home, and look at my mail")
+            let first = r.next_turn()
+            assert first is .Some(j) && j.folder == turn_path(r.d, 0, 1)
+            on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s1", told: "" })
+            // The engine comes last and still leaves the effort asked for after it.
+            assert r.ask(0, 1, ["model", "opus"]) == ""
+            assert r.ask(0, 1, ["engine", "codex", "--then", "look at my mail"]) == ""
+            assert r.ask(0, 1, ["effort", "high", "--then", "look at my mail"]) == ""
+            assert r.ask(0, 1, ["cd", dir.path()]) == ""
+            r.message(2, "and the news")
+            assert r.d.state.chats[0].engine == "" && r.next_turn() is .None
+
+            on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
+            let home = std.sys.Fs.resolve(dir.path()) ?? ""
+            // Until the rest begins, a daemon that is killed has to find it.
+            assert open_turns(dir.path()) == 2
+            // Or its answer could stand above the change.
+            assert r.sent().ends_with("▶️ look at my mail\nstart 2\n")
+            assert saved(dir.path()).chats[0] == Chat { chat: 42, engine: "codex", effort: "high", cwd: home.clone() }
+            let next = r.next_turn()
+            assert next is .Some(j) && j.request.engine is .Codex && j.request.session == "" && j.request.effort == "high" && j.request.cwd == home
+            assert next is .Some(j) && j.request.prompt == "${core.rest_prompt("look at my mail")}\n\nand the news"
+            let told = r.sent()
+            assert told.contains("Now using **codex**") && told.contains("Effort: **high**") && told.contains("Working in `$home`") && told.contains("▶️ look at my mail")
+            assert open_turns(dir.path()) == 1
+
+            // The turn that does the rest cannot leave another one, and can still be asked for a change.
+            assert r.ask(0, 2, ["model", "x", "--then", "again"]).contains("Do the work now")
+            assert r.ask(0, 2, ["new"]) == ""
+            on_event(mut r.d, r.q, .Ended { chat: 0, turn: 2 })
+            assert r.sent().contains(NEW_CONVERSATION) && r.next_turn() is .None
+            assert r.ask(0, 2, ["model", "late"]).contains("is over")
+        }
+        r.close()
+    }
+}
+
+test "an agent hears at once what the command would refuse" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let path = path_with(dir.path(), ["claude"])?
+        let r = rig(dir.path())
+        provide { std.sys.Env.Fixed(move path) } {
+            r.message(1, "hi")
+            assert r.ask(0, 1, ["engine", "gemini"]).contains("There is no agent `gemini`")
+            assert r.ask(0, 1, ["engine", "codex"]).contains("codex is not installed")
+            assert r.ask(0, 1, ["cd", "/does/not/exist"]).contains("There is no folder `/does/not/exist`")
+            assert r.ask(0, 1, ["restart"]).contains("usage:")
+            // A turn of another daemon, or none at all.
+            assert r.ask(0, 9, ["new"]).contains("is over")
+            on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
+            assert r.sent().is_empty()
+
+            // Typed, it is the same check.
+            r.message(2, "/engine codex")
+            assert r.sent().contains("codex is not installed") && r.d.state.chats[0].engine == ""
+        }
+        r.close()
+    }
+}
+
+test "the owner's own command wins over what was asked for before it" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        r.message(1, "use opus and think more")
+        assert r.ask(0, 1, ["model", "opus"]) == "" && r.ask(0, 1, ["effort", "high"]) == ""
+        r.message(2, "/model sonnet")
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
+        assert r.d.state.chats[0].model == "sonnet" && r.d.state.chats[0].effort == "high"
+
+        // Stopped, it is not done, and the owner hears that.
+        r.message(3, "start over and look at my mail")
+        assert r.ask(0, 2, ["new", "--then", "look at my mail"]) == ""
+        r.message(4, "para!")
+        assert is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 2 }) && r.sent().contains("Not done, because you stopped the agent: new")
+        assert r.ask(0, 2, ["new"]).contains("is over")
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 2 })
+        assert !r.d.turns[0].is_running()
+        r.close()
+    }
+}
+
+test "a word that means stop does so only while an agent works" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        r.message(1, "stop")
+        let job = r.next_turn()
+        assert job is .Some(j) && j.request.prompt == "stop"
+        r.message(2, "para mañana recuérdame la cita")
+        on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 3, kind: .Message, chat_id: 42, sender_id: .Some(42), text: "stop", forwarded: true }, file: "" })
+        assert !is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 }) && r.d.turns[0].queue.len() == 2
+        r.message(4, "Cancela")
+        assert is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 }) && !r.d.turns[0].is_running()
+        r.close()
+    }
+}
+
+/// How many turns have a folder.
+priv fn open_turns(home: str) -> u64 needs { std.sys.Fs } { ((try std.sys.Fs.list(turns_dir(home))).ok() ?? []).len() }
+
+test "what was asked for survives a daemon that was killed, in the chat it was meant for" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        // Before it closed the folder, and after.
+        for closed in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+            defer dir.close() ?? ()
+            let r = rig(dir.path())
+            r.d.born = 1
+            r.message(1, "hi")
+            let topic = core.Update { update_id: 2, kind: .Message, chat_id: -100, thread_id: .Some(7), sender_id: .Some(42), text: "use opus, start over and look at my mail" }
+            on_event(mut r.d, r.q, .Incoming { update: topic, file: "" })
+            on_event(mut r.d, r.q, .Began { chat: 1, turn: 1, session: "s", told: "" })
+            assert r.ask(1, 1, ["model", "opus"]) == "" && r.ask(1, 1, ["new", "--then", "look at my mail"]) == ""
+            if closed { assert close_turn(turn_path(r.d, 1, 1)).asks.len() == 2 }
+            r.close()
+
+            let next = rig(dir.path())
+            next.d.born = 2
+            next.d.state = saved(dir.path())
+            for c in next.d.state.chats { next.d.turns.push(core.ChatState { session: c.session.clone() }) }
+            resume_asked(mut next.d, next.q)
+            let c = next.d.state.chats[1]
+            assert c.chat == -100 && c.model == "opus" && c.session == "" && next.d.state.chats[0].model == ""
+            let job = next.next_turn()
+            assert job is .Some(j) && j.chat == 1 && j.request.model == "opus" && j.request.session == "" && j.request.prompt == core.rest_prompt("look at my mail")
+            assert next.next_turn() is .None && next.sent().contains("to -100: ")
+            // That of the turn at work now.
+            assert open_turns(dir.path()) == 1
+            on_event(mut next.d, next.q, .Ended { chat: 1, turn: 1 })
+            assert open_turns(dir.path()) == 0
+            next.close()
+        }
+    }
+}
+
+priv fn fill_with_nonsense(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(folder, "new"))?
+    std.sys.Fs.symlink("/dev/zero", std.path.join(folder, "model"))?
+    std.sys.Fs.write_atomic(std.path.join(folder, "effort"), [255u8, 0u8, 10u8])?
+    std.sys.write_text(std.path.join(folder, "engine"), "gemini\nx")?
+    std.sys.write_text(std.path.join(folder, "cd"), "/does/not/exist\n")?
+}
+
+test "whatever is in the folder of a turn, the daemon goes on" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
         defer dir.close() ?? ()
         let r = rig(dir.path())
         r.message(1, "hi")
-        let _ = r.turns.try_recv()
-        on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s1", told: "" })
-        r.message(2, "/model opus")
-        r.press(3, "engine:codex")
-        assert is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 })
-        assert r.d.state.chats[0] == Chat { chat: 42, engine: "codex" }
-
-        r.message(4, "/cd /does/not/exist")
-        assert r.sent().contains("There is no folder")
-        r.message(5, "/cd ~")
-        assert r.d.state.chats[0].cwd == (std.sys.Fs.resolve(dir.path()) ?? "")
-        r.message(6, "/effort high")
-        r.message(7, "go")
-        let job = r.turns.try_recv()
-        assert job is .Ok(j) && j.request.engine is .Codex && j.request.session == "" && j.request.effort == "high"
+        let filled = try fill_with_nonsense(turn_path(r.d, 0, 1))
+        assert filled is .Ok(_)
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
+        let c = r.d.state.chats[0]
+        assert c.cwd == "" && c.model == "" && c.effort == ""
+        let told = r.sent()
+        assert told.contains("There is no folder") && told.contains("Not done because of that: x")
+        // Nor is the rest done with an agent it was not meant for.
+        assert r.next_turn() is .Some(_) && r.next_turn() is .None
+        assert open_turns(dir.path()) == 0
         r.close()
+    }
+}
+
+test "changing the agent or the folder starts a new conversation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let path = path_with(dir.path(), ["codex"])?
+        provide { std.sys.Env.Fixed(move path) } {
+            let r = rig(dir.path())
+            r.message(1, "hi")
+            let _ = r.next_turn()
+            on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s1", told: "" })
+            r.message(2, "/model opus")
+            r.press(3, "engine:codex")
+            assert is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 })
+            assert r.d.state.chats[0] == Chat { chat: 42, engine: "codex" }
+
+            r.message(4, "/cd /does/not/exist")
+            assert r.sent().contains("There is no folder")
+            r.message(5, "/cd ~")
+            assert r.d.state.chats[0].cwd == (std.sys.Fs.resolve(dir.path()) ?? "")
+            r.message(6, "/effort high")
+            r.message(7, "go")
+            let job = r.next_turn()
+            assert job is .Some(j) && j.request.engine is .Codex && j.request.session == "" && j.request.effort == "high"
+            r.close()
+        }
     }
 }
 
@@ -314,7 +525,7 @@ test "a slow Telegram does not hold up the agent" {
         let events = std.sync.Channel.unbounded<Event>()
         let stopped = std.sync.Shared.new_mutex(no_turns())
         let request = core.TurnRequest { engine: .Claude, prompt: "", system: "", cwd: "" }
-        let job = TurnJob { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, request }
+        let job = TurnJob { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, request, folder: "" }
         let inv = sh_inv(r#"printf '{"type":"system","subtype":"init","session_id":"s"}\n'"#, "", "")
         provide { Slow } {
             scope {
@@ -335,7 +546,7 @@ test "a turn whose conversation is gone goes on in a new one" {
         let events = std.sync.Channel.unbounded<Event>()
         let stopped = std.sync.Shared.new_mutex(no_turns())
         let request = core.TurnRequest { engine: .Codex, prompt: "", system: "", cwd: "", session: "old" }
-        let job = TurnJob { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, request }
+        let job = TurnJob { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, request, folder: "" }
         take_turn(Bot.new("1:T").quick(), job, { req => sh_inv(if req.session == "old" { "echo 'no rollout found for thread id old' >&2; exit 1" } else {
             r#"printf '{"type":"thread.started","thread_id":"new"}\n{"type":"item.completed","item":{"type":"agent_message","text":"hello"}}\n{"type":"turn.completed"}\n'"#
         }, "", "") }, events, stopped)
@@ -449,6 +660,29 @@ test "after an update the daemon says so and ends, whatever Telegram told the po
         for req in http.ClientStubCtrl.requests() { if request_body_text(req).contains("is installed") { told = true } }
         assert told
         assert std.sys.Fs.read_text(std.path.join(home, "bbot"))?.contains("9.0.0")
+    }
+}
+
+test "an update asked for in words is like the button, also when the daemon was killed before it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let home = dir.path()
+        ready_to_update(home)?
+        let env = std.sys.EnvPatch.new().set("BBOT_TURN", std.path.join(turns_dir(home), core.turn_folder(42, 0, 1, 1)))?
+        open_turn(std.path.join(turns_dir(home), core.turn_folder(42, 0, 1, 1)), true)?
+        provide { std.sys.Env.Overlay(move env) } {
+            let asked = try chat_command(PluginStore { home: home.clone() }, ["update"])
+            assert asked is .Ok(_)
+        }
+        http.ClientStubCtrl.on_get("/press", 200, r#"{"ok":true,"result":[]}"#)
+        http.ClientStubCtrl.on_get("/wait", 429, r#"{"ok":false,"error_code":429,"description":"later","parameters":{"retry_after":600}}"#)
+        provide { OnePress } { run_daemon(home, std.path.join(home, "bbot"), PluginStore { home: home.clone() })? }
+        let told = ""
+        for req in http.ClientStubCtrl.requests() { told.push(request_body_text(req)) }
+        assert told.contains("Downloading the update") && told.contains("is installed")
+        assert std.sys.Fs.read_text(std.path.join(home, "bbot"))?.contains("9.0.0")
+        assert open_turns(home) == 0
     }
 }
 

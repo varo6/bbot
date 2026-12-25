@@ -27,6 +27,86 @@ priv fn is_name_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+/// What the owner types to stop an agent when they do not think of `/stop`.
+priv const STOP_WORDS: [str; 22] = [
+    "stop", "cancel", "abort", "halt"
+    "para", "parar", "párate", "parate", "detente", "cancela", "cancelar", "basta"
+    "pare", "cancele"
+    "arrête", "arrete", "annule"
+    "stopp", "abbrechen"
+    "ferma", "fermati", "annulla"
+]
+
+/// Whether a message is nothing but one of those words. Only one said while an agent works means
+/// `/stop`: with anything beside it, it may be the start of a sentence.
+pub fn is_stop_word(text: str) -> bool {
+    // No word on the list is longer, and a long message need not be copied to find out.
+    if text.len() > 64 { return false }
+    let word = std.text.lower(std.text.trim_matches(text.trim(), "!¡.… "))
+    STOP_WORDS.any({ w => w == word })
+}
+
+/// What an agent can ask for with `bbot chat`, in the order in which bbot does it. The engine goes
+/// first because it resets the model and the effort.
+pub const CHAT_ASKS: [str; 6] = ["engine", "model", "effort", "cd", "new", "update"]
+
+/// More than any Telegram message.
+pub const MAX_ASK_BYTES: u64 = 16_384
+
+/// A command that the owner asked an agent for in their own words. `rest` is what else they wanted, to
+/// do once the command took effect.
+@derive(Eq, Show)
+pub struct ChatAsk { pub name: str, pub value: str, pub rest: str }
+
+/// Whether this can be an agent's model, effort or folder. It ends up on a command line.
+pub fn is_setting(text: str) -> bool {
+    !text.is_empty() && text.len() <= 4_096 && !text.starts_with("-") && !std.bytes.of_str(text).any({ b => b < 32 || b == 127 })
+}
+
+priv fn ChatAsk.is_valid(a: ChatAsk) -> bool {
+    if !CHAT_ASKS.any({ n => n == a.name }) { return false }
+    let takes_value = a.name != "new" && a.name != "update"
+    (if takes_value { is_setting(a.value) } else { a.value.is_empty() }) && a.rest.len() <= MAX_ASK_BYTES
+}
+
+/// Reads `NAME [VALUE] [--then TEXT]`.
+pub fn ChatAsk.parse(args: [str]) -> Option<ChatAsk> {
+    if args.len == 0 { return .None }
+    let value: Vec<str> = []
+    let rest: Vec<str> = []
+    let is_rest = false
+    for i in 1..args.len {
+        if is_rest { rest.push(args[i].clone()) } else if args[i] == "--then" { is_rest = true } else { value.push(args[i].clone()) }
+    }
+    let ask = ChatAsk { name: args[0].clone(), value: std.text.join(value, " ").trim(), rest: std.text.join(rest, " ").trim() }
+    if !ask.is_valid() || is_rest == ask.rest.is_empty() { return .None }
+    .Some(ask)
+}
+
+/// How it is kept in a file with its name. The value is one line, so the rest can follow it.
+pub fn ChatAsk.encode(a: ChatAsk) -> str { "${a.value}\n${a.rest}" }
+
+/// Agents can write anything in there.
+pub fn ChatAsk.decode(name: str, bytes: [u8]) -> Option<ChatAsk> {
+    let text = (try std.text.from_utf8_slice(bytes)).ok() ?? return .None
+    let end = text.find("\n") ?? return .None
+    let ask = ChatAsk { name: name.clone(), value: text[0..end].clone(), rest: text[end + 1..text.len()].clone() }
+    if ask.is_valid() { .Some(ask) } else { .None }
+}
+
+/// Names the folder of a running turn. `born` is when the daemon started, because it counts its turns
+/// from one again.
+pub fn turn_folder(chat: i64, thread: i64, turn: u64, born: i64) -> str { "${chat}_${thread}_${turn}_$born" }
+
+/// The chat and topic in the name of such a folder.
+pub fn turn_folder_chat(name: str) -> Option<(i64, i64)> {
+    let parts = name.split("_")
+    if parts.len() < 4 { return .None }
+    let chat = (try std.num.parse_i64(parts[0])).ok() ?? return .None
+    let thread = (try std.num.parse_i64(parts[1])).ok() ?? return .None
+    .Some((chat, thread))
+}
+
 /// The core's entries in Telegram's command menu.
 pub fn core_menu() -> Vec<BotCommand> {
     [
