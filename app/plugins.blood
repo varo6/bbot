@@ -113,6 +113,8 @@ pub struct DamagedPlugin {
 pub struct PluginSurvey {
     pub plugins: Vec<InstalledPlugin> = []
     pub damaged: Vec<DamagedPlugin> = []
+    /// Turned off by the owner, with everything still there.
+    pub off: Vec<str> = []
 }
 
 /// Typed errors for every plugin management and invocation failure mode.
@@ -128,6 +130,7 @@ pub enum PluginError {
     CheckFailed { detail: str }
     NoPrevious { name: str }
     Damaged { name: str, reason: str }
+    Off { name: str }
     AlreadyExists { path: str }
     TimedOut { plugin: str, timeout_ms: u64 }
     Crashed { plugin: str, exit: str, stderr: str }
@@ -155,6 +158,7 @@ impl std.Show for PluginError {
             }
             .CheckFailed { detail } => out.push("plugin check failed: ${detail}")
             .NoPrevious { name } => out.push("plugin '${name}' has no previous version to roll back to")
+            .Off { name } => out.push("plugin '${name}' is off. `bbot plugin rollback ${name}` turns it on again, and so does a button in /plugins")
             .Damaged { name, reason } => out.push("plugin '${name}' is damaged: ${reason}. Install it again, roll it back or remove it")
             .AlreadyExists { path } => out.push("path already exists: ${path}")
             .TimedOut { plugin, timeout_ms } => out.push("plugin '${plugin}' timed out after ${timeout_ms}ms")
@@ -270,16 +274,21 @@ priv fn inspect_plugin(store: PluginStore, name: str) -> Option<InstalledPlugin>
     let versions = list_version_numbers(p_root)
     let .Some(active_version) = read_link_version(std.path.join(p_root, "current")) else {
         if versions.is_empty() { return .None }
+        if read_link_version(std.path.join(p_root, "previous")) is .Some(kept) && (try read_version(p_root, name, kept)).is_ok() {
+            fail .Off { name: name.clone() }
+        }
         fail .Damaged { name: name.clone(), reason: "it has no active version" }
     }
     let manifest = read_version(p_root, name, active_version) catch {
         e => fail .Damaged { name: name.clone(), reason: "${e}" }
     }
+    let previous = read_link_version(std.path.join(p_root, "previous"))
     .Some(InstalledPlugin {
         name: name.clone(),
         manifest,
         active_version,
-        previous_version: read_link_version(std.path.join(p_root, "previous")),
+        // Both links lead to one version after a plugin was turned off and on.
+        previous_version: if previous == .Some(active_version) { .None } else { previous },
         versions,
         root_dir: p_root.clone(),
         active_dir: std.path.join(plugin_versions_dir(p_root), "${active_version}"),
@@ -301,6 +310,7 @@ pub fn PluginStore.survey(store: PluginStore) -> PluginSurvey needs { std.sys.Fs
         match try inspect_plugin(store, entry.name) {
             .Ok(.Some(installed)) => out.plugins.push(installed)
             .Ok(.None) => {}
+            .Err(.Off { name }) => out.off.push(name)
             .Err(.Damaged { name, reason }) => out.damaged.push(DamagedPlugin { name, reason })
             .Err(e) => out.damaged.push(DamagedPlugin { name: entry.name.clone(), reason: "${e}" })
         }
@@ -705,6 +715,7 @@ priv fn execute_fs_ops(p_root: str, staging_dir: str, ops: [core.FsOp]) needs { 
             }
             .LinkPrevious { target } => switch_symlink_atomic(std.path.join(p_root, "previous"), "versions/${target}")?
             .LinkCurrent { target } => switch_symlink_atomic(std.path.join(p_root, "current"), "versions/${target}")?
+            .UnlinkCurrent => std.sys.Fs.remove(std.path.join(p_root, "current")) catch { e => fail io_err(e) }
             // The new version is active by now. An old one that stays is no reason to call that a failure.
             .RemoveVersion { version } => discard_tree(std.path.join(vdir, "${version}"))
         }
@@ -813,7 +824,16 @@ pub fn PluginStore.install(
     store.get(manifest.name)?
 }
 
-/// Switches a plugin back to its `previous` version, also when the active one is damaged.
+/// Turns a plugin off and keeps everything it has. [[PluginStore.rollback]] turns it on again.
+pub fn PluginStore.switch_off(store: PluginStore, name: str) needs { std.sys.Fs } fails { PluginError } {
+    let lk = lock_plugins(store, "install")?
+    defer std.sys.Fs.Lock.release(move lk)
+    let p = store.get(name)?
+    execute_fs_ops(p.root_dir, "", core.plan_switch_off(p.active_version).view_of())?
+}
+
+/// Switches a plugin back to its `previous` version, also when the active one is damaged, and turns on
+/// one that is off.
 pub fn PluginStore.rollback(
     store: PluginStore,
     name: str,
@@ -834,9 +854,11 @@ pub fn PluginStore.rollback(
     let ops = core.plan_rollback(current, previous)
     let .Some(target) = previous else { fail .NoPrevious { name: name.clone() } }
     if ops.is_empty() { fail .NoPrevious { name: name.clone() } }
-    let _ = read_version(p_root, name, target) catch {
+    let manifest = read_version(p_root, name, target) catch {
         e => fail .Damaged { name: name.clone(), reason: "version ${target}, the one to go back to, cannot run: ${e}" }
     }
+    // Another plugin may have taken its commands since.
+    check_commands(store, manifest)?
     execute_fs_ops(p_root, "", ops.view_of())?
     store.get(name)?
 }

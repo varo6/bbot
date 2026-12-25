@@ -172,6 +172,7 @@ priv fn plugin_command(store: PluginStore, args: Vec<str>)
             "list" => {
                 let seen = store.survey()?
                 for p in seen.plugins { print("${p.name} ${p.manifest.version}  ${p.manifest.description}") }
+                for name in seen.off { print("$name is off") }
                 for p in seen.damaged { print("${p.name} is damaged: ${p.reason}") }
             }
             "remove" => {

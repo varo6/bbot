@@ -611,8 +611,16 @@ test "a damaged plugin does not take the others down and can be rolled back, rep
         assert b4.previous_version == .Some(1)
         assert store.rollback("bad")?.active_version == 1
 
+        // Turned off, it does nothing and loses nothing.
+        store.switch_off("third")?
+        assert store.survey()?.off == ["third"] && (try store.get("third")) is .Err(.Off { .. })
+        assert (try store.switch_off("third")).is_err()
+        let on = store.rollback("third")?
+        assert on.active_version == 1 && on.previous_version is .None && ask(store, "third")? == "t1"
+
         // Not even a version, or a manifest that is not a file, stops the rest.
         std.sys.Fs.remove(std.path.join(b4.root_dir, "current"))?
+        std.sys.Fs.remove(std.path.join(b4.root_dir, "previous"))?
         assert store.survey()?.damaged[0].reason.contains("no active version")
         store.remove("bad")?
         assert store.survey()?.damaged.is_empty()

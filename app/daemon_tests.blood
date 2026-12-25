@@ -235,7 +235,12 @@ test "a new plugin is reported with an undo that only works for that version" {
         r.press(2, "undo:echo:7")
         assert r.d.plugins.len() == 1
         r.press(3, "undo:echo:1")
+        assert r.d.plugins.is_empty() && r.sent().contains("[undo:echo:0]")
+        // The same button again, and then the one that turns it on.
+        r.press(4, "undo:echo:1")
         assert r.d.plugins.is_empty()
+        r.press(5, "undo:echo:0")
+        assert r.d.plugins.len() == 1
         r.close()
     }
 }

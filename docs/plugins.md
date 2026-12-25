@@ -342,6 +342,10 @@ What `install` does:
 
 All plugins are built in the same folder, `$BBOT_HOME/plugins/.build`, one at a time. Blood ties its store to a folder, so this is what makes a second install quick. The folder is replaced after 25 builds to keep that store small. Do not work in it.
 
+### Undo
+
+The Undo button goes back to the previous version. A plugin without one is turned off: it does nothing, and its versions, settings and data stay. `/plugins` and `bbot plugin rollback NAME` turn it on again. Only `bbot plugin remove NAME` deletes data.
+
 ### Damaged plugins
 
 A plugin whose files no longer load (no `current`, an unreadable `plugin.json`, a manifest for another name) does not affect the others. Calling it says what is wrong with it. To repair it:

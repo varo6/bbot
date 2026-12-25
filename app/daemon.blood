@@ -477,6 +477,8 @@ priv fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, 
         for p in seen.damaged { if p.name == o.name { reason = .Some(p.reason.clone()) } }
         if reason is .Some(why) {
             d.say(at, "⚠️ Plugin **${o.name}** is damaged and off: $why", [[repair_button(o.name)]])
+        } else if seen.off.contains(o.name) {
+            d.say(at, "⏸ Plugin **${o.name}** is off. Its data and settings are kept.", [[turn_on_button(o.name)]])
         } else { d.say(at, "🗑 Plugin **${o.name}** was removed.") }
     }
     d.plugins = now
@@ -493,6 +495,10 @@ priv fn undo_button(p: InstalledPlugin) -> core.InlineButton {
 /// A damaged plugin has no version to compare with, so the button carries none.
 priv fn repair_button(name: str) -> core.InlineButton {
     core.InlineButton { text: "Go back to the previous version of $name", callback_data: "undo:$name:0" }
+}
+
+priv fn turn_on_button(name: str) -> core.InlineButton {
+    core.InlineButton { text: "Turn on $name", callback_data: "undo:$name:0" }
 }
 
 priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
@@ -777,9 +783,8 @@ priv fn Daemon.set_folder(mut d: Daemon, q: Queues, chat: u64, at: Place, path: 
 
 priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.refresh_plugins(at)
-    let damaged: Vec<DamagedPlugin> = []
-    if (try d.store.survey()) is .Ok(seen) { damaged = seen.damaged }
-    if d.plugins.is_empty() && damaged.is_empty() { return d.say(at, "No plugins yet. Ask for a feature and I will write one.") }
+    let seen = (try d.store.survey()).ok() ?? PluginSurvey {}
+    if d.plugins.is_empty() && seen.damaged.is_empty() && seen.off.is_empty() { return d.say(at, "No plugins yet. Ask for a feature and I will write one.") }
     let text = "**Plugins**"
     let buttons: Vec<Vec<core.InlineButton>> = []
     for p in d.plugins {
@@ -788,7 +793,11 @@ priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std
             buttons.push([core.InlineButton { text: "Undo ${p.name} ${p.manifest.version}", callback_data: undo_button(p).callback_data }])
         }
     }
-    for p in damaged {
+    for name in seen.off {
+        text.push("\n- ⏸ **$name** is off")
+        buttons.push([turn_on_button(name)])
+    }
+    for p in seen.damaged {
         text.push("\n- ⚠️ **${p.name}** is damaged: ${p.reason}")
         buttons.push([repair_button(p.name)])
     }
@@ -800,7 +809,8 @@ priv fn Daemon.undo(mut d: Daemon, at: Place, name: str, version: str)
 {
     let failed: Option<PluginError> = try {
         let found = try d.store.get(name)
-        if found is .Err(.Damaged { .. }) {
+        // A button from before it went off must not turn it on.
+        if found is .Err(.Damaged { .. }) || (found is .Err(.Off { .. }) && version == "0") {
             let _ = d.store.rollback(name)?
             return d.refresh_plugins(at)
         }
@@ -811,7 +821,7 @@ priv fn Daemon.undo(mut d: Daemon, at: Place, name: str, version: str)
         if plugin.previous_version.is_some() {
             let _ = d.store.rollback(name)?
         } else {
-            d.store.remove(name)?
+            d.store.switch_off(name)?
         }
         .None
     } catch { e => .Some(e) }

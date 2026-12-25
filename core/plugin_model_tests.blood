@@ -14,6 +14,8 @@ priv enum LifecycleMutant {
     LinkCurrentBeforePrevious
     /// Keeps the active version as `previous` even when it is damaged.
     KeepDamagedVersion
+    /// Turns a plugin off without keeping the way back.
+    SwitchOffForgetsVersion
 }
 
 /// On-disk state of the staging directory (persists across crashes until `CleanStaging`).
@@ -36,6 +38,8 @@ priv enum ActiveOp {
     Activating { old_cur: u8, kept: u8, new_ver: u8, snap_present: u8, idx: u8 }
     /// Executing the rollback plan returned by `core.plan_rollback`.
     RollingBack { old_cur: u8, target: u8, idx: u8 }
+    /// Executing the plan returned by `core.plan_switch_off`.
+    SwitchingOff { old_cur: u8, idx: u8 }
 }
 
 /// Compact, hashable model state for exhaustive BFS exploration.
@@ -75,6 +79,7 @@ priv struct PluginLifecycleState {
 priv enum LifecycleAct {
     StartInstall
     StartRollback
+    StartSwitchOff
     StepOp
     FailStage
     Crash
@@ -128,7 +133,7 @@ priv fn activation_ops(m: PluginLifecycleModel, new_ver: u8, old_cur: u8, snap_p
     let existing = mask_to_versions(snap_present, m.max_versions)
     let ops = plan_install_activation(new_ver.to_u64(), opt_ver(old_cur), existing.view_of(), m.keep)
     match m.mutant {
-        .None | .SkipTestAndCheck | .KeepDamagedVersion => ops
+        .None | .SkipTestAndCheck | .KeepDamagedVersion | .SwitchOffForgetsVersion => ops
         .LinkCurrentBeforePublish => {
             // Mutant: point `current` at `new_ver` BEFORE publishing `versions/<new_ver>`.
             let bad: Vec<FsOp> = []
@@ -192,6 +197,7 @@ priv fn apply_fs_op(s: PluginLifecycleState, op: FsOp) -> PluginLifecycleState {
             next.current = target.to_u8()
             next.ever_active = true
         }
+        .UnlinkCurrent => { next.current = 0 }
         .RemoveVersion { version } => {
             let v = version.to_u8()
             if next.current == v || next.previous == v {
@@ -234,6 +240,7 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
                 if is_healthy(s, s.previous) && !plan_rollback(opt_ver(s.current), opt_ver(s.previous)).is_empty() {
                     out.push(.StartRollback)
                 }
+                if is_healthy(s, s.current) && (s.previous == 0 || s.previous == s.current) { out.push(.StartSwitchOff) }
                 if is_healthy(s, s.current) && s.current != s.previous && is_healthy(s, s.previous) {
                     out.push(.DamageCurrent)
                 }
@@ -246,7 +253,7 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
                 }
                 out.push(.Crash)
             }
-            .Activating { .. } | .RollingBack { .. } => {
+            .Activating { .. } | .RollingBack { .. } | .SwitchingOff { .. } => {
                 out.push(.StepOp)
                 out.push(.Crash)
             }
@@ -271,6 +278,13 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
                 if ops.is_empty() { return .None }
                 let next = s
                 next.op = .RollingBack { old_cur: s.current, target: s.previous, idx: 0 }
+                .Some(next)
+            }
+            .StartSwitchOff => {
+                if !(s.op is .Idle) { return .None }
+                let next = s
+                next.op = .SwitchingOff { old_cur: s.current, idx: 0 }
+                next.post_install_prev = 0
                 .Some(next)
             }
             .DamageCurrent => {
@@ -305,6 +319,12 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
                         }
                         next.op = .Idle
                         next.post_install_prev = 0
+                        .Some(next)
+                    }
+                    .SwitchingOff { old_cur, .. } => {
+                        let next = s
+                        if next.current != old_cur { next.crash_corrupted = true }
+                        next.op = .Idle
                         .Some(next)
                     }
                     .RollingBack { old_cur, target, .. } => {
@@ -355,6 +375,14 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
                         }
                         .Some(next)
                     }
+                    .SwitchingOff { old_cur, idx } => {
+                        let ops = plan_switch_off(old_cur.to_u64())
+                        let i = idx.to_u64()
+                        if i >= ops.len() { return .None }
+                        let next = if m.mutant is .SwitchOffForgetsVersion && idx == 0 { s } else { apply_fs_op(s, ops[i]) }
+                        next.op = if i + 1 >= ops.len() { .Idle } else { .SwitchingOff { old_cur, idx: idx + 1 } }
+                        .Some(next)
+                    }
                     .RollingBack { old_cur, target, idx } => {
                         let ops = plan_rollback(opt_ver(old_cur), opt_ver(target))
                         let i = idx.to_u64()
@@ -377,9 +405,13 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
     }
 
     fn check(_m: Self, s: PluginLifecycleState, mut broken: Vec<verify.FailureId>) {
-        // 1. Once any version has been activated, `current` always points to a complete, tested version.
+        // 1. Once any version has been activated, `current` always points to a complete, tested version,
+        // unless the plugin is off.
         if s.ever_active {
-            if s.current == 0 || !has_ver(s.present, s.current) {
+            if s.current == 0 {
+                // Turned off. What was on has to be there to turn it on again.
+                if !is_healthy(s, s.previous) { broken.push(verify.FailureId.invariant("recovery", .Custom("nothing_to_turn_on"))) }
+            } else if !has_ver(s.present, s.current) {
                 broken.push(verify.FailureId.invariant("current", .Custom("dangling_current")))
             } else if !has_ver(s.tested, s.current) {
                 broken.push(verify.FailureId.invariant("current", .Custom("untested_current")))
@@ -419,6 +451,7 @@ impl verify.Named<LifecycleAct> for PluginLifecycleModel {
         match a {
             .StartInstall => "start_install"
             .StartRollback => "start_rollback"
+            .StartSwitchOff => "start_switch_off"
             .StepOp => "step_op"
             .FailStage => "fail_stage"
             .Crash => "crash"
@@ -427,7 +460,7 @@ impl verify.Named<LifecycleAct> for PluginLifecycleModel {
     }
 }
 
-test "exhaustive model: install, activate, rollback and prune hold under arbitrary crashes" {
+test "exhaustive model: install, activate, rollback, switch off and prune hold under arbitrary crashes" {
     let model = PluginLifecycleModel {
         max_versions: 5,
         keep: PLUGIN_KEEP_VERSIONS,
@@ -438,9 +471,9 @@ test "exhaustive model: install, activate, rollback and prune hold under arbitra
     explored.verdict.assert_proved()
     match explored.verdict {
         .Proved { stats: .Graph { states, edges, depth, .. } } => {
-            assert states == 7757
-            assert edges == 14817
-            assert depth == 59
+            assert states == 11140
+            assert edges == 22228
+            assert depth == 64
         }
         _ => std.test.fail_msg("expected Proved graph stats")
     }
@@ -477,11 +510,18 @@ test "verify.breaks: model catches wrong operation order and missing guards" {
         mutant: .KeepDamagedVersion,
     }).try_explore(.{ name: "plugin_lifecycle", max_states: .Some(100_000) }).verdict
 
+    let m6 = verify.spec<PluginLifecycleModel, PluginLifecycleState, LifecycleAct>(PluginLifecycleModel {
+        max_versions: 5,
+        keep: PLUGIN_KEEP_VERSIONS,
+        mutant: .SwitchOffForgetsVersion,
+    }).try_explore(.{ name: "plugin_lifecycle", max_states: .Some(100_000) }).verdict
+
     verify.assert_all_break([
         verify.breaks("link_current_before_publish", m1, op: .Some("current"), kind: .Some(.Custom("dangling_current"))),
         verify.breaks("skip_test_and_check", m2, op: .Some("current"), kind: .Some(.Custom("untested_current"))),
         verify.breaks("prune_ignores_previous", m3, op: .Some("previous"), kind: .Some(.Custom("dangling_previous"))),
         verify.breaks("link_current_before_previous", m4, op: .Some("rollback"), kind: .Some(.Custom("wrong_target"))),
         verify.breaks("keep_damaged_version", m5, op: .Some("recovery"), kind: .Some(.Custom("nothing_to_go_back_to"))),
+        verify.breaks("switch_off_forgets_version", m6, op: .Some("recovery"), kind: .Some(.Custom("nothing_to_turn_on"))),
     ])
 }

@@ -200,6 +200,7 @@ pub enum FsOp {
     PublishVersion { version: u64 }
     LinkPrevious { target: u64 }
     LinkCurrent { target: u64 }
+    UnlinkCurrent
     RemoveVersion { version: u64 }
 }
 
@@ -1138,6 +1139,12 @@ pub fn plan_rollback(current: Option<u64>, previous: Option<u64>) -> Vec<FsOp> {
     let .Some(cur) = current else { return [FsOp.LinkCurrent { target: prev }] }
     if cur == prev { return [] }
     [FsOp.LinkCurrent { target: prev }, FsOp.LinkPrevious { target: cur }]
+}
+
+/// Plans turning a plugin off, which is how the first version of one is undone. `previous` keeps the way
+/// back, so [[plan_rollback]] turns it on again. It goes first: a crash in between leaves the plugin on.
+pub fn plan_switch_off(current: u64) -> Vec<FsOp> {
+    [FsOp.LinkPrevious { target: current }, FsOp.UnlinkCurrent]
 }
 
 /// The version an install must keep as `previous`: the active one, or the one before it when the
