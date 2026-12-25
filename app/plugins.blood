@@ -1,0 +1,1124 @@
+/// Host-side plugin manager: discovery, atomic install, rollback, remove, starter scaffolding,
+/// per-plugin 0600 config, and bounded process-group-isolated invocation.
+namespace app
+
+/// Default Git repository URL referenced by `new(name)` starters.
+pub const DEFAULT_SDK_GIT_URL: str = "https://github.com/varo6/bbot.git"
+
+/// Default Git tag referenced by `new(name)` starters.
+/// Releases must publish this tag on the repository containing `sdk/package.blood` and `sdk/sdk.blood`.
+pub const DEFAULT_SDK_GIT_TAG: str = "v0.1.0"
+
+/// Maximum tail bytes of build/test/stderr output attached to errors.
+priv const ERROR_TAIL_BYTES: u64 = 4096
+
+/// Maximum stderr bytes captured during a plugin invocation (64 KiB).
+priv const MAX_STDERR_BYTES: u64 = 65_536
+
+/// Default build command timeout (5 minutes).
+pub const DEFAULT_BUILD_TIMEOUT_NS: u64 = 300_000_000_000
+
+/// Default test command timeout (2 minutes).
+pub const DEFAULT_TEST_TIMEOUT_NS: u64 = 120_000_000_000
+
+/// How generated Blood starter plugins locate the `sdk` package.
+@derive(Eq, Show)
+pub enum SdkSource {
+    Git { url: str, tag: str, path: str }
+    Path { path: str }
+}
+
+/// Configuration for the plugin store rooted at `BBOT_HOME`.
+/// Capturing `base_env` up front keeps `install`, `rollback`, `remove` and `invoke` free of
+/// non-shareable `std.sys.Env`, so they can run safely inside concurrent `scope`/`fork` tasks.
+@derive(Eq, Show)
+pub struct PluginStore {
+    pub home: str
+    pub bbot_bin: str = "bbot"
+    pub base_env: Vec<str> = []
+    pub build_timeout_ns: u64 = DEFAULT_BUILD_TIMEOUT_NS
+    pub test_timeout_ns: u64 = DEFAULT_TEST_TIMEOUT_NS
+    pub invoke_timeout_ns: u64 = core.PLUGIN_INVOKE_TIMEOUT_NS
+    pub max_reply_bytes: u64 = core.PLUGIN_MAX_REPLY_BYTES
+    pub sdk_source: SdkSource = .Git {
+        url: DEFAULT_SDK_GIT_URL,
+        tag: DEFAULT_SDK_GIT_TAG,
+        path: "sdk",
+    }
+}
+
+priv fn capture_host_env() -> Vec<str> needs { std.sys.Env } {
+    let entries = std.sys.Env.vars_bytes()
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let k = (try std.text.from_utf8_slice(entry.key.view_of())).ok() ?? ""
+        if k.is_empty() { continue }
+        if k == "BBOT_PLUGIN_CONFIG" || k == "BBOT_PLUGIN_DATA" || k == "BBOT_BIN" {
+            continue
+        }
+        let v_opt = (try std.text.from_utf8_slice(entry.value.view_of())).ok()
+        let .Some(v) = v_opt else { continue }
+        out.push("${k}=${v}")
+    }
+    out
+}
+
+/// Creates a `PluginStore` rooted at `home`, capturing the current host environment.
+pub fn PluginStore.at(home: str) -> PluginStore needs { std.sys.Env } {
+    PluginStore { home: home.clone(), base_env: capture_host_env() }
+}
+
+/// Creates a `PluginStore` from `BBOT_HOME` (default `~/.bbot`), `BBOT_BIN`, and optional `BBOT_SDK_PATH`.
+pub fn PluginStore.from_env() -> PluginStore needs { std.sys.Env, std.sys.Process } {
+    let home = match std.sys.Env.var("BBOT_HOME") {
+        .Some(v) if !v.is_empty() => v
+        _ => {
+            let user_home = std.sys.Env.var("HOME") ?? "."
+            std.path.join(user_home, ".bbot")
+        }
+    }
+    let bbot_bin = match std.sys.Env.var("BBOT_BIN") {
+        .Some(v) if !v.is_empty() => v
+        _ => (try std.sys.Process.self_path()).ok() ?? "bbot"
+    }
+    let sdk_source: SdkSource = match std.sys.Env.var("BBOT_SDK_GIT_URL") {
+        .Some(url) if !url.is_empty() => {
+            let tag = match std.sys.Env.var("BBOT_SDK_GIT_TAG") {
+                .Some(t) if !t.is_empty() => t
+                _ => DEFAULT_SDK_GIT_TAG
+            }
+            .Git { url, tag, path: "sdk" }
+        }
+        _ => match std.sys.Env.var("BBOT_SDK_PATH") {
+            .Some(p) if !p.is_empty() => .Path { path: p }
+            _ => .Git {
+                url: DEFAULT_SDK_GIT_URL,
+                tag: DEFAULT_SDK_GIT_TAG,
+                path: "sdk",
+            }
+        }
+    }
+    PluginStore { home, bbot_bin, base_env: capture_host_env(), sdk_source }
+}
+
+/// Metadata for one installed and active plugin discovered under `<home>/plugins/`.
+@derive(Eq, Show)
+pub struct InstalledPlugin {
+    pub name: str
+    pub manifest: core.Manifest
+    pub active_version: u64
+    pub previous_version: Option<u64>
+    pub versions: Vec<u64>
+    pub root_dir: str
+    pub active_dir: str
+    pub config_path: str
+    pub data_dir: str
+}
+
+/// Typed errors for every plugin management and invocation failure mode.
+@derive(Eq)
+pub enum PluginError {
+    InvalidName { name: str }
+    NotFound { name: str }
+    Manifest { detail: str }
+    CommandConflict { detail: str }
+    UnsafeSource { path: str, reason: str }
+    BuildFailed { output: str }
+    TestFailed { output: str }
+    CheckFailed { detail: str }
+    NoPrevious { name: str }
+    AlreadyExists { path: str }
+    TimedOut { plugin: str, timeout_ms: u64 }
+    Crashed { plugin: str, exit: str, stderr: str }
+    OversizedReply { plugin: str, limit: u64 }
+    InvalidReply { plugin: str, detail: str }
+    InvalidConfig { detail: str }
+    Io { detail: str }
+}
+
+impl std.Show for PluginError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .InvalidName { name } => out.push("invalid plugin name '${name}'; must match [a-z][a-z0-9-]{0,31}")
+            .NotFound { name } => out.push("plugin '${name}' is not installed")
+            .Manifest { detail } => out.push("invalid plugin.json: ${detail}")
+            .CommandConflict { detail } => out.push(detail)
+            .UnsafeSource { path, reason } => out.push("unsafe source path '${path}': ${reason}")
+            .BuildFailed { output } => {
+                out.push("plugin build failed")
+                if !output.is_empty() { out.push(":\n${output}") }
+            }
+            .TestFailed { output } => {
+                out.push("plugin tests failed")
+                if !output.is_empty() { out.push(":\n${output}") }
+            }
+            .CheckFailed { detail } => out.push("plugin check failed: ${detail}")
+            .NoPrevious { name } => out.push("plugin '${name}' has no previous version to roll back to")
+            .AlreadyExists { path } => out.push("path already exists: ${path}")
+            .TimedOut { plugin, timeout_ms } => out.push("plugin '${plugin}' timed out after ${timeout_ms}ms")
+            .Crashed { plugin, exit, stderr } => {
+                out.push("plugin '${plugin}' crashed (${exit})")
+                if !stderr.is_empty() { out.push(": ${stderr}") }
+            }
+            .OversizedReply { plugin, limit } => out.push("plugin '${plugin}' reply exceeded ${limit} bytes")
+            .InvalidReply { plugin, detail } => out.push("plugin '${plugin}' returned invalid reply: ${detail}")
+            .InvalidConfig { detail } => out.push("invalid plugin config: ${detail}")
+            .Io { detail } => out.push("I/O error: ${detail}")
+        }
+    }
+}
+
+priv fn io_err(e: std.sys.IoError) -> PluginError {
+    .Io { detail: "${e}" }
+}
+
+priv fn plugins_root(store: PluginStore) -> str {
+    std.path.join(store.home, "plugins")
+}
+
+priv fn plugin_root(store: PluginStore, name: str) -> str {
+    std.path.join(plugins_root(store), name)
+}
+
+priv fn plugin_versions_dir(p_root: str) -> str {
+    std.path.join(p_root, "versions")
+}
+
+priv fn plugin_staging_root(p_root: str) -> str {
+    std.path.join(p_root, "staging")
+}
+
+priv fn plugin_config_path(p_root: str) -> str {
+    std.path.join(p_root, "config.json")
+}
+
+priv fn plugin_data_dir(p_root: str) -> str {
+    std.path.join(p_root, "data")
+}
+
+priv fn lock_plugins(store: PluginStore) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { PluginError } {
+    let root = plugins_root(store)
+    std.sys.Fs.make_dir_all(root) catch { e => fail io_err(e) }
+    let target = std.path.join(root, "install")
+    std.sys.Fs.lock_path(target, .Exclusive) catch { e => fail io_err(e) }
+}
+
+priv fn read_link_version(link_path: str) -> Option<u64> needs { std.sys.Fs } {
+    let target = (try std.sys.Fs.read_link(link_path)).ok() ?? ""
+    if target.is_empty() { return .None }
+    core.parse_version_symlink_target(target)
+}
+
+priv fn list_version_numbers(p_root: str) -> Vec<u64> needs { std.sys.Fs } {
+    let vdir = plugin_versions_dir(p_root)
+    let entries = (try std.sys.Fs.list(vdir)).ok() ?? []
+    let out: Vec<u64> = []
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        if core.parse_version_dir_name(entry.name) is .Some(num) {
+            out.push(num)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn read_manifest_file(dir: str) -> core.Manifest needs { std.sys.Fs } fails { PluginError } {
+    let path = std.path.join(dir, "plugin.json")
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is .NotFound {
+                fail .Manifest { detail: "missing plugin.json in ${dir}" }
+            }
+            fail .Io { detail: "${p}: ${kind}" }
+        }
+    }
+    core.parse_manifest_bytes(raw.view_of()) catch {
+        e => fail .Manifest { detail: "${e}" }
+    }
+}
+
+priv fn inspect_plugin(store: PluginStore, name: str) -> Option<InstalledPlugin> needs { std.sys.Fs } fails { PluginError } {
+    if !core.is_valid_plugin_name(name) { return .None }
+    let p_root = plugin_root(store, name)
+    let cur_link = std.path.join(p_root, "current")
+    let .Some(active_version) = read_link_version(cur_link) else { return .None }
+    let active_dir = std.path.join(plugin_versions_dir(p_root), "${active_version}")
+    let exists = std.sys.Fs.exists(active_dir) catch { e => fail io_err(e) }
+    if !exists { return .None }
+    let manifest = read_manifest_file(active_dir)?
+    let prev = read_link_version(std.path.join(p_root, "previous"))
+    let versions = list_version_numbers(p_root)
+    .Some(InstalledPlugin {
+        name: name.clone(),
+        manifest,
+        active_version,
+        previous_version: prev,
+        versions,
+        root_dir: p_root.clone(),
+        active_dir,
+        config_path: plugin_config_path(p_root),
+        data_dir: plugin_data_dir(p_root),
+    })
+}
+
+/// Discovers all active installed plugins sorted by name.
+pub fn PluginStore.list(store: PluginStore) -> Vec<InstalledPlugin> needs { std.sys.Fs } fails { PluginError } {
+    let root = plugins_root(store)
+    let has_root = std.sys.Fs.exists(root) catch { e => fail io_err(e) }
+    if !has_root { return [] }
+    let entries = std.sys.Fs.list(root) catch { e => fail io_err(e) }
+    let out: Vec<InstalledPlugin> = []
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        if !core.is_valid_plugin_name(entry.name) { continue }
+        if inspect_plugin(store, entry.name)? is .Some(installed) {
+            out.push(installed)
+        }
+    }
+    out
+}
+
+/// Looks up one active installed plugin by name.
+pub fn PluginStore.get(store: PluginStore, name: str) -> InstalledPlugin needs { std.sys.Fs } fails { PluginError } {
+    if !core.is_valid_plugin_name(name) {
+        fail .InvalidName { name: name.clone() }
+    }
+    let .Some(found) = inspect_plugin(store, name)? else {
+        fail .NotFound { name: name.clone() }
+    }
+    found
+}
+
+/// Formats the system-prompt tool block for all active installed plugins.
+pub fn PluginStore.describe_tools(store: PluginStore) -> str needs { std.sys.Fs } fails { PluginError } {
+    let installed = store.list()?
+    let manifests: Vec<core.Manifest> = Vec.with_capacity(installed.len())
+    for item in move installed {
+        manifests.push(item.manifest)
+    }
+    core.describe_tools(manifests.view_of())
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    if p.len() > 1 && p.ends_with("/") {
+        let end = p.len() - 1
+        let v: view str = p[0..end]
+        v.to_owned()
+    } else {
+        p.clone()
+    }
+}
+
+priv fn is_inside_root(candidate: str, root: str) -> bool {
+    if candidate == root { return true }
+    let prefix = if root == "/" { "/" } else { "${root}/" }
+    candidate.starts_with(prefix)
+}
+
+/// Recursively copies `src_dir` into `dst_dir`, skipping `.git` and `.blood` and refusing
+/// any symlink whose target escapes `src_root` (or is absolute/dangling) as well as special files.
+priv fn copy_tree_safe(src_root: str, src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { PluginError } {
+    std.sys.Fs.make_dir_all(dst_dir) catch { e => fail io_err(e) }
+    let entries = std.sys.Fs.list(src_dir) catch { e => fail io_err(e) }
+    for entry in entries {
+        if entry.name == ".git" || entry.name == ".blood" {
+            continue
+        }
+        let src_path = std.path.join(src_dir, entry.name)
+        let dst_path = std.path.join(dst_dir, entry.name)
+        match entry.kind {
+            .Dir => {
+                copy_tree_safe(src_root, src_path, dst_path)?
+            }
+            .File => {
+                let _ = std.sys.Fs.copy_file_with(
+                    src_path,
+                    dst_path,
+                    std.sys.CopyOptions { overwrite: .Replace, mode: .Preserve },
+                ) catch { e => fail io_err(e) }
+            }
+            .Symlink => {
+                let target = std.sys.Fs.read_link(src_path) catch { e => fail io_err(e) }
+                if target.starts_with("/") {
+                    fail .UnsafeSource { path: src_path, reason: "absolute symlink '${target}' leaves plugin directory" }
+                }
+                let resolved = std.sys.Fs.resolve(src_path) catch {
+                    _ => fail .UnsafeSource { path: src_path, reason: "symlink '${target}' could not be resolved safely" }
+                }
+                let clean = trim_trailing_slash(resolved)
+                if !is_inside_root(clean, src_root) {
+                    fail .UnsafeSource { path: src_path, reason: "symlink '${target}' resolves outside plugin directory" }
+                }
+                std.sys.Fs.symlink(target, dst_path) catch { e => fail io_err(e) }
+            }
+            .Other => {
+                fail .UnsafeSource { path: src_path, reason: "special file type is not allowed in a plugin" }
+            }
+        }
+    }
+}
+
+priv fn unique_temp_suffix() -> str needs { std.sys.Process, std.sys.Clock } {
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    "${pid}-${now}"
+}
+
+/// Removes a temporary file during error/cleanup paths without masking the primary error.
+priv fn cleanup_temp_file(path: str) needs { std.sys.Fs } {
+    let removed = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    if !removed { return }
+}
+
+/// Removes a temporary directory tree during cleanup without masking the primary error.
+priv fn cleanup_temp_tree(path: str) needs { std.sys.Fs } {
+    let removed = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+    if !removed { return }
+}
+
+/// Atomically switches `link_path` to point to `target` via a sibling temporary symlink + rename.
+priv fn switch_symlink_atomic(link_path: str, target: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+    let parent = std.path.parent(link_path) catch { NotFound => "." }
+    let leaf = std.path.file_name(link_path) catch { NotFound => "link" }
+    let suffix = unique_temp_suffix()
+    let tmp = std.path.join(parent, ".${leaf}.tmp-${suffix}")
+    cleanup_temp_file(tmp)
+    std.sys.Fs.symlink(target, tmp) catch { e => fail io_err(e) }
+    std.sys.Fs.rename(tmp, link_path) catch {
+        e => {
+            cleanup_temp_file(tmp)
+            fail io_err(e)
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `path` with POSIX mode `0600` from creation (never world-readable).
+priv fn write_file_0600(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    let leaf = std.path.file_name(path) catch { NotFound => "config" }
+    std.sys.Fs.make_dir_all(parent) catch { e => fail io_err(e) }
+    let suffix = unique_temp_suffix()
+    let tmp = std.path.join(parent, ".${leaf}.tmp-${suffix}")
+    let tmp_os = std.path.OsPath.from_str(tmp)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 384u32) catch { e => fail io_err(e) }
+    let write_err: Option<PluginError> = try {
+        // Explicitly enforce 0600 regardless of umask; ignore ENOTSUP on virtual filesystems.
+        std.sys.set_file_mode(fd, 384u32) catch {
+            std.sys.IoError { kind, path: p } => {
+                let is_notsup = match kind {
+                    .Other { code } => code == std.os.ENOTSUP || code == std.os.ENOSYS
+                    _ => false
+                }
+                if !is_notsup { fail .Io { detail: "${p}: ${kind}" } }
+            }
+        }
+        std.sys.Fs.write_all(fd, bytes) catch { e => fail io_err(e) }
+        std.sys.Fs.sync(fd, .Stable) catch { e => fail io_err(e) }
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    std.sys.Fs.close(move fd) catch {
+        e => {
+            cleanup_temp_file(tmp)
+            if write_err is .Some(prev) { fail prev }
+            fail io_err(e)
+        }
+    }
+    if write_err is .Some(e) {
+        cleanup_temp_file(tmp)
+        fail e
+    }
+    std.sys.Fs.rename(tmp, path) catch {
+        e => {
+            cleanup_temp_file(tmp)
+            fail io_err(e)
+        }
+    }
+}
+
+priv fn build_plugin_env(base_env: [str], config_path: str, data_dir: str, bbot_bin: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(base_env.len() + 3)
+    for entry in base_env {
+        out.push(entry.clone())
+    }
+    out.push("BBOT_PLUGIN_CONFIG=${config_path}")
+    out.push("BBOT_PLUGIN_DATA=${data_dir}")
+    out.push("BBOT_BIN=${bbot_bin}")
+    out
+}
+
+priv fn make_command(argv: [str], cwd: str, move env: Vec<str>, timeout_ns: u64) -> std.sys.Command fails { PluginError } {
+    if argv.len() == 0 || argv[0].is_empty() {
+        fail .Manifest { detail: "command argv must not be empty" }
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, timeout_ns)
+    cmd
+}
+
+/// Runs a `build` or `test` command in the staging directory with a timeout and bounded output.
+priv fn run_stage_command(
+    argv: [str],
+    cwd: str,
+    move env: Vec<str>,
+    timeout_ns: u64,
+    is_build: bool,
+) needs { std.sys.Process } fails { PluginError } {
+    let cmd = make_command(argv, cwd, move env, timeout_ns)?
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                let ms = timeout_ns / 1_000_000
+                let msg = "command '${argv[0]}' timed out after ${ms}ms"
+                if is_build { fail .BuildFailed { output: msg } }
+                fail .TestFailed { output: msg }
+            }
+            let msg = "failed to run '${path}': ${kind}"
+            if is_build { fail .BuildFailed { output: msg } }
+            fail .TestFailed { output: msg }
+        }
+    }
+    if out.timed_out {
+        let ms = timeout_ns / 1_000_000
+        let tail = core.tail_output(out.stdout, out.stderr, ERROR_TAIL_BYTES)
+        let msg = if tail.is_empty() {
+            "command '${argv[0]}' timed out after ${ms}ms"
+        } else {
+            "command '${argv[0]}' timed out after ${ms}ms\n${tail}"
+        }
+        if is_build { fail .BuildFailed { output: msg } }
+        fail .TestFailed { output: msg }
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0
+        .Signal { .. } | .Unknown => false
+    }
+    if !ok {
+        let tail = core.tail_output(out.stdout, out.stderr, ERROR_TAIL_BYTES)
+        let msg = if tail.is_empty() {
+            "exited with ${out.status}"
+        } else {
+            "exited with ${out.status}\n${tail}"
+        }
+        if is_build { fail .BuildFailed { output: msg } }
+        fail .TestFailed { output: msg }
+    }
+}
+
+priv fn drain_stderr_bounded(mut child: std.sys.IoChild, mut err_buf: std.bytes.Bytes) {
+    loop {
+        if err_buf.len() >= MAX_STDERR_BYTES { break }
+        let got = child.read_stderr_within(mut err_buf, 0) catch { std.sys.IoError { .. } => break }
+        if got == 0 { break }
+    }
+}
+
+/// Executes a plugin binary for one event with timeout, 1 MiB reply cap, and process-group kill.
+priv fn invoke_in_dir(
+    plugin_name: str,
+    run_argv: [str],
+    work_dir: str,
+    base_env: [str],
+    config_path: str,
+    data_dir: str,
+    bbot_bin: str,
+    request: core.PluginRequest,
+    timeout_ns: u64,
+    max_reply_bytes: u64,
+) -> core.PluginReply needs { std.sys.Process, std.sys.Clock } fails { PluginError } {
+    let env = build_plugin_env(base_env, config_path, data_dir, bbot_bin)
+    let cmd = make_command(run_argv, work_dir, move env, timeout_ns)?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail io_err(e)
+    }
+
+    let started = std.sys.Clock.now()
+    let timeout_ms = timeout_ns / 1_000_000
+    let payload = "${core.encode_request(request)}\n"
+    let out_buf = std.bytes.Bytes.with_capacity(256)
+    let err_buf = std.bytes.Bytes.with_capacity(256)
+
+    // Write request on stdin; tolerate BrokenPipe in case the plugin exited immediately.
+    let write_fail: Option<PluginError> = try {
+        child.write_all(payload)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .BrokenPipe {
+                .None
+            } else if kind is .TimedOut {
+                .Some(.TimedOut { plugin: plugin_name.clone(), timeout_ms })
+            } else {
+                .Some(.Io { detail: "${path}: ${kind}" })
+            }
+        }
+    }
+    if write_fail is .Some(err) {
+        child.abort()
+        fail err
+    }
+    child.close_stdin()
+
+    // Stream stdout while enforcing the reply size cap (default 1 MiB) and timeout.
+    let read_fail: Option<PluginError> = loop {
+        let step: Result<u64, std.sys.IoError> = try child.read_stdout_some(mut out_buf)
+        match step {
+            .Ok(n) => {
+                if out_buf.len() > max_reply_bytes {
+                    break .Some(.OversizedReply { plugin: plugin_name.clone(), limit: max_reply_bytes })
+                }
+                if n == 0 { break .None }
+            }
+            .Err(std.sys.IoError { kind, path }) => {
+                if kind is .TimedOut {
+                    break .Some(.TimedOut { plugin: plugin_name.clone(), timeout_ms })
+                }
+                break .Some(.Io { detail: "${path}: ${kind}" })
+            }
+        }
+    }
+    if read_fail is .Some(err) {
+        child.abort()
+        fail err
+    }
+
+    // Wait for process exit within the remaining budget, then kill any stray process-group members.
+    let elapsed = std.sys.Clock.now().saturating_sub(started)
+    let remaining = if timeout_ns > elapsed { timeout_ns - elapsed } else { 0 }
+    let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(remaining)
+    drain_stderr_bounded(mut child, mut err_buf)
+    // Calling abort after reap still signals `-pgid` if any descendant survived in the group.
+    child.abort()
+
+    let exit_status: std.sys.Exit = match wait_res {
+        .Ok(.Some(st)) => st
+        .Ok(.None) => fail .TimedOut { plugin: plugin_name.clone(), timeout_ms }
+        .Err(std.sys.IoError { kind, path }) => {
+            if kind is .TimedOut {
+                fail .TimedOut { plugin: plugin_name.clone(), timeout_ms }
+            }
+            fail .Io { detail: "${path}: ${kind}" }
+        }
+    }
+
+    let stderr_text = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move err_buf))
+    let exit_ok = match exit_status {
+        .Code { code } => code == 0
+        .Signal { .. } | .Unknown => false
+    }
+    if !exit_ok {
+        let tail = core.tail_output("", stderr_text, ERROR_TAIL_BYTES)
+        fail .Crashed {
+            plugin: plugin_name.clone(),
+            exit: "${exit_status}",
+            stderr: tail,
+        }
+    }
+
+    core.decode_reply_bytes(out_buf.view_of()) catch {
+        e => fail .InvalidReply { plugin: plugin_name.clone(), detail: e.message }
+    }
+}
+
+/// Invokes an active installed plugin with `request`.
+pub fn PluginStore.invoke(
+    store: PluginStore,
+    plugin: InstalledPlugin,
+    request: core.PluginRequest,
+) -> core.PluginReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+    std.sys.Fs.make_dir_all(plugin.data_dir) catch { e => fail io_err(e) }
+    invoke_in_dir(
+        plugin.name,
+        plugin.manifest.run.view_of(),
+        plugin.active_dir,
+        store.base_env.view_of(),
+        plugin.config_path,
+        plugin.data_dir,
+        store.bbot_bin,
+        request,
+        store.invoke_timeout_ns,
+        store.max_reply_bytes,
+    )?
+}
+
+/// Executes a sequence of pure `core.FsOp` activation/rollback/prune operations on `p_root`.
+/// Keeps the real installer in lockstep with the exhaustive `verify` lifecycle model.
+priv fn execute_fs_ops(p_root: str, staging_dir: str, ops: [core.FsOp]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+    let vdir = plugin_versions_dir(p_root)
+    let cur_link = std.path.join(p_root, "current")
+    let prev_link = std.path.join(p_root, "previous")
+    for op in ops {
+        match op {
+            .PublishVersion { version } => {
+                std.sys.Fs.make_dir_all(vdir) catch { e => fail io_err(e) }
+                let dest = std.path.join(vdir, "${version}")
+                std.sys.Fs.rename(staging_dir, dest) catch { e => fail io_err(e) }
+            }
+            .LinkPrevious { target } => {
+                switch_symlink_atomic(prev_link, "versions/${target}")?
+            }
+            .LinkCurrent { target } => {
+                switch_symlink_atomic(cur_link, "versions/${target}")?
+            }
+            .RemoveVersion { version } => {
+                let target_dir = std.path.join(vdir, "${version}")
+                std.sys.Fs.remove_tree(target_dir) catch { e => fail io_err(e) }
+            }
+            .CleanStaging | .StageCopy | .StageBuild | .StageTest | .StageCheck => {}
+        }
+    }
+}
+
+/// Installs (or upgrades) a plugin from `src_dir` atomically.
+/// Copy -> build -> test -> check all run in staging before publishing to `versions/<n>` and
+/// switching `current`. Any failure leaves the active version untouched.
+pub fn PluginStore.install(
+    store: PluginStore,
+    src_dir: str,
+) -> InstalledPlugin needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+    let lk = lock_plugins(store)?
+    defer std.sys.Fs.Lock.release(move lk)
+
+    let resolved_src = std.sys.Fs.resolve(src_dir) catch { e => fail io_err(e) }
+    let src_root = trim_trailing_slash(resolved_src)
+    let src_stat = std.sys.Fs.stat(src_root) catch { e => fail io_err(e) }
+    if !(src_stat.kind is .Dir) {
+        fail .UnsafeSource { path: src_dir.clone(), reason: "plugin source must be a directory" }
+    }
+
+    let manifest = read_manifest_file(src_root)?
+
+    // Check command collisions against core and other installed plugins under the lock.
+    let installed_all = store.list()?
+    let installed_manifests: Vec<core.Manifest> = Vec.with_capacity(installed_all.len())
+    for item in move installed_all {
+        installed_manifests.push(item.manifest)
+    }
+    core.check_plugin_commands(manifest, installed_manifests.view_of()) catch {
+        conflict => fail .CommandConflict { detail: "${conflict}" }
+    }
+
+    let p_root = plugin_root(store, manifest.name)
+    let vdir = plugin_versions_dir(p_root)
+    let sroot = plugin_staging_root(p_root)
+    let cfg_path = plugin_config_path(p_root)
+    let data_dir = plugin_data_dir(p_root)
+
+    std.sys.Fs.make_dir_all(vdir) catch { e => fail io_err(e) }
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+
+    // Clean any staging folders left behind by an earlier crash before starting a new stage.
+    std.sys.Fs.remove_tree(sroot) catch { e => fail io_err(e) }
+    std.sys.Fs.make_dir_all(sroot) catch { e => fail io_err(e) }
+    let stage_dir = std.path.join(sroot, "stage-${unique_temp_suffix()}")
+    errdefer {
+        cleanup_temp_tree(stage_dir)
+    }
+
+    // 1. Safe copy into staging (skips .git and .blood, refuses escaping symlinks).
+    copy_tree_safe(src_root, src_root, stage_dir)?
+
+    // Re-read staged manifest to guarantee the copied tree matches.
+    let staged_manifest = read_manifest_file(stage_dir)?
+    let env = build_plugin_env(store.base_env.view_of(), cfg_path, data_dir, store.bbot_bin)
+
+    // 2. Build in staging (if configured).
+    if !staged_manifest.build.is_empty() {
+        run_stage_command(
+            staged_manifest.build.view_of(),
+            stage_dir,
+            env.clone(),
+            store.build_timeout_ns,
+            true,
+        )?
+    }
+
+    // 3. Test in staging (if configured).
+    if !staged_manifest.test_cmd.is_empty() {
+        run_stage_command(
+            staged_manifest.test_cmd.view_of(),
+            stage_dir,
+            move env,
+            store.test_timeout_ns,
+            false,
+        )?
+    }
+
+    // 4. Send a `check` event to the staged plugin and require a reply without an error.
+    let check_reply = invoke_in_dir(
+        staged_manifest.name,
+        staged_manifest.run.view_of(),
+        stage_dir,
+        store.base_env.view_of(),
+        cfg_path,
+        data_dir,
+        store.bbot_bin,
+        core.PluginRequest { kind: .Check },
+        store.invoke_timeout_ns,
+        store.max_reply_bytes,
+    ) catch {
+        e => fail .CheckFailed { detail: "${e}" }
+    }
+    if !check_reply.error.is_empty() {
+        fail .CheckFailed { detail: check_reply.error }
+    }
+
+    // 5. Publish, update `previous`/`current`, and prune using the shared pure lifecycle plan.
+    let existing = list_version_numbers(p_root)
+    let next_ver = core.next_version_number(existing.view_of())
+    let cur_ver = read_link_version(std.path.join(p_root, "current"))
+    let ops = core.plan_install_activation(
+        next_ver,
+        cur_ver,
+        existing.view_of(),
+        core.PLUGIN_KEEP_VERSIONS,
+    )
+    execute_fs_ops(p_root, stage_dir, ops.view_of())?
+    cleanup_temp_tree(sroot)
+
+    store.get(staged_manifest.name)?
+}
+
+/// Switches a plugin back to its `previous` version using the shared pure rollback plan.
+pub fn PluginStore.rollback(
+    store: PluginStore,
+    name: str,
+) -> InstalledPlugin needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+    if !core.is_valid_plugin_name(name) {
+        fail .InvalidName { name: name.clone() }
+    }
+    let lk = lock_plugins(store)?
+    defer std.sys.Fs.Lock.release(move lk)
+
+    let p_root = plugin_root(store, name)
+    let cur = read_link_version(std.path.join(p_root, "current"))
+    if cur is .None {
+        fail .NotFound { name: name.clone() }
+    }
+    let prev = read_link_version(std.path.join(p_root, "previous"))
+    let ops = core.plan_rollback(cur, prev)
+    if ops.is_empty() {
+        fail .NoPrevious { name: name.clone() }
+    }
+    // Verify the target version directory exists before switching symlinks.
+    if prev is .Some(target_ver) {
+        let target_dir = std.path.join(plugin_versions_dir(p_root), "${target_ver}")
+        let exists = std.sys.Fs.exists(target_dir) catch { e => fail io_err(e) }
+        if !exists {
+            fail .NoPrevious { name: name.clone() }
+        }
+    }
+    execute_fs_ops(p_root, "", ops.view_of())?
+    store.get(name)?
+}
+
+/// Removes an installed plugin (including versions, symlinks, config and data).
+pub fn PluginStore.remove(store: PluginStore, name: str) needs { std.sys.Fs } fails { PluginError } {
+    if !core.is_valid_plugin_name(name) {
+        fail .InvalidName { name: name.clone() }
+    }
+    let lk = lock_plugins(store)?
+    defer std.sys.Fs.Lock.release(move lk)
+
+    let p_root = plugin_root(store, name)
+    let exists = std.sys.Fs.exists(p_root) catch { e => fail io_err(e) }
+    if !exists {
+        fail .NotFound { name: name.clone() }
+    }
+    std.sys.Fs.remove_tree(p_root) catch { e => fail io_err(e) }
+}
+
+priv fn read_config_map(path: str) -> Map<str, str> needs { std.sys.Fs } fails { PluginError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    if !exists { return Map.new() }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: p } => fail .Io { detail: "${p}: ${kind}" }
+        std.Malformed { at } => fail .InvalidConfig { detail: "invalid UTF-8 at byte ${at}" }
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return Map.new() }
+    let root = std.json.Value.parse(trimmed) catch {
+        e => fail .InvalidConfig { detail: "invalid JSON: ${e}" }
+    }
+    let .Object { keys, values } = root else {
+        fail .InvalidConfig { detail: "config.json must be a JSON object" }
+    }
+    let out: Map<str, str> = Map.new()
+    let m = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..m {
+        let k = keys.get(i)
+        let val = values.get(i)
+        let .Str { value } = val else {
+            fail .InvalidConfig { detail: "config value for '${k}' must be a string" }
+        }
+        out.insert(k.clone(), value.clone())
+    }
+    out
+}
+
+priv fn encode_config_map(cfg: Map<str, str>) -> str {
+    let keys: Vec<str> = []
+    for k in cfg.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{\n")
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = match cfg.get_view(k) {
+            .Some(s) => s.to_owned()
+            .None => ""
+        }
+        out.push_str("  ")
+        out.push_str(std.json.encode(k))
+        out.push_str(": ")
+        out.push_str(std.json.encode(v))
+        if i + 1 < keys.len() { out.push_byte(',') }
+        out.push_byte('\n')
+    }
+    out.push_str("}\n")
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => "{}\n"
+    }
+}
+
+/// Reads a single raw config value for `plugin_name`. Do not display secret keys unmasked.
+pub fn PluginStore.config_get(
+    store: PluginStore,
+    plugin_name: str,
+    key: str,
+) -> Option<str> needs { std.sys.Fs } fails { PluginError } {
+    let plugin = store.get(plugin_name)?
+    if !core.is_valid_config_key(key) {
+        fail .InvalidConfig { detail: "invalid config key '${key}'" }
+    }
+    let cfg = read_config_map(plugin.config_path)?
+    cfg.lookup(key)
+}
+
+/// Reads a single config value for display, masking secret keys with `core.SECRET_MASK`.
+pub fn PluginStore.config_get_masked(
+    store: PluginStore,
+    plugin_name: str,
+    key: str,
+) -> Option<str> needs { std.sys.Fs } fails { PluginError } {
+    let plugin = store.get(plugin_name)?
+    if !core.is_valid_config_key(key) {
+        fail .InvalidConfig { detail: "invalid config key '${key}'" }
+    }
+    let cfg = read_config_map(plugin.config_path)?
+    match cfg.get_view(key) {
+        .Some(v) => {
+            if core.is_secret_key(plugin.manifest, key) {
+                .Some(core.SECRET_MASK)
+            } else {
+                .Some(v.to_owned())
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Lists all config entries for `plugin_name` with secret values masked.
+pub fn PluginStore.config_list(
+    store: PluginStore,
+    plugin_name: str,
+) -> Vec<core.ConfigEntryView> needs { std.sys.Fs } fails { PluginError } {
+    let plugin = store.get(plugin_name)?
+    let cfg = read_config_map(plugin.config_path)?
+    core.mask_config_entries(plugin.manifest, cfg)
+}
+
+/// Sets a config key for `plugin_name`, writing `<plugin>/config.json` atomically with mode 0600.
+pub fn PluginStore.config_set(
+    store: PluginStore,
+    plugin_name: str,
+    key: str,
+    value: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+    if !core.is_valid_config_key(key) {
+        fail .InvalidConfig { detail: "invalid config key '${key}'" }
+    }
+    let lk = lock_plugins(store)?
+    defer std.sys.Fs.Lock.release(move lk)
+
+    let plugin = store.get(plugin_name)?
+    let cfg = read_config_map(plugin.config_path)?
+    cfg.insert(key.clone(), value.clone())
+    let encoded = encode_config_map(cfg)
+    write_file_0600(plugin.config_path, encoded)?
+}
+
+/// Removes a config key for `plugin_name`, preserving mode 0600 on `config.json`.
+pub fn PluginStore.config_unset(
+    store: PluginStore,
+    plugin_name: str,
+    key: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+    if !core.is_valid_config_key(key) {
+        fail .InvalidConfig { detail: "invalid config key '${key}'" }
+    }
+    let lk = lock_plugins(store)?
+    defer std.sys.Fs.Lock.release(move lk)
+
+    let plugin = store.get(plugin_name)?
+    let cfg = read_config_map(plugin.config_path)?
+    let _ = cfg.remove(key)
+    let encoded = encode_config_map(cfg)
+    write_file_0600(plugin.config_path, encoded)?
+}
+
+priv fn sdk_dep_line(source: SdkSource) -> str {
+    match source {
+        .Git { url, tag, path } =>
+            "Dep { name: \"sdk\", source: .Git { url: \"${url}\", tag: \"${tag}\", path: \"${path}\" } }"
+        .Path { path } =>
+            "Dep { name: \"sdk\", source: .Path { path: \"${path}\" } }"
+    }
+}
+
+/// Scaffolds a working Blood starter plugin under `<home>/workspace/src/<name>` and returns its path.
+pub fn PluginStore.new_plugin(
+    store: PluginStore,
+    name: str,
+) -> str needs { std.sys.Fs } fails { PluginError } {
+    if !core.is_valid_plugin_name(name) {
+        fail .InvalidName { name: name.clone() }
+    }
+    let dest = std.path.join(std.path.join(std.path.join(store.home, "workspace"), "src"), name)
+    store.new_plugin_in(name, dest)?
+    dest
+}
+
+/// Scaffolds a working Blood starter plugin at `dest_dir`, using `store.sdk_source`.
+/// Running `install(dest_dir)` succeeds unchanged once the configured `sdk` source is reachable.
+pub fn PluginStore.new_plugin_in(
+    store: PluginStore,
+    name: str,
+    dest_dir: str,
+) needs { std.sys.Fs } fails { PluginError } {
+    if !core.is_valid_plugin_name(name) {
+        fail .InvalidName { name: name.clone() }
+    }
+    let exists = std.sys.Fs.exists(dest_dir) catch { e => fail io_err(e) }
+    if exists {
+        fail .AlreadyExists { path: dest_dir.clone() }
+    }
+    let ident = name.replace("-", "_")
+    std.sys.Fs.make_dir_all(dest_dir) catch { e => fail io_err(e) }
+
+    let package_blood = """
+Package {
+    name: "${ident}"
+    entry: "${ident}.main"
+    deps: [
+        ${sdk_dep_line(store.sdk_source)}
+    ]
+    caps: [.Env, .Fs, .Stdio]
+}
+"""
+
+    let plugin_json = """
+{
+  "api": 1,
+  "name": "${name}",
+  "version": "0.1.0",
+  "description": "${name} plugin for bbot",
+  "run": ["./${name}"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood build -o ${name}"],
+  "test": ["blood", "test"],
+  "commands": [
+    { "name": "${ident}", "description": "Greet using ${name}" }
+  ],
+  "tools": [
+    {
+      "name": "greet",
+      "description": "Greet a person by name",
+      "input": { "name": "person to greet" }
+    }
+  ],
+  "every": 0,
+  "config": [
+    { "key": "greeting", "description": "Greeting prefix", "secret": false, "required": false }
+  ]
+}
+"""
+
+    let main_blood = """
+namespace ${ident}
+
+@derive(std.Json)
+priv struct Config {
+    pub greeting: str = "Hello"
+}
+
+@derive(std.Json)
+priv struct GreetInput {
+    pub name: str = "world"
+}
+
+priv layer Handler: sdk.Plugin {
+    fn check(_ctx: sdk.Context) -> sdk.Reply {
+        sdk.Reply.ok()
+    }
+
+    fn command(ctx: sdk.Context, _name: str, text: str) -> sdk.Reply {
+        let cfg = ctx.config<Config>() catch { e => return sdk.Reply.err(e.message) }
+        let who = text.trim()
+        let target = if who.is_empty() { "world" } else { who }
+        sdk.Reply.text("$${cfg.greeting}, $${target}!")
+    }
+
+    fn tool(ctx: sdk.Context, name: str, input: sdk.Input) -> sdk.Reply {
+        if name != "greet" {
+            return sdk.Reply.err("unknown tool: $${name}")
+        }
+        let cfg = ctx.config<Config>() catch { e => return sdk.Reply.err(e.message) }
+        let args = input.decode<GreetInput>() catch { e => return sdk.Reply.err(e.message) }
+        sdk.Reply.text("$${cfg.greeting}, $${args.name}!")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Handler } {
+        let cfg_path = std.sys.Env.var("BBOT_PLUGIN_CONFIG") ?? ""
+        let cfg_json = if cfg_path.is_empty() {
+            "{}"
+        } else {
+            (try std.sys.Fs.read_text(cfg_path)).ok() ?? "{}"
+        }
+        let data_dir = std.sys.Env.var("BBOT_PLUGIN_DATA") ?? ""
+        let bbot_bin = std.sys.Env.var("BBOT_BIN") ?? "bbot"
+        let ctx = sdk.Context { config_path: cfg_path, config_json: cfg_json, data_dir, bbot_bin }
+        let raw = (try std.sys.Stdio.read_all_bytes(sdk.MAX_REQUEST_BYTES)).ok() ?? std.bytes.Bytes.new()
+        let out = sdk.serve_bytes(ctx, raw.view_of())
+        try { std.sys.Stdio.write_out(out)?; 0 } catch { _ => 1 }
+    }
+}
+"""
+
+    let main_tests_blood = """
+namespace ${ident}
+
+test "${ident} handles check, command and tool" {
+    provide { Handler } {
+        let ctx = sdk.Context.for_test(r#"{"greeting":"Hi"}"#)
+        assert sdk.dispatch(ctx, sdk.Request.check()) == sdk.Reply.ok()
+        assert sdk.dispatch(ctx, sdk.Request.command("${ident}", "bbot")) == sdk.Reply.text("Hi, bbot!")
+        let inp = sdk.Input.from_json(r#"{"name":"Ada"}"#)?
+        assert sdk.dispatch(ctx, sdk.Request.tool("greet", move inp)) == sdk.Reply.text("Hi, Ada!")
+    }
+}
+"""
+
+    std.sys.write_text(std.path.join(dest_dir, "package.blood"), package_blood) catch { e => fail io_err(e) }
+    std.sys.write_text(std.path.join(dest_dir, "plugin.json"), plugin_json) catch { e => fail io_err(e) }
+    std.sys.write_text(std.path.join(dest_dir, "main.blood"), main_blood) catch { e => fail io_err(e) }
+    std.sys.write_text(std.path.join(dest_dir, "main_tests.blood"), main_tests_blood) catch { e => fail io_err(e) }
+}

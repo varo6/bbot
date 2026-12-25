@@ -1,0 +1,114 @@
+namespace sdk
+
+@derive(std.Json, Eq, Show)
+priv struct TestCfg {
+    pub greeting: str = "Hello"
+    pub repeat: u64 = 1
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GreetArgs {
+    pub city: str
+    pub days: u64 = 1
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SavedState {
+    pub last_city: str
+}
+
+priv layer EchoPlugin: Plugin {
+    fn check(_ctx: Context) -> Reply {
+        Reply.ok()
+    }
+
+    fn command(ctx: Context, _name: str, text: str) -> Reply {
+        let cfg = ctx.config<TestCfg>() catch { e => return Reply.err(e.message) }
+        let target = text.trim()
+        let who = if target.is_empty() { "world" } else { target }
+        Reply.text("${cfg.greeting}, ${who}!")
+    }
+
+    fn tool(_ctx: Context, name: str, input: Input) -> Reply {
+        if name != "forecast" {
+            return Reply.err("unknown tool: ${name}")
+        }
+        let args = input.decode<GreetArgs>() catch { e => return Reply.err(e.message) }
+        Reply.text("${args.city} (${args.days}d)")
+    }
+
+    fn tick(ctx: Context) -> Reply {
+        let city = ctx.config_str("default_city") ?? ""
+        if city.is_empty() {
+            Reply.ok()
+        } else {
+            Reply.ask("Check updates for ${city}")
+        }
+    }
+}
+
+priv layer MinimalPlugin: Plugin {}
+
+test "decode_request and encode_reply handle all event kinds" {
+    let req = decode_request(r#"{"api":1,"kind":"tool","name":"forecast","text":"","chat":42,"input":{"city":"Madrid","days":3}}"#)?
+    assert req.api == 1
+    assert req.kind == .Tool
+    assert req.name == "forecast"
+    assert req.chat == 42
+    assert req.input.get_str("city") == .Some("Madrid")
+    assert req.input.get_u64("days") == .Some(3)
+
+    let args = req.input.decode<GreetArgs>()?
+    assert args == GreetArgs { city: "Madrid", days: 3 }
+
+    assert encode_reply(Reply.text("hi")) == r#"{"text":"hi","ask":"","error":""}"#
+    assert encode_reply(Reply.ask("next")) == r#"{"text":"","ask":"next","error":""}"#
+    assert encode_reply(Reply.err("boom")) == r#"{"text":"","ask":"","error":"boom"}"#
+
+    for bad in ["", "[]", r#"{"api":2,"kind":"check"}"#, r#"{"api":1,"kind":"bogus"}"#, r#"{"api":1,"kind":"tool","input":123}"#] {
+        assert (try decode_request(bad)).is_err()
+    }
+    assert (try decode_request_bytes([0xffu8, 0xfeu8])).is_err()
+}
+
+test "context provides typed config, data encoding and safe data_path resolution" {
+    let ctx = Context.for_test(r#"{"greeting":"Hola","repeat":2}"#, "/plugin/data")
+    let cfg = ctx.config<TestCfg>()?
+    assert cfg == TestCfg { greeting: "Hola", repeat: 2 }
+    assert ctx.config_str("greeting") == .Some("Hola")
+    assert ctx.config_str("missing") == .None
+
+    let empty_ctx = Context.for_test("", "/plugin/data")
+    assert empty_ctx.config<TestCfg>()? == TestCfg { greeting: "Hello", repeat: 1 }
+
+    assert ctx.data_path("notes/today.json")? == "/plugin/data/notes/today.json"
+    assert (try ctx.data_path("../secret")).is_err()
+    assert (try ctx.data_path("/etc/passwd")).is_err()
+    assert (try ctx.data_path("")).is_err()
+
+    let saved = encode_data(SavedState { last_city: "Madrid" })
+    assert decode_data<SavedState>(saved)? == SavedState { last_city: "Madrid" }
+}
+
+test "dispatch and serve_bytes route check, command, tool and tick through Plugin layer" {
+    provide { EchoPlugin } {
+        let ctx = Context.for_test(r#"{"greeting":"Hi","default_city":"Madrid"}"#, "/data")
+        assert dispatch(ctx, Request.check()) == Reply.ok()
+        assert dispatch(ctx, Request.command("hello", "Ada")) == Reply.text("Hi, Ada!")
+        let inp = Input.from_json(r#"{"city":"Madrid","days":2}"#)?
+        assert dispatch(ctx, Request.tool("forecast", move inp)) == Reply.text("Madrid (2d)")
+        assert dispatch(ctx, Request.tick()) == Reply.ask("Check updates for Madrid")
+
+        let wire = r#"{"api":1,"kind":"command","name":"hello","text":"bbot","chat":7,"input":{}}"#
+        assert serve_bytes(ctx, wire) == "{\"text\":\"Hi, bbot!\",\"ask\":\"\",\"error\":\"\"}\n"
+        assert serve_bytes(ctx, "not-json").contains("\"error\":")
+    }
+
+    provide { MinimalPlugin } {
+        let ctx = Context.for_test()
+        assert dispatch(ctx, Request.check()) == Reply.ok()
+        assert dispatch(ctx, Request.tick()) == Reply.ok()
+        assert !dispatch(ctx, Request.command("nope", "")).error.is_empty()
+        assert !dispatch(ctx, Request.tool("nope", Input.empty())).error.is_empty()
+    }
+}

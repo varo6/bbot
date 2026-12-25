@@ -1,0 +1,1207 @@
+/// Pure plugin manifest, wire protocol, prompt rendering, config masking and install-lifecycle plans.
+/// No host I/O, no clocks, no traps on untrusted input.
+namespace core
+
+/// Plugin wire and manifest API version.
+pub const PLUGIN_API: u64 = 1
+
+/// Minimum nonzero interval in seconds for periodic `tick` events.
+pub const MIN_EVERY_SECONDS: u64 = 15
+
+/// Number of newest installed versions retained by pruning.
+pub const PLUGIN_KEEP_VERSIONS: u64 = 3
+
+/// Per-invocation plugin execution timeout (60 seconds in nanoseconds).
+pub const PLUGIN_INVOKE_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// Maximum reply size accepted from a plugin on stdout (1 MiB).
+pub const PLUGIN_MAX_REPLY_BYTES: u64 = 1_048_576
+
+/// Replacement string used whenever a secret config value is displayed.
+pub const SECRET_MASK: str = "***"
+
+/// Slash commands reserved by the bbot core (without leading `/`).
+pub const CORE_COMMANDS: [str; 10] = [
+    "new",
+    "stop",
+    "engine",
+    "model",
+    "effort",
+    "cd",
+    "plugins",
+    "update",
+    "status",
+    "help",
+]
+
+/// One Telegram slash command exposed by a plugin.
+@derive(Eq, Show)
+pub struct CommandSpec {
+    pub name: str
+    pub description: str = ""
+}
+
+/// One named argument in a plugin tool's `input` schema.
+@derive(Eq, Show)
+pub struct ToolArg {
+    pub name: str
+    pub description: str
+}
+
+/// One agent-callable tool exposed by a plugin.
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub name: str
+    pub description: str = ""
+    pub input: Vec<ToolArg> = []
+}
+
+/// One configuration key declared by a plugin.
+@derive(Eq, Show)
+pub struct ConfigSpec {
+    pub key: str
+    pub description: str = ""
+    pub secret: bool = false
+    pub required: bool = false
+}
+
+/// Parsed and validated `plugin.json` manifest.
+@derive(Eq, Show)
+pub struct Manifest {
+    pub api: u64
+    pub name: str
+    pub version: str
+    pub description: str = ""
+    pub run: Vec<str>
+    pub build: Vec<str> = []
+    pub test_cmd: Vec<str> = []
+    pub commands: Vec<CommandSpec> = []
+    pub tools: Vec<ToolSpec> = []
+    pub every: u64 = 0
+    pub config: Vec<ConfigSpec> = []
+}
+
+/// Actionable manifest parse or validation failure, identifying the offending field.
+@derive(Eq)
+pub struct ManifestError {
+    pub field: str
+    pub message: str
+}
+
+impl std.Show for ManifestError {
+    fn show(e: Self, mut out: str) {
+        if !e.field.is_empty() {
+            out.push(e.field)
+            out.push(": ")
+        }
+        out.push(e.message)
+    }
+}
+
+/// Event kind carried by a plugin request.
+@derive(Copy, Eq, Show)
+pub enum RequestKind {
+    Check
+    Command
+    Tool
+    Tick
+}
+
+pub fn RequestKind.as_str(k: RequestKind) -> str {
+    match k {
+        .Check => "check"
+        .Command => "command"
+        .Tool => "tool"
+        .Tick => "tick"
+    }
+}
+
+pub fn RequestKind.parse(s: str) -> Option<RequestKind> {
+    match s {
+        "check" => .Some(.Check)
+        "command" => .Some(.Command)
+        "tool" => .Some(.Tool)
+        "tick" => .Some(.Tick)
+        _ => .None
+    }
+}
+
+/// Empty JSON object `{}` used as the default `PluginRequest.input`.
+pub fn empty_json_object() -> std.json.Value {
+    .Object { keys: std.buf.new(), values: std.buf.new() }
+}
+
+/// JSON request delivered to a plugin on stdin.
+@derive(Eq, Show)
+pub struct PluginRequest {
+    pub api: u64 = PLUGIN_API
+    pub kind: RequestKind
+    pub name: str = ""
+    pub text: str = ""
+    pub chat: i64 = 0
+    pub input: std.json.Value = empty_json_object()
+}
+
+/// JSON reply read from a plugin on stdout.
+@derive(Eq, Show)
+pub struct PluginReply {
+    pub text: str = ""
+    pub ask: str = ""
+    pub error: str = ""
+}
+
+/// Wire protocol encoding or decoding failure.
+@derive(Eq)
+pub struct ProtocolError {
+    pub message: str
+}
+
+impl std.Show for ProtocolError {
+    fn show(e: Self, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+/// Command name collision against the core or another installed plugin.
+@derive(Eq)
+pub struct CommandConflict {
+    pub command: str
+    pub plugin: str
+    pub existing: str
+}
+
+impl std.Show for CommandConflict {
+    fn show(c: Self, mut out: str) {
+        out.push("command '/")
+        out.push(c.command)
+        out.push("' in plugin '")
+        out.push(c.plugin)
+        out.push("' conflicts with ")
+        out.push(c.existing)
+    }
+}
+
+/// Masked view of one plugin config entry for display.
+@derive(Eq, Show)
+pub struct ConfigEntryView {
+    pub key: str
+    pub value: str
+    pub secret: bool
+    pub is_set: bool
+    pub required: bool
+    pub description: str
+}
+
+/// Atomic filesystem step in the plugin install, rollback and prune lifecycle.
+/// Shared by the real installer in `app` and the exhaustive `verify` model in `core`.
+@derive(Copy, Eq, Hash, Show)
+pub enum FsOp {
+    CleanStaging
+    StageCopy
+    StageBuild
+    StageTest
+    StageCheck
+    PublishVersion { version: u64 }
+    LinkPrevious { target: u64 }
+    LinkCurrent { target: u64 }
+    RemoveVersion { version: u64 }
+}
+
+/// Returns true iff `name` matches `[a-z][a-z0-9-]{0,31}`.
+pub fn is_valid_plugin_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 32 { return false }
+    let first = name.byte(0)
+    if first < 'a' || first > 'z' { return false }
+    for i in 1..n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns true iff `name` matches `[a-z][a-z0-9_]{0,31}` (command and tool names).
+pub fn is_valid_symbol_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 32 { return false }
+    let first = name.byte(0)
+    if first < 'a' || first > 'z' { return false }
+    for i in 1..n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns true iff `key` is a valid plugin config key (`[a-zA-Z_][a-zA-Z0-9_.-]{0,63}`).
+pub fn is_valid_config_key(key: str) -> bool {
+    let n = key.len()
+    if n == 0 || n > 64 { return false }
+    let first = key.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !first_ok { return false }
+    for i in 1..n {
+        let b = key.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns true iff `name` is reserved by a built-in Telegram command.
+pub fn is_core_command(name: str) -> bool {
+    for c in CORE_COMMANDS {
+        if c == name { return true }
+    }
+    false
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f { return true }
+    }
+    false
+}
+
+priv fn manifest_err(field: str, message: str) -> ManifestError {
+    ManifestError { field: field.clone(), message: message.clone() }
+}
+
+priv fn value_kind_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { .. } => "boolean"
+        .Number { .. } => "number"
+        .Str { .. } => "string"
+        .List { .. } => "array"
+        .Object { .. } => "object"
+    }
+}
+
+priv fn check_no_dup_keys(keys: buf<str>, count: u64, context: str) fails { ManifestError } {
+    for i in 0..count {
+        let k = keys.get(i)
+        for j in 0..i {
+            if keys.get(j) == k {
+                let path = if context.is_empty() { k.clone() } else { "${context}.${k}" }
+                fail manifest_err(path, "duplicate key '${k}'")
+            }
+        }
+    }
+}
+
+priv fn parse_argv(v: std.json.Value, field: str, require_non_empty: bool) -> Vec<str> fails { ManifestError } {
+    let .List { items } = v else {
+        fail manifest_err(field, "expected an array of strings, got ${value_kind_name(v)}")
+    }
+    let n = items.len()
+    if require_non_empty && n == 0 {
+        fail manifest_err(field, "must contain at least one element (the program to run)")
+    }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        let elem = items.get(i)
+        let .Str { value } = elem else {
+            fail manifest_err("${field}[${i}]", "expected string, got ${value_kind_name(elem)}")
+        }
+        if has_nul_byte(value) {
+            fail manifest_err("${field}[${i}]", "argument must not contain NUL bytes")
+        }
+        if i == 0 && value.is_empty() {
+            fail manifest_err("${field}[0]", "program name must not be empty")
+        }
+        out.push(value.clone())
+    }
+    out
+}
+
+priv fn parse_commands(v: std.json.Value) -> Vec<CommandSpec> fails { ManifestError } {
+    let .List { items } = v else {
+        fail manifest_err("commands", "expected an array of command objects, got ${value_kind_name(v)}")
+    }
+    let out: Vec<CommandSpec> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let ctx = "commands[${i}]"
+        let item = items.get(i)
+        let .Object { keys, values } = item else {
+            fail manifest_err(ctx, "expected an object, got ${value_kind_name(item)}")
+        }
+        let m = std.num.min<u64>(keys.len(), values.len())
+        check_no_dup_keys(keys, m, ctx)?
+        let name: Option<str> = .None
+        let description: str = ""
+        for k_idx in 0..m {
+            let k = keys.get(k_idx)
+            let val = values.get(k_idx)
+            match k {
+                "name" => {
+                    let .Str { value } = val else {
+                        fail manifest_err("${ctx}.name", "expected string, got ${value_kind_name(val)}")
+                    }
+                    name = .Some(value.clone())
+                }
+                "description" => {
+                    let .Str { value } = val else {
+                        fail manifest_err("${ctx}.description", "expected string, got ${value_kind_name(val)}")
+                    }
+                    description = value.clone()
+                }
+                _ => fail manifest_err("${ctx}.${k}", "unknown field '${k}' in command spec (allowed: name, description)")
+            }
+        }
+        let .Some(cmd_name) = name else {
+            fail manifest_err("${ctx}.name", "missing required field 'name'")
+        }
+        if !is_valid_symbol_name(cmd_name) {
+            fail manifest_err("${ctx}.name", "invalid command name '${cmd_name}'; must match [a-z][a-z0-9_]{0,31}")
+        }
+        for prev in out {
+            if prev.name == cmd_name {
+                fail manifest_err("${ctx}.name", "duplicate command '${cmd_name}' in manifest")
+            }
+        }
+        out.push(CommandSpec { name: cmd_name, description })
+    }
+    out
+}
+
+priv fn parse_tool_input(v: std.json.Value, ctx: str) -> Vec<ToolArg> fails { ManifestError } {
+    let .Object { keys, values } = v else {
+        fail manifest_err(ctx, "expected an object mapping argument names to descriptions, got ${value_kind_name(v)}")
+    }
+    let m = std.num.min<u64>(keys.len(), values.len())
+    check_no_dup_keys(keys, m, ctx)?
+    let args: Vec<ToolArg> = Vec.with_capacity(m)
+    for i in 0..m {
+        let arg_name = keys.get(i)
+        let arg_val = values.get(i)
+        if arg_name.is_empty() || has_control_byte(arg_name) {
+            fail manifest_err("${ctx}.${arg_name}", "argument name must be non-empty and contain no control characters")
+        }
+        let .Str { value } = arg_val else {
+            fail manifest_err("${ctx}.${arg_name}", "expected string description, got ${value_kind_name(arg_val)}")
+        }
+        args.push(ToolArg { name: arg_name.clone(), description: value.clone() })
+    }
+    args
+}
+
+priv fn parse_tools(v: std.json.Value) -> Vec<ToolSpec> fails { ManifestError } {
+    let .List { items } = v else {
+        fail manifest_err("tools", "expected an array of tool objects, got ${value_kind_name(v)}")
+    }
+    let out: Vec<ToolSpec> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let ctx = "tools[${i}]"
+        let item = items.get(i)
+        let .Object { keys, values } = item else {
+            fail manifest_err(ctx, "expected an object, got ${value_kind_name(item)}")
+        }
+        let m = std.num.min<u64>(keys.len(), values.len())
+        check_no_dup_keys(keys, m, ctx)?
+        let name: Option<str> = .None
+        let description: str = ""
+        let input: Vec<ToolArg> = []
+        for k_idx in 0..m {
+            let k = keys.get(k_idx)
+            let val = values.get(k_idx)
+            match k {
+                "name" => {
+                    let .Str { value } = val else {
+                        fail manifest_err("${ctx}.name", "expected string, got ${value_kind_name(val)}")
+                    }
+                    name = .Some(value.clone())
+                }
+                "description" => {
+                    let .Str { value } = val else {
+                        fail manifest_err("${ctx}.description", "expected string, got ${value_kind_name(val)}")
+                    }
+                    description = value.clone()
+                }
+                "input" => {
+                    input = parse_tool_input(val, "${ctx}.input")?
+                }
+                _ => fail manifest_err("${ctx}.${k}", "unknown field '${k}' in tool spec (allowed: name, description, input)")
+            }
+        }
+        let .Some(tool_name) = name else {
+            fail manifest_err("${ctx}.name", "missing required field 'name'")
+        }
+        if !is_valid_symbol_name(tool_name) {
+            fail manifest_err("${ctx}.name", "invalid tool name '${tool_name}'; must match [a-z][a-z0-9_]{0,31}")
+        }
+        for prev in out {
+            if prev.name == tool_name {
+                fail manifest_err("${ctx}.name", "duplicate tool '${tool_name}' in manifest")
+            }
+        }
+        out.push(ToolSpec { name: tool_name, description, input })
+    }
+    out
+}
+
+priv fn parse_config_specs(v: std.json.Value) -> Vec<ConfigSpec> fails { ManifestError } {
+    let .List { items } = v else {
+        fail manifest_err("config", "expected an array of config specs, got ${value_kind_name(v)}")
+    }
+    let out: Vec<ConfigSpec> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let ctx = "config[${i}]"
+        let item = items.get(i)
+        let .Object { keys, values } = item else {
+            fail manifest_err(ctx, "expected an object, got ${value_kind_name(item)}")
+        }
+        let m = std.num.min<u64>(keys.len(), values.len())
+        check_no_dup_keys(keys, m, ctx)?
+        let key: Option<str> = .None
+        let description: str = ""
+        let secret: bool = false
+        let required: bool = false
+        for k_idx in 0..m {
+            let k = keys.get(k_idx)
+            let val = values.get(k_idx)
+            match k {
+                "key" => {
+                    let .Str { value } = val else {
+                        fail manifest_err("${ctx}.key", "expected string, got ${value_kind_name(val)}")
+                    }
+                    key = .Some(value.clone())
+                }
+                "description" => {
+                    let .Str { value } = val else {
+                        fail manifest_err("${ctx}.description", "expected string, got ${value_kind_name(val)}")
+                    }
+                    description = value.clone()
+                }
+                "secret" => {
+                    let .Bool { value } = val else {
+                        fail manifest_err("${ctx}.secret", "expected boolean, got ${value_kind_name(val)}")
+                    }
+                    secret = value
+                }
+                "required" => {
+                    let .Bool { value } = val else {
+                        fail manifest_err("${ctx}.required", "expected boolean, got ${value_kind_name(val)}")
+                    }
+                    required = value
+                }
+                _ => fail manifest_err("${ctx}.${k}", "unknown field '${k}' in config spec (allowed: key, description, secret, required)")
+            }
+        }
+        let .Some(cfg_key) = key else {
+            fail manifest_err("${ctx}.key", "missing required field 'key'")
+        }
+        if !is_valid_config_key(cfg_key) {
+            fail manifest_err("${ctx}.key", "invalid config key '${cfg_key}'; must match [a-zA-Z_][a-zA-Z0-9_.-]{0,63}")
+        }
+        for prev in out {
+            if prev.key == cfg_key {
+                fail manifest_err("${ctx}.key", "duplicate config key '${cfg_key}' in manifest")
+            }
+        }
+        out.push(ConfigSpec { key: cfg_key, description, secret, required })
+    }
+    out
+}
+
+/// Parses and validates a `plugin.json` manifest from UTF-8 text.
+pub fn parse_manifest(text: str) -> Manifest fails { ManifestError } {
+    let root = std.json.Value.parse(text) catch {
+        e => fail manifest_err("manifest", "invalid JSON: ${e}")
+    }
+    let .Object { keys, values } = root else {
+        fail manifest_err("manifest", "manifest must be a JSON object, got ${value_kind_name(root)}")
+    }
+    let m = std.num.min<u64>(keys.len(), values.len())
+    check_no_dup_keys(keys, m, "")?
+
+    let api: Option<u64> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let description: str = ""
+    let run: Option<Vec<str>> = .None
+    let build: Vec<str> = []
+    let test_cmd: Vec<str> = []
+    let commands: Vec<CommandSpec> = []
+    let tools: Vec<ToolSpec> = []
+    let every: u64 = 0
+    let config: Vec<ConfigSpec> = []
+
+    for i in 0..m {
+        let k = keys.get(i)
+        let val = values.get(i)
+        match k {
+            "api" => {
+                let .Some(v) = val.as_u64() else {
+                    fail manifest_err("api", "expected integer ${PLUGIN_API}, got ${val}")
+                }
+                if v != PLUGIN_API {
+                    fail manifest_err("api", "unsupported api version ${v}; expected ${PLUGIN_API}")
+                }
+                api = .Some(v)
+            }
+            "name" => {
+                let .Str { value } = val else {
+                    fail manifest_err("name", "expected string, got ${value_kind_name(val)}")
+                }
+                if !is_valid_plugin_name(value) {
+                    fail manifest_err("name", "invalid plugin name '${value}'; must match [a-z][a-z0-9-]{0,31}")
+                }
+                name = .Some(value.clone())
+            }
+            "version" => {
+                let .Str { value } = val else {
+                    fail manifest_err("version", "expected string, got ${value_kind_name(val)}")
+                }
+                if value.trim().is_empty() || has_control_byte(value) {
+                    fail manifest_err("version", "version must be a non-empty string without control characters")
+                }
+                version = .Some(value.clone())
+            }
+            "description" => {
+                let .Str { value } = val else {
+                    fail manifest_err("description", "expected string, got ${value_kind_name(val)}")
+                }
+                description = value.clone()
+            }
+            "run" => {
+                run = .Some(parse_argv(val, "run", true)?)
+            }
+            "build" => {
+                build = parse_argv(val, "build", false)?
+            }
+            "test" => {
+                test_cmd = parse_argv(val, "test", false)?
+            }
+            "commands" => {
+                commands = parse_commands(val)?
+            }
+            "tools" => {
+                tools = parse_tools(val)?
+            }
+            "every" => {
+                let .Some(v) = val.as_u64() else {
+                    fail manifest_err("every", "expected non-negative integer seconds (0 or >= ${MIN_EVERY_SECONDS}), got ${val}")
+                }
+                if v != 0 && v < MIN_EVERY_SECONDS {
+                    fail manifest_err("every", "every must be 0 (disabled) or at least ${MIN_EVERY_SECONDS} seconds, got ${v}")
+                }
+                every = v
+            }
+            "config" => {
+                config = parse_config_specs(val)?
+            }
+            _ => fail manifest_err(k, "unknown field '${k}' in manifest (allowed: api, name, version, description, run, build, test, commands, tools, every, config)")
+        }
+    }
+
+    let .Some(api_val) = api else {
+        fail manifest_err("api", "missing required field 'api' (expected ${PLUGIN_API})")
+    }
+    let .Some(name_val) = name else {
+        fail manifest_err("name", "missing required field 'name'")
+    }
+    let .Some(version_val) = version else {
+        fail manifest_err("version", "missing required field 'version'")
+    }
+    let .Some(run_val) = run else {
+        fail manifest_err("run", "missing required field 'run'")
+    }
+
+    Manifest {
+        api: api_val,
+        name: name_val,
+        version: version_val,
+        description,
+        run: run_val,
+        build,
+        test_cmd,
+        commands,
+        tools,
+        every,
+        config,
+    }
+}
+
+/// Parses a `plugin.json` manifest from raw bytes without trapping on invalid UTF-8.
+pub fn parse_manifest_bytes(bytes: [u8]) -> Manifest fails { ManifestError } {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { at } => fail manifest_err("manifest", "invalid UTF-8 at byte ${at}")
+    }
+    parse_manifest(text)?
+}
+
+/// Encodes a `PluginRequest` as one compact JSON object line (without trailing newline).
+pub fn encode_request(req: PluginRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"api\":")
+    out.push_u64(req.api)
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode(req.kind.as_str()))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode(req.name))
+    out.push_str(",\"text\":")
+    out.push_str(std.json.encode(req.text))
+    out.push_str(",\"chat\":")
+    out.push_i64(req.chat)
+    out.push_str(",\"input\":")
+    out.push_str(std.json.encode(req.input))
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv fn proto_check_no_dup_keys(keys: buf<str>, count: u64, what: str) fails { ProtocolError } {
+    for i in 0..count {
+        let k = keys.get(i)
+        for j in 0..i {
+            if keys.get(j) == k {
+                fail ProtocolError { message: "duplicate field '${k}' in ${what}" }
+            }
+        }
+    }
+}
+
+/// Decodes a `PluginRequest` from JSON text.
+pub fn decode_request(text: str) -> PluginRequest fails { ProtocolError } {
+    let root = std.json.Value.parse(text) catch {
+        e => fail ProtocolError { message: "invalid request JSON: ${e}" }
+    }
+    let .Object { keys, values } = root else {
+        fail ProtocolError { message: "request must be a JSON object, got ${value_kind_name(root)}" }
+    }
+    let m = std.num.min<u64>(keys.len(), values.len())
+    proto_check_no_dup_keys(keys, m, "request")?
+
+    let api: Option<u64> = .None
+    let kind: Option<RequestKind> = .None
+    let name: str = ""
+    let body_text: str = ""
+    let chat: i64 = 0
+    let input: std.json.Value = empty_json_object()
+
+    for i in 0..m {
+        let k = keys.get(i)
+        let val = values.get(i)
+        match k {
+            "api" => {
+                let .Some(v) = val.as_u64() else {
+                    fail ProtocolError { message: "request field 'api' must be integer ${PLUGIN_API}" }
+                }
+                if v != PLUGIN_API {
+                    fail ProtocolError { message: "unsupported request api ${v}; expected ${PLUGIN_API}" }
+                }
+                api = .Some(v)
+            }
+            "kind" => {
+                let .Str { value } = val else {
+                    fail ProtocolError { message: "request field 'kind' must be a string" }
+                }
+                let .Some(parsed) = RequestKind.parse(value) else {
+                    fail ProtocolError { message: "unknown request kind '${value}'; expected check, command, tool, or tick" }
+                }
+                kind = .Some(parsed)
+            }
+            "name" => {
+                let .Str { value } = val else {
+                    fail ProtocolError { message: "request field 'name' must be a string" }
+                }
+                name = value.clone()
+            }
+            "text" => {
+                let .Str { value } = val else {
+                    fail ProtocolError { message: "request field 'text' must be a string" }
+                }
+                body_text = value.clone()
+            }
+            "chat" => {
+                let .Some(v) = val.as_i64() else {
+                    fail ProtocolError { message: "request field 'chat' must be an integer" }
+                }
+                chat = v
+            }
+            "input" => {
+                if !(val is .Object { .. }) {
+                    fail ProtocolError { message: "request field 'input' must be a JSON object" }
+                }
+                input = val.clone()
+            }
+            _ => fail ProtocolError { message: "unknown field '${k}' in request" }
+        }
+    }
+
+    let .Some(api_val) = api else {
+        fail ProtocolError { message: "missing required request field 'api'" }
+    }
+    let .Some(kind_val) = kind else {
+        fail ProtocolError { message: "missing required request field 'kind'" }
+    }
+    PluginRequest { api: api_val, kind: kind_val, name, text: body_text, chat, input }
+}
+
+/// Decodes a `PluginRequest` from raw bytes without trapping on invalid UTF-8.
+pub fn decode_request_bytes(bytes: [u8]) -> PluginRequest fails { ProtocolError } {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { at } => fail ProtocolError { message: "invalid UTF-8 in request at byte ${at}" }
+    }
+    decode_request(text)?
+}
+
+/// Encodes a `PluginReply` as compact JSON.
+pub fn encode_reply(reply: PluginReply) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{\"text\":")
+    out.push_str(std.json.encode(reply.text))
+    out.push_str(",\"ask\":")
+    out.push_str(std.json.encode(reply.ask))
+    out.push_str(",\"error\":")
+    out.push_str(std.json.encode(reply.error))
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+/// Decodes a `PluginReply` from JSON text. Omitted `text`, `ask` or `error` fields default to `""`.
+pub fn decode_reply(text: str) -> PluginReply fails { ProtocolError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail ProtocolError { message: "empty reply from plugin; expected a JSON object" }
+    }
+    let root = std.json.Value.parse(trimmed) catch {
+        e => fail ProtocolError { message: "invalid reply JSON: ${e}" }
+    }
+    let .Object { keys, values } = root else {
+        fail ProtocolError { message: "reply must be a JSON object, got ${value_kind_name(root)}" }
+    }
+    let m = std.num.min<u64>(keys.len(), values.len())
+    proto_check_no_dup_keys(keys, m, "reply")?
+
+    let reply_text: str = ""
+    let ask: str = ""
+    let err: str = ""
+
+    for i in 0..m {
+        let k = keys.get(i)
+        let val = values.get(i)
+        match k {
+            "text" => {
+                let .Str { value } = val else {
+                    fail ProtocolError { message: "reply field 'text' must be a string, got ${value_kind_name(val)}" }
+                }
+                reply_text = value.clone()
+            }
+            "ask" => {
+                let .Str { value } = val else {
+                    fail ProtocolError { message: "reply field 'ask' must be a string, got ${value_kind_name(val)}" }
+                }
+                ask = value.clone()
+            }
+            "error" => {
+                let .Str { value } = val else {
+                    fail ProtocolError { message: "reply field 'error' must be a string, got ${value_kind_name(val)}" }
+                }
+                err = value.clone()
+            }
+            _ => fail ProtocolError { message: "unknown field '${k}' in reply (allowed: text, ask, error)" }
+        }
+    }
+
+    PluginReply { text: reply_text, ask, error: err }
+}
+
+/// Decodes a `PluginReply` from raw bytes without trapping on invalid UTF-8.
+pub fn decode_reply_bytes(bytes: [u8]) -> PluginReply fails { ProtocolError } {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { at } => fail ProtocolError { message: "invalid UTF-8 in reply at byte ${at}" }
+    }
+    decode_reply(text)?
+}
+
+/// Checks all manifests for duplicate commands against core commands and each other.
+pub fn check_command_conflicts(manifests: [Manifest]) -> Vec<CommandConflict> {
+    let conflicts: Vec<CommandConflict> = []
+    // Track owners as (command, plugin) pairs to stay immune to unseeded Map HashDoS.
+    let owners: Vec<(str, str)> = []
+    for manifest in manifests {
+        for cmd in manifest.commands {
+            if is_core_command(cmd.name) {
+                conflicts.push(CommandConflict {
+                    command: cmd.name.clone(),
+                    plugin: manifest.name.clone(),
+                    existing: "core",
+                })
+                continue
+            }
+            let found: Option<str> = for pair in owners {
+                if pair.0 == cmd.name { break .Some(pair.1.clone()) }
+            } else {
+                .None
+            }
+            match found {
+                .Some(owner) => {
+                    conflicts.push(CommandConflict {
+                        command: cmd.name.clone(),
+                        plugin: manifest.name.clone(),
+                        existing: "plugin '${owner}'",
+                    })
+                }
+                .None => {
+                    owners.push((cmd.name.clone(), manifest.name.clone()))
+                }
+            }
+        }
+    }
+    conflicts
+}
+
+/// Checks `candidate`'s commands against core commands and other installed plugins.
+/// Commands already owned by an earlier version of the same plugin name are allowed.
+pub fn check_plugin_commands(candidate: Manifest, installed: [Manifest]) fails { CommandConflict } {
+    for cmd in candidate.commands {
+        if is_core_command(cmd.name) {
+            fail CommandConflict {
+                command: cmd.name.clone(),
+                plugin: candidate.name.clone(),
+                existing: "core",
+            }
+        }
+        for other in installed {
+            if other.name == candidate.name { continue }
+            for ocmd in other.commands {
+                if ocmd.name == cmd.name {
+                    fail CommandConflict {
+                        command: cmd.name.clone(),
+                        plugin: candidate.name.clone(),
+                        existing: "plugin '${other.name}'",
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn collapse_single_line(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            if !prev_space && out.len() > 0 {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = b == ' '
+        }
+    }
+    let text = std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => s.clone()
+    }
+    text.trim()
+}
+
+priv fn shell_single_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => "''"
+    }
+}
+
+priv fn format_tool_input_placeholder(args: [ToolArg]) -> str {
+    if args.len() == 0 { return "{}" }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('{')
+    for i in 0..args.len() {
+        if i > 0 { out.push_byte(',') }
+        let arg = args[i]
+        out.push_str(std.json.encode(arg.name))
+        out.push_byte(':')
+        let desc = collapse_single_line(arg.description)
+        let placeholder = if desc.is_empty() { "<${arg.name}>" } else { "<${desc}>" }
+        out.push_str(std.json.encode(placeholder))
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv struct PromptToolRow {
+    plugin: str
+    tool: str
+    line: str
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less }
+    else if a.len() > b.len() { .Greater }
+    else { .Equal }
+}
+
+/// Formats the short system-prompt tool block: one line per tool with its exact `bbot call` form.
+pub fn describe_tools(manifests: [Manifest]) -> str {
+    let rows: Vec<PromptToolRow> = []
+    for manifest in manifests {
+        for tool in manifest.tools {
+            let json_arg = shell_single_quote(format_tool_input_placeholder(tool.input.view_of()))
+            let desc = collapse_single_line(tool.description)
+            let line = if desc.is_empty() {
+                "bbot call ${manifest.name} ${tool.name} ${json_arg}"
+            } else {
+                "bbot call ${manifest.name} ${tool.name} ${json_arg} - ${desc}"
+            }
+            rows.push(PromptToolRow {
+                plugin: manifest.name.clone(),
+                tool: tool.name.clone(),
+                line,
+            })
+        }
+    }
+    if rows.is_empty() { return "" }
+    rows.sort_by { a, b =>
+        match cmp_str(a.plugin, b.plugin) {
+            .Equal => cmp_str(a.tool, b.tool)
+            other => other
+        }
+    }
+    let lines: Vec<str> = Vec.with_capacity(rows.len())
+    for row in rows {
+        lines.push(row.line.clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Returns true iff `key` is declared as a secret in `manifest`.
+pub fn is_secret_key(manifest: Manifest, key: str) -> bool {
+    for spec in manifest.config {
+        if spec.key == key { return spec.secret }
+    }
+    false
+}
+
+/// Builds a display-safe view of plugin configuration where secret values are always masked.
+pub fn mask_config_entries(manifest: Manifest, values: Map<str, str>) -> Vec<ConfigEntryView> {
+    let out: Vec<ConfigEntryView> = []
+    for spec in manifest.config {
+        match values.get_view(spec.key) {
+            .Some(raw) => {
+                let shown = if spec.secret { SECRET_MASK } else { raw.to_owned() }
+                out.push(ConfigEntryView {
+                    key: spec.key.clone(),
+                    value: shown,
+                    secret: spec.secret,
+                    is_set: true,
+                    required: spec.required,
+                    description: spec.description.clone(),
+                })
+            }
+            .None => {
+                out.push(ConfigEntryView {
+                    key: spec.key.clone(),
+                    value: "",
+                    secret: spec.secret,
+                    is_set: false,
+                    required: spec.required,
+                    description: spec.description.clone(),
+                })
+            }
+        }
+    }
+    // Include extra keys stored in config.json that are not declared in manifest; mask conservatively.
+    let extra_keys: Vec<str> = []
+    for k in values.keys_view() {
+        let declared = for spec in manifest.config {
+            if spec.key == k { break true }
+        } else {
+            false
+        }
+        if !declared { extra_keys.push(k.clone()) }
+    }
+    extra_keys.sort_by { a, b => cmp_str(a, b) }
+    for k in move extra_keys {
+        out.push(ConfigEntryView {
+            key: k,
+            value: SECRET_MASK,
+            secret: true,
+            is_set: true,
+            required: false,
+            description: "",
+        })
+    }
+    out
+}
+
+/// Lists required manifest config keys that are missing or empty in `values`.
+pub fn missing_required_config(manifest: Manifest, values: Map<str, str>) -> Vec<str> {
+    let missing: Vec<str> = []
+    for spec in manifest.config {
+        if !spec.required { continue }
+        match values.get_view(spec.key) {
+            .Some(v) => if v.is_empty() { missing.push(spec.key.clone()) }
+            .None => missing.push(spec.key.clone())
+        }
+    }
+    missing
+}
+
+/// Parses a strictly positive canonical decimal version directory name (e.g. `"1"`, `"42"`).
+/// Rejects `"0"`, leading zeros (`"01"`), signs, and non-digits.
+pub fn parse_version_dir_name(name: str) -> Option<u64> {
+    let n = name.len()
+    if n == 0 || n > 20 { return .None }
+    if name.byte(0) == '0' { return .None }
+    for i in 0..n {
+        let b = name.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    try { .Some(std.num.parse_u64(name)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// Parses a `current`/`previous` symlink target (`"versions/<n>"`) into its version number.
+pub fn parse_version_symlink_target(target: str) -> Option<u64> {
+    if !target.starts_with("versions/") { return .None }
+    let tail: view str = target[9..]
+    parse_version_dir_name(tail.to_owned())
+}
+
+/// Returns the next monotonic version number: one greater than the largest existing version (or 1).
+pub fn next_version_number(existing: [u64]) -> u64 {
+    let max_v: u64 = 0
+    for v in existing {
+        if v > max_v { max_v = v }
+    }
+    if max_v == std.u64.MAX { std.u64.MAX } else { max_v + 1 }
+}
+
+/// Computes which version directories may be pruned.
+/// Always keeps the newest `keep` versions, and NEVER removes `current` or `previous`.
+pub fn versions_to_prune(
+    existing: [u64],
+    current: Option<u64>,
+    previous: Option<u64>,
+    keep: u64,
+) -> Vec<u64> {
+    let sorted: Vec<u64> = Vec.with_capacity(existing.len())
+    for v in existing {
+        if !sorted.contains(v) { sorted.push(v) }
+    }
+    // Sort ascending so the newest `keep` entries sit at the tail.
+    sorted.sort()
+    let total = sorted.len()
+    let cutoff: u64 = if total > keep { total - keep } else { 0 }
+    let prune: Vec<u64> = []
+    for i in 0..cutoff {
+        let v = sorted[i]
+        let is_cur = match current { .Some(c) => c == v, .None => false }
+        let is_prev = match previous { .Some(p) => p == v, .None => false }
+        if !is_cur && !is_prev {
+            prune.push(v)
+        }
+    }
+    prune
+}
+
+/// Plans the ordered atomic steps after staging (copy + build + test + check) succeeds:
+/// 1. Publish staging directory to `versions/<new_version>`.
+/// 2. If a `current` version exists, atomically point `previous` at it.
+/// 3. Atomically point `current` at `versions/<new_version>`.
+/// 4. Prune old versions past `keep`, never deleting `current` or `previous`.
+pub fn plan_install_activation(
+    new_version: u64,
+    current: Option<u64>,
+    existing_before_publish: [u64],
+    keep: u64,
+) -> Vec<FsOp> {
+    let ops: Vec<FsOp> = []
+    ops.push(.PublishVersion { version: new_version })
+    if current is .Some(old_cur) {
+        ops.push(.LinkPrevious { target: old_cur })
+    }
+    ops.push(.LinkCurrent { target: new_version })
+
+    let all: Vec<u64> = Vec.with_capacity(existing_before_publish.len() + 1)
+    for v in existing_before_publish { all.push(v) }
+    all.push(new_version)
+    let to_drop = versions_to_prune(all.view_of(), .Some(new_version), current, keep)
+    for v in to_drop {
+        ops.push(.RemoveVersion { version: v })
+    }
+    ops
+}
+
+/// Plans the ordered atomic steps for rollback:
+/// 1. Atomically point `current` at `previous` first (so a crash never loses the target).
+/// 2. Atomically point `previous` at the old `current` so rollback can be undone.
+/// Returns empty when there is no distinct `previous` version to roll back to.
+pub fn plan_rollback(current: Option<u64>, previous: Option<u64>) -> Vec<FsOp> {
+    let .Some(cur) = current else { return [] }
+    let .Some(prev) = previous else { return [] }
+    if cur == prev { return [] }
+    [FsOp.LinkCurrent { target: prev }, FsOp.LinkPrevious { target: cur }]
+}
+
+/// Plans standalone version pruning without modifying symlinks.
+pub fn plan_prune(
+    existing: [u64],
+    current: Option<u64>,
+    previous: Option<u64>,
+    keep: u64,
+) -> Vec<FsOp> {
+    let ops: Vec<FsOp> = []
+    for v in versions_to_prune(existing, current, previous, keep) {
+        ops.push(.RemoveVersion { version: v })
+    }
+    ops
+}
+
+/// Returns the UTF-8-safe tail of combined command stdout and stderr, capped at `max_bytes`.
+pub fn tail_output(stdout: str, stderr: str, max_bytes: u64) -> str {
+    let out_t = stdout.trim()
+    let err_t = stderr.trim()
+    let combined = if out_t.is_empty() {
+        err_t
+    } else if err_t.is_empty() {
+        out_t
+    } else {
+        "${out_t}\n${err_t}"
+    }
+    if max_bytes == 0 || combined.len() <= max_bytes {
+        return combined
+    }
+    let start: u64 = combined.len() - max_bytes
+    while start < combined.len() && !combined.is_char_boundary(start) {
+        start += 1
+    }
+    let tail: view str = combined[start..]
+    tail.to_owned()
+}
