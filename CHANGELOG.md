@@ -2,7 +2,7 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
-## Next
+## 0.1.8
 
 - Plugins come ready to use. Send `/plugins` and press one, ask for it, or run `bbot plugin install remind`. It takes seconds and needs neither Blood nor clang nor a copy of the repository.
 - When an update of bbot brings later versions of your plugins, one button updates them, and Undo goes back. A plugin that you or the agent wrote or changed is never touched. Those you installed from a copy of the repository count as yours: install them once by name to get updates.
