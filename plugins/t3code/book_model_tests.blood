@@ -108,6 +108,8 @@ priv struct BookModel {
     priv start: State
     /// Whether T3 has names for questions. For permissions it has none.
     priv has_names: bool
+    /// How it is followed at first, or every way.
+    priv mode: Option<Mode>
 }
 
 /// The title says which question it is, which T3 does not. The code only passes titles on.
@@ -196,6 +198,7 @@ impl verify.Model<World, Act> for BookModel {
     fn init(m: Self, mut out: Vec<World>) {
         let state = m.start
         for mode in [Mode.Nothing, .Thread, .Project] {
+            if m.mode is .Some(only) && only != mode { continue }
             let first: u64 = if state is .Rests { 2 } else { 1 }
             let promise = Promise { mode, first, goal: first }
             let w = World { state, promise, promise_before: promise }
@@ -348,23 +351,47 @@ impl verify.Named<Act> for BookModel {
     fn action_name(_m: Self, a: Act) -> str { "$a" }
 }
 
-priv fn book_proof(way: Way, start: State = .Works, has_names: bool = true) -> verify.Proof<Act> {
-    verify.spec<BookModel, World, Act>(BookModel { way, start, has_names }).try_explore(.{ name: "t3code_book" }).verdict
+priv fn book_proof(way: Way, start: State = .Works, has_names: bool = true, mode: Option<Mode> = .None) -> verify.Proof<Act> {
+    verify.spec<BookModel, World, Act>(BookModel { way, start, has_names, mode }).try_explore(.{ name: "t3code_book" }).verdict
 }
 
 // No end and no question is lost, none is told twice without a death, and none is old. In parts, which
-// run at the same time.
-test "exhaustive model: a thread that is working" { book_proof(.Right, .Works).assert_proved() }
+// run at the same time, and are small enough for a slow machine.
+test "exhaustive model: a thread that is working, not followed" { book_proof(.Right, .Works, true, .Some(.Nothing)).assert_proved() }
 
-test "exhaustive model: a thread that waits for an answer" { book_proof(.Right, .Waits).assert_proved() }
+test "exhaustive model: a thread that is working, followed" { book_proof(.Right, .Works, true, .Some(.Thread)).assert_proved() }
 
-test "exhaustive model: a thread whose work is over" { book_proof(.Right, .Rests).assert_proved() }
+test "exhaustive model: a thread that is working, followed with its project" { book_proof(.Right, .Works, true, .Some(.Project)).assert_proved() }
 
-test "exhaustive model: a thread that is working, and questions without a name" { book_proof(.Right, .Works, false).assert_proved() }
+test "exhaustive model: a thread that waits for an answer, not followed" { book_proof(.Right, .Waits, true, .Some(.Nothing)).assert_proved() }
 
-test "exhaustive model: a thread that waits for an answer, and questions without a name" { book_proof(.Right, .Waits, false).assert_proved() }
+test "exhaustive model: a thread that waits for an answer, followed" { book_proof(.Right, .Waits, true, .Some(.Thread)).assert_proved() }
 
-test "exhaustive model: a thread whose work is over, and questions without a name" { book_proof(.Right, .Rests, false).assert_proved() }
+test "exhaustive model: a thread that waits for an answer, followed with its project" { book_proof(.Right, .Waits, true, .Some(.Project)).assert_proved() }
+
+test "exhaustive model: a thread whose work is over, not followed" { book_proof(.Right, .Rests, true, .Some(.Nothing)).assert_proved() }
+
+test "exhaustive model: a thread whose work is over, followed" { book_proof(.Right, .Rests, true, .Some(.Thread)).assert_proved() }
+
+test "exhaustive model: a thread whose work is over, followed with its project" { book_proof(.Right, .Rests, true, .Some(.Project)).assert_proved() }
+
+test "exhaustive model: a thread that is working, not followed, and questions without a name" { book_proof(.Right, .Works, false, .Some(.Nothing)).assert_proved() }
+
+test "exhaustive model: a thread that is working, followed, and questions without a name" { book_proof(.Right, .Works, false, .Some(.Thread)).assert_proved() }
+
+test "exhaustive model: a thread that is working, followed with its project, and questions without a name" { book_proof(.Right, .Works, false, .Some(.Project)).assert_proved() }
+
+test "exhaustive model: a thread that waits for an answer, not followed, and questions without a name" { book_proof(.Right, .Waits, false, .Some(.Nothing)).assert_proved() }
+
+test "exhaustive model: a thread that waits for an answer, followed, and questions without a name" { book_proof(.Right, .Waits, false, .Some(.Thread)).assert_proved() }
+
+test "exhaustive model: a thread that waits for an answer, followed with its project, and questions without a name" { book_proof(.Right, .Waits, false, .Some(.Project)).assert_proved() }
+
+test "exhaustive model: a thread whose work is over, not followed, and questions without a name" { book_proof(.Right, .Rests, false, .Some(.Nothing)).assert_proved() }
+
+test "exhaustive model: a thread whose work is over, followed, and questions without a name" { book_proof(.Right, .Rests, false, .Some(.Thread)).assert_proved() }
+
+test "exhaustive model: a thread whose work is over, followed with its project, and questions without a name" { book_proof(.Right, .Rests, false, .Some(.Project)).assert_proved() }
 
 test "the model sees what goes wrong in other ways to do it" {
     verify.assert_all_break([

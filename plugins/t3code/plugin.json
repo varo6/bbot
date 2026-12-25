@@ -5,7 +5,7 @@
   "description": "Handles your T3 Code threads, and tells you when one finishes, fails or waits for an answer",
   "run": ["./t3code"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o t3code"],
-  "test": ["blood", "test"],
+  "test": ["blood", "test", "--release"],
   "commands": [
     { "name": "t3", "description": "What your T3 Code threads are doing" }
   ],

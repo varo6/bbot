@@ -9,7 +9,8 @@ pack() {
   trap 'rm -rf "$files"' EXIT
   cd "$1"
   blood pkg fetch
-  blood test
+  # As it is built below. CI tests the plain build, and exhaustive models need the speed on a slow runner.
+  blood test --release
   blood build --release --opt z -o "$files/$name"
   cp plugin.json README.md "$files"
   # Without the first setting, macOS adds files of its own.
