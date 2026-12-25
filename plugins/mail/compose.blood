@@ -1,0 +1,175 @@
+/// Addresses, and writing the messages the plugin sends.
+namespace mail
+
+pub const MAX_RECIPIENTS: u64 = 50
+
+/// True if `s` holds a character that could start a new line or end a command.
+pub fn has_break(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0 || b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+/// Whether `text` is a bare `name@domain`. The rule is narrow on purpose: what passes is safe
+/// inside `<...>` in a header and in an SMTP command.
+pub fn is_address(text: str) -> bool {
+    if text.len() > 254 { return false }
+    let at: u64 = 0
+    let ats: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= ' ' || b >= 127 { return false }
+        match b {
+            '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\\' => return false
+            '@' => {
+                at = i
+                ats += 1
+            }
+            _ => {}
+        }
+    }
+    if ats != 1 || at == 0 || at > 64 { return false }
+    let domain = std.text.from_utf8_lossy(std.bytes.of_str(text)[at + 1..])
+    for label in domain.split(".") {
+        if label.is_empty() { return false }
+    }
+    domain.contains(".")
+}
+
+/// Splits `Ada <ada@example.com>, "Doe, J" <j@example.com>` and returns the bare text of every
+/// address, valid or not.
+pub fn split_addresses(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let found: Vec<str> = []
+    let plain = std.bytes.Bytes.new()
+    let angle: Option<str> = .None
+    let i: u64 = 0
+    while i <= b.len() {
+        if i == b.len() || b[i] == ',' || b[i] == ';' {
+            let bare = std.text.from_utf8_lossy(plain).trim()
+            if angle is .Some(inner) { found.push(inner) } else if !bare.is_empty() { found.push(bare) }
+            plain.clear()
+            angle = .None
+            i += 1
+            continue
+        }
+        if b[i] == '"' {
+            plain.push_byte('"')
+            i += 1
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' { i += 1 }
+                i += 1
+            }
+            i = std.num.min<u64>(i + 1, b.len())
+            continue
+        }
+        if b[i] == '<' {
+            let end = b.find_byte(i, b.len(), '>')
+            angle = .Some(std.text.from_utf8_lossy(b[i + 1..end]).trim())
+            i = std.num.min<u64>(end + 1, b.len())
+            continue
+        }
+        plain.push_byte(b[i])
+        i += 1
+    }
+    found
+}
+
+/// The `<...@...>` identifiers in a `Message-ID` or `References` header.
+pub fn message_ids(text: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for word in text.replace("><", "> <").replace("\t", " ").split(" ") {
+        if word.len() < 5 || word.len() > 250 || !word.starts_with("<") || !word.ends_with(">") { continue }
+        let ok = word.contains("@")
+        for i in 1..word.len() - 1 {
+            let b = word.byte(i)
+            if b <= ' ' || b >= 127 || b == '<' || b == '>' { ok = false }
+        }
+        if ok { ids.push(word.clone()) }
+    }
+    ids
+}
+
+/// The subject of an answer.
+pub fn reply_subject(subject: str) -> str {
+    let clean = one_line(subject, 400)
+    if std.text.ascii_lower_str(clean).starts_with("re:") { clean } else { "Re: $clean".trim() }
+}
+
+/// The references of an answer: those of the original and the original itself.
+pub fn reply_references(references: str, original: str) -> Vec<str> {
+    let ids = message_ids(references)
+    for id in message_ids(original) {
+        ids.retain { known => known != id }
+        ids.push(id.clone())
+    }
+    // The first one names the conversation and the last ones its place in it.
+    if ids.len() > 20 {
+        let kept: Vec<str> = [ids[0].clone()]
+        for id in ids.view_of()[ids.len() - 19..] { kept.push(id.clone()) }
+        return kept
+    }
+    ids
+}
+
+pub struct Outgoing {
+    pub to: Vec<str>
+    pub cc: Vec<str> = []
+    pub subject: str
+    pub body: str
+    pub in_reply_to: str = ""
+    pub references: Vec<str> = []
+}
+
+/// Who writes, when, and what makes the message unique.
+pub struct Envelope {
+    pub email: str
+    pub name: str
+    pub now: std.time.Timestamp
+    pub unique: str
+}
+
+priv fn mail_date(t: std.time.Timestamp) -> str {
+    // A time prints its fraction when it has one, and a mail date has no place for it.
+    let at = std.time.utc(std.time.Timestamp { ns: t.ns - t.ns % 1_000_000_000 })
+    let day = std.time.weekday_short(std.time.weekday(at.date))
+    let month = std.time.month_short(at.date.month)
+    "$day, ${at.date.day.to_u64()} $month ${at.date.year} ${at.time} +0000"
+}
+
+/// The sender's name as a header takes it.
+priv fn phrase(name: str) -> str {
+    let encoded = encode_rfc2047(name)
+    if encoded != name { encoded } else { "\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+}
+
+/// The whole message, headers and body, with CRLF line ends.
+pub fn compose(m: Outgoing, from: Envelope) -> str {
+    let out: str = ""
+    let sender = if from.name.is_empty() { from.email.clone() } else { "${phrase(from.name)} <${from.email}>" }
+    let domain = std.text.from_utf8_lossy(std.bytes.of_str(from.email)[(try from.email.find("@")).ok() ?? 0..])
+    // Long headers break between addresses, so that no line gets longer than SMTP allows.
+    out.push("From: $sender\r\n")
+    out.push("To: ${std.text.join(m.to, ",\r\n ")}\r\n")
+    if !m.cc.is_empty() { out.push("Cc: ${std.text.join(m.cc, ",\r\n ")}\r\n") }
+    out.push("Subject: ${encode_rfc2047(m.subject)}\r\n")
+    out.push("Date: ${mail_date(from.now)}\r\n")
+    out.push("Message-ID: <${from.unique}$domain>\r\n")
+    if !m.in_reply_to.is_empty() { out.push("In-Reply-To: ${m.in_reply_to}\r\n") }
+    if !m.references.is_empty() { out.push("References: ${std.text.join(m.references, "\r\n ")}\r\n") }
+    out.push("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+    out.push(encode_quoted_printable_body(m.body))
+    if !out.ends_with("\r\n") { out.push("\r\n") }
+    out
+}
+
+/// A message as it goes after DATA: a dot at the start of a line is doubled, because a line with
+/// a dot alone ends the message.
+pub fn dot_stuff(message: str) -> str {
+    let stuffed = message.replace("\r\n.", "\r\n..")
+    let first = if stuffed.starts_with(".") { "." } else { "" }
+    let last = if stuffed.ends_with("\r\n") { "" } else { "\r\n" }
+    "$first$stuffed$last.\r\n"
+}

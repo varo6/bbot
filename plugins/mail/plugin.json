@@ -1,0 +1,82 @@
+{
+  "api": 1,
+  "name": "mail",
+  "version": "0.1.0",
+  "description": "Read, search and send email over IMAP and SMTP",
+  "run": ["./mail"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o mail"],
+  "test": ["blood", "test"],
+  "commands": [
+    { "name": "mail", "description": "Show recent unread emails" }
+  ],
+  "tools": [
+    {
+      "name": "list",
+      "description": "List messages in a folder, newest first",
+      "input": {
+        "folder": "mailbox name (default: INBOX)",
+        "limit": "maximum number of messages (default: 10, max: 50)",
+        "unread": "true to list only unread messages (default: false)"
+      }
+    },
+    {
+      "name": "search",
+      "description": "Search messages by text, sender, or date",
+      "input": {
+        "text": "text to match in headers or body",
+        "from": "sender address or name to match",
+        "since": "messages on or after date (YYYY-MM-DD)",
+        "folder": "mailbox name (default: INBOX)",
+        "limit": "maximum number of messages (default: 10, max: 50)"
+      }
+    },
+    {
+      "name": "read",
+      "description": "Read one message and list its attachments",
+      "input": {
+        "uid": "uid from list or search",
+        "folder": "mailbox name (default: INBOX)"
+      }
+    },
+    {
+      "name": "send",
+      "description": "Send a plain text email. It goes out at once",
+      "input": {
+        "to": "recipient address or comma-separated addresses",
+        "cc": "optional CC address or comma-separated addresses",
+        "subject": "message subject",
+        "body": "plain text message body"
+      }
+    },
+    {
+      "name": "reply",
+      "description": "Reply to the sender of a message, in the same conversation",
+      "input": {
+        "uid": "uid from list or search",
+        "body": "plain text reply body",
+        "folder": "mailbox name of original message (default: INBOX)"
+      }
+    },
+    {
+      "name": "attachment",
+      "description": "Download one message attachment to the plugin data folder",
+      "input": {
+        "uid": "uid from list or search",
+        "index": "1-based attachment index from read output",
+        "folder": "mailbox name (default: INBOX)"
+      }
+    }
+  ],
+  "every": 120,
+  "config": [
+    { "key": "email", "description": "Your email address", "secret": false, "required": true },
+    { "key": "password", "description": "IMAP/SMTP password or app password", "secret": true, "required": true },
+    { "key": "imap_host", "description": "IMAP server hostname", "secret": false, "required": true },
+    { "key": "smtp_host", "description": "SMTP server hostname", "secret": false, "required": true },
+    { "key": "username", "description": "Login username (default: email)", "secret": false, "required": false },
+    { "key": "imap_port", "description": "IMAP TLS port (default: 993)", "secret": false, "required": false },
+    { "key": "smtp_port", "description": "SMTP port: 465 for TLS, any other for STARTTLS (default: 465)", "secret": false, "required": false },
+    { "key": "name", "description": "Sender display name", "secret": false, "required": false },
+    { "key": "notify", "description": "Notify on new mail: on or off (default: on)", "secret": false, "required": false }
+  ]
+}

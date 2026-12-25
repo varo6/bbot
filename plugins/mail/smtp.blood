@@ -1,0 +1,173 @@
+/// Sending one message over SMTP, without the socket. [[Dialog]] decides what comes next, and
+/// keeps two promises: the password only travels inside TLS, and a message goes out once.
+namespace mail
+
+pub struct Reply {
+    pub code: u16
+    pub lines: Vec<str>
+}
+
+pub enum ReplyFrame {
+    More
+    Ready { reply: Reply, len: u64 }
+    Bad
+}
+
+/// More than any server says at once.
+priv const MAX_REPLY: u64 = 65_536
+
+/// Reads the first reply in `b`: `250-first`, `250 last`.
+pub fn read_reply(b: [u8]) -> ReplyFrame {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while true {
+        let end = b.find_byte(at, b.len(), '\n')
+        if end == b.len() { return if b.len() > MAX_REPLY { .Bad } else { .More } }
+        if end > MAX_REPLY { return .Bad }
+        let line = without_cr(b[at..end])
+        at = end + 1
+        if line.len() < 3 { return .Bad }
+        let code = (try std.num.parse_u64(std.text.from_utf8_lossy(line[..3]))).ok() ?? 0
+        if code < 200 || code > 599 { return .Bad }
+        let last = line.len() == 3 || line[3] == ' '
+        if !last && line[3] != '-' { return .Bad }
+        lines.push(if line.len() > 4 { std.text.from_utf8_lossy(line[4..]) } else { "" })
+        if last { return .Ready { reply: Reply { code: code.to_u16(), lines }, len: at } }
+    }
+    .More
+}
+
+/// What matters of a reply to decide the next step.
+@derive(Copy, Eq, Hash, Show)
+pub struct Answer {
+    /// The first digit of the code.
+    pub class: u8
+    pub starttls: bool = false
+    pub plain: bool = false
+    pub login: bool = false
+}
+
+pub fn Reply.answer(r: Reply) -> Answer {
+    let answer = Answer { class: (r.code / 100).to_u8() }
+    for line in r.lines {
+        let words = std.text.ascii_upper_str(line).replace("AUTH=", "AUTH ").split(" ")
+        if words[0] == "STARTTLS" { answer.starttls = true }
+        if words[0] != "AUTH" { continue }
+        for word in words {
+            if word == "PLAIN" { answer.plain = true }
+            if word == "LOGIN" { answer.login = true }
+        }
+    }
+    answer
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Stage {
+    Greeting
+    Hello
+    Upgrade
+    LoginUser
+    LoginPassword
+    Login
+    From
+    To
+    Data
+    Body
+    Over
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Outcome {
+    Sent
+    /// The server said no at this stage, so nothing went out.
+    Refused { at: Stage }
+    NoStartTls
+    NoLogin
+    /// The connection ended before the message was on its way.
+    NotSent
+    /// The connection ended after it. It may have arrived or not.
+    Unknown
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Action {
+    Hello
+    StartTls
+    /// Start TLS on this connection, then say hello again.
+    Upgrade
+    LoginPlain
+    LoginAsk
+    User
+    Password
+    From
+    /// Name the recipient with this index.
+    To { index: u64 }
+    Data
+    Body
+    Finish { outcome: Outcome }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Dialog {
+    pub stage: Stage = .Greeting
+    pub tls: bool
+    /// Recipients named so far, and how many there are.
+    pub named: u64 = 0
+    pub recipients: u64
+}
+
+priv fn Dialog.finish(mut d: Dialog, outcome: Outcome) -> Action {
+    d.stage = .Over
+    .Finish { outcome }
+}
+
+priv fn Dialog.go(mut d: Dialog, stage: Stage, action: Action) -> Action {
+    d.stage = stage
+    action
+}
+
+pub fn Dialog.on_answer(mut d: Dialog, a: Answer) -> Action {
+    let ok = a.class == 2
+    let more = a.class == 3
+    match d.stage {
+        .Greeting if ok => d.go(.Hello, .Hello)
+        .Hello if ok => {
+            if !d.tls { return if a.starttls { d.go(.Upgrade, .StartTls) } else { d.finish(.NoStartTls) } }
+            if a.plain { return d.go(.Login, .LoginPlain) }
+            if a.login { d.go(.LoginUser, .LoginAsk) } else { d.finish(.NoLogin) }
+        }
+        .Upgrade if ok => {
+            d.tls = true
+            d.go(.Hello, .Upgrade)
+        }
+        .LoginUser if more => d.go(.LoginPassword, .User)
+        .LoginPassword if more => d.go(.Login, .Password)
+        .Login if ok => d.go(.From, .From)
+        .From if ok && d.recipients > 0 => {
+            d.named = 1
+            d.go(.To, .To { index: 0 })
+        }
+        .To if ok => {
+            if d.named >= d.recipients { return d.go(.Data, .Data) }
+            d.named += 1
+            .To { index: d.named - 1 }
+        }
+        .Data if more => d.go(.Body, .Body)
+        .Body => match a.class {
+            2 => d.finish(.Sent)
+            4 | 5 => d.finish(.Refused { at: .Body })
+            _ => d.finish(.Unknown)
+        }
+        _ => {
+            let at = d.stage
+            d.finish(.Refused { at })
+        }
+    }
+}
+
+/// The connection failed, or the server stopped making sense.
+pub fn Dialog.on_lost(mut d: Dialog) -> Outcome {
+    let outcome: Outcome = if d.stage is .Body { .Unknown } else { .NotSent }
+    d.stage = .Over
+    outcome
+}

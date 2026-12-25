@@ -1,0 +1,142 @@
+namespace mail
+
+test "replies of one and several lines" {
+    let .Ready { reply, len } = read_reply("250-mail.example.com hello\r\n250-AUTH LOGIN PLAIN\r\n250 STARTTLS\r\n220 next") else { fail std.Malformed { at: 0 } }
+    assert len == 64 && reply.code == 250 && reply.lines.len() == 3
+    assert reply.answer() == Answer { class: 2, starttls: true, plain: true, login: true }
+    assert read_reply("250-half\r\n25") is .More
+    assert read_reply("HTTP/1.1 400\r\n") is .Bad
+    assert read_reply("250\r\n") is .Ready
+}
+
+test "an old AUTH= line counts and other words do not" {
+    let .Ready { reply, .. } = read_reply("250-AUTH=LOGIN\r\n250-PLAIN\r\n250 X-STARTTLS\r\n") else { fail std.Malformed { at: 0 } }
+    assert reply.answer() == Answer { class: 2, login: true }
+}
+
+test "no reply traps the reader" {
+    verify.property(seed: 31, trials: 400) { mut t =>
+        let raw = std.bytes.Bytes.new()
+        if t.bool() { raw.push_str("250-") }
+        raw.push_bytes(t.bytes(60))
+        if t.bool() { raw.push_str("\r\n250 AUTH=PLAIN\r\n") }
+        if read_reply(raw) is .Ready { reply, len } {
+            let _ = reply.answer()
+            len <= raw.len()
+        } else { true }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Mistake {
+    None
+    PasswordInClear
+    ResendAfterLoss
+    LossIsNotSent
+}
+
+/// The dialog together with what the server did with the message.
+@derive(Copy, Eq, Hash, Show)
+priv struct Talk {
+    pub dialog: Dialog
+    pub outcome: Option<Outcome> = .None
+    /// Whether the bytes on the wire are really inside TLS.
+    pub secure: bool
+    pub exposed: bool = false
+    pub bodies: u64 = 0
+    pub accepted: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Turn {
+    Answers { answer: Answer }
+    /// The server takes the message, and the connection dies before it says so.
+    AcceptsAndDies
+    Dies
+}
+
+@derive(Copy)
+priv struct TalkModel { priv mutant: Mistake }
+
+priv fn acted(m: TalkModel, move s: Talk, action: Action) -> Talk {
+    match action {
+        .Upgrade => s.secure = true
+        .LoginPlain | .User | .Password => if !s.secure { s.exposed = true }
+        .Body => s.bodies += 1
+        .Finish { outcome } => {
+            s.outcome = .Some(outcome)
+            if m.mutant is .ResendAfterLoss && outcome is .Unknown {
+                s.bodies += 1
+            }
+        }
+        _ => {}
+    }
+    s
+}
+
+impl verify.Model<Talk, Turn> for TalkModel {
+    fn init(_m: Self, mut out: Vec<Talk>) {
+        for recipients in 0..=2 {
+            out.push(Talk { dialog: Dialog { tls: false, recipients }, secure: false })
+            out.push(Talk { dialog: Dialog { tls: true, recipients }, secure: true })
+        }
+    }
+
+    fn actions(_m: Self, s: Talk, mut out: Vec<Turn>) {
+        if s.outcome.is_some() { return }
+        for class in 0..=6 {
+            for bits in 0..8 {
+                out.push(.Answers { answer: Answer { class: class.to_u8(), starttls: bits % 2 == 1, plain: bits / 2 % 2 == 1, login: bits / 4 == 1 } })
+            }
+        }
+        out.push(.Dies)
+        if s.dialog.stage is .Body { out.push(.AcceptsAndDies) }
+    }
+
+    fn step(m: Self, s: Talk, a: Turn) -> Option<Talk> {
+        let next = s
+        match a {
+            .Answers { answer } => {
+                if s.dialog.stage is .Body && answer.class == 2 { next.accepted = true }
+                if m.mutant is .PasswordInClear { next.dialog.tls = true }
+                let action = next.dialog.on_answer(answer)
+                .Some(acted(m, next, action))
+            }
+            .Dies | .AcceptsAndDies => {
+                next.accepted = a is .AcceptsAndDies
+                let outcome = next.dialog.on_lost()
+                if m.mutant is .LossIsNotSent { outcome = .NotSent }
+                .Some(acted(m, next, .Finish { outcome }))
+            }
+        }
+    }
+
+    fn check(_m: Self, s: Talk, mut broken: Vec<verify.FailureId>) {
+        if s.exposed { broken.push(verify.FailureId.invariant("password", .Custom("outside_tls"))) }
+        if s.bodies > 1 { broken.push(verify.FailureId.invariant("message", .Custom("sent_twice"))) }
+        if s.outcome is .Some(outcome) {
+            if outcome is .Sent && !s.accepted { broken.push(verify.FailureId.invariant("sent", .Custom("not_accepted"))) }
+            if s.accepted && !(outcome is .Sent | .Unknown) { broken.push(verify.FailureId.invariant("accepted", .Custom("called_not_sent"))) }
+            if s.bodies == 0 && outcome is .Sent | .Unknown { broken.push(verify.FailureId.invariant("sent", .Custom("without_message"))) }
+        }
+    }
+}
+
+impl verify.Named<Turn> for TalkModel {
+    fn action_name(_m: Self, a: Turn) -> str {
+        match a { .Answers { .. } => "answers", .AcceptsAndDies => "accepts_and_dies", .Dies => "dies" }
+    }
+}
+
+priv fn talk_proof(mutant: Mistake) -> verify.Proof<Turn> {
+    verify.spec<TalkModel, Talk, Turn>(TalkModel { mutant }).try_explore(.{ name: "smtp_dialog" }).verdict
+}
+
+test "exhaustive model: one message at most, the password inside TLS, and an honest outcome" {
+    talk_proof(.None).assert_proved()
+    verify.assert_all_break([
+        verify.breaks("password_in_clear", talk_proof(.PasswordInClear), .{}),
+        verify.breaks("resend_after_loss", talk_proof(.ResendAfterLoss), .{}),
+        verify.breaks("loss_is_not_sent", talk_proof(.LossIsNotSent), .{}),
+    ])
+}

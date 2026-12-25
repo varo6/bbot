@@ -1,0 +1,57 @@
+namespace mail
+
+priv fn ready(json: str) -> Config fails { BadSetting } {
+    match parse_settings(json) {
+        .Ready { config } => config
+        .Missing { .. } => fail BadSetting { message: "missing" }
+        .Invalid { message } => fail BadSetting { message }
+    }
+}
+
+priv fn with_setting(key: str, value: str) -> str {
+    let out: str = "{"
+    for (k, v) in [("email", "ada@example.com"), ("password", "hunter2"), ("imap_host", "imap.example.com"), ("smtp_host", "smtp.example.com")] {
+        if k != key { out.push("\"$k\":\"$v\",") }
+    }
+    "$out\"$key\":${std.json.encode(value)}}"
+}
+
+test "defaults" {
+    let c = ready(with_setting("name", ""))?
+    assert c.username == "ada@example.com" && c.imap_port == 993 && c.smtp_port == 465 && c.smtp_tls is .Direct && c.notify
+    let other = ready(with_setting("smtp_port", "587"))?
+    assert other.smtp_tls is .StartTls
+    assert !ready(with_setting("notify", "off"))?.notify
+    assert ready(with_setting("password", " a b \n"))?.password == " a b "
+}
+
+test "missing settings are named, with the command that sets them" {
+    for empty in ["", "{}", " {} "] {
+        let .Missing { keys } = parse_settings(empty) else { fail BadSetting { message: "not missing" } }
+        let text = explain_missing(keys)
+        for key in ["email", "password", "imap_host", "smtp_host"] { assert text.contains("bbot plugin config mail set $key") }
+    }
+}
+
+test "wrong settings are refused without showing the password" {
+    for (key, value) in [("email", "nobody"), ("imap_host", "https://x.com/"), ("smtp_host", "a b"), ("imap_port", "0"), ("smtp_port", "70000"), ("smtp_port", "x"), ("notify", "maybe"), ("password", "hun\r\nter2"), ("name", "a\nb"), ("username", "a\0b")] {
+        let .Invalid { message } = parse_settings(with_setting(key, value)) else { fail BadSetting { message: "$key accepted" } }
+        assert message.contains(key) && !message.contains("ter2")
+    }
+    assert parse_settings("nope") is .Invalid
+}
+
+test "the password never leaves in a text" {
+    let c = ready(with_setting("name", ""))?
+    let text = hide_password("hunter2 aHVudGVyMg== AGFkYUBleGFtcGxlLmNvbQBodW50ZXIy ok", c)
+    assert text == "*** *** *** ok"
+}
+
+test "no config traps" {
+    verify.property(seed: 51, trials: 300) { mut t =>
+        let _ = parse_settings(std.text.from_utf8_lossy(t.bytes(80)))
+        let _ = parse_settings(with_setting(["email", "imap_host", "imap_port", "password"][t.pick(4)], t.utf8(40)))
+        let _ = parse_settings("[1]")
+        true
+    }
+}

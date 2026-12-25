@@ -1,0 +1,426 @@
+/// The IMAP protocol without its socket: cutting a stream into responses, reading them, and
+/// writing commands. Everything a server sends goes through here before it is used.
+namespace mail
+
+/// How deep a server may nest lists. Real messages stay far below.
+priv const MAX_DEPTH: u64 = 40
+
+/// Finds where one response ends, however the bytes arrive.
+@derive(Copy)
+pub struct Framer {
+    /// Everything before this was looked at already.
+    priv at: u64 = 0
+    /// Start of the line being read, or of the rest of a line after a literal.
+    priv line: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Frame {
+    More
+    /// The first response takes this many bytes.
+    Ready { len: u64 }
+    TooBig
+}
+
+/// The size of the literal a line announces with `{123}` at its end.
+priv fn literal_size(line: [u8]) -> Option<u64> {
+    let end = line.len()
+    if end < 3 || line[end - 1] != '}' { return .None }
+    let to = if line[end - 2] == '+' { end - 2 } else { end - 1 }
+    let from = to
+    while from > 0 && std.text.is_ascii_digit(line[from - 1]) { from -= 1 }
+    if from == to || from == 0 || line[from - 1] != '{' { return .None }
+    // Too many digits for a number is still an announcement, of something far too big.
+    .Some((try std.num.parse_u64(std.text.from_utf8_lossy(line[from..to]))).ok() ?? std.u64.MAX)
+}
+
+priv fn without_cr(line: [u8]) -> [u8] {
+    if line.len() > 0 && line[line.len() - 1] == '\r' { line[..line.len() - 1] } else { line }
+}
+
+pub fn Framer.scan(mut f: Framer, b: [u8], max: u64) -> Frame {
+    while f.at < b.len() {
+        let end = b.find_byte(f.at, b.len(), '\n')
+        if end == b.len() {
+            f.at = end
+            break
+        }
+        f.at = end + 1
+        let .Some(size) = literal_size(without_cr(b[f.line..end])) else {
+            f.line = 0
+            f.at = 0
+            return if end + 1 > max { .TooBig } else { .Ready { len: end + 1 } }
+        }
+        if size > max { return .TooBig }
+        f.at += size
+        f.line = f.at
+    }
+    if b.len() > max || f.at > max { .TooBig } else { .More }
+}
+
+/// One value inside a response.
+@derive(Eq, Show)
+pub enum Item {
+    Nil
+    Atom { text: str }
+    Text { bytes: Vec<u8> }
+    List { items: Vec<Item> }
+}
+
+pub fn Item.text(item: Item) -> str {
+    match item {
+        .Atom { text } => text.clone()
+        .Text { bytes } => std.text.from_utf8_lossy(bytes)
+        .Nil | .List { .. } => ""
+    }
+}
+
+pub fn Item.bytes(item: Item) -> Vec<u8> {
+    match item {
+        .Atom { text } => std.bytes.of_str(text)
+        .Text { bytes } => bytes.clone()
+        .Nil | .List { .. } => []
+    }
+}
+
+pub fn Item.number(item: Item) -> Option<u64> {
+    (try std.num.parse_u64(item.text())).ok()
+}
+
+/// Reads the value at `at` and moves past it. Nothing means the response is not valid.
+priv fn read_item(b: [u8], mut at: u64, depth: u64) -> Option<Item> {
+    if at >= b.len() || depth > MAX_DEPTH { return .None }
+    match b[at] {
+        '(' => {
+            at += 1
+            let items: Vec<Item> = []
+            while true {
+                while at < b.len() && b[at] == ' ' { at += 1 }
+                if at >= b.len() { return .None }
+                if b[at] == ')' {
+                    at += 1
+                    return .Some(.List { items })
+                }
+                let .Some(item) = read_item(b, mut at, depth + 1) else { return .None }
+                items.push(item)
+            }
+            .None
+        }
+        '"' => {
+            at += 1
+            let bytes: Vec<u8> = []
+            while at < b.len() && b[at] != '"' {
+                if b[at] == '\\' { at += 1 }
+                if at >= b.len() { return .None }
+                bytes.push(b[at])
+                at += 1
+            }
+            if at >= b.len() { return .None }
+            at += 1
+            .Some(.Text { bytes })
+        }
+        '{' => {
+            let end = b.find_byte(at, b.len(), '\n')
+            if end == b.len() { return .None }
+            let .Some(size) = literal_size(without_cr(b[at..end])) else { return .None }
+            let from = end + 1
+            if size > b.len() - from { return .None }
+            at = from + size
+            .Some(.Text { bytes: std.slice.to_vec(b[from..at]) })
+        }
+        _ => {
+            let from = at
+            // `BODY[HEADER.FIELDS (DATE FROM)]` is one name, blanks and all.
+            let bracket = false
+            while at < b.len() {
+                let c = b[at]
+                if c == '\r' || c == '\n' { break }
+                if bracket {
+                    if c == ']' { bracket = false }
+                } else if c == '[' {
+                    bracket = at - from == 4 && std.bytes.eq_ignore_ascii_case(b, from, at, "BODY")
+                } else if c == ' ' || c == '(' || c == ')' || c == '"' || c == '{' {
+                    break
+                }
+                at += 1
+            }
+            if at == from || bracket { return .None }
+            let text = std.text.from_utf8_lossy(b[from..at])
+            if std.text.eq_ignore_ascii_case(text, "NIL") { .Some(.Nil) } else { .Some(.Atom { text }) }
+        }
+    }
+}
+
+/// What a status line says: `NO [AUTHENTICATIONFAILED] Invalid credentials`.
+@derive(Eq, Show)
+pub struct Status {
+    /// `OK`, `NO`, `BAD`, `BYE` or `PREAUTH`.
+    pub kind: str
+    /// What stood in the brackets, or nothing.
+    pub code: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub enum Response {
+    /// The server wants the rest of the command.
+    Continue
+    /// The answer to the command with this tag.
+    Done { tag: str, status: Status }
+    Notice { status: Status }
+    Capabilities { names: Vec<str> }
+    Exists { count: u64 }
+    Found { uids: Vec<u64> }
+    Fetched { items: Vec<Item> }
+    Folder { name: str }
+    /// Valid or not, it says nothing this plugin uses.
+    Other
+}
+
+/// The first word of `b` and what follows it.
+priv fn split_word(b: [u8]) -> (str, [u8]) {
+    let end = b.find_byte(0, b.len(), ' ')
+    (std.text.from_utf8_lossy(b[..end]), if end < b.len() { b[end + 1..] } else { b[end..] })
+}
+
+priv fn read_status(kind: str, rest: [u8]) -> Status {
+    let code: str = ""
+    let text = rest
+    if rest.len() > 0 && rest[0] == '[' {
+        let end = rest.find_byte(0, rest.len(), ']')
+        code = std.text.from_utf8_lossy(rest[1..end])
+        text = if end < rest.len() { rest[end + 1..] } else { rest[end..] }
+    }
+    Status { kind: std.text.ascii_upper_str(kind), code, text: std.text.from_utf8_lossy(text).trim() }
+}
+
+priv fn is_status(word: str) -> bool {
+    for kind in ["OK", "NO", "BAD", "BYE", "PREAUTH"] {
+        if std.text.eq_ignore_ascii_case(word, kind) { return true }
+    }
+    false
+}
+
+/// Reads one response, as cut by [[Framer]].
+pub fn read_response(raw: [u8]) -> Response {
+    let line = without_cr(if raw.len() > 0 && raw[raw.len() - 1] == '\n' { raw[..raw.len() - 1] } else { raw })
+    if line.len() > 0 && line[0] == '+' { return .Continue }
+    let (first, rest) = split_word(line)
+    let (word, tail) = split_word(rest)
+    if first != "*" {
+        return if is_status(word) { .Done { tag: first, status: read_status(word, tail) } } else { .Other }
+    }
+    if is_status(word) { return .Notice { status: read_status(word, tail) } }
+    if std.text.eq_ignore_ascii_case(word, "SEARCH") {
+        let uids: Vec<u64> = []
+        let text = std.text.from_utf8_lossy(tail)
+        for part in text.split(" ") {
+            if (try std.num.parse_u64(part)).ok() is .Some(uid) { uids.push(uid) }
+        }
+        return .Found { uids }
+    }
+    if std.text.eq_ignore_ascii_case(word, "CAPABILITY") {
+        return .Capabilities { names: std.text.ascii_upper_str(std.text.from_utf8_lossy(tail)).split(" ") }
+    }
+    if std.text.eq_ignore_ascii_case(word, "LIST") { return read_folder(tail) }
+    let (kind, value) = split_word(tail)
+    let .Some(number) = (try std.num.parse_u64(word)).ok() else { return .Other }
+    if std.text.eq_ignore_ascii_case(kind, "EXISTS") { return .Exists { count: number } }
+    if std.text.eq_ignore_ascii_case(kind, "FETCH") {
+        let at: u64 = 0
+        if read_item(value, mut at, 0) is .Some(.List { items }) { return .Fetched { items } }
+    }
+    .Other
+}
+
+/// `(\HasNoChildren) "/" "Sent"`
+priv fn read_folder(b: [u8]) -> Response {
+    let at: u64 = 0
+    let last: Option<Item> = .None
+    for _ in 0..3 {
+        while at < b.len() && b[at] == ' ' { at += 1 }
+        last = read_item(b, mut at, 0)
+        if last.is_none() { return .Other }
+    }
+    match last {
+        .Some(item) => .Folder { name: decode_folder(item.text()) }
+        .None => .Other
+    }
+}
+
+/// The value a fetch gave for `name`, such as `UID`. Names of body parts match by their start,
+/// because servers write the rest of them in their own way.
+pub fn fetched(items: [Item], name: str) -> Option<Item> {
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        if items[i] is .Atom { text } {
+            let same = if name.contains("[") {
+                text.len() >= name.len() && std.bytes.eq_ignore_ascii_case(text, 0, name.len(), name)
+            } else {
+                std.text.eq_ignore_ascii_case(text, name)
+            }
+            if same { return .Some(items[i + 1].clone()) }
+        }
+        i += 2
+    }
+    .None
+}
+
+pub fn fetched_uid(items: [Item]) -> Option<u64> {
+    match fetched(items, "UID") {
+        .Some(item) => item.number()
+        .None => .None
+    }
+}
+
+pub fn fetched_seen(items: [Item]) -> bool {
+    if fetched(items, "FLAGS") is .Some(.List { items: flags }) {
+        for flag in flags {
+            if std.text.eq_ignore_ascii_case(flag.text(), "\\Seen") { return true }
+        }
+    }
+    false
+}
+
+/// The number in a code such as `UIDVALIDITY 1234`.
+pub fn code_number(code: str, name: str) -> Option<u64> {
+    let (word, rest) = split_word(code)
+    if !std.text.eq_ignore_ascii_case(word, name) { return .None }
+    (try std.num.parse_u64(std.text.from_utf8_lossy(rest).trim())).ok()
+}
+
+/// A command, cut where the server has to say it is ready for a literal.
+pub struct Request {
+    priv chunks: Vec<std.bytes.Bytes>
+}
+
+pub fn Request.new(verb: str) -> Request {
+    let first = std.bytes.Bytes.new()
+    first.push_str(verb)
+    Request { chunks: [first] }
+}
+
+pub fn Request.chunks(r: Request) -> [std.bytes.Bytes] { r.chunks.view_of() }
+
+/// Adds protocol text. Never give it a value that came from outside.
+pub fn Request.raw(mut r: Request, text: str) {
+    r.chunks[r.chunks.len() - 1].push_str(text)
+}
+
+/// Adds a value, quoted when it can be and as a literal when it cannot.
+pub fn Request.string(mut r: Request, value: str) {
+    let quotable = value.len() <= 500
+    for i in 0..value.len() {
+        if value.byte(i) < ' ' || value.byte(i) > '~' { quotable = false }
+    }
+    if quotable {
+        r.raw("\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+        return
+    }
+    r.raw("{${value.len()}}")
+    let next = std.bytes.Bytes.new()
+    next.push_str(value)
+    r.chunks.push(next)
+}
+
+pub fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+/// `2026-02-01` as IMAP writes it, or nothing when there is no such day.
+pub fn imap_date(text: str) -> Option<str> {
+    let parts = text.trim().split("-")
+    if parts.len() != 3 || parts[0].len() != 4 { return .None }
+    let .Some(year) = (try std.num.parse_u64(parts[0])).ok() else { return .None }
+    let .Some(month) = (try std.num.parse_u64(parts[1])).ok() else { return .None }
+    let .Some(day) = (try std.num.parse_u64(parts[2])).ok() else { return .None }
+    if month < 1 || month > 12 || day < 1 { return .None }
+    let named = std.time.Month(month.to_u8())
+    if day > std.time.days_in_month(year.to_i32(), named).to_u64() { return .None }
+    .Some("$day-${std.time.month_short(named)}-${parts[0]}")
+}
+
+/// The Base64 of folder names (RFC 3501 5.1.3): `,` in place of `/`, and no padding.
+priv const FOLDER_BASE64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,"
+
+priv fn push_folder_run(mut out: std.bytes.Bytes, units: std.bytes.Bytes) {
+    out.push_byte('&')
+    let bits: u32 = 0
+    let held: u32 = 0
+    for b in units.view_of() {
+        bits = ((bits << 8) | b.to_u32()) & 0xFFFF
+        held += 8
+        while held >= 6 {
+            held -= 6
+            out.push_byte(FOLDER_BASE64.byte(((bits >> held) & 63).to_u64()))
+        }
+    }
+    if held > 0 { out.push_byte(FOLDER_BASE64.byte(((bits << (6 - held)) & 63).to_u64())) }
+    out.push_byte('-')
+}
+
+/// A folder name as IMAP writes it, in modified UTF-7.
+pub fn encode_folder(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let run = std.bytes.Bytes.new()
+    for c in name.chars() {
+        if c >= 32 && c < 127 {
+            if !run.is_empty() {
+                push_folder_run(mut out, run)
+                run.clear()
+            }
+            out.push_scalar(c)
+            if c == '&' { out.push_byte('-') }
+        } else if c < 0x10000 {
+            run.push_u16_be(c.to_u16())
+        } else {
+            let high = c - 0x10000
+            run.push_u16_be((0xD800 + (high >> 10)).to_u16())
+            run.push_u16_be((0xDC00 + (high & 0x3FF)).to_u16())
+        }
+    }
+    if !run.is_empty() { push_folder_run(mut out, run) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The readable name of a folder. A name that is not valid stays as the server wrote it.
+pub fn decode_folder(name: str) -> str {
+    let b: [u8] = name
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '&' {
+            out.push_byte(b[i])
+            i += 1
+            continue
+        }
+        let end = b.find_byte(i, b.len(), '-')
+        if end == b.len() { return name.clone() }
+        if end == i + 1 { out.push_byte('&') }
+        let bits: u32 = 0
+        let held: u32 = 0
+        let high: u32 = 0
+        for k in i + 1..end {
+            let value = FOLDER_BASE64.find(std.text.from_utf8_lossy(b[k..k + 1])) catch { std.NotFound { .. } => return name.clone() }
+            bits = ((bits << 6) | value.to_u32()) & 0x3FFFFF
+            held += 6
+            if held < 16 { continue }
+            held -= 16
+            let unit = (bits >> held) & 0xFFFF
+            if unit >= 0xD800 && unit < 0xDC00 {
+                high = unit
+            } else if unit >= 0xDC00 && unit < 0xE000 {
+                if high == 0 { return name.clone() }
+                out.push_scalar(0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00))
+                high = 0
+            } else {
+                out.push_scalar(unit)
+            }
+        }
+        i = end + 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
