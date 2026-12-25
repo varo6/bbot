@@ -1,0 +1,48 @@
+namespace video
+
+priv fn call(name: str, json: str) -> str needs { Host } {
+    let ctx = sdk.Context.for_test("{}", "/data")
+    let input = sdk.Input.from_json(json) catch { e => return "ERROR ${e.message}" }
+    try { run_tool(ctx, name, input)? } catch { Wrong { message } => "ERROR $message" }
+}
+
+priv fn wishes(json: str) -> Vec<Wish> fails { sdk.Error, Wrong } { read_wishes(sdk.Input.from_json(json)?)? }
+
+test "what an agent asks for, with or without quotes" {
+    assert wishes(r#"{"url":"https://x.com/a/status/1"}"#)? == [Wish { link: "https://x.com/a/status/1" }]
+    let all = wishes(r#"{"url":"https://youtu.be/a","audio":"true","from":"1:20","to":125,"quality":"720p","count":"2"}"#)?
+    let one = Wish { link: "https://youtu.be/a", audio: true, from: 80, to: 125, quality: 720 }
+    assert all == [one.clone(), Wish { item: 2, ..one.clone() }]
+    // Models send what they do not use as empty, too.
+    assert wishes(r#"{"url":"https://youtu.be/a","audio":false,"from":"","to":null,"quality":"","count":1}"#)? == [Wish { link: "https://youtu.be/a" }]
+}
+
+test "every mistake says what to do, and nothing is noted" {
+    provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/data")?
+        for (name, json, hint) in [
+            ("download", "{}", "url is missing"), ("download", r#"{"link":"https://a.b/c"}"#, "Use: url"),
+            ("download", r#"{"url":"file:///etc/passwd"}"#, "http"), ("download", r#"{"url":"http://192.168.1.1/a.mp4"}"#, "inside"),
+            ("download", r#"{"url":"https://a.b/c","audio":"maybe"}"#, "true or false"), ("download", r#"{"url":"https://a.b/c","count":11}"#, "from 1 to 10"),
+            ("download", r#"{"url":"https://a.b/c","count":-1}"#, "from 1 to 10"), ("stop", "{}", "There are: download, status"), ("status", r#"{"a":1}"#, "takes none"),
+        ] {
+            let said = call(name, json)
+            assert said.starts_with("ERROR ") && said.contains(hint)
+        }
+        assert call("status", "{}") == "No videos on their way"
+    }
+}
+
+test "status says what happens to each one" {
+    provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/data")?
+        let ctx = sdk.Context.for_test("{}", "/data")
+        change_book(ctx) { mut book =>
+            let id = book.add(Wish { link: "https://a.b/1" }, 0)?
+            book.describe(id, "A *title*", "0:30, 720p, about 5 MB")
+            let _ = book.begin(id, 0)
+            let _ = book.add(Wish { link: "https://a.b/2" }, 0)?
+        }?
+        assert call("status", "{}") == "- A \\*title\\* (0:30, 720p, about 5 MB): downloading\n- https://a.b/2: waiting"
+    }
+}

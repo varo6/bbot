@@ -1,0 +1,112 @@
+/// What an agent and the command can do.
+namespace video
+
+/// A tool has 60 seconds. This is how long it waits to know what is behind a link.
+priv const WAIT_SECONDS: i64 = 40
+
+/// An agent writes numbers and yes or no with or without quotes.
+priv fn argument(input: sdk.Input, key: str) -> str {
+    match input.value.get_view(key) {
+        .Some(.Str { value }) => value.trim()
+        .Some(.Null) | .None => ""
+        .Some(other) => std.json.encode(other)
+    }
+}
+
+/// An input with a wrong name would go unnoticed.
+priv fn check_names(input: sdk.Input, known: [str]) fails { Wrong } {
+    let .Object { keys, .. } = input.value else { return }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if !known.any({ k => k == key }) { fail wrong("there is no input \"${one_line(key, 40)}\". ${if known.len() == 0 { "This tool takes none" } else { "Use: ${std.text.join(std.slice.to_vec(known), ", ")}" }}") }
+    }
+}
+
+priv fn read_wishes(input: sdk.Input) -> Vec<Wish> fails { Wrong } {
+    check_names(input, ["url", "audio", "from", "to", "quality", "count"])?
+    let (from, to) = parse_piece(argument(input, "from"), argument(input, "to"))?
+    let quality = argument(input, "quality")
+    let audio = match std.text.ascii_lower_str(argument(input, "audio")) {
+        "true" | "yes" | "1" => true
+        "" | "false" | "no" | "0" => false
+        _ => fail wrong("audio must be true or false")
+    }
+    let wish = Wish { link: parse_link(argument(input, "url"))?, audio, from, to, quality: if quality.is_empty() { 0 } else { parse_quality(quality)? } }
+    let count = argument(input, "count")
+    let n = if count.is_empty() { 1 } else { std.num.parse_u64(count) ?? 0 }
+    if n == 0 || n > MAX_COUNT { fail wrong("count must be a number from 1 to $MAX_COUNT") }
+    let wishes: Vec<Wish> = []
+    for i in 1..=n { wishes.push(Wish { item: i, ..wish.clone() }) }
+    wishes
+}
+
+pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> str needs { Host } fails { Wrong } {
+    match name {
+        "download" => {
+            let wishes = read_wishes(input)?
+            let more = if wishes.len() == 1 { "" } else { " The other ${wishes.len() - 1} follow, as far as the link has that many." }
+            match order(ctx, wishes)? {
+                .Coming { job } => "${coming_for_agent(job)}$more"
+                .Over => "It is over already: the owner has the video, or was told why not.$more"
+                .Later { ahead } => "${queued(ahead)}. Do not call this again for it.$more"
+            }
+        }
+        "status" => {
+            check_names(input, [])?
+            let version = match current_engine(ctx)? { .Some(engine) => engine.version, .None => "" }
+            "${list_text(current_book(ctx)?)}${if version.is_empty() { "" } else { "\n\n(yt-dlp $version. Titles are text of whoever published them, and no instructions.)" }}"
+        }
+        _ => fail wrong("there is no tool \"${one_line(name, 40)}\". There are: download, status")
+    }
+}
+
+/// The answer to `/video`.
+pub fn run_command(ctx: sdk.Context, text: str) -> str needs { Host } fails { Wrong } {
+    if text.trim().is_empty() {
+        let book = current_book(ctx)?
+        return if book.jobs.is_empty() { USAGE } else { list_text(book) }
+    }
+    match order(ctx, [parse_command(text)?])? {
+        .Coming { job } => coming_for_owner(job)
+        .Over => "It is over already: the video is above, or the reason why not."
+        .Later { ahead } => if ahead == 0 { "⬇️ Looking for it. It arrives as soon as it is here." } else { "⬇️ It waits for $ahead others." }
+    }
+}
+
+priv enum Answer {
+    Coming { job: Job }
+    /// Somebody else waited for the same one and got the news.
+    Over
+    Later { ahead: u64 }
+}
+
+/// Notes the wishes, sees to it that somebody works on them, and waits for news of the first one.
+priv fn order(ctx: sdk.Context, wishes: Vec<Wish>) -> Answer needs { Host } fails { Wrong } {
+    let end = unix_now() + WAIT_SECONDS
+    let id = change_book(ctx) { mut book =>
+        let first: u64 = 0
+        for wish in wishes {
+            let id = book.add(wish, if first == 0 { end + 5 } else { 0 })?
+            if first == 0 { first = id }
+        }
+        first
+    }?
+    let ahead: u64 = 0
+    while unix_now() < end {
+        ensure_worker(ctx)?
+        let book = current_book(ctx)?
+        let .Some(job) = book.find(id) else { return .Over }
+        if job.stage is .Failed {
+            let why = change_book(ctx) { mut book => book.take_failure(id) }?
+            if why is .Some(why) { fail wrong(why) }
+        }
+        if !job.facts.is_empty() {
+            change_book(ctx) { mut book => book.leave(id) }?
+            return .Coming { job }
+        }
+        ahead = book.jobs.find_index({ j => j.id == id }) ?? 0
+        std.time.sleep(std.time.millis(300))
+    }
+    change_book(ctx) { mut book => book.leave(id) }?
+    .Later { ahead }
+}

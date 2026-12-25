@@ -1,0 +1,207 @@
+/// The worker: a process of its own, because a plugin has 60 seconds and a download can take longer.
+///
+/// A tool or a command starts it, and it goes on after they have answered. bbot kills the process
+/// group of a plugin that is done, and the worker is not in it. systemd does kill it when the service
+/// restarts, and so can anything else: the next tick sees that there is work and no worker, and
+/// starts another one. The order of the steps is that of `book.blood`.
+namespace video
+
+bundle Reach = { Host, Sockets, http.Client }
+
+priv const LOOK_SECONDS: u64 = 120
+priv const DOWNLOAD_SECONDS: u64 = 1_200
+priv const ENCODE_SECONDS: u64 = 1_200
+/// Enough for 50 MB over a slow line.
+priv const SEND_SECONDS: u64 = 300
+/// The whole answer of yt-dlp for one video.
+priv const MAX_LOOK: u64 = 33_554_432
+/// In KiB. A server with less has other problems, and this must not add one.
+priv const LEAST_FREE: u64 = 2_097_152
+
+/// Starts a worker unless there is one. Two that start at once settle it by the lock.
+pub fn ensure_worker(ctx: sdk.Context) needs { Host } fails { Wrong } {
+    let lock = worker_lock(ctx)? ?? return
+    lock.release()
+    let me = std.sys.Process.self_path() catch { e => fail trouble("the plugin", e) }
+    // The server has other things to do.
+    let cmd = std.sys.argv_command(["nice", "-n", "10", me.clone(), "work"])
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail trouble(me, e) }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: left, error: _ }) => std.sys.IoChild.abort(move left)
+    }
+}
+
+/// Whether there is something for a worker to do: a job, or what a dead one left behind.
+pub fn has_work(ctx: sdk.Context) -> bool needs { Host } fails { Wrong } {
+    let book = current_book(ctx)?
+    book.due(unix_now()) is .Some(_) || job_folders(ctx)?.any({ id => book.find(id) is .None })
+}
+
+/// Goes on until nothing is due.
+pub fn work(ctx: sdk.Context) needs { Reach } fails { Wrong } {
+    let lock = worker_lock(ctx)? ?? return
+    defer lock.release()
+    let compared = false
+    loop {
+        let book = current_book(ctx)?
+        for id in job_folders(ctx)? { if book.find(id) is .None { clear_folder(job_folder(ctx, id)?) } }
+        let now = unix_now()
+        let id = book.due(now) ?? {
+            if compared { return }
+            compared = true
+            if current_engine(ctx)? is .Some(engine) && now - engine.checked > STALE_AGE {
+                // Nobody asked for this, and when it matters a download fails and says why.
+                let _ = (try refresh_engine(ctx)).ok()
+            }
+            // Something may have come in while it was being fetched.
+            continue
+        }
+        let begun = change_book(ctx) { mut book => book.begin(id, now) }?
+        let .Some(job) = begun else { continue }
+        let outcome = step(ctx, job)
+        change_book(ctx) { mut book => book.settle(id, outcome) }?
+    }
+}
+
+priv fn step(ctx: sdk.Context, job: Job) -> Outcome needs { Reach } {
+    match job.stage {
+        .Wanted => try {
+            fetch_job(ctx, job)?
+        } catch {
+            Fault { cause: .NoMore, .. } => .Told
+            fault => .Broken { why: fault.explain(!(read_cookies(ctx) ?? "").is_empty()) }
+        }
+        .Ready { file, caption } => match send(ctx, ["--file", file.clone(), caption.clone()]) {
+            .None => .Sent
+            .Some(why) => if is_hopeless(why) { .Broken { why: "It was downloaded, but Telegram refused it: ${plain(one_line(why, 200))}" } } else { .Unsent }
+        }
+        .Failed { why } => if send(ctx, [failure_message(job, why)]) is .None { .Told } else { .Unsent }
+    }
+}
+
+/// Gives the owner something. Says what went wrong, or nothing once Telegram has it.
+priv fn send(ctx: sdk.Context, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(ctx.bbot_bin)
+    std.sys.arg(mut cmd, "send")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = SEND_SECONDS * 1_000_000_000
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("$kind")
+        std.sys.Nonzero { output } => .Some(output.stderr.trim())
+    }
+}
+
+/// Whether Telegram would say the same the next time.
+priv fn is_hopeless(why: str) -> bool {
+    let low = std.text.ascii_lower_str(why)
+    low.contains("too large") || low.contains("too big") || (low.starts_with("read ") && low.contains(" failed"))
+}
+
+/// Downloads a video, whatever that takes: the account of the owner only when the site asks for one,
+/// and a newer yt-dlp when this one may be too old.
+priv fn fetch_job(ctx: sdk.Context, job: Job) -> Outcome needs { Reach } fails { Fault } {
+    let free = free_space(ctx.data_dir)
+    if free < LEAST_FREE { fail ours("The disk of the server is almost full (${show_size(free * 1_024)} free), so nothing was downloaded") }
+    if (current_engine(ctx) catch { e => fail ours(e.message) }) is .None {
+        let _ = refresh_engine(ctx) catch { e => fail ours("The first download needs yt-dlp, and ${e.message}") }
+    }
+    let cookies = read_cookies(ctx) catch { e => fail ours(e.message) }
+    let first = try attempt(ctx, job, "")
+    if first is .Err(f) && f.cause is .NeedsAccount | .Private | .Blocked && !cookies.is_empty() { first = try attempt(ctx, job, cookies) }
+    let .Err(fault) = first else { return first? }
+    if !fault.may_be_old() || !is_doubtful(ctx) || !((try refresh_engine(ctx)).ok() ?? false) { fail fault.clone() }
+    attempt(ctx, job, if fault.cause is .Blocked { cookies } else { "" })?
+}
+
+priv fn is_doubtful(ctx: sdk.Context) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match (try current_engine(ctx)).ok() ?? Option.None { .Some(engine) => unix_now() - engine.checked > DOUBTFUL_AGE, .None => true }
+}
+
+/// In KiB. What cannot be read counts as enough.
+priv fn free_space(folder: str) -> u64 needs { std.sys.Process } {
+    let out = (try std.sys.Process.run(std.sys.argv_command(["df", "-P", "-k", folder.clone()]))).ok() ?? return std.u64.MAX
+    let words = (out.stdout.trim().split("\n").get_cloned(1) ?? "").split_whitespace()
+    (try std.num.parse_u64(words.get_cloned(3) ?? "")).ok() ?? std.u64.MAX
+}
+
+priv fn attempt(ctx: sdk.Context, job: Job, cookies: str) -> Outcome needs { Reach } fails { Fault } {
+    let folder = job_folder(ctx, job.id) catch { e => fail ours(e.message) }
+    clear_folder(folder)
+    std.sys.Fs.make_dir_all("$folder/tmp") catch { e => fail ours(trouble(folder, e).message) }
+    if !cookies.is_empty() { save("$folder/cookies.txt", cookies) catch { e => fail ours(e.message) } }
+    // They give access to an account, so they do not stay.
+    defer { let _ = (try std.sys.Fs.remove("$folder/cookies.txt")).ok() }
+    let engine = engine_path(ctx) catch { e => fail ours(e.message) }
+    let cache = data_path(ctx, "cache") catch { e => fail ours(e.message) }
+    let through = with_gate({ proxy =>
+        let result: Result<(Info, Plan, str), Fault> = try download(ctx, job, Place { engine: engine.clone(), folder: folder.clone(), cache: cache.clone(), proxy: proxy.clone(), has_cookies: !cookies.is_empty() })
+        result
+    }) catch { e => fail ours(e.message) }
+    let (info, plan, file) = match through.0 {
+        .Ok(got) => got.clone()
+        .Err(fault) => fail if through.1 && fault.cause is .Unknown | .Network | .Unsupported { Fault { cause: .Inside } } else { fault.clone() }
+    }
+    let out = complete(folder, file, info, plan)?
+    .Downloaded { file: out, caption: caption(info, plan) }
+}
+
+/// Looks at the link, decides, tells whoever waits, and downloads.
+priv fn download(ctx: sdk.Context, job: Job, place: Place) -> (Info, Plan, str) needs { Host } fails { Fault } {
+    let looked = run(Task { argv: look_command(place, job.wish), folder: place.folder.clone(), seconds: LOOK_SECONDS })
+    if looked is .Missing { fail ours("yt-dlp could not be started") }
+    if looked is .Late { fail ours("The site took too long to answer") }
+    let errors = read_written(place.folder, "err", MAX_LOOK)
+    let found = read_written(place.folder, "out", MAX_LOOK).split("\n").get_cloned(0) ?? ""
+    let info = read_info(found) ?? {
+        if looked is .Well { fail Fault { cause: if job.wish.item > 1 { .NoMore } else { .NoVideo } } }
+        fail read_fault(errors)
+    }
+    // For a link to one video yt-dlp gives that one, whichever was asked for.
+    if job.wish.item > 1 && job.wish.item > info.count { fail Fault { cause: .NoMore } }
+    match info.live {
+        "is_live" | "post_live" => fail Fault { cause: .Live }
+        "is_upcoming" => fail Fault { cause: .Upcoming }
+        _ => {}
+    }
+    if info.formats.is_empty() { fail Fault { cause: if lacks_runtime(errors) { .NoRuntime } else { .NoVideo } } }
+    let plan = choose(info, job.wish) catch { e => fail ours(e.message) }
+    save("${place.folder}/info.json", found) catch { e => fail ours(e.message) }
+    change_book(ctx) { mut book => book.describe(job.id, one_line(info.title, 200), facts(info, job.wish, plan)) } catch { e => fail ours(e.message) }
+
+    let argv = download_command(place, job.wish, plan, info.wanted(job.wish))
+    match run(Task { argv, folder: place.folder.clone(), seconds: DOWNLOAD_SECONDS }) {
+        .Well => {}
+        .Missing => fail ours("yt-dlp could not be started")
+        .Late => fail ours("It did not finish in ${DOWNLOAD_SECONDS / 60} minutes, so I stopped it. Ask for a piece, or for a lower quality")
+        .TooBig => fail ours("It is far too big, so I stopped it. Ask for a piece, or for a lower quality")
+        .Badly => fail read_fault(read_written(place.folder, "err", MAX_LOOK))
+    }
+    for entry in (try std.sys.Fs.list(place.folder)).ok() ?? [] {
+        if entry.name.starts_with("got.") { return (info, plan, "${place.folder}/${entry.name}") }
+    }
+    fail Fault { cause: .Unknown }
+}
+
+/// Makes the file that is sent: MP4, with what phones play, and small enough.
+priv fn complete(folder: str, file: str, info: Info, plan: Plan) -> str needs { Host } fails { Fault } {
+    if !(run(Task { argv: probe_command(file), folder: folder.clone(), seconds: LOOK_SECONDS }) is .Well) { fail ours("What arrived is not a video") }
+    let probe = read_probe(read_written(folder, "out", MAX_LOOK)) ?? fail ours("What arrived is not a video")
+    let how = finish(probe, plan.audio) catch { e => fail ours(e.message) }
+    let out = "$folder/sent"
+    std.sys.Fs.make_dir_all(out) catch { e => fail ours(trouble(out, e).message) }
+    out = "$out/${file_name(info.title)}.${if how.audio { "m4a" } else { "mp4" }}"
+    if !(run(Task { argv: finish_command(file, out, how), folder: folder.clone(), seconds: ENCODE_SECONDS }) is .Well) { fail ours("It arrived, but it could not be made into something that phones play") }
+    let _ = (try std.sys.Fs.remove(file)).ok()
+    let size = match try std.sys.Fs.stat(out) { .Ok(stat) => stat.len, .Err(_) => 0 }
+    if size == 0 || size > SEND_LIMIT { fail ours("It came out as ${show_size(size)}, too much for the 50 MB that Telegram allows. Ask for a piece, or for a lower quality") }
+    out
+}

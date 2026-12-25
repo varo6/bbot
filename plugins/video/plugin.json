@@ -1,0 +1,35 @@
+{
+  "api": 1,
+  "name": "video",
+  "version": "0.1.0",
+  "description": "Downloads a video from a link and sends it to you",
+  "run": ["./video"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o video"],
+  "test": ["blood", "test"],
+  "commands": [
+    { "name": "video", "description": "Download the video of a link" }
+  ],
+  "tools": [
+    {
+      "name": "download",
+      "description": "Download the video of a link (YouTube, X, Instagram, TikTok and most sites) and send it to the owner's chat. A message with only a link to a video asks for this. It answers with what is coming, and the file arrives by itself",
+      "input": {
+        "url": "the link",
+        "audio": "true for only the sound",
+        "from": "where a piece starts, such as 1:20",
+        "to": "where it ends, such as 2:05",
+        "quality": "the resolution, such as 1080 or 480, only if the owner names one",
+        "count": "how many videos of a playlist or of a post with several, 10 at most (default 1)"
+      }
+    },
+    {
+      "name": "status",
+      "description": "The videos that are on their way, and what happens to each one",
+      "input": {}
+    }
+  ],
+  "every": 30,
+  "config": [
+    { "key": "cookies", "description": "a cookies.txt file of an account, for sites that ask for one. It gives access to that account", "secret": true, "required": false }
+  ]
+}
