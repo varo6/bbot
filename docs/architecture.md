@@ -11,6 +11,10 @@ bbot is a small Telegram front end for coding agents that are already installed 
 
 There is no resident agent process, so an idle bbot is a single process waiting on a socket.
 
+One loop owns all the state and never touches the network. A poller feeds it updates, a fixed set of workers runs agents and plugins, and one sender delivers what the loop says, in order. While a turn runs, a second task shows its progress, so a slow Telegram does not hold up the agent or `/stop`.
+
+Set `BBOT_TELEGRAM_API` to try the daemon against a fake Bot API on the same machine. Plain HTTP and private addresses are allowed only then.
+
 ## Packages
 
 | Package | What it holds | Host access |

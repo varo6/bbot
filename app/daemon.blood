@@ -575,7 +575,7 @@ priv fn Daemon.on_checked(mut d: Daemon, result: Result<app.update.UpdateCheck, 
 }
 
 priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     let at = Place { chat: update.chat_id, thread: update.thread_id }
     let chat = d.chat_at(at)
@@ -590,7 +590,7 @@ priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: s
 /// Runs a command. Returns false if neither bbot nor a plugin has it: the agents have slash commands
 /// of their own.
 priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, command: core.Command) -> bool
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     let args = command.args
     match command.name {
