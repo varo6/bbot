@@ -14,11 +14,11 @@ export function Install() {
 
   return (
     <div className="flex w-fit max-w-full items-stretch bg-[#1c0a10] text-white">
-      <code className="min-w-0 break-words px-4 py-3 font-mono text-[0.8rem] sm:text-[0.9rem]">{COMMAND}</code>
+      <code className="min-w-0 break-words px-3 py-3 font-mono text-[0.73rem] sm:px-4 sm:text-[0.9rem]">{COMMAND}</code>
       <button
         type="button"
         onClick={copy}
-        className="w-20 shrink-0 border-s border-white/20 text-sm font-medium hover:bg-white/10 active:bg-white/20"
+        className="w-16 shrink-0 sm:w-20 border-s border-white/20 text-sm font-medium hover:bg-white/10 active:bg-white/20"
       >
         <span aria-live="polite">{copied ? 'Copied' : 'Copy'}</span>
       </button>
