@@ -8,21 +8,24 @@ pub const STDERR_TAIL_BYTES: u64 = 4096
 /// Poll slice for checking external `CancelToken`s and flushing buffered stderr.
 priv const READ_POLL_SLICE_NS: u64 = 100_000_000
 
-/// Quiet slices allowed after the agent reported its result. A process it left behind can hold
-/// stdout open forever, and the chat must not wait for it.
+/// Quiet slices allowed after the agent reported its result, in case it never exits.
 priv const MAX_SLICES_AFTER_END: u64 = 20
+
+/// How long stdout may stay open once the agent has exited. A process it left behind can hold it
+/// forever, silent or not, and the chat must not wait for it.
+priv const LINGER_NS: u64 = 2_000_000_000
 
 /// Spawns `inv` in its own process group, writes `inv.stdin`, decodes stdout into `EngineEvent`s
 /// delivered to `on_event`, drains stderr without deadlocking, stops the whole process group when
 /// cancelled, and always reaps the child. Guarantees that every call ends with exactly one of
-/// `EngineEvent.Done` or `EngineEvent.Failed`. While the agent
-/// says nothing, `on_event` gets `.None` about ten times a second.
+/// `EngineEvent.Done` or `EngineEvent.Failed`. Whatever the agent is doing, as long as it runs and
+/// says nothing `on_event` gets `.None` about ten times a second: that is where a caller cancels.
 pub fn run_turn(
     engine: core.Engine,
     inv: core.Invocation,
     cancel: Option<std.tasks.CancelToken>,
     on_event: (move Option<core.EngineEvent>) -> (),
-) needs { std.sys.Process, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     run_turn_bounded(engine, inv, cancel, core.DEFAULT_MAX_LINE_BYTES, on_event)
 }
 
@@ -32,7 +35,7 @@ priv fn run_turn_bounded(
     cancel: Option<std.tasks.CancelToken>,
     max_line_bytes: u64,
     on_event: (move Option<core.EngineEvent>) -> (),
-) needs { std.sys.Process, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     if is_cancelled(cancel) {
         on_event(.Some(.Failed { message: "Stopped." }))
         return
@@ -61,146 +64,94 @@ priv fn run_turn_bounded(
 
     let dec = core.Decoder.with_max_line(engine, max_line_bytes)
     let terminal_emitted = false
-    let cancelled = false
-    let lingering = false
+    let stopped = false
+    let stdout_open = true
     let slices_after_end: u64 = 0
+    let exit: Option<std.sys.Exit> = .None
+    let exited_at: u64 = 0
     let io_err: Option<std.sys.IoError> = .None
     let stderr_tail = std.bytes.Bytes.new()
     let out_chunk = std.bytes.Bytes.new()
     let err_chunk = std.bytes.Bytes.new()
+    let prompt = std.bytes.of_str(inv.stdin)
+    let fed: u64 = 0
+    if prompt.is_empty() { child.close_stdin() }
 
-    // Write stdin, then close it so the agent sees EOF and starts responding.
-    // A child that exits early closes stdin and causes BrokenPipe; keep going so we still read
-    // its stdout/stderr and exit status for a useful error message.
-    if !inv.stdin.is_empty() {
-        let stdin_bytes = std.bytes.of_str(inv.stdin)
-        let write_res: Option<std.sys.IoError> = try {
-            child.write_all(stdin_bytes.view_of())?
-            .None
-        } catch {
-            e => .Some(e)
+    // One loop feeds the prompt, reads both outputs and watches for the exit, because an agent may
+    // stall in any of them and must still be stoppable.
+    loop {
+        if is_cancelled(cancel) {
+            stopped = true
+            break
         }
-        if write_res is .Some(e) {
-            if e.is_interrupted() && is_cancelled(cancel) {
-                cancelled = true
-            } else if !(e.kind is .BrokenPipe) {
-                io_err = .Some(e)
-            }
+        if fed < prompt.len() {
+            fed = feed(mut child, prompt.view_of(), fed)
+            // EOF is what makes the agent start.
+            if fed == prompt.len() { child.close_stdin() }
         }
-    }
-    child.close_stdin()
+        drain_stderr_nonblock(mut child, mut err_chunk, mut stderr_tail)
+        if exit is .None {
+            exit = child.try_wait() catch { _ => .Some(.Unknown) }
+            exited_at = std.sys.Clock.now()
+        } else if std.sys.Clock.now() - exited_at > LINGER_NS { break }
 
-    // Stream stdout and drain stderr concurrently until stdout reaches EOF, cancellation, or error.
-    if !cancelled && io_err is .None {
-        loop {
-            if is_cancelled(cancel) {
-                cancelled = true
-                break
-            }
-            drain_stderr_nonblock(mut child, mut err_chunk, mut stderr_tail)
+        let quiet = false
+        if stdout_open {
             out_chunk.clear()
-            let step: Result<u64, std.sys.IoError> = try {
-                .Ok(child.read_stdout_within(mut out_chunk, READ_POLL_SLICE_NS)?)
-            } catch {
-                e => .Err(e)
-            }
+            let step: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out_chunk, READ_POLL_SLICE_NS)
             match step {
-                .Ok(0) => break
-                .Ok(_) => {
-                    let evs = dec.decode_bytes(out_chunk.view_of())
-                    emit_events(move evs, mut terminal_emitted, on_event)
-                    if is_cancelled(cancel) {
-                        cancelled = true
-                        break
-                    }
-                }
-                .Err(e) => {
-                    if e.kind is .TimedOut {
-                        on_event(.None)
-                        if terminal_emitted { slices_after_end += 1 }
-                        if slices_after_end > MAX_SLICES_AFTER_END {
-                            lingering = true
-                            break
-                        }
-                        continue
-                    }
-                    if e.is_interrupted() && is_cancelled(cancel) {
-                        cancelled = true
-                        break
-                    }
+                .Ok(0) => stdout_open = false
+                .Ok(_) => emit_events(dec.decode_bytes(out_chunk.view_of()), mut terminal_emitted, on_event)
+                .Err(e) => if e.kind is .TimedOut { quiet = true } else if !e.is_interrupted() {
                     io_err = .Some(std.sys.io(e.kind, e.path.clone()))
                     break
                 }
             }
+        } else if exit is .Some(_) { break } else {
+            let waited = child.wait_within(READ_POLL_SLICE_NS) catch { _ => .Some(.Unknown) }
+            quiet = waited is .None
+        }
+        if quiet {
+            on_event(.None)
+            if terminal_emitted { slices_after_end += 1 }
+            if slices_after_end > MAX_SLICES_AFTER_END { break }
         }
     }
 
-    if lingering {
+    let .Some(ended) = exit else {
+        // It is still running: stopped, unreadable, or done without exiting.
         child.abort()
-        return
-    }
-
-    // Flush any final line without a trailing newline and finish draining stderr.
-    if !cancelled && io_err is .None {
-        let tail_evs = dec.finish_bytes()
-        emit_events(move tail_evs, mut terminal_emitted, on_event)
-        drain_stderr_until_eof(mut child, cancel, mut cancelled, mut err_chunk, mut stderr_tail)
-    }
-
-    // Always consume the linear IoChild: abort kills the entire process group and reaps.
-    if cancelled || is_cancelled(cancel) {
-        child.abort()
-        if !terminal_emitted {
-            on_event(.Some(.Failed { message: "Stopped." }))
+        if terminal_emitted { return }
+        let message = match io_err {
+            .Some(e) => format_io_error(inv.program, e, decode_tail(stderr_tail))
+            .None => "Stopped."
         }
-        return
+        return on_event(.Some(.Failed { message }))
     }
-    if io_err is .Some(e) {
-        child.abort()
-        if !terminal_emitted {
-            let tail = decode_tail(stderr_tail)
-            on_event(.Some(.Failed { message: format_io_error(inv.program, e, tail) }))
-        }
-        return
+    // The last line may have no newline, and the last of stderr may have come just before the exit.
+    emit_events(dec.finish_bytes(), mut terminal_emitted, on_event)
+    drain_stderr_nonblock(mut child, mut err_chunk, mut stderr_tail)
+    if stopped || stdout_open { child.abort() } else {
+        // Not `close`, which would wait for a background process that still holds stderr.
+        let _ = try child.wait()
     }
-
-    // Wait for exit while remaining responsive to cancellation, then consume `child`.
-    let exit_opt: Option<std.sys.Exit> = loop {
-        if is_cancelled(cancel) {
-            cancelled = true
-            break .None
-        }
-        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
-            .Ok(child.wait_within(READ_POLL_SLICE_NS)?)
-        } catch {
-            e => .Err(e)
-        }
-        match waited {
-            .Ok(.Some(ex)) => break .Some(ex)
-            .Ok(.None) => continue
-            .Err(_) => break .None
-        }
-    }
-
-    if cancelled || is_cancelled(cancel) {
-        child.abort()
-        if !terminal_emitted {
-            on_event(.Some(.Failed { message: "Stopped." }))
-        }
-        return
-    }
-
-    let final_exit: std.sys.Exit = try {
-        child.close_exit()?
-    } catch {
-        std.sys.IoError { .. } => exit_opt ?? .Unknown
-    }
-
     if !terminal_emitted {
-        let tail = decode_tail(stderr_tail)
-        let saved_err = dec.last_error()
-        on_event(.Some(terminal_from_exit(inv.program, final_exit, saved_err, tail)))
+        on_event(.Some(if stopped { .Failed { message: "Stopped." } } else { terminal_from_exit(inv.program, ended, dec.last_error(), decode_tail(stderr_tail)) }))
     }
+}
+
+/// Writes as much of the prompt as the agent takes now, and returns how much it has in total. An
+/// agent that closed its stdin takes no more: its output and exit status say why.
+priv fn feed(mut child: std.sys.IoChild, prompt: [u8], from: u64) -> u64 {
+    let fed = from
+    while fed < prompt.len() {
+        let step: Result<u64, std.sys.IoError> = try child.write_some(prompt[fed..prompt.len()])
+        match step {
+            .Ok(n) => fed += n
+            .Err(e) => return if e.kind is .WouldBlock { fed } else { prompt.len() }
+        }
+    }
+    fed
 }
 
 priv fn is_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
@@ -249,43 +200,6 @@ priv fn drain_stderr_nonblock(
             .Ok(0) => break
             .Ok(_) => append_tail(mut tail, scratch.view_of(), STDERR_TAIL_BYTES)
             .Err(_) => break
-        }
-    }
-}
-
-priv fn drain_stderr_until_eof(
-    mut child: std.sys.IoChild,
-    cancel: Option<std.tasks.CancelToken>,
-    mut cancelled: bool,
-    mut scratch: std.bytes.Bytes,
-    mut tail: std.bytes.Bytes,
-) needs { std.tasks.Tasks } {
-    let quiet: u64 = 0
-    loop {
-        if is_cancelled(cancel) {
-            cancelled = true
-            break
-        }
-        scratch.clear()
-        let step: Result<u64, std.sys.IoError> = try {
-            .Ok(child.read_stderr_within(mut scratch, READ_POLL_SLICE_NS)?)
-        } catch {
-            e => .Err(e)
-        }
-        match step {
-            .Ok(0) => break
-            .Ok(_) => append_tail(mut tail, scratch.view_of(), STDERR_TAIL_BYTES)
-            .Err(e) => {
-                if e.kind is .TimedOut {
-                    quiet += 1
-                    if quiet > MAX_SLICES_AFTER_END { break }
-                    continue
-                }
-                if e.is_interrupted() && is_cancelled(cancel) {
-                    cancelled = true
-                }
-                break
-            }
         }
     }
 }
