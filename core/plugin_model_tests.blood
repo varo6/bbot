@@ -12,6 +12,8 @@ priv enum LifecycleMutant {
     PruneIgnoresPrevious
     /// Sets `current` before `previous` so a crash or read-after-link corrupts rollback.
     LinkCurrentBeforePrevious
+    /// Keeps the active version as `previous` even when it is damaged.
+    KeepDamagedVersion
 }
 
 /// On-disk state of the staging directory (persists across crashes until `CleanStaging`).
@@ -31,7 +33,7 @@ priv enum ActiveOp {
     /// Running the staging pipeline (steps 0..=4: CleanStaging, Copy, Build, Test, Check).
     Staging { step: u8, old_cur: u8, new_ver: u8 }
     /// Executing the activation + prune plan returned by `core.plan_install_activation`.
-    Activating { old_cur: u8, new_ver: u8, snap_present: u8, idx: u8 }
+    Activating { old_cur: u8, kept: u8, new_ver: u8, snap_present: u8, idx: u8 }
     /// Executing the rollback plan returned by `core.plan_rollback`.
     RollingBack { old_cur: u8, target: u8, idx: u8 }
     /// Executing the prune plan returned by `core.plan_prune`.
@@ -45,6 +47,8 @@ priv struct PluginLifecycleState {
     present: u8
     /// Bitmask of versions that completed copy + build + test + check.
     tested: u8
+    /// Bitmask of versions damaged after they were installed.
+    damaged: u8
     /// Bitmask of all version numbers ever published (to verify monotonic non-reuse).
     ever_published: u8
     /// Version `current` symlink points to (0 = absent).
@@ -77,6 +81,8 @@ priv enum LifecycleAct {
     StepOp
     FailStage
     Crash
+    /// Something outside bbot breaks the active version while there is one to go back to.
+    DamageCurrent
 }
 
 @derive(Copy)
@@ -104,6 +110,18 @@ priv fn mask_to_versions(mask: u8, max_versions: u64) -> Vec<u64> {
     out
 }
 
+/// Whether version `v` is complete, tested and undamaged.
+priv fn is_healthy(s: PluginLifecycleState, v: u8) -> bool {
+    has_ver(s.present & s.tested & (255u8 ^ s.damaged), v)
+}
+
+/// What the installer passes to `plan_install_activation` as the version to keep.
+priv fn kept_version(m: PluginLifecycleModel, s: PluginLifecycleState) -> u8 {
+    if m.mutant is .KeepDamagedVersion { return s.current }
+    let healthy = mask_to_versions(s.present & s.tested & (255u8 ^ s.damaged), m.max_versions)
+    (version_to_keep(opt_ver(s.current), opt_ver(s.previous), healthy) ?? 0).to_u8()
+}
+
 priv fn opt_ver(v: u8) -> Option<u64> {
     if v == 0 { .None } else { .Some(v.to_u64()) }
 }
@@ -113,7 +131,7 @@ priv fn activation_ops(m: PluginLifecycleModel, new_ver: u8, old_cur: u8, snap_p
     let existing = mask_to_versions(snap_present, m.max_versions)
     let ops = plan_install_activation(new_ver.to_u64(), opt_ver(old_cur), existing.view_of(), m.keep)
     match m.mutant {
-        .None | .SkipTestAndCheck => ops
+        .None | .SkipTestAndCheck | .KeepDamagedVersion => ops
         .LinkCurrentBeforePublish => {
             // Mutant: point `current` at `new_ver` BEFORE publishing `versions/<new_ver>`.
             let bad: Vec<FsOp> = []
@@ -217,6 +235,7 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
         out.push(PluginLifecycleState {
             present: 0,
             tested: 0,
+            damaged: 0,
             ever_published: 0,
             current: 0,
             previous: 0,
@@ -238,8 +257,11 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
                 if next_version_number(existing.view_of()) <= m.max_versions {
                     out.push(.StartInstall)
                 }
-                if !plan_rollback(opt_ver(s.current), opt_ver(s.previous)).is_empty() {
+                if is_healthy(s, s.previous) && !plan_rollback(opt_ver(s.current), opt_ver(s.previous)).is_empty() {
                     out.push(.StartRollback)
+                }
+                if is_healthy(s, s.current) && s.current != s.previous && is_healthy(s, s.previous) {
+                    out.push(.DamageCurrent)
                 }
                 if !prune_ops(m, s.present, s.current, s.previous).is_empty() {
                     out.push(.StartPrune)
@@ -286,6 +308,13 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
                 if ops.is_empty() { return .None }
                 let next = s
                 next.op = .Pruning { snap_present: s.present, snap_cur: s.current, snap_prev: s.previous, idx: 0 }
+                next.post_install_prev = 0
+                .Some(next)
+            }
+            .DamageCurrent => {
+                if !(s.op is .Idle) { return .None }
+                let next = s
+                next.damaged = s.damaged | bit_for(s.current)
                 next.post_install_prev = 0
                 .Some(next)
             }
@@ -347,26 +376,26 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
                         let next = apply_fs_op(s, fs_op)
                         let done_step: u8 = if m.mutant is .SkipTestAndCheck { 2 } else { 4 }
                         if step >= done_step {
-                            next.op = .Activating { old_cur, new_ver, snap_present: next.present, idx: 0 }
+                            next.op = .Activating { old_cur, kept: kept_version(m, next), new_ver, snap_present: next.present, idx: 0 }
                         } else {
                             next.op = .Staging { step: step + 1, old_cur, new_ver }
                         }
                         .Some(next)
                     }
-                    .Activating { old_cur, new_ver, snap_present, idx } => {
-                        let ops = activation_ops(m, new_ver, old_cur, snap_present)
+                    .Activating { old_cur, kept, new_ver, snap_present, idx } => {
+                        let ops = activation_ops(m, new_ver, kept, snap_present)
                         let i = idx.to_u64()
                         if i >= ops.len() { return .None }
                         let next = apply_fs_op(s, ops[i])
                         if i + 1 >= ops.len() {
                             next.op = .Idle
-                            next.post_install_prev = old_cur
+                            next.post_install_prev = kept
                             // Immediately verify rollback target after a completed upgrade.
-                            if old_cur != 0 && next.previous != old_cur {
+                            if kept != 0 && next.previous != kept {
                                 next.rollback_mismatch = true
                             }
                         } else {
-                            next.op = .Activating { old_cur, new_ver, snap_present, idx: idx + 1 }
+                            next.op = .Activating { old_cur, kept, new_ver, snap_present, idx: idx + 1 }
                         }
                         .Some(next)
                     }
@@ -410,6 +439,8 @@ impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
                 broken.push(verify.FailureId.invariant("current", .Custom("dangling_current")))
             } else if !has_ver(s.tested, s.current) {
                 broken.push(verify.FailureId.invariant("current", .Custom("untested_current")))
+            } else if !is_healthy(s, s.current) && !is_healthy(s, s.previous) {
+                broken.push(verify.FailureId.invariant("recovery", .Custom("nothing_to_go_back_to")))
             }
         }
         // 2. Whenever `previous` exists, it must also point to a complete, tested version.
@@ -448,6 +479,7 @@ impl verify.Named<LifecycleAct> for PluginLifecycleModel {
             .StepOp => "step_op"
             .FailStage => "fail_stage"
             .Crash => "crash"
+            .DamageCurrent => "damage_current"
         }
     }
 }
@@ -463,9 +495,9 @@ test "exhaustive model: install, activate, rollback and prune hold under arbitra
     explored.verdict.assert_proved()
     match explored.verdict {
         .Proved { stats: .Graph { states, edges, depth, .. } } => {
-            assert states == 1516
-            assert edges == 3046
-            assert depth == 51
+            assert states == 9457
+            assert edges == 19151
+            assert depth == 62
         }
         _ => std.test.fail_msg("expected Proved graph stats")
     }
@@ -496,10 +528,17 @@ test "verify.breaks: model catches wrong operation order and missing guards" {
         mutant: .LinkCurrentBeforePrevious,
     }).try_explore(.{ name: "plugin_lifecycle", max_states: .Some(100_000) }).verdict
 
+    let m5 = verify.spec<PluginLifecycleModel, PluginLifecycleState, LifecycleAct>(PluginLifecycleModel {
+        max_versions: 5,
+        keep: PLUGIN_KEEP_VERSIONS,
+        mutant: .KeepDamagedVersion,
+    }).try_explore(.{ name: "plugin_lifecycle", max_states: .Some(100_000) }).verdict
+
     verify.assert_all_break([
         verify.breaks("link_current_before_publish", m1, op: .Some("current"), kind: .Some(.Custom("dangling_current"))),
         verify.breaks("skip_test_and_check", m2, op: .Some("current"), kind: .Some(.Custom("untested_current"))),
         verify.breaks("prune_ignores_previous", m3, op: .Some("previous"), kind: .Some(.Custom("dangling_previous"))),
         verify.breaks("link_current_before_previous", m4, op: .Some("rollback"), kind: .Some(.Custom("wrong_target"))),
+        verify.breaks("keep_damaged_version", m5, op: .Some("recovery"), kind: .Some(.Custom("nothing_to_go_back_to"))),
     ])
 }

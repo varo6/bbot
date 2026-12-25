@@ -1074,6 +1074,23 @@ pub fn missing_required_config(manifest: Manifest, values: Map<str, str>) -> Vec
     missing
 }
 
+/// Whether a relative symlink that sits `depth` folders below the plugin's root stays inside the plugin
+/// wherever the plugin is moved. Going up and back in through the root's name does not count: the root
+/// is called something else once it is installed.
+pub fn link_stays_inside(depth: u64, target: str) -> bool {
+    if target.starts_with("/") { return false }
+    let level = depth
+    for part in target.split("/") {
+        if part == ".." {
+            if level == 0 { return false }
+            level -= 1
+        } else if part != "." && !part.is_empty() {
+            level = std.u64.saturating_add(level, 1)
+        }
+    }
+    true
+}
+
 /// Parses a strictly positive canonical decimal version directory name (e.g. `"1"`, `"42"`).
 /// Rejects `"0"`, leading zeros (`"01"`), signs, and non-digits.
 pub fn parse_version_dir_name(name: str) -> Option<u64> {
@@ -1133,26 +1150,26 @@ pub fn versions_to_prune(
 
 /// Plans the ordered atomic steps after staging (copy + build + test + check) succeeds:
 /// 1. Publish staging directory to `versions/<new_version>`.
-/// 2. If a `current` version exists, atomically point `previous` at it.
+/// 2. If there is a version `to_keep` ([[version_to_keep]]), atomically point `previous` at it.
 /// 3. Atomically point `current` at `versions/<new_version>`.
 /// 4. Prune old versions past `keep`, never deleting `current` or `previous`.
 pub fn plan_install_activation(
     new_version: u64,
-    current: Option<u64>,
+    to_keep: Option<u64>,
     existing_before_publish: [u64],
     keep: u64,
 ) -> Vec<FsOp> {
     let ops: Vec<FsOp> = []
     ops.push(.PublishVersion { version: new_version })
-    if current is .Some(old_cur) {
-        ops.push(.LinkPrevious { target: old_cur })
+    if to_keep is .Some(kept) {
+        ops.push(.LinkPrevious { target: kept })
     }
     ops.push(.LinkCurrent { target: new_version })
 
     let all: Vec<u64> = Vec.with_capacity(existing_before_publish.len() + 1)
     for v in existing_before_publish { all.push(v) }
     all.push(new_version)
-    let to_drop = versions_to_prune(all.view_of(), .Some(new_version), current, keep)
+    let to_drop = versions_to_prune(all.view_of(), .Some(new_version), to_keep, keep)
     for v in to_drop {
         ops.push(.RemoveVersion { version: v })
     }
@@ -1162,12 +1179,21 @@ pub fn plan_install_activation(
 /// Plans the ordered atomic steps for rollback:
 /// 1. Atomically point `current` at `previous` first (so a crash never loses the target).
 /// 2. Atomically point `previous` at the old `current` so rollback can be undone.
+/// Without a `current` there is nothing to undo to, so only the first step is left.
 /// Returns empty when there is no distinct `previous` version to roll back to.
 pub fn plan_rollback(current: Option<u64>, previous: Option<u64>) -> Vec<FsOp> {
-    let .Some(cur) = current else { return [] }
     let .Some(prev) = previous else { return [] }
+    let .Some(cur) = current else { return [FsOp.LinkCurrent { target: prev }] }
     if cur == prev { return [] }
     [FsOp.LinkCurrent { target: prev }, FsOp.LinkPrevious { target: cur }]
+}
+
+/// The version an install must keep as `previous`: the active one, or the one before it when the
+/// active one is damaged. Rolling back to a damaged version would help nobody.
+pub fn version_to_keep(current: Option<u64>, previous: Option<u64>, healthy: Vec<u64>) -> Option<u64> {
+    if current is .Some(c) && healthy.contains(c) { return .Some(c) }
+    if previous is .Some(p) && healthy.contains(p) { return .Some(p) }
+    .None
 }
 
 /// Plans standalone version pruning without modifying symlinks.
