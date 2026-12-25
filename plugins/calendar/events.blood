@@ -6,7 +6,7 @@ namespace calendar
 pub enum Status { Firm, Tentative, Cancelled }
 
 /// One time more, given by RDATE.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Extra { pub start: Stamp, pub ending: Ending }
 
 @derive(Eq, Show)

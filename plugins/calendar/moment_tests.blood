@@ -1,0 +1,30 @@
+namespace calendar
+
+/// Fri 25 Dec 2026
+const TODAY: i64 = 20_812
+
+test "days as an agent writes them" {
+    for (text, day) in [("today", 0i64), ("Tomorrow", 1), ("yesterday", -1), ("fri", 0), ("Friday", 0), ("sat", 1), ("thu", 6), ("2026-12-31", 6)] {
+        assert parse_day(text, TODAY, TODAY)? == TODAY + day
+    }
+    // The Monday after that Saturday.
+    assert parse_day("mon", TODAY, TODAY + 8)? == TODAY + 10 && parse_day("today", TODAY, TODAY + 8)? == TODAY
+    for bad in ["", "f", "mañana", "31/12/2026", "2026-02-30", "1000-01-01", "2026-1-1"] { assert (try parse_day(bad, TODAY, TODAY)).is_err() }
+    assert say_day(TODAY) == "Fri 25 Dec 2026"
+}
+
+test "times" {
+    for (text, second) in [("09:00", 32_400i64), ("9:05", 32_700), ("00:00", 0), ("24:00", 86_400)] { assert parse_clock(text)? == second }
+    for bad in ["", "9", "24:01", "12:60", "1:2", "-1:00", "a:bc", "09:00:00"] { assert (try parse_clock(bad)).is_err() }
+    assert say_length(0) == "0 min" && say_length(5_400) == "1 h 30 min" && say_length(7_200) == "2 h" && say_length(3 * DAY + 5) == "3 days"
+}
+
+test "any text is a day and a time or a mistake" {
+    verify.property(seed: 6, trials: 2_000) { mut t =>
+        let alphabet: [u8] = b"0123456789-:monfri "
+        let text = std.text.from_utf8_lossy(if t.bool() { t.bytes(12) } else { t.vec(12, { mut u => alphabet[u.pick(alphabet.len())] }) })
+        let clock_fits = match try parse_clock(text) { .Ok(s) => s >= 0 && s <= DAY, .Err(_) => true }
+        let day_fits = match try parse_day(text, TODAY, TODAY) { .Ok(day) => !say_day(day).is_empty(), .Err(_) => true }
+        clock_fits && day_fits
+    }
+}

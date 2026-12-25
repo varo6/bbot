@@ -55,8 +55,8 @@ priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul",
 
 pub const DAY_HELP: str = "Write a day as 2027-01-31, today, tomorrow, yesterday or fri"
 
-/// A day as an agent writes it. The name of a weekday is the first one from `today` on.
-pub fn parse_day(text: str, today: i64) -> i64 fails { Wrong } {
+/// A day as an agent writes it. The name of a weekday is the first one from `from` on.
+pub fn parse_day(text: str, today: i64, from: i64) -> i64 fails { Wrong } {
     let word = std.text.ascii_lower_str(text.trim())
     match word {
         "today" => return today
@@ -65,7 +65,7 @@ pub fn parse_day(text: str, today: i64) -> i64 fails { Wrong } {
         _ => {}
     }
     for i in 0..DAY_NAMES.len() {
-        if word.len() >= 3 && DAY_NAMES[i].starts_with(word) { return today + std.i64.rem_floor(i.to_i64() - weekday_of(today), 7) }
+        if word.len() >= 3 && DAY_NAMES[i].starts_with(word) { return from + std.i64.rem_floor(i.to_i64() - weekday_of(from), 7) }
     }
     if word.len() == 10 && (try std.time.parse_date(word)).ok() is .Some(date) && date.year >= 1900 { return std.time.days_from_civil(date) }
     fail wrong("I cannot read the day \"${one_line(text, 40)}\". $DAY_HELP")

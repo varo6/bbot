@@ -29,7 +29,7 @@ test "every Windows name leads to a zone that exists" {
         if !(std.sys.Fs.exists(time.DEFAULT_ZONEINFO_DIR) ?? false) { return }
         for (windows, iana) in WINDOWS {
             let rules: Option<time.TimeZone> = try time.load_system(iana)
-            if rules is .None { std.test.assert_eq(windows, iana, "a zone of this system") }
+            std.test.assert_msg(rules is .Some(_), windows)
         }
     }
 }

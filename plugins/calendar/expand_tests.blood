@@ -5,8 +5,8 @@ priv fn happens(lines: str, first: str, last: str, zone: str = "Europe/Madrid") 
     let c = parse_calendar(lines)
     let owner = Zone { name: zone.clone(), rules: (try time.load_system(zone)).ok() ?? time.TimeZone.utc() }
     let z = find_zones(c, owner, { name => (try time.load_system(name)).ok() })
-    let from = parse_day(first, 0) ?? 0
-    let to = parse_day(last, 0) ?? 0
+    let from = parse_day(first, 0, 0) ?? 0
+    let to = parse_day(last, 0, 0) ?? 0
     let out: Vec<str> = []
     for h in c.expand(z, Window.of(owner, from, to), []).happenings {
         let (a, b) = if h.whole { (say_day(h.start), say_day(h.end)) } else { (say_time(owner, h.start), say_time(owner, h.end)) }
