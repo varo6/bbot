@@ -908,7 +908,7 @@ priv fn collapse_single_line(s: str) -> str {
         }
     }
     let text = std.bytes.Bytes.into_str(move out) catch {
-        std.Malformed { .. } => ""
+        std.Malformed { .. } => s.clone()
     }
     text.trim()
 }
@@ -1084,7 +1084,7 @@ pub fn parse_version_dir_name(name: str) -> Option<u64> {
         let b = name.byte(i)
         if b < '0' || b > '9' { return .None }
     }
-    try { .Some(std.num.parse_u64(name)?) } catch { _ => .None }
+    try { .Some(std.num.parse_u64(name)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 
 /// Parses a `current`/`previous` symlink target (`"versions/<n>"`) into its version number.
