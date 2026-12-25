@@ -1,0 +1,161 @@
+namespace video
+
+priv fn line(formats: str, duration: str = "60") -> Info {
+    read_info("{\"title\":\"T\",\"duration\":$duration,\"formats\":[$formats]}") ?? Info {}
+}
+
+priv fn picture(id: str, lines: u64, mb: u64, codec: str = "avc1.640028") -> str {
+    "{\"format_id\":\"$id\",\"ext\":\"mp4\",\"vcodec\":\"$codec\",\"acodec\":\"none\",\"width\":${lines * 16 / 9},\"height\":$lines,\"filesize\":${mb * 1_000_000}},"
+}
+
+priv const SOUND: str = "{\"format_id\":\"140\",\"ext\":\"m4a\",\"vcodec\":\"none\",\"acodec\":\"mp4a.40.2\",\"tbr\":129.7,\"filesize\":1000000}"
+
+priv const ANY: Wish = Wish { link: "https://example.com/v" }
+
+test "the best that fits and that phones play" {
+    let info = line("${picture("134", 360, 5)}${picture("136", 720, 15)}${picture("137", 1_080, 30)}${picture("299", 2_160, 90)}${picture("248", 1_080, 20, "vp9")}$SOUND")
+    assert choose(info, ANY)? == Plan { format: "137+140", size: 31_000_000, lines: 1_080 }
+    assert choose(info, Wish { quality: 720, ..ANY })? == Plan { format: "136+140", size: 16_000_000, lines: 720 }
+    // Nothing as small as that exists.
+    assert choose(info, Wish { quality: 144, ..ANY })?.format == "134+140"
+}
+
+test "a smaller one when the best does not fit, and it says so" {
+    let info = line("${picture("134", 360, 20)}${picture("135", 480, 40)}${picture("137", 1_080, 300)}$SOUND", "3000")
+    assert choose(info, ANY)? == Plan { format: "135+140", size: 41_000_000, lines: 480, reduced: true }
+}
+
+test "a good one made smaller, when what fits is poor and it is short" {
+    let info = line("${picture("133", 240, 30)}${picture("135", 480, 100)}${picture("136", 720, 200)}${picture("137", 1_080, 400)}$SOUND", "540")
+    assert choose(info, ANY)? == Plan { format: "135+140", size: 48_000_000, lines: 480, shrink: true, reduced: true }
+    // Too long to encode again, so the poor one it is.
+    let long = line("${picture("133", 240, 30)}${picture("135", 480, 100)}$SOUND", "3600")
+    assert choose(long, ANY)? == Plan { format: "133+140", size: 31_000_000, lines: 240, reduced: true }
+}
+
+test "when nothing fits it says what can be sent" {
+    let info = line("${picture("133", 240, 100)}${picture("136", 720, 900)}$SOUND", "7200")
+    match try choose(info, ANY) {
+        .Ok(plan) => std.test.fail_msg("$plan")
+        .Err(e) => {
+            assert e.message.contains("2:00:00") && e.message.contains("only the audio (about 1 MB)") && e.message.contains("a piece of up to 6:20 in 720p")
+        }
+    }
+    // The size of a piece is its part of the whole.
+    assert choose(info, Wish { from: 60, to: 360, ..ANY })?.format == "136+140"
+}
+
+test "a piece has to be inside the video" {
+    let info = line("${picture("136", 720, 15)}$SOUND")
+    assert (try choose(info, Wish { from: 60, to: 70, ..ANY })) is .Err(_)
+    assert info.wanted(Wish { from: 50, to: 90, ..ANY }) == 10
+    assert info.wanted(Wish { from: 50, ..ANY }) == 10
+}
+
+test "what a phone does not play is converted when it is short, and refused when it is not" {
+    let formats = "${picture("248", 1_080, 20, "vp9")}$SOUND"
+    assert choose(line(formats, "60"), ANY)?.shrink
+    assert (try choose(line(formats, "1200"), ANY)) is .Err(_)
+}
+
+test "X: files with everything in them, whose codecs it does not name" {
+    let info = line("{\"format_id\":\"hls-audio-128000-Audio\",\"ext\":\"mp4\",\"vcodec\":\"none\",\"acodec\":null,\"tbr\":128},{\"format_id\":\"http-950\",\"ext\":\"mp4\",\"vcodec\":null,\"acodec\":null,\"width\":480,\"height\":600,\"tbr\":950,\"filesize_approx\":3566062},{\"format_id\":\"http-2176\",\"ext\":\"mp4\",\"vcodec\":null,\"acodec\":null,\"width\":720,\"height\":900,\"tbr\":2176,\"filesize_approx\":8168160},{\"format_id\":\"hls-473\",\"ext\":\"mp4\",\"vcodec\":\"avc1.640028\",\"acodec\":\"none\",\"width\":720,\"height\":900,\"tbr\":473.6}", "30.03")
+    let plan = choose(info, ANY)?
+    assert plan.lines == 720 && !plan.reduced
+    assert choose(info, Wish { audio: true, ..ANY })? == Plan { format: "hls-audio-128000-Audio", audio: true, size: 496_000 }
+}
+
+test "Facebook and Instagram: no sizes, or no length" {
+    assert choose(line("{\"format_id\":\"sd\",\"ext\":\"mp4\"},{\"format_id\":\"hd\",\"ext\":\"mp4\"}", "74.3"), ANY)? == Plan { format: "hd" }
+    let reel = line("{\"format_id\":\"0\",\"ext\":\"mp4\",\"vcodec\":null,\"acodec\":\"none\"},{\"format_id\":\"v\",\"ext\":\"mp4\",\"vcodec\":\"avc1.64001F\",\"acodec\":\"none\",\"width\":720,\"height\":1280,\"tbr\":3140.6}", "null")
+    assert choose(reel, ANY)? == Plan { format: "v", lines: 720 }
+}
+
+test "the sound in the original language" {
+    let dubbed = "{\"format_id\":\"140-1\",\"ext\":\"m4a\",\"vcodec\":\"none\",\"acodec\":\"mp4a.40.2\",\"filesize\":1000000,\"language_preference\":10},{\"format_id\":\"140-9\",\"ext\":\"m4a\",\"vcodec\":\"none\",\"acodec\":\"mp4a.40.2\",\"filesize\":1100000,\"language_preference\":-1}"
+    assert choose(line("${picture("136", 720, 15)}$dubbed"), ANY)?.format == "136+140-1"
+    assert choose(line("${picture("136", 720, 15)}$dubbed"), Wish { audio: true, ..ANY })?.format == "140-1"
+}
+
+test "only sound" {
+    let podcast = line(SOUND, "3000")
+    assert choose(podcast, ANY)? == Plan { format: "140", audio: true, size: 1_000_000 }
+    // Without a format for sound alone, the smallest video has it.
+    let info = line("{\"format_id\":\"a\",\"ext\":\"mp4\",\"vcodec\":\"h264\",\"acodec\":\"aac\",\"width\":640,\"height\":360,\"filesize\":5000000},{\"format_id\":\"b\",\"ext\":\"mp4\",\"vcodec\":\"h264\",\"acodec\":\"aac\",\"width\":1280,\"height\":720,\"filesize\":9000000}")
+    assert choose(info, Wish { audio: true, ..ANY })?.format == "a"
+    assert (try choose(line("${picture("136", 720, 15)}{}"), Wish { audio: true, ..ANY })) is .Err(_)
+    assert (try choose(line(SOUND, "36000"), Wish { audio: true, ..ANY })) is .Err(_)
+}
+
+test "YouTube: sound for two speakers, and sound that yt-dlp does not know is not a picture" {
+    let many = "{\"format_id\":\"140\",\"ext\":\"m4a\",\"vcodec\":\"none\",\"acodec\":\"mp4a.40.2\",\"tbr\":129.4,\"filesize\":10271496},{\"format_id\":\"258\",\"ext\":\"m4a\",\"vcodec\":\"none\",\"acodec\":\"mp4a.40.2\",\"tbr\":387.8,\"filesize\":30767611},{\"format_id\":\"773\",\"ext\":\"m4a\",\"vcodec\":null,\"acodec\":null,\"tbr\":336.6,\"filesize\":26687260}"
+    assert choose(line("${picture("135", 480, 10)}$many", "635"), ANY)?.format == "135+140"
+    assert choose(line(many, "635"), ANY)? == Plan { format: "140", audio: true, size: 10_271_496 }
+}
+
+test "protected formats and storyboards are left out" {
+    let info = line("{\"format_id\":\"sb0\",\"ext\":\"mhtml\",\"vcodec\":\"none\",\"acodec\":\"none\"},{\"format_id\":\"d\",\"ext\":\"mp4\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\",\"has_drm\":true}")
+    assert info.formats.is_empty()
+    assert (try choose(info, ANY)) is .Err(_)
+}
+
+priv fn probed(picture: Picture, sound: Sound, size: u64, seconds: u64) -> Probe { Probe { seconds, size, picture, sound, lines: 1_080 } }
+
+test "what is done to a file that arrived" {
+    assert finish(probed(.H264, .Aac, 10_000_000, 60), false)? == Finish { audio: false }
+    assert finish(probed(.Hevc, .Aac, 10_000_000, 60), false)? == Finish { audio: false, hevc: true }
+    assert finish(probed(.H264, .Other, 10_000_000, 60), false)?.sound_kbps == .Some(96)
+    assert finish(probed(.Other, .Aac, 10_000_000, 60), false)?.encode is .Some(_)
+    assert finish(probed(.H264, .Aac, 90_000_000, 600), false)?.encode == .Some(Encoding { lines: 480, kbps: 544 })
+    assert (try finish(probed(.H264, .Aac, 90_000_000, 601), false)) is .Err(_)
+    assert finish(probed(.None, .Aac, 10_000_000, 60), true)? == Finish { audio: true }
+    assert finish(probed(.H264, .Aac, 10_000_000, 60), true)? == Finish { audio: true, sound_kbps: .Some(128) }
+    assert finish(probed(.None, .Other, 90_000_000, 6_000), true)?.sound_kbps == .Some(64)
+    assert (try finish(probed(.H264, .None, 10_000_000, 60), true)) is .Err(_)
+}
+
+test "ffprobe: the picture is not the cover, and H.264 for studios does not play" {
+    let song = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"mjpeg\",\"disposition\":{\"attached_pic\":1}},{\"codec_type\":\"audio\",\"codec_name\":\"aac\"}],\"format\":{\"duration\":\"61.2\",\"size\":\"1000\"}}"
+    assert read_probe(song) == .Some(Probe { seconds: 62, size: 1_000, sound: .Aac })
+    let studio = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"pix_fmt\":\"yuv422p10le\",\"width\":1920,\"height\":1080}],\"format\":{\"duration\":\"5\",\"size\":\"7\"}}"
+    assert read_probe(studio) == .Some(Probe { seconds: 5, size: 7, picture: .Other, lines: 1_080 })
+    assert read_probe("{}") == .None
+    assert read_probe("nonsense") == .None
+}
+
+test "property: an encoding always fits, and so does its sound" {
+    verify.property(seed: 41, trials: 300) { mut t =>
+        let seconds = 1 + t.pick(MAX_ENCODE_SECONDS)
+        let e = encoding(seconds, t.pick(4_321))
+        (e.kbps + 96) * 125 * seconds <= 48_000_000 && e.kbps >= 500 && e.lines <= 1_080
+    }
+}
+
+test "property: any numbers from a site give a plan that fits, or a reason" {
+    verify.property(seed: 42, trials: 600) { mut t =>
+        let formats: Vec<str> = []
+        for i in 0..t.pick(7) {
+            let codec = ["null", "\"none\"", "\"avc1\"", "\"vp9\"", "\"hvc1\""][t.pick(5)]
+            let sound = ["null", "\"none\"", "\"mp4a\"", "\"opus\""][t.pick(4)]
+            let number = ["null", "0", "-3", "1.5", "360", "720", "1080", "90000000", "1e30", "40000000"]
+            formats.push("{\"format_id\":\"$i\",\"ext\":\"mp4\",\"vcodec\":$codec,\"acodec\":$sound,\"width\":${number[t.pick(10)]},\"height\":${number[t.pick(10)]},\"tbr\":${number[t.pick(10)]},\"filesize\":${number[t.pick(10)]}}")
+        }
+        let info = line(std.text.join(formats, ","), ["null", "0", "60", "9000", "1e14", "-1"][t.pick(6)])
+        let wish = Wish { audio: t.pick(3) == 0, from: t.pick(3) * 30, to: 0, quality: [0u64, 480, 1_080][t.pick(3)], ..ANY }
+        match try choose(info, wish) {
+            .Ok(plan) => plan.size <= 48_000_000 && !plan.format.is_empty()
+            .Err(e) => !e.message.is_empty()
+        }
+    }
+}
+
+test "property: any bytes are read without a trap" {
+    verify.property(seed: 43, trials: 400) { mut t =>
+        let raw = t.vec(120, { mut t => t.draw<u8>() })
+        let text = std.text.from_utf8_lossy(raw)
+        let _ = read_info(text)
+        let _ = read_probe(text)
+        let _ = read_info("{\"formats\":[$text],\"duration\":$text}")
+        true
+    }
+}
