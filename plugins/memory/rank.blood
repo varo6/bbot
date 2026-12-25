@@ -1,0 +1,81 @@
+/// Which texts answer a question best: BM25, the usual formula of search engines. A word counts more
+/// the fewer texts have it, and more in a short text than in a long one.
+namespace memory
+
+/// Words of a question that count. Nobody types more, and it bounds the work.
+priv const MAX_ASKED: u64 = 16
+
+pub struct Question { pub words: Vec<str> }
+
+pub fn Question.new(text: str) -> Question {
+    let all = topics_of(text)
+    all.truncate(std.num.min<u64>(all.len(), MAX_ASKED))
+    Question { words: all }
+}
+
+priv struct Candidate {
+    pub item: u64
+    pub worth: f64
+    pub len: u64
+    /// For each word of the question, how often the text has it.
+    pub counts: Vec<f64>
+}
+
+/// Texts go in one by one, and only those that have a word of the question stay in memory.
+pub struct Ranking {
+    priv question: Question
+    priv candidates: Vec<Candidate> = []
+    /// For each word of the question, how many texts have it.
+    priv holders: Vec<u64>
+    priv texts: u64 = 0
+    priv total_len: u64 = 0
+}
+
+pub fn Ranking.new(move question: Question) -> Ranking {
+    Ranking { holders: Vec.filled<u64>(question.words.len(), 0), question }
+}
+
+/// Adds the text of `item`. `worth` multiplies its points.
+pub fn Ranking.add(mut r: Ranking, item: u64, text: str, worth: f64 = 1.0) {
+    let len: u64 = 0
+    let counts: Vec<f64> = Vec.filled<f64>(r.question.words.len(), 0.0)
+    let hit = false
+    for word in words(text) {
+        len += 1
+        let key = stem(word)
+        for i in 0..r.question.words.len() {
+            let weight = match_weight(r.question.words[i], key)
+            if weight > 0.0 {
+                counts[i] += weight
+                hit = true
+            }
+        }
+    }
+    r.texts += 1
+    r.total_len += len
+    if !hit { return }
+    for i in 0..counts.len() { if counts[i] > 0.0 { r.holders[i] += 1 } }
+    r.candidates.push(Candidate { item, worth, len, counts })
+}
+
+@derive(Copy, Eq, Show)
+pub struct Score { pub item: u64, pub points: f64 }
+
+/// The items that have a word of the question, best first. Of two equals, the one added last wins.
+pub fn Ranking.finish(r: Ranking) -> Vec<Score> {
+    let texts = r.texts.to_f64()
+    let average = std.f64.max(1.0, r.total_len.to_f64() / std.f64.max(1.0, texts))
+    let out: Vec<Score> = Vec.with_capacity(r.candidates.len())
+    for candidate in r.candidates {
+        let points = 0.0
+        for i in 0..candidate.counts.len() {
+            let holders = r.holders[i].to_f64()
+            let rarity = std.f64.ln(1.0 + (texts - holders + 0.5) / (holders + 0.5))
+            let count = candidate.counts[i]
+            points += rarity * count * 2.2 / (count + 1.2 * (0.25 + 0.75 * candidate.len.to_f64() / average))
+        }
+        out.push(Score { item: candidate.item, points: points * candidate.worth })
+    }
+    out.sort_by { a, b => if a.points > b.points { .Less } else if a.points < b.points { .Greater } else { b.item.cmp(a.item) } }
+    out
+}

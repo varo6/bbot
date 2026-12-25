@@ -1,0 +1,70 @@
+namespace memory
+
+priv fn best(question: str, texts: [str]) -> Vec<u64> {
+    let r = Ranking.new(Question.new(question))
+    for i in 0..texts.len() { r.add(i, texts[i]) }
+    let out: Vec<u64> = []
+    for score in r.finish() { out.push(score.item) }
+    out
+}
+
+test "questions in both languages find the right fact first" {
+    let facts = [
+        "Trabaja en Acme como ingeniero desde 2024",
+        "Su hermana Ana vive en Lisboa con dos gatos",
+        "Es alérgico a los frutos secos",
+        "Prefers dark roast coffee, no sugar",
+        "Título de Ingeniería Informática, Universidad de Sevilla, 2015",
+        "The wifi router is in the hall cupboard",
+        "Cumpleaños de Ana: 3 de mayo",
+        "Habla inglés (C1) y francés",
+        "Decided to use Postgres for the bbot project",
+        "Le gustan las flores de su jardín",
+    ]
+    for (question, answer) in [
+        ("¿dónde trabaja?", 0u64), ("trabajo", 0), ("gato", 1), ("HERMANAS", 1), ("alergia", 2), ("fruto seco", 2),
+        ("coffees", 3), ("ingenieria", 4), ("universidades", 4), ("routers", 5), ("cumple de Ana", 6),
+        ("idiomas ingleses", 7), ("projects postgres", 8), ("flor", 9), ("where does Ana live? Lisboa", 1),
+    ] {
+        std.test.assert_eq(question, best(question, facts).get(0)?, answer)
+    }
+    assert best("quantum", facts) == []
+    assert best("🎉", facts) == []
+}
+
+test "more words found rank higher, and ties go to the newest" {
+    assert best("red blue", ["red x", "red blue", "blue x"])[0] == 1
+    assert best("red", ["red x", "red y"]) == [1, 0]
+}
+
+test "a text with every word beats the same text without one of them" {
+    verify.property(seed: 6, trials: 200) { mut t =>
+        let vocabulary = ["roble", "mesa", "cielo", "barco", "nube", "tigre"]
+        let others: Vec<str> = []
+        for _ in 0..t.pick(12) { others.push("${vocabulary[t.pick(6)]} ${vocabulary[t.pick(6)]}") }
+        let asked = t.pick(5)
+        others.push("${vocabulary[asked]} ${vocabulary[asked + 1]} gris")
+        others.push("${vocabulary[asked]} gris gris")
+        let order = best("${vocabulary[asked]} ${vocabulary[asked + 1]}", others)
+        let whole = order.find_index({ i => i == others.len() - 2 }) ?? 99
+        let half = order.find_index({ i => i == others.len() - 1 }) ?? 0
+        whole < half
+    }
+}
+
+test "any question and any texts give a finite order without repeats" {
+    verify.property(seed: 7, trials: 200) { mut t =>
+        let r = Ranking.new(Question.new(t.utf8(80)))
+        let count = t.pick(8)
+        for i in 0..count { r.add(i, std.text.from_utf8_lossy(t.bytes(80))) }
+        let seen: Vec<u64> = []
+        let last = std.f64.INFINITY
+        let fine = true
+        for score in r.finish() {
+            if seen.contains(score.item) || score.item >= count || !(score.points <= last) || !(score.points > 0.0) { fine = false }
+            seen.push(score.item)
+            last = score.points
+        }
+        fine
+    }
+}

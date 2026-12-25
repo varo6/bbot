@@ -1,0 +1,59 @@
+namespace memory
+
+test "words lose case, accents and punctuation" {
+    assert words("¿Dónde está el Niño?") == ["donde", "esta", "el", "nino"]
+    assert words("C++/Go, v2.0; STRASSE straße") == ["c", "go", "v2", "0", "strasse", "strasse"]
+    // The same letters with the accent as a character of its own.
+    assert words("Jose\u{301} pingu\u{308}ino") == ["jose", "pinguino"]
+    assert words("🎉 — …") == []
+    assert words("Москва") == ["москва"]
+}
+
+test "singular and plural share a stem" {
+    for (one, many) in [
+        ("gato", "gatos"), ("flor", "flores"), ("luz", "luces"), ("cafe", "cafes"), ("leon", "leones"),
+        ("pais", "paises"), ("ingles", "ingleses"), ("interes", "intereses"), ("mes", "meses"), ("rey", "reyes"),
+        ("coche", "coches"), ("autobus", "autobuses"), ("trabajo", "trabajos"), ("titulo", "titulos"),
+        ("cat", "cats"), ("box", "boxes"), ("city", "cities"), ("house", "houses"), ("glass", "glasses"),
+        ("movie", "movies"), ("day", "days"), ("job", "jobs"), ("degree", "degrees"), ("bus", "buses"),
+    ] {
+        std.test.assert_eq("$one / $many", stem(many), stem(one))
+    }
+    assert stem("ana") == "ana"
+    assert stem("casa") != stem("caso")
+}
+
+test "filler counts only when there is nothing else" {
+    assert topics_of("¿Dónde trabaja la hermana de Varo?") == ["trabaja", "hermana", "varo"]
+    assert topics_of("who are you") == ["who", "are", "you"]
+}
+
+test "words of one family match a little" {
+    assert match_weight("trabajo", "trabajo") == 1.0
+    for (a, b) in [("trabaja", "trabajo"), ("alergia", "alergico"), ("program", "programa"), ("cumpl", "cumpleano")] {
+        std.test.assert_eq("$a / $b", match_weight(a, b) > 0.0 && match_weight(a, b) < 1.0, true)
+    }
+    assert match_weight("ana", "anaconda") == 0.0
+    assert match_weight("perro", "persona") == 0.0
+}
+
+test "any text gives clean words, and folding again changes nothing" {
+    verify.property(seed: 1, trials: 400) { mut t =>
+        let text = if t.bool() { t.utf8(200) } else { std.text.from_utf8_lossy(t.bytes(200).view_of()) }
+        let found = words(text)
+        let fine = words(std.text.join(found, " ")) == found
+        for word in found {
+            if word.is_empty() || stem(word).is_empty() || std.text.lower(word) != word { fine = false }
+        }
+        fine && words(std.text.upper(text)).len() == found.len()
+    }
+}
+
+test "likeness goes from nothing to the same, whichever comes first" {
+    verify.property(seed: 2, trials: 300) { mut t =>
+        let a = topics_of(t.ascii(60))
+        let b = topics_of(t.ascii(60))
+        let both = likeness(a, b)
+        both >= 0.0 && both <= 1.0 && both == likeness(b, a) && (a.is_empty() || likeness(a, a) == 1.0)
+    }
+}

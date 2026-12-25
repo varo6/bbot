@@ -1,0 +1,119 @@
+/// The plugin's folder on disk:
+///
+///     facts/TOPIC.md
+///     documents/TOPIC/TITLE/v1-2026-12-25/FILE    and its text in FILE.txt
+///     forgotten/facts/TOPIC.md
+///     forgotten/documents/2026-12-25/TOPIC/TITLE/
+///
+/// Every file is replaced by a rename, and so is every folder that holds a document. Only the owner
+/// may read them.
+namespace memory
+
+pub bundle Host = { std.sys.Fs, std.sys.Clock, std.sys.Process }
+
+/// What went wrong and what to do about it, for the agent or the owner.
+@derive(Eq, Show)
+pub struct Fault { pub message: str }
+
+/// A page is a list somebody can read. This is far more than that, and keeps a stray file out.
+priv const MAX_PAGE: u64 = 16_000_000
+
+/// Longer than any change takes, and shorter than bbot waits for the plugin.
+priv const LOCK_SECONDS: i64 = 30
+
+pub fn io_fault(error: std.sys.IoError) -> Fault { Fault { message: "the memory folder does not work: ${error.path}: ${error.kind}" } }
+
+pub struct Pages {
+    pub pages: Vec<Page> = []
+    /// Files that could not be read. They stay as they are, and the others still work.
+    pub unread: Vec<str> = []
+}
+
+priv fn shelf_folder(root: str, shelf: Shelf) -> str {
+    std.path.join(root, match shelf { .Facts => "facts", .Forgotten => "forgotten/facts" })
+}
+
+/// The entries of a folder by name, without hidden ones. A folder that is not there is empty.
+pub fn list_folder(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Fault } {
+    let out = std.sys.Fs.list(path) catch { e => if e.kind is .NotFound { return [] } else { fail io_fault(e) } }
+    out.retain { entry => !entry.name.starts_with(".") }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+pub fn read_pages(root: str, shelf: Shelf) -> Pages needs { std.sys.Fs } fails { Fault } {
+    let out = Pages {}
+    let folder = shelf_folder(root, shelf)
+    for entry in list_folder(folder)? {
+        if !entry.name.ends_with(".md") { continue }
+        let topic = entry.name[..entry.name.len() - 3].clone()
+        match try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, entry.name), MAX_PAGE) {
+            .Ok(bytes) => out.pages.push(Page { topic, bytes: bytes.view_of().to_vec() })
+            .Err(_) => out.unread.push(std.path.join(folder, entry.name))
+        }
+    }
+    out
+}
+
+/// Makes a folder and the ones above it, up to `root`, which is there.
+pub fn make_folder(root: str, inside: str) needs { std.sys.Fs } fails { Fault } {
+    let path = root.clone()
+    for part in inside.split("/") {
+        path = std.path.join(path, part)
+        std.sys.Fs.create_dir_mode(path, 0o700u32) catch { e => if !(e.kind is .Exists) { fail io_fault(e) } }
+    }
+}
+
+/// Writes a new file and waits until it is on the disk.
+pub fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+/// Replaces a file. The name on the way is fixed and the lock is held, so what a kill leaves behind
+/// is used up by the next write.
+pub fn replace_file(folder: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { Fault } {
+    let temporary = std.path.join(folder, ".new-page")
+    try {
+        std.sys.Fs.remove_tree(temporary)?
+        write_new(temporary, bytes)?
+        std.sys.Fs.rename(temporary, std.path.join(folder, name))?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+    } catch { e => fail io_fault(e) }
+}
+
+/// Writes the pages in their order.
+pub fn commit(root: str, writes: Vec<Write>, unread: Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    for write in writes {
+        let path = std.path.join(shelf_folder(root, write.shelf), "${write.page.topic}.md")
+        if unread.contains(path) { fail Fault { message: "nothing was changed: $path cannot be read. Repair it, or move it out of the way" } }
+    }
+    for write in writes {
+        make_folder(root, match write.shelf { .Facts => "facts", .Forgotten => "forgotten/facts" })?
+        replace_file(shelf_folder(root, write.shelf), "${write.page.topic}.md", write.page.bytes)?
+    }
+}
+
+/// Keeps every other change out until it is released. The system releases it if the plugin dies.
+pub fn lock(root: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    make_folder(root, "facts")?
+    let path = std.path.join(root, "facts/memory")
+    // The lock is a file next to this path, and it would be made readable by everybody.
+    let file = std.path.OsPath.from_str(std.path.join(root, "facts/.memory.lock"))
+    match try std.sys.Fs.open_mode_os(file, .ReadWriteCreateNoFollow, 0o600u32) {
+        .Ok(fd) => std.sys.Fs.close_quiet(move fd)
+        .Err(e) => fail io_fault(e)
+    }
+    std.sys.Fs.lock_path_within(path, std.time.seconds(LOCK_SECONDS)) catch {
+        e => fail if e.kind is .TimedOut { Fault { message: "nothing was changed: another change to the memory is still running. Try again in a minute" } } else { io_fault(e) }
+    }
+}
+
+/// Today where the owner is.
+pub fn today() -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let there = (try std.time.local(now)).ok() ?? std.time.utc(now)
+    std.time.days_from_civil(there.date)
+}

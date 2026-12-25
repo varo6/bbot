@@ -1,0 +1,60 @@
+{
+  "api": 1,
+  "name": "memory",
+  "version": "0.1.0",
+  "description": "Remembers facts about the owner and keeps their documents",
+  "run": ["./memory"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o memory"],
+  "test": ["blood", "test"],
+  "commands": [
+    { "name": "memory", "description": "What I remember: WORDS to search, docs, forget ID, restore ID" }
+  ],
+  "tools": [
+    {
+      "name": "save",
+      "description": "Remember one lasting fact about your owner: work, studies, people, tastes, projects, decisions. When they tell you one, save it without being asked and say so in a few words. Health, identity numbers and money only if they ask you to. One fact per call, in their words, with its real dates.",
+      "input": {
+        "text": "the fact, as a sentence that makes sense on its own",
+        "topic": "contact, work, education, skills, projects, people, home, health, preferences, notes, or another",
+        "replaces": "optional: id of the fact that this one makes past, such as the old job. It stays as history",
+        "corrects": "optional: id of an entry that was wrong. It is deleted",
+        "source": "optional: where it comes from if the owner did not say it, such as a mail or a web page"
+      }
+    },
+    {
+      "name": "search",
+      "description": "Search what is known about your owner and the text of their documents. Do it before you say that you do not know something about them, and before a task that depends on who they are or what they like.",
+      "input": { "query": "a few words, best the ones they would use" }
+    },
+    {
+      "name": "profile",
+      "description": "Everything known about your owner by topic, with past facts and documents: to write a CV, fill in a form or say what you know about them.",
+      "input": { "topic": "optional: only this topic" }
+    },
+    {
+      "name": "keep_document",
+      "description": "Keep a copy of a file for your owner, such as their CV, a certificate or a contract, and make its text searchable. The same title makes a new version, and the old ones stay.",
+      "input": {
+        "path": "whole path of the file",
+        "title": "short name, such as CV",
+        "topic": "same topics as save",
+        "text": "optional: what it says, if it is a photo or a scan"
+      }
+    },
+    {
+      "name": "get_document",
+      "description": "Paths of a kept document and its versions, to read it or to send it back to your owner. Without a title it lists all documents.",
+      "input": { "title": "title or id" }
+    },
+    {
+      "name": "forget",
+      "description": "Delete facts or a document when your owner asks. Search for the ids first.",
+      "input": {
+        "id": "one id, or several with spaces",
+        "undo": "optional: true brings them back. Without an id it lists what can come back"
+      }
+    }
+  ],
+  "every": 0,
+  "config": []
+}

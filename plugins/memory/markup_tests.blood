@@ -1,0 +1,21 @@
+namespace memory
+
+test "HTML, Word and LibreOffice text" {
+    assert tidy(markup_to_text("<html><style>p{}</style><body><h1>Ana  Garc&iacute;a</h1><!-- <p>no</p> --><p>Dise&ntilde;o\ny <b>c</b>&oacute;digo</p><script>if (a<b) x()</script></body>", 1000), 1000)
+        == "Ana García\nDiseño y código"
+    assert tidy(markup_to_text("<w:p><w:r><w:t>Tra</w:t></w:r><w:r><w:t>baja</w:t></w:r></w:p><w:p><w:r><w:t>R&amp;D</w:t><w:tab/><w:t>2024</w:t></w:r></w:p>", 1000), 1000)
+        == "Trabaja\nR&D 2024"
+    assert tidy(markup_to_text("<text:h>Título</text:h><text:p>uno<text:s/>dos</text:p>", 1000), 1000) == "Título\nuno dos"
+}
+
+test "any bytes give text no longer than its limit" {
+    verify.property(seed: 9, trials: 400) { mut t =>
+        let source = if t.bool() { std.text.from_utf8_lossy(t.bytes(300)) } else {
+            let pieces = ["<", ">", "</", "<!--", "-->", "<script", "<p", "/", "&", "&amp;", "a", " ", "é", "&#x41;", "</script"]
+            let text: str = ""
+            for _ in 0..t.pick(40) { text.push(pieces[t.pick(15)]) }
+            text
+        }
+        tidy(markup_to_text(source, 100), 50).len() <= 50
+    }
+}

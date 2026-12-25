@@ -1,0 +1,49 @@
+/// The text of HTML pages and of the XML inside Word and LibreOffice files.
+namespace memory
+
+priv const PARAGRAPHS: [str; 23] = [
+    "p", "div", "br", "hr", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol", "section", "article",
+    "w:p", "w:br", "w:tr", "text:p", "text:h", "text:line-break",
+]
+priv const BLANKS: [str; 7] = ["td", "th", "w:tab", "w:tc", "text:s", "text:tab", "table:table-cell"]
+priv const UNSEEN: [str; 5] = ["script", "style", "w:instrtext", "w:deltext", "text:tracked-changes"]
+
+/// Where the tag that closes the unseen element `name` starts.
+priv fn skip_unseen(b: [u8], at: u64, name: str) -> u64 {
+    let i = at
+    while i < b.len() {
+        i = std.num.min<u64>(b.find(i, b.len(), b"</") + 2, b.len())
+        if i + name.len() <= b.len() && std.bytes.eq_ignore_ascii_case(b, i, i + name.len(), name) { return i - 2 }
+    }
+    i
+}
+
+/// Tags go, paragraphs and rows become lines, and at most `max` bytes come out.
+pub fn markup_to_text(source: str, max: u64) -> str {
+    let b: [u8] = source
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(b.len(), max))
+    let at: u64 = 0
+    while at < b.len() && out.len() < max {
+        if b[at] != '<' {
+            // Line ends in the source mean nothing: paragraphs come from the tags.
+            out.push_byte(if b[at] == '\n' || b[at] == '\r' { ' ' } else { b[at] })
+            at += 1
+            continue
+        }
+        if at + 4 <= b.len() && b[at..at + 4] == b"<!--" {
+            at = std.num.min<u64>(b.find(at + 4, b.len(), b"-->") + 3, b.len())
+            continue
+        }
+        let from = std.num.min<u64>(at + (if at + 1 < b.len() && b[at + 1] == '/' { 2 } else { 1 }), b.len())
+        let end = b.find_byte(from, b.len(), '>')
+        let to = from
+        while to < end && b[to] > ' ' && b[to] != '/' { to += 1 }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(b[from..to]))
+        let opens = from == at + 1 && !(end > from && b[end - 1] == '/')
+        at = std.num.min<u64>(end + 1, b.len())
+        if has(PARAGRAPHS, name) { out.push_byte('\n') }
+        else if has(BLANKS, name) { out.push_byte(' ') }
+        else if opens && has(UNSEEN, name) { at = skip_unseen(b, at, name) }
+    }
+    html.decode_entities(std.bytes.Bytes.into_str_lossy(move out))
+}

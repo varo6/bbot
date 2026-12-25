@@ -1,0 +1,51 @@
+namespace memory
+
+test "lines the plugin writes and lines the owner writes" {
+    let day = read_day("2026-12-25")
+    assert Entry.parse("- 2026-12-25 Trabaja en Acme") == .Some(Entry { text: "Trabaja en Acme", since: day })
+    assert Entry.parse("- 2024-03-01..2026-12-25 Trabaja en Beta") == .Some(Entry { text: "Trabaja en Beta", since: read_day("2024-03-01"), until: day })
+    assert Entry.parse("..2026-12-25 Old") == .Some(Entry { text: "Old", until: day })
+    assert Entry.parse("  * likes   tea\r") == .Some(Entry { text: "likes tea" })
+    assert Entry.parse("just a line") == .Some(Entry { text: "just a line" })
+    assert Entry.parse("- 2026-13-45 no such day") == .Some(Entry { text: "2026-13-45 no such day" })
+    for nothing in ["", "   ", "# Work", "-", "---", "- 2026-12-25", "- 🎉"] {
+        let found = Entry.parse(nothing)
+        assert found is .None || nothing == "- 2026-12-25"
+    }
+}
+
+test "text is cleaned of what cannot be seen" {
+    assert clean(" a\n\tb\u{200b}c\u{202e} \u{e0041}d ") == "a bc d"
+    assert clean("👨\u{200d}👩") == "👨\u{200d}👩"
+}
+
+test "an entry reads back as it was written" {
+    verify.property(seed: 3, trials: 400) { mut t =>
+        let text = clean(if t.bool() { t.utf8(60) } else { "2026-12-25.. ${t.ascii(40)}" })
+        t.assume(!words(text).is_empty() && !text.starts_with("#"))
+        let since = t.int_span(-700_000, 2_900_000)
+        let until: Option<i64> = if t.bool() { .Some(since + 400) } else { .None }
+        let entry = Entry { text, since: .Some(since), until }
+        Entry.parse("- ${entry.format()}") == .Some(entry)
+    }
+}
+
+test "any bytes make a page whose lines are in order and stay inside" {
+    verify.property(seed: 4, trials: 400) { mut t =>
+        let page = t.bytes(300)
+        let at: u64 = 0
+        let fine = true
+        for line in read_lines(page) {
+            if line.from < at || line.to <= line.from || line.to > page.len() || line.entry.id().len() != 6 { fine = false }
+            at = line.to
+        }
+        fine
+    }
+}
+
+test "a broken line leaves the others alone" {
+    let page: [u8] = b"# Work\n\n- 2026-12-25 one\n- 2026-\xff\xfe two\n- 2026-12-25 three"
+    let texts: Vec<str> = []
+    for line in read_lines(page) { texts.push(line.entry.text.clone()) }
+    assert texts.len() == 3 && texts[0] == "one" && texts[2] == "three"
+}
