@@ -7,16 +7,34 @@
 /// This plugin never says a message twice, so that notice is lost. The mail itself is not.
 namespace mail
 
-/// How far the owner knows. Saved as JSON in the data folder.
+/// How far the owner knows, in one mailbox.
 @derive(Eq, Show, std.Json)
 pub struct Progress {
-    /// The account the numbers belong to. Another one starts over.
+    /// The mailbox the numbers belong to: see [[Draft.mailbox]]. Another one starts over.
     pub account: str = ""
     /// Zero until the first look at the inbox.
     pub validity: u64 = 0
     pub last: u64 = 0
     /// Ticks in a row that could not reach the server.
     pub failures: u64 = 0
+}
+
+/// How far the owner knows in every account. Saved as JSON in the data folder.
+@derive(Eq, Show, std.Json)
+pub struct Known { pub accounts: Vec<Progress> = [] }
+
+/// Reads what [[Known]] was saved as. Before 0.2.0 there was one account, and the file had only its
+/// progress: with that forgotten, an update would keep quiet about the mail that came during it.
+pub fn read_known(text: str) -> Known {
+    let known = sdk.decode_data<Known>(text) ?? Known {}
+    if !known.accounts.is_empty() { return known }
+    let only = sdk.decode_data<Progress>(text) ?? Progress {}
+    if only.account.is_empty() { Known {} } else { Known { accounts: [only] } }
+}
+
+pub fn Known.of(k: Known, mailbox: str) -> Option<Progress> {
+    for p in k.accounts { if p.account == mailbox { return .Some(p.clone()) } }
+    .None
 }
 
 /// A phone loses its network all the time and so does a laptop. Fewer failures than this in a

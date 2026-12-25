@@ -44,8 +44,10 @@ priv fn perform(mut c: Conn, action: Action, config: Config, recipients: [str], 
     c.write("$line\r\n")?
 }
 
-/// What the server said, for the person.
-priv fn quote_reply(reply: Reply) -> str { "\"${reply.code} ${one_line(std.text.join(reply.lines, " "), 300)}\"" }
+/// What the server said, for the person. Some servers repeat the command they refuse.
+priv fn quote_reply(reply: Reply, config: Config) -> str {
+    "\"${reply.code} ${one_line(hide_password(std.text.join(reply.lines, " "), config), 300)}\""
+}
 
 priv fn explain(outcome: Outcome, config: Config, said: str, why: str, recipient: str) -> Fault {
     let host = config.smtp_host.clone()
@@ -84,7 +86,7 @@ pub fn deliver(config: Config, limit: Limit, recipients: [str], message: str) ne
         let heard = try next_reply(mut c)
         let action: Action = match move heard {
             .Ok(.Some(reply)) => {
-                said = quote_reply(reply)
+                said = quote_reply(reply, config)
                 dialog.on_answer(reply.answer())
             }
             .Ok(.None) => {

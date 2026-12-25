@@ -1,40 +1,42 @@
 {
   "api": 1,
   "name": "mail",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Read, search and send email over IMAP and SMTP",
   "run": ["./mail"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o mail"],
   "test": ["blood", "test"],
   "commands": [
-    { "name": "mail", "description": "Show recent unread emails" }
+    { "name": "mail", "description": "Unread mail. Also: accounts, add NAME EMAIL IMAP_HOST SMTP_HOST, remove NAME" }
   ],
   "tools": [
     {
       "name": "list",
-      "description": "List messages in a folder, newest first",
+      "description": "List messages in a folder, newest first, of one mail account or of all",
       "input": {
+        "account": "its name, from accounts (default: all of them)",
         "folder": "mailbox name (default: INBOX)",
-        "limit": "maximum number of messages (default: 10, max: 50)",
+        "limit": "maximum number of messages of each account (default: 10, max: 50)",
         "unread": "true to list only unread messages (default: false)"
       }
     },
     {
       "name": "search",
-      "description": "Search messages by text, sender, or date",
+      "description": "Search messages by text, sender, or date, in one account or in all",
       "input": {
+        "account": "its name (default: all of them)",
         "text": "text to match in headers or body",
         "from": "sender address or name to match",
         "since": "messages on or after date (YYYY-MM-DD)",
         "folder": "mailbox name (default: INBOX)",
-        "limit": "maximum number of messages (default: 10, max: 50)"
+        "limit": "maximum number of messages of each account (default: 10, max: 50)"
       }
     },
     {
       "name": "read",
       "description": "Read one message and list its attachments",
       "input": {
-        "uid": "uid from list or search",
+        "uid": "whole, as list or search gives it: work:412",
         "folder": "mailbox name (default: INBOX)"
       }
     },
@@ -42,6 +44,7 @@
       "name": "send",
       "description": "Send a plain text email. It goes out at once",
       "input": {
+        "account": "the one it leaves from. With several accounts it is required: ask the owner if they did not say which",
         "to": "recipient address or comma-separated addresses",
         "cc": "optional CC address or comma-separated addresses",
         "subject": "message subject",
@@ -50,9 +53,9 @@
     },
     {
       "name": "reply",
-      "description": "Reply to the sender of a message, in the same conversation",
+      "description": "Reply to the sender of a message, in the same conversation. It leaves from the account that received it",
       "input": {
-        "uid": "uid from list or search",
+        "uid": "whole, as list or search gives it: work:412",
         "body": "plain text reply body",
         "folder": "mailbox name of original message (default: INBOX)"
       }
@@ -61,22 +64,47 @@
       "name": "attachment",
       "description": "Download one message attachment to the plugin data folder",
       "input": {
-        "uid": "uid from list or search",
+        "uid": "whole, as list or search gives it: work:412",
         "index": "1-based attachment index from read output",
         "folder": "mailbox name (default: INBOX)"
       }
+    },
+    {
+      "name": "accounts",
+      "description": "Which mail accounts there are, whether they are ready, and how one is added",
+      "input": {}
+    },
+    {
+      "name": "add",
+      "description": "Add a mail account. It takes no password: never ask for it, and pass on what the answer says about it",
+      "input": {
+        "account": "a name of one word for it: personal, work",
+        "email": "its address",
+        "imap_host": "server to read from",
+        "smtp_host": "server to send with",
+        "username": "name to sign in with (default: email)",
+        "imap_port": "with TLS from the start (default: 993)",
+        "smtp_port": "465 for TLS, any other for STARTTLS (default: 465)",
+        "name": "the owner's name, as others see it"
+      }
+    },
+    {
+      "name": "remove",
+      "description": "Forget a mail account and its password. Only when the owner asks",
+      "input": { "account": "its name, from accounts" }
     }
   ],
   "every": 120,
   "config": [
-    { "key": "email", "description": "Your email address", "secret": false, "required": true },
-    { "key": "password", "description": "IMAP/SMTP password or app password", "secret": true, "required": true },
-    { "key": "imap_host", "description": "IMAP server hostname", "secret": false, "required": true },
-    { "key": "smtp_host", "description": "SMTP server hostname", "secret": false, "required": true },
-    { "key": "username", "description": "Login username (default: email)", "secret": false, "required": false },
-    { "key": "imap_port", "description": "IMAP TLS port (default: 993)", "secret": false, "required": false },
-    { "key": "smtp_port", "description": "SMTP port: 465 for TLS, any other for STARTTLS (default: 465)", "secret": false, "required": false },
-    { "key": "name", "description": "Sender display name", "secret": false, "required": false },
-    { "key": "notify", "description": "Notify on new mail: on or off (default: on)", "secret": false, "required": false }
+    { "key": "notify", "description": "Notify on new mail, in all accounts: on or off (default: on)", "secret": false, "required": false },
+    { "key": "account", "description": "Name of the account that is set here. The tool add makes others, and their passwords are password.NAME (default: main)", "secret": false, "required": false },
+    { "key": "email", "description": "Its email address", "secret": false, "required": false },
+    { "key": "password", "description": "Its IMAP/SMTP password or app password", "secret": true, "required": false },
+    { "key": "imap_host", "description": "Its IMAP server hostname", "secret": false, "required": false },
+    { "key": "smtp_host", "description": "Its SMTP server hostname", "secret": false, "required": false },
+    { "key": "username", "description": "Its login username (default: email)", "secret": false, "required": false },
+    { "key": "imap_port", "description": "Its IMAP TLS port (default: 993)", "secret": false, "required": false },
+    { "key": "smtp_port", "description": "Its SMTP port: 465 for TLS, any other for STARTTLS (default: 465)", "secret": false, "required": false },
+    { "key": "name", "description": "Its sender display name", "secret": false, "required": false }
   ]
 }

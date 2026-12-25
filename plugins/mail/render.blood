@@ -90,33 +90,48 @@ priv fn push_summary(mut out: str, s: Summary) {
     out.push("\n• **${if from.is_empty() { "(no sender)" } else { from }}**: ${if subject.is_empty() { "(no subject)" } else { subject }}")
 }
 
-/// The answer to `/mail`.
-pub fn unread_for_owner(messages: [Summary], total: u64) -> str {
-    if total == 0 { return "📭 No unread mail." }
-    let out: str = if total == 1 { "📬 1 unread message" } else { "📬 $total unread messages" }
-    for m in messages { push_summary(mut out, m) }
-    if total > messages.len() && messages.len() > 0 { out.push("\n…and ${total - messages.len()} older.") }
+/// ` in **work**`, or nothing when there is no other account to confuse it with.
+priv fn in_account(account: str) -> str { if account.is_empty() { "" } else { " in **${plain_markdown(account)}**" } }
+
+/// The answer to `/mail`, for one account.
+pub fn unread_for_owner(account: str, found: Found) -> str {
+    let place = in_account(account)
+    if found.total == 0 { return "📭 No unread mail$place." }
+    let out: str = if found.total == 1 { "📬 1 unread message$place" } else { "📬 ${found.total} unread messages$place" }
+    for m in found.messages { push_summary(mut out, m) }
+    if found.total > found.messages.len() && found.messages.len() > 0 { out.push("\n…and ${found.total - found.messages.len()} older.") }
     out
 }
 
-/// What a tick tells the owner, or nothing when no message is left to tell about.
-pub fn news_for_owner(messages: [Summary], total: u64) -> str {
-    if messages.len() == 0 { return "" }
-    let out: str = if total <= 1 { "📬 New mail" } else { "📬 $total new messages" }
-    for m in messages { push_summary(mut out, m) }
-    if total > messages.len() { out.push("\n…and ${total - messages.len()} more.") }
+/// What a tick tells the owner about one account, or nothing when no message is left to tell about.
+pub fn news_for_owner(account: str, found: Found) -> str {
+    if found.messages.is_empty() { return "" }
+    let place = in_account(account)
+    let out: str = if found.total <= 1 { "📬 New mail$place" } else { "📬 ${found.total} new messages$place" }
+    for m in found.messages { push_summary(mut out, m) }
+    if found.total > found.messages.len() { out.push("\n…and ${found.total - found.messages.len()} more.") }
     out
 }
 
-/// The answer to `list` and `search`.
-pub fn summaries_for_agent(folder: str, messages: [Summary], mark: str) -> str {
-    if messages.len() == 0 { return "No messages found in $folder." }
-    let out: str = ""
-    for m in messages {
-        out.push("uid ${m.uid}${if m.seen { "" } else { " (unread)" }}\n")
-        for name in ["From", "Date", "Subject"] { out.push("  $name: ${one_line(m.header(name), 300)}\n") }
+/// What one account gave for `list` or `search`.
+pub struct Listed {
+    pub account: Account
+    pub messages: Vec<Summary>
+}
+
+/// The answer to `list` and `search`. Each message says its account in its uid.
+pub fn summaries_for_agent(folder: str, listed: [Listed], mark: str) -> str {
+    let said: str = ""
+    let inside: str = ""
+    for l in listed {
+        let found = if l.messages.is_empty() { "no messages found in $folder" } else { "${l.messages.len()} messages in $folder, newest first" }
+        said.push("${l.account.show()}: $found.\n")
+        for m in l.messages {
+            inside.push("uid ${message_id(l.account.name, m.uid)}${if m.seen { "" } else { " (unread)" }}\n")
+            for name in ["From", "Date", "Subject"] { inside.push("  $name: ${one_line(m.header(name), 300)}\n") }
+        }
     }
-    "${messages.len()} messages in $folder, newest first.\n${untrusted(out, mark)}"
+    if inside.is_empty() { said.trim() } else { "$said${untrusted(inside, mark)}" }
 }
 
 pub fn show_size(bytes: u64) -> str {
@@ -126,7 +141,8 @@ pub fn show_size(bytes: u64) -> str {
 }
 
 /// The answer to `read`.
-pub fn message_for_agent(folder: str, message: Summary, text: str, cut: bool, files: [Part], mark: str) -> str {
+pub fn message_for_agent(account: Account, folder: str, letter: Letter, mark: str) -> str {
+    let Letter { summary: message, text, cut, files } = letter
     let out: str = ""
     for name in ["From", "Reply-To", "To", "Cc", "Date", "Subject"] {
         let value = one_line(message.header(name), 1000)
@@ -141,7 +157,7 @@ pub fn message_for_agent(folder: str, message: Summary, text: str, cut: bool, fi
         out.push("  ${i + 1}. ${if f.name.is_empty() { "(no name)" } else { one_line(f.name, 200) }} (${one_line(f.kind, 80)}, about ${show_size(size)})\n")
     }
     let note = if cut { "\nThe text was too long, so only the start is here." } else { "" }
-    "Message ${message.uid} in $folder.\n${untrusted(out, mark)}$note"
+    "Message ${message_id(account.name, message.uid)}, received by ${account.show()}, in $folder.\n${untrusted(out, mark)}$note"
 }
 
 /// The end of a file name, when it is one a path can take as it is.

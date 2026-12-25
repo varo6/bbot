@@ -68,8 +68,9 @@ priv fn Mailbox.next(mut m: Mailbox) -> (Response, u64) needs { std.sys.Net, std
     (.Other, 0)
 }
 
-priv fn says(status: Status) -> str {
-    let text = one_line(status.text, 300)
+/// What the server said, for the person. Some servers repeat the command they refuse.
+priv fn Mailbox.says(m: Mailbox, status: Status) -> str {
+    let text = one_line(hide_password(status.text, m.config), 300)
     if text.is_empty() { "it gave no reason" } else { "\"$text\"" }
 }
 
@@ -78,7 +79,7 @@ priv fn Mailbox.sign_in(mut m: Mailbox) needs { std.sys.Net, std.sys.Poll, std.s
     match greeting {
         .Notice { status } => {
             if status.kind == "PREAUTH" { return }
-            if status.kind != "OK" { fail Fault { message: "${m.host()} is not taking connections: ${says(status)}", passing: true } }
+            if status.kind != "OK" { fail Fault { message: "${m.host()} is not taking connections: ${m.says(status)}", passing: true } }
         }
         _ => fail Fault { message: "${m.host()} is not an IMAP server. Check imap_host and imap_port" }
     }
@@ -93,7 +94,7 @@ priv fn Mailbox.sign_in(mut m: Mailbox) needs { std.sys.Net, std.sys.Poll, std.s
     login.string(m.config.password)
     let (status, _) = m.exchange(login)?
     if status.kind != "OK" {
-        fail Fault { message: "${m.host()} did not accept the username and password: ${says(status)}. Check them. Gmail, iCloud and others need an app password" }
+        fail Fault { message: "${m.host()} did not accept the username and password: ${m.says(status)}. Check them. Gmail, iCloud and others need an app password" }
     }
 }
 
@@ -120,7 +121,7 @@ priv fn Mailbox.exchange(mut m: Mailbox, request: Request) -> (Status, Vec<Respo
                 .Continue => if i + 1 < chunks.len() { break }
                 .Done { tag: other, status } => if other == tag { return (status, responses) }
                 .Notice { status } => {
-                    if status.kind == "BYE" { fail lost(m.host(), "the server ended it: ${says(status)}") }
+                    if status.kind == "BYE" { fail lost(m.host(), "the server ended it: ${m.says(status)}") }
                     responses.push(.Notice { status })
                 }
                 .Other => {}
@@ -134,7 +135,7 @@ priv fn Mailbox.exchange(mut m: Mailbox, request: Request) -> (Status, Vec<Respo
 /// Sends a command that has to work.
 priv fn Mailbox.ask(mut m: Mailbox, request: Request) -> Vec<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
     let (status, responses) = m.exchange(request)?
-    if status.kind != "OK" { fail Fault { message: "${m.host()} refused: ${says(status)}" } }
+    if status.kind != "OK" { fail Fault { message: "${m.host()} refused: ${m.says(status)}" } }
     responses
 }
 

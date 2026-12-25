@@ -1,0 +1,153 @@
+/// Everything the tools and the tick ask of mail servers, each time for one account. It is a service
+/// so that tests can say what the servers answer.
+namespace mail
+
+/// Messages of a folder, newest first, and how many there are in all.
+pub struct Found {
+    pub messages: Vec<Summary>
+    pub total: u64
+}
+
+/// What to look for. An empty field asks for nothing.
+pub struct Query {
+    pub text: str
+    pub from: str
+    /// As IMAP writes a date.
+    pub since: str
+}
+
+/// One message, open.
+pub struct Letter {
+    pub summary: Summary
+    pub text: str
+    /// The text was too long and this is its start.
+    pub cut: bool
+    pub files: Vec<Part>
+}
+
+/// An attachment on the disk.
+pub struct Download {
+    pub path: str
+    pub size: u64
+    pub part: Part
+}
+
+/// What came since `Progress`, and how far the owner knows once it is told.
+pub struct Fresh {
+    pub found: Found
+    pub progress: Progress
+}
+
+pub shareable service Post {
+    fn list(config: Config, limit: Limit, folder: str, count: u64, unread: bool) -> Found fails { Fault }
+    fn search(config: Config, limit: Limit, folder: str, count: u64, query: Query) -> Found fails { Fault }
+    fn read(config: Config, limit: Limit, folder: str, uid: u64) -> Letter fails { Fault }
+    /// The headers alone.
+    fn headers(config: Config, limit: Limit, folder: str, uid: u64) -> Summary fails { Fault }
+    /// Saves attachment number `index`, counted from 1, in the folder `dir`.
+    fn save(config: Config, limit: Limit, folder: str, uid: u64, index: u64, dir: str) -> Download fails { Fault }
+    /// To everyone in `recipients`, or to nobody.
+    fn send(config: Config, limit: Limit, recipients: [str], message: str) fails { Fault }
+    fn news(config: Config, limit: Limit, known: Progress, count: u64) -> Fresh fails { Fault }
+}
+
+pub layer Servers: Post needs { Network } {
+    fn list(config: Config, limit: Limit, folder: str, count: u64, unread: bool) -> Found fails { Fault } {
+        with_mailbox(config, limit) { mut m => try {
+            let opened = m.open(folder)?
+            if unread {
+                let uids = m.search("UNSEEN")?
+                Found { messages: m.newest(uids, count)?, total: uids.len() }
+            } else {
+                Found { messages: m.latest(opened, count)?, total: opened.exists }
+            }
+        } }?
+    }
+
+    fn search(config: Config, limit: Limit, folder: str, count: u64, query: Query) -> Found fails { Fault } {
+        with_mailbox(config, limit) { mut m => try {
+            let _ = m.open(folder)?
+            let uids = m.search_for(query.request())?
+            Found { messages: m.newest(uids, count)?, total: uids.len() }
+        } }?
+    }
+
+    fn read(config: Config, limit: Limit, folder: str, uid: u64) -> Letter fails { Fault } {
+        with_mailbox(config, limit) { mut m => try {
+            let _ = m.open(folder)?
+            let (summary, structure) = m.message(uid)?
+            let (text, cut) = m.text(uid, structure)?
+            Letter { summary, text, cut, files: structure.files() }
+        } }?
+    }
+
+    fn headers(config: Config, limit: Limit, folder: str, uid: u64) -> Summary fails { Fault } {
+        with_mailbox(config, limit) { mut m => try {
+            let _ = m.open(folder)?
+            let (summary, _) = m.message(uid)?
+            summary
+        } }?
+    }
+
+    fn save(config: Config, limit: Limit, folder: str, uid: u64, index: u64, dir: str) -> Download fails { Fault } {
+        with_mailbox(config, limit) { mut m => try {
+            let opened = m.open(folder)?
+            let (_, structure) = m.message(uid)?
+            let files = structure.files()
+            if index == 0 || index > files.len() {
+                fail Fault { message: if files.is_empty() { "message $uid has no attachments" } else { "message $uid has ${files.len()} attachments, so index goes from 1 to ${files.len()}" } }
+            }
+            let part = files[index - 1].clone()
+            let path = std.path.join(dir, attachment_name(config.account, opened.validity, uid, index, part.name))
+            Download { size: m.save(uid, part, path)?, path, part }
+        } }?
+    }
+
+    fn send(config: Config, limit: Limit, recipients: [str], message: str) fails { Fault } {
+        deliver(config, limit, recipients, message)?
+    }
+
+    fn news(config: Config, limit: Limit, known: Progress, count: u64) -> Fresh fails { Fault } {
+        with_mailbox(config, limit) { mut m => try { news_in(mut m, known, count)? } }?
+    }
+}
+
+/// The sender chose the name of the file, so only its extension gets into the path. The account is in
+/// it because two servers may give the same numbers to different messages.
+pub fn attachment_name(account: str, validity: u64, uid: u64, index: u64, name: str) -> str {
+    "$account-$validity-$uid-$index${safe_extension(name)}"
+}
+
+priv fn Query.request(q: Query) -> Request {
+    let request = Request.new(if is_ascii(q.text) && is_ascii(q.from) { "UID SEARCH" } else { "UID SEARCH CHARSET UTF-8" })
+    if !q.since.is_empty() { request.raw(" SINCE ${q.since}") }
+    if !q.from.is_empty() {
+        request.raw(" FROM ")
+        request.string(q.from)
+    }
+    if !q.text.is_empty() {
+        request.raw(" TEXT ")
+        request.string(q.text)
+    }
+    request
+}
+
+/// `known` belongs to this mailbox, or is new.
+priv fn news_in(mut m: Mailbox, known: Progress, count: u64) -> Fresh needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let inbox = m.open("INBOX")?
+    let progress = Progress { account: known.account.clone(), validity: inbox.validity, last: known.last }
+    match known.look(known.account, inbox.validity) {
+        .Start => {
+            progress.last = match inbox.next {
+                .Some(next) => next.saturating_sub(1)
+                .None => progress_after(m.search("ALL")?, 0)
+            }
+            Fresh { found: Found { messages: [], total: 0 }, progress }
+        }
+        .After { uid } => {
+            let fresh = fresh_uids(m.search("UID ${uid.saturating_add(1)}:*")?, uid)
+            progress.last = progress_after(fresh, uid)
+            Fresh { found: Found { messages: m.newest(fresh, count)?, total: fresh.len() }, progress }
+        }
+    }
+}

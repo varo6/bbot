@@ -307,6 +307,9 @@ pub fn Request.raw(mut r: Request, text: str) {
     r.chunks[r.chunks.len() - 1].push_str(text)
 }
 
+/// `value` as it goes between quotes.
+pub fn quote(value: str) -> str { value.replace("\\", "\\\\").replace("\"", "\\\"") }
+
 /// Adds a value, quoted when it can be and as a literal when it cannot.
 pub fn Request.string(mut r: Request, value: str) {
     let quotable = value.len() <= 500
@@ -314,7 +317,7 @@ pub fn Request.string(mut r: Request, value: str) {
         if value.byte(i) < ' ' || value.byte(i) > '~' { quotable = false }
     }
     if quotable {
-        r.raw("\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+        r.raw("\"${quote(value)}\"")
         return
     }
     r.raw("{${value.len()}}")

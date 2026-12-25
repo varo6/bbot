@@ -1,0 +1,276 @@
+/// Which accounts there are.
+///
+/// `accounts.json` in the data folder has the ones that were added, checked before they are saved, and
+/// is changed under its lock. Their passwords are not in it. Each is one setting of bbot, called
+/// `password.NAME`, because bbot takes settings from stdin, keeps them in a file only the owner can
+/// read and never shows one it does not know. So a password has one way in, which is not a tool or
+/// the chat, and any other way to give bbot a setting works for it too.
+///
+/// Before 0.2.0 the settings had the only account there was. It is still there and works as before,
+/// under the name [[FIRST]] or the one in the setting `account`.
+namespace mail
+
+/// The setting with the password of the account in the settings, and the start of the others.
+pub const PASSWORD: str = "password"
+priv const FIRST: str = "main"
+priv const FILE: str = "accounts.json"
+priv const MAX_ACCOUNTS: u64 = 10
+/// bbot changes settings under a lock, and somebody may be installing a plugin.
+priv const FORGET_NS: u64 = 20_000_000_000
+
+/// An account as `accounts.json` has it.
+@derive(Eq, std.Json)
+pub struct Saved {
+    pub name: str
+    pub draft: Draft
+}
+
+@derive(Eq, std.Json)
+pub struct Book { pub accounts: Vec<Saved> = [] }
+
+@derive(Eq)
+pub struct Account {
+    pub name: str
+    pub draft: Draft
+    pub settings: Settings
+    /// It is in the settings and not in `accounts.json`.
+    pub first: bool
+}
+
+pub const HOW_TO_ADD: str = "To add one, call add with its address and its servers. In Telegram: `/mail add NAME EMAIL IMAP_HOST SMTP_HOST`"
+
+/// The setting of bbot with the password of this account.
+pub fn Account.password_key(a: Account) -> str { if a.first { PASSWORD } else { "$PASSWORD.${a.name}" } }
+
+/// The names are typed on a phone, shown next to each message and part of the name of a setting.
+priv fn is_name(text: str) -> bool {
+    if text.is_empty() || text.len() > 24 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+pub fn parse_name(text: str) -> str fails { Fault } {
+    let name = std.text.ascii_lower_str(text.trim())
+    if !is_name(name) { fail wrong("the name of an account is one short word without accents, such as personal or work") }
+    name
+}
+
+/// The account in the settings, if anything of it is there.
+priv fn first_account(root: std.json.Value) -> Option<Account> {
+    let draft = Draft.read(root)
+    let password = password_in(root, PASSWORD)
+    if draft.missing().len() == 3 && password.trim().is_empty() { return .None }
+    let wanted = std.text.ascii_lower_str(field(root, "account"))
+    if wanted.is_empty() || is_name(wanted) {
+        let name = if wanted.is_empty() { FIRST } else { wanted }
+        return .Some(Account { settings: draft.settings(name, password, PASSWORD), name, draft, first: true })
+    }
+    .Some(Account { name: FIRST, draft, settings: .Invalid { message: "account must be one short word without accents, such as personal" }, first: true })
+}
+
+/// As it was written, blanks and all.
+priv fn password_in(root: std.json.Value, key: str) -> str {
+    match root.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+/// What `bbot plugin config` saved.
+priv fn parse_config(json: str) -> std.json.Value fails { Fault } {
+    let text = json.trim()
+    // Never what the reader of JSON says: it could have a piece of a password in it.
+    let root = std.json.Value.parse(if text.is_empty() { "{}" } else { text }) catch { _ => fail wrong("the settings of this plugin are damaged: they are not valid JSON") }
+    if !root.is_object() { fail wrong("the settings of this plugin are damaged: they are not a JSON object") }
+    root
+}
+
+/// All accounts, the one in the settings first.
+pub fn read_accounts(config_json: str, book: Book) -> Vec<Account> fails { Fault } {
+    let root = parse_config(config_json)?
+    let all: Vec<Account> = []
+    if first_account(root) is .Some(first) { all.push(first) }
+    for saved in book.accounts {
+        if all.any({ a => a.name == saved.name }) {
+            fail wrong("two mail accounts are called ${saved.name}. Give another name to the one in the settings: `echo 'NAME' | bbot plugin config mail set account`")
+        }
+        let key = "$PASSWORD.${saved.name}"
+        all.push(Account { name: saved.name.clone(), draft: saved.draft.clone(), settings: saved.draft.settings(saved.name, password_in(root, key), key), first: false })
+    }
+    all
+}
+
+/// Whether the owner wants to hear of new mail, in any of the accounts.
+pub fn read_notify(config_json: str) -> bool fails { Fault } {
+    match field(parse_config(config_json)?, "notify") {
+        "" | "on" => true
+        "off" => false
+        _ => fail wrong("notify must be on or off. Set it again with: `echo 'on' | bbot plugin config mail set notify`")
+    }
+}
+
+/// Why this account cannot be used, or nothing.
+pub fn Account.fault(a: Account) -> str {
+    match a.settings {
+        .Missing { keys } => explain_missing(a.name, keys)
+        .Invalid { message } => "the settings of the mail account ${a.name} are not right: $message. ${if a.first || message.starts_with(PASSWORD) { "Set it again with: bbot plugin config mail set KEY" } else { "Remove the account and add it again" }}"
+        .Ready { .. } => ""
+    }
+}
+
+pub fn Account.open(a: Account) -> Config fails { Fault } {
+    if a.settings is .Ready { config } { return config.clone() }
+    fail wrong(a.fault())
+}
+
+/// Its name and address. An address that is not one stays out, because nobody knows what it is.
+pub fn Account.show(a: Account) -> str { if is_address(a.draft.email) { "${a.name} (${a.draft.email})" } else { a.name.clone() } }
+
+priv fn show_all(all: [Account]) -> str {
+    let names: Vec<str> = []
+    for a in all { names.push(a.show()) }
+    std.text.join(names, ", ")
+}
+
+pub fn find_account(all: [Account], name: str) -> Account fails { Fault } {
+    if all.len() == 0 { fail wrong("there are no mail accounts yet. $HOW_TO_ADD") }
+    let wanted = std.text.ascii_lower_str(name.trim())
+    for a in all { if a.name == wanted { return a.clone() } }
+    fail wrong("there is no mail account called \"${one_line(name, 40)}\". There are: ${show_all(all)}")
+}
+
+/// The accounts a question is about: the one with this name, or all of them.
+pub fn asked_accounts(all: [Account], name: str) -> Vec<Account> fails { Fault } {
+    if name.is_empty() && all.len() > 0 { return all.to_vec() }
+    [find_account(all, name)?]
+}
+
+/// The account a new message goes out from. Nothing chooses for the owner when there are several.
+pub fn sending_account(all: [Account], name: str) -> Account fails { Fault } {
+    if !name.is_empty() || all.len() == 0 { return find_account(all, name)? }
+    if all.len() > 1 { fail wrong("account is missing: say which one sends it. There are: ${show_all(all)}. If the owner did not say which, ask") }
+    all[0].clone()
+}
+
+/// How a message is called in answers: `work:412`. Its number alone means another message in another
+/// account, so the account is a part of the name and cannot get lost on the way to a reply.
+pub fn message_id(account: str, uid: u64) -> str { "$account:$uid" }
+
+/// The account and the number of a message. `account` is for an agent that says it once more, and has
+/// to agree.
+pub fn find_message(all: [Account], id: str, account: str) -> (Account, u64) fails { Fault } {
+    if id.is_empty() { fail wrong("uid is missing. Call list or search to get it") }
+    let parts = id.split(":")
+    if parts.len() > 2 { fail wrong(BAD_ID) }
+    // IMAP numbers have 32 bits.
+    let uid = match (try std.num.parse_u64(parts[parts.len() - 1].trim())).ok() {
+        .Some(n) if n > 0 && n <= 4_294_967_295 => n
+        _ => fail wrong(BAD_ID)
+    }
+    if parts.len() == 1 {
+        if all.len() > 1 { fail wrong("there are several accounts, and each has messages with such a number. $BAD_ID") }
+        return (find_account(all, if account.is_empty() && all.len() == 1 { all[0].name.clone() } else { account.clone() })?, uid)
+    }
+    let owner = find_account(all, parts[0])?
+    if !account.is_empty() && find_account(all, account)?.name != owner.name {
+        fail wrong("message ${message_id(owner.name, uid)} is in the account ${owner.name} and not in ${one_line(account, 40)}. Nothing was done")
+    }
+    (owner, uid)
+}
+
+priv const BAD_ID: str = "uid must be as list and search give it, such as work:412"
+
+pub fn data_path(ctx: sdk.Context, name: str) -> str fails { Fault } { ctx.data_path(name) catch { e => fail wrong(e.message) } }
+
+priv fn trouble(path: str, e: std.sys.IoError) -> Fault { wrong("$path could not be used: ${e.kind}") }
+
+/// Nothing when there is no such file.
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } fails { Fault } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, path: at } => fail trouble(path, std.sys.IoError { kind, path: at })
+        std.Malformed { .. } => fail wrong("$path is damaged: it is not UTF-8")
+    }
+}
+
+/// Replaces a file in one step, so that a crash leaves the old one or the new one.
+pub fn replace_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    let wrote: Result<(), std.sys.IoError> = try { file.write_all(std.bytes.of_str(text))? }
+    match wrote {
+        .Ok(_) => file.commit_durable(.Ordered)?
+        .Err(e) => {
+            file.abort()
+            fail e
+        }
+    }
+}
+
+priv fn load_book(ctx: sdk.Context) -> Book needs { std.sys.Fs } fails { Fault } {
+    let path = data_path(ctx, FILE)?
+    let .Some(text) = read_file(path)? else { return Book {} }
+    let damaged = wrong("$path is damaged. Repair it, or delete it and add the accounts again. Their passwords are still set")
+    let book = std.json.decode<Book>(text) catch { _ => fail damaged }
+    for saved in book.accounts { if !is_name(saved.name) { fail damaged } }
+    book
+}
+
+pub fn load_accounts(ctx: sdk.Context) -> Vec<Account> needs { std.sys.Fs } fails { Fault } {
+    read_accounts(ctx.config_json, load_book(ctx)?)?
+}
+
+/// Reads the book, changes it and saves it, with nobody else in between.
+priv fn change_book(ctx: sdk.Context, change: (mut Book) -> () fails E) needs { std.sys.Fs } fails { Fault, E } {
+    let path = data_path(ctx, FILE)?
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail trouble(path, e) }
+    defer lock.release()
+    let book = load_book(ctx)?
+    change(mut book)?
+    replace_file(path, std.json.encode(book)) catch { e => fail trouble(path, e) }
+}
+
+/// Saves a new account, without its password.
+pub fn add_account(ctx: sdk.Context, wanted: str, draft: Draft) -> Account needs { std.sys.Fs } fails { Fault } {
+    let name = parse_name(wanted)?
+    let missing = draft.missing()
+    if !missing.is_empty() { fail wrong("${std.text.join(missing, ", ")} missing: an account needs its address and the servers to read and to send with") }
+    let _ = draft.check(name, "", PASSWORD) catch { e => fail wrong(e.message) }
+    change_book(ctx) { mut book =>
+        let all = read_accounts(ctx.config_json, book)?
+        if all.any({ a => a.name == name }) { fail wrong("there is a mail account called $name already. Use another name, or remove that one first") }
+        for a in all {
+            if std.text.eq_ignore_ascii_case(a.draft.mailbox(), draft.mailbox()) { fail wrong("that mailbox is here already: it is ${a.name}") }
+        }
+        if all.len() >= MAX_ACCOUNTS { fail wrong("there are $MAX_ACCOUNTS mail accounts already. Remove one first") }
+        book.accounts.push(Saved { name: name.clone(), draft: draft.clone() })
+    }?
+    find_account(load_accounts(ctx)?, name)?
+}
+
+/// Forgets an account and its password.
+pub fn remove_account(ctx: sdk.Context, name: str) -> Account needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    if name.is_empty() { fail wrong("say which account: its name, from accounts") }
+    let gone = find_account(load_accounts(ctx)?, name)?
+    // The password goes first. If the rest fails the account is still in the list, and nobody can add
+    // another one under its name that would send this password to other servers.
+    forget_setting(ctx, gone.password_key())?
+    if gone.first {
+        // The last three are what says that there is an account. Until they go this can be done again.
+        for key in ["username", "imap_port", "smtp_port", "name", "account", "email", "imap_host", "smtp_host"] { forget_setting(ctx, key)? }
+    } else {
+        change_book(ctx) { mut book => book.accounts.retain({ saved => saved.name != gone.name }) }?
+    }
+    gone
+}
+
+/// Only bbot changes its settings, under a lock of its own.
+priv fn forget_setting(ctx: sdk.Context, key: str) needs { std.sys.Process } fails { Fault } {
+    if parse_config(ctx.config_json)?.get_view(key).is_none() { return }
+    let command = std.sys.argv_command([ctx.bbot_bin.clone(), "plugin", "config", "mail", "unset", key.clone()])
+    command.timeout_ns = FORGET_NS
+    let why = match try std.sys.Process.run_status(command) {
+        .Ok(out) => if out.status is .Code { code: 0 } { return } else { one_line(out.stderr, 200) }
+        .Err(e) => "${e.kind}"
+    }
+    fail wrong("the setting $key could not be deleted, so the account is still here. Try again. What bbot said: $why")
+}

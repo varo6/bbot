@@ -44,7 +44,7 @@ pub struct Conn {
     pub received: std.bytes.Bytes
 }
 
-bundle Network = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs }
+bundle Network = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs }
 
 priv fn lost(host: str, why: str) -> Fault {
     Fault { message: "the connection to $host failed: $why", passing: true }
@@ -97,14 +97,18 @@ priv fn dial(host: str, port: u16, limit: Limit) -> std.os.Fd
     fail lost(host, "port $port: $why")
 }
 
-/// The authorities to trust: those of the system, or those in `SSL_CERT_FILE` as every other
-/// program understands it.
-priv fn trusted_roots() -> tls.TrustStore needs { std.sys.TlsRoots, std.sys.Env, std.sys.Fs } fails { Fault } {
-    let path = std.sys.Env.var("SSL_CERT_FILE") ?? ""
-    try {
-        if path.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(std.sys.Fs.read(path)?)? }
-    } catch {
-        _ => fail Fault { message: "the list of certificate authorities could not be read from ${if path.is_empty() { "the system" } else { path }}" }
+/// The authorities to trust: those of the system, or those in the file that `SSL_CERT_FILE` names, as
+/// every other program understands it.
+pub layer Roots(file: str): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if !file.is_empty() { return .Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(file)?) } }
+        provide { std.sys.TlsRoots.Live } { std.sys.TlsRoots.system_roots()? }
+    }
+}
+
+priv fn trusted_roots() -> tls.TrustStore needs { std.sys.TlsRoots } fails { Fault } {
+    tls.TrustStore.system() catch {
+        _ => fail Fault { message: "the list of certificate authorities could not be read. It is that of the system, or the file that SSL_CERT_FILE names" }
     }
 }
 
@@ -165,7 +169,7 @@ pub fn Conn.secure(mut c: Conn) needs { Network } fails { Fault } {
 }
 
 /// What a handshake needs besides the socket.
-priv fn client_config(host: str) -> (tls.ClientConfig, [u8; 32]) needs { std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Fault } {
+priv fn client_config(host: str) -> (tls.ClientConfig, [u8; 32]) needs { std.sys.TlsRoots, std.sys.Random } fails { Fault } {
     let server_name = tls.ServerName.parse(host) catch { _ => fail Fault { message: "$host is not a valid host name" } }
     let roots = trusted_roots()?
     let random = std.sys.Random.bytes(32) catch { _ => fail Fault { message: "the system gave no random numbers" } }

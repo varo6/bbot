@@ -1,0 +1,101 @@
+namespace mail
+
+/// The settings of somebody who used version 0.1.1.
+const OLD_CONFIG: str = r#"{"email":"ada@example.com","imap_host":"imap.example.com","notify":"on","password":"hunter2","smtp_host":"smtp.example.com"}"#
+
+priv fn saved(name: str, email: str) -> Saved {
+    Saved { name: name.clone(), draft: Draft { email: email.clone(), imap_host: "imap.$name.com", smtp_host: "smtp.$name.com" } }
+}
+
+/// `main` is in the settings, `work` was added and `home` waits for its password.
+priv fn three() -> Vec<Account> fails { Fault } {
+    let config = "${OLD_CONFIG[..OLD_CONFIG.len() - 1]},\"password.work\":\"swordfish\"}"
+    read_accounts(config, Book { accounts: [saved("work", "ada@work.com"), saved("home", "ada@home.com")] })?
+}
+
+priv fn why<T>(r: Result<T, Fault>) -> str {
+    match r { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "the account of an older version is there without doing anything" {
+    let all = read_accounts(OLD_CONFIG, Book {})?
+    assert all.len() == 1 && all[0].name == "main" && all[0].password_key() == "password"
+    let config = all[0].open()?
+    assert config.email == "ada@example.com" && config.password == "hunter2" && config.imap_port == 993
+    // It can have another name.
+    let named = read_accounts(OLD_CONFIG.replace("{", "{\"account\":\"Personal\","), Book {})?
+    assert named[0].name == "personal" && named[0].open()?.password == "hunter2"
+    let bad = read_accounts(OLD_CONFIG.replace("{", "{\"account\":\"my mail\","), Book {})?
+    assert why(try bad[0].open()).contains("account must be one short word")
+}
+
+test "nothing set is no account, and half of one says what is missing" {
+    for empty in ["", "{}", " {} ", r#"{"notify":"off"}"#] { assert read_accounts(empty, Book {})?.is_empty() }
+    let half = read_accounts(r#"{"email":"ada@example.com"}"#, Book {})?
+    let said = why(try half[0].open())
+    assert said.contains("Missing: imap_host, smtp_host, password.")
+}
+
+test "each account has its own password" {
+    let all = three()?
+    assert all.len() == 3 && all[0].open()?.password == "hunter2" && all[1].open()?.password == "swordfish"
+    let said = why(try all[2].open())
+    assert said.contains("home is not set up yet. Missing: password.home.") && said.contains("bbot plugin config mail set password.home")
+}
+
+test "the account a message goes out from is never a guess" {
+    let all = three()?
+    assert sending_account(all, "WORK")?.name == "work"
+    assert why(try sending_account(all, "")) == "account is missing: say which one sends it. There are: main (ada@example.com), work (ada@work.com), home (ada@home.com). If the owner did not say which, ask"
+    assert why(try sending_account(all, "other")).contains("There are: main")
+    assert sending_account(read_accounts(OLD_CONFIG, Book {})?, "")?.name == "main"
+    assert why(try sending_account([], "")).contains("no mail accounts yet")
+    assert asked_accounts(all, "")?.len() == 3 && asked_accounts(all, "home")?.len() == 1
+}
+
+test "a message is known by its account and its number" {
+    let all = three()?
+    let (account, uid) = find_message(all, "work:412", "")?
+    assert account.name == "work" && uid == 412
+    assert find_message(all, "Work:412", "work")?.0.name == "work"
+    // The number alone could be another message.
+    for (id, name) in [("412", ""), ("412", "work"), ("work:412", "main"), ("other:412", ""), ("", ""), ("work:", ""), (":4", ""), ("work:0", ""), ("work:4:5", ""), ("work:4294967296", ""), ("work:-1", "")] {
+        assert (try find_message(all, id, name)) is .Err(_)
+    }
+    let one = read_accounts(OLD_CONFIG, Book {})?
+    assert find_message(one, "412", "")?.0.name == "main" && find_message(one, message_id("main", 412), "")?.1 == 412
+    assert (try find_message([], "412", "")) is .Err(_)
+}
+
+test "whatever a message is called, it is found in its own account or not at all" {
+    let all = three()?
+    verify.property(seed: 71, trials: 300) { mut t =>
+        let name = ["main", "work", "home"][t.pick(3)]
+        let uid = t.uint_span(1, 4_294_967_295)
+        let right = try find_message(all, message_id(name, uid), "")
+        let _ = try find_message(all, t.utf8(20), t.utf8(8))
+        match right { .Ok((account, n)) => account.name == name && n == uid, .Err(_) => false }
+    }
+}
+
+test "names" {
+    for (text, want) in [("Work", "work"), (" mi-correo_2 ", "mi-correo_2")] { assert parse_name(text)? == want }
+    for bad in ["", "my mail", "niño", "a:b", "a.b", "../x", "a\nb", "a".repeat(25)] { assert (try parse_name(bad)) is .Err(_) }
+}
+
+test "damaged settings do not show what is in them" {
+    for bad in ["{\"password\":\"hunter2", "[\"hunter2\"]", "hunter2"] {
+        let said = why(try read_accounts(bad, Book {}))
+        assert said.contains("damaged") && !said.contains("hunter2")
+    }
+    verify.property(seed: 72, trials: 300) { mut t =>
+        let _ = try read_accounts(std.text.from_utf8_lossy(t.bytes(80)), Book {})
+        let _ = try read_accounts("{\"password\":${std.json.encode(t.utf8(20))},\"email\":${std.json.encode(t.utf8(20))}}", Book {})
+        true
+    }
+}
+
+test "notices are on or off for all" {
+    assert read_notify("{}")? && read_notify(OLD_CONFIG)? && !read_notify(r#"{"notify":"off"}"#)?
+    assert (try read_notify(r#"{"notify":"maybe"}"#)) is .Err(_)
+}

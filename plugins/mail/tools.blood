@@ -1,19 +1,25 @@
-/// The six tools, the `/mail` command and the tick.
+/// The tools and the `/mail` command.
 namespace mail
 
-priv const PROGRESS_FILE: str = "progress.json"
-priv const OWNER_MESSAGES: u64 = 10
+/// How many messages of one account the owner sees at once.
+pub const OWNER_MESSAGES: u64 = 10
 priv const DEFAULT_LIMIT: u64 = 10
 priv const MAX_LIMIT: u64 = 50
 
-priv fn wrong(message: str) -> Fault { Fault { message: message.clone() } }
+bundle Host = { Post, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
 
-/// An argument as text. Agents write numbers and booleans with quotes and without them.
-priv fn argument(input: sdk.Input, key: str) -> str {
-    match input.value.get_view(key) {
-        .Some(.Str { value }) => value.trim()
-        .Some(.Null) | .None => ""
-        .Some(other) => std.json.encode(other)
+pub fn wrong(message: str) -> Fault { Fault { message: message.clone() } }
+
+priv fn argument(input: sdk.Input, key: str) -> str { field(input.value, key) }
+
+/// A wrong name must not pass for a missing one: a mail could leave from an account nobody meant.
+priv fn only_fields(input: sdk.Input, known: [str]) fails { Fault } {
+    let .Object { keys, .. } = input.value else { return }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if known.any({ k => k == key }) { continue }
+        if key == PASSWORD { fail wrong("no tool takes a password. Never ask the owner for it: after add, this plugin says how they set it") }
+        fail wrong("there is no field \"${one_line(key, 40)}\". ${if known.len() == 0 { "This tool takes none" } else { "Use ${std.text.join(known.to_vec(), ", ")}" }}")
     }
 }
 
@@ -21,8 +27,7 @@ priv fn number_argument(input: sdk.Input, key: str) -> Option<u64> fails { Fault
     let text = argument(input, key)
     if text.is_empty() { return .None }
     match (try std.num.parse_u64(text)).ok() {
-        // IMAP numbers have 32 bits.
-        .Some(n) if n > 0 && n <= 4_294_967_295 => .Some(n)
+        .Some(n) if n > 0 => .Some(n)
         _ => fail wrong("$key must be a whole number, 1 or more")
     }
 }
@@ -31,14 +36,14 @@ priv fn limit_argument(input: sdk.Input) -> u64 fails { Fault } {
     std.num.min<u64>(number_argument(input, "limit")? ?? DEFAULT_LIMIT, MAX_LIMIT)
 }
 
-priv fn uid_argument(input: sdk.Input) -> u64 fails { Fault } {
-    let .Some(uid) = number_argument(input, "uid")? else { fail wrong("uid is missing. Call list or search to get it") }
-    uid
-}
-
 priv fn folder_argument(input: sdk.Input) -> str {
     let folder = argument(input, "folder")
     if folder.is_empty() { "INBOX" } else { folder }
+}
+
+/// The message a tool is about, by its `uid` and nothing else.
+priv fn message_argument(all: [Account], input: sdk.Input) -> (Account, u64) fails { Fault } {
+    find_message(all, argument(input, "uid"), argument(input, "account"))?
 }
 
 /// Random text nobody can guess: for the markers around mail and for message identifiers.
@@ -47,109 +52,136 @@ priv fn random_text(bytes: u64) -> str needs { std.sys.Random } fails { Fault } 
     std.enc.hex_str(random)
 }
 
-pub fn settings_fault(settings: Settings) -> str {
-    match settings {
-        .Missing { keys } => explain_missing(keys)
-        .Invalid { message } => "the mail settings are not right: $message. Set it again with: bbot plugin config mail set KEY"
-        .Ready { .. } => ""
-    }
+/// A question every account can be asked.
+priv enum Ask {
+    List { folder: str, unread: bool }
+    Search { folder: str, query: Query }
 }
 
-pub fn run_tool(ctx: sdk.Context, config: Config, name: str, input: sdk.Input) -> str needs { Network } fails { Fault } {
+/// Asks all accounts at once, so that a server that does not answer only costs its own account. The
+/// answers are in the order of the accounts.
+priv fn ask_all(all: [Account], ask: Ask, count: u64) -> Vec<Result<Found, Fault>> needs { Host } {
     let limit = Limit.start()
-    match name {
-        "list" => list_tool(config, limit, input)?
-        "search" => search_tool(config, limit, input)?
-        "read" => read_tool(config, limit, input)?
-        "attachment" => attachment_tool(ctx, config, limit, input)?
-        "send" => send_tool(config, limit, input)?
-        "reply" => reply_tool(config, limit, input)?
-        _ => fail wrong("there is no tool called $name")
+    std.tasks.for_n_bounded(all.len(), std.num.max<u64>(all.len(), 1)) { i => try ask_one(all[i], ask, limit, count) }
+}
+
+priv fn ask_one(account: Account, ask: Ask, limit: Limit, count: u64) -> Found needs { Post } fails { Fault } {
+    let config = account.open()?
+    match ask {
+        .List { folder, unread } => Post.list(config, limit, folder, count, unread)?
+        .Search { folder, query } => Post.search(config, limit, folder, count, query)?
     }
 }
 
-priv fn list_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
+priv fn fault_in(account: Account, e: Fault) -> Fault { Fault { message: "${account.name}: ${e.message}", passing: e.passing } }
+
+pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> str needs { Host } fails { Fault } {
+    match name {
+        "accounts" => accounts_tool(ctx, input)?
+        "add" => {
+            only_fields(input, ["account", "email", "imap_host", "smtp_host", "username", "imap_port", "smtp_port", "name"])?
+            let account = add_account(ctx, argument(input, "account"), Draft.read(input.value))?
+            "Added ${account.show()}. ${next_step(account)}"
+        }
+        "remove" => {
+            only_fields(input, ["account"])?
+            "Removed ${remove_account(ctx, argument(input, "account"))?.show()} and deleted its password here. The mailbox itself is as it was."
+        }
+        "list" => list_tool(ctx, input)?
+        "search" => search_tool(ctx, input)?
+        "read" => read_tool(ctx, input)?
+        "attachment" => attachment_tool(ctx, input)?
+        "send" => send_tool(ctx, input)?
+        "reply" => reply_tool(ctx, input)?
+        _ => fail wrong("there is no tool called ${one_line(name, 40)}")
+    }
+}
+
+/// What is left to do after an account was added.
+priv fn next_step(account: Account) -> str {
+    let fault = account.fault()
+    if fault.is_empty() { "Its password is set already. To see whether it works, list its messages." } else { "One thing is left: $fault" }
+}
+
+priv fn accounts_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { std.sys.Fs } fails { Fault } {
+    only_fields(input, [])?
+    let all = load_accounts(ctx)?
+    if all.is_empty() { return "There are no mail accounts yet. $HOW_TO_ADD." }
+    let out: str = ""
+    for a in all {
+        out.push("- ${a.show()}, reads from ${server(a.draft.imap_host, a.draft.imap_port)}, sends with ${server(a.draft.smtp_host, a.draft.smtp_port)}${if a.first { ", kept in `bbot plugin config mail`" } else { "" }}\n")
+        if !(a.settings is .Ready) { out.push("  Not ready: ${a.fault()}\n") }
+    }
+    let told = if read_notify(ctx.config_json)? { "The owner is told about new mail in all of them" } else { "The owner is not told about new mail: the setting `notify` is off" }
+    "$out$told.\n$HOW_TO_ADD."
+}
+
+priv fn server(host: str, port: str) -> str { one_line(if port.is_empty() { host.clone() } else { "$host:$port" }, 200) }
+
+/// Asks the accounts the input names, or all, and shows what they gave. An account that fails does not
+/// hide the others.
+priv fn across(ctx: sdk.Context, input: sdk.Input, ask: Ask, count: u64) -> str needs { Host } fails { Fault } {
+    let asked = asked_accounts(load_accounts(ctx)?, argument(input, "account"))?
+    let answers = ask_all(asked, ask, count)
+    let listed: Vec<Listed> = []
+    let warnings: Vec<str> = []
+    for i in 0..asked.len() {
+        match answers[i] {
+            .Ok(found) => listed.push(Listed { account: asked[i].clone(), messages: found.messages.clone() })
+            .Err(e) => warnings.push(fault_in(asked[i], e).message.clone())
+        }
+    }
+    if listed.is_empty() { fail wrong(std.text.join(warnings, "\n")) }
+    let out = summaries_for_agent(folder_argument(input), listed, random_text(8)?)
+    for warning in warnings { out.push("\nWarning, this account was left out. $warning") }
+    out
+}
+
+priv fn list_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { Fault } {
+    only_fields(input, ["account", "folder", "limit", "unread"])?
     let count = limit_argument(input)?
-    let folder = folder_argument(input)
     let unread = match argument(input, "unread") {
         "true" => true
         "" | "false" => false
         _ => fail wrong("unread must be true or false")
     }
-    let found = with_mailbox(config, limit) { mut m => try {
-        let opened = m.open(folder)?
-        if unread {
-            let uids = m.search("UNSEEN")?
-            m.newest(uids, count)?
-        } else {
-            m.latest(opened, count)?
-        }
-    } }?
-    summaries_for_agent(folder, found, random_text(8)?)
+    across(ctx, input, .List { folder: folder_argument(input), unread }, count)?
 }
 
-priv fn search_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
+priv fn search_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { Fault } {
+    only_fields(input, ["account", "text", "from", "since", "folder", "limit"])?
     let count = limit_argument(input)?
-    let folder = folder_argument(input)
-    let text = argument(input, "text")
-    let from = argument(input, "from")
+    let query = Query { text: argument(input, "text"), from: argument(input, "from"), since: "" }
     let since = argument(input, "since")
-    if text.is_empty() && from.is_empty() && since.is_empty() { fail wrong("give at least one of text, from and since") }
-    if has_break(text) || has_break(from) { fail wrong("text and from must be a single line") }
-    let request = Request.new(if is_ascii(text) && is_ascii(from) { "UID SEARCH" } else { "UID SEARCH CHARSET UTF-8" })
+    if query.text.is_empty() && query.from.is_empty() && since.is_empty() { fail wrong("give at least one of text, from and since") }
+    if has_break(query.text) || has_break(query.from) { fail wrong("text and from must be a single line") }
     if !since.is_empty() {
         let .Some(date) = imap_date(since) else { fail wrong("since must be a date such as 2026-01-31") }
-        request.raw(" SINCE $date")
+        query.since = date
     }
-    if !from.is_empty() {
-        request.raw(" FROM ")
-        request.string(from)
-    }
-    if !text.is_empty() {
-        request.raw(" TEXT ")
-        request.string(text)
-    }
-    let found = with_mailbox(config, limit) { mut m => try {
-        let _ = m.open(folder)?
-        let uids = m.search_for(request)?
-        m.newest(uids, count)?
-    } }?
-    summaries_for_agent(folder, found, random_text(8)?)
+    across(ctx, input, .Search { folder: folder_argument(input), query }, count)?
 }
 
-priv fn read_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
-    let uid = uid_argument(input)?
+priv fn read_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { Fault } {
+    only_fields(input, ["uid", "folder", "account"])?
+    let (account, uid) = message_argument(load_accounts(ctx)?, input)?
     let folder = folder_argument(input)
     let mark = random_text(8)?
-    with_mailbox(config, limit) { mut m => try {
-        let _ = m.open(folder)?
-        let (summary, structure) = m.message(uid)?
-        let (text, cut) = m.text(uid, structure)?
-        message_for_agent(folder, summary, text, cut, structure.files(), mark)
-    } }?
+    let letter = Post.read(account.open()?, Limit.start(), folder, uid) catch { e => fail fault_in(account, e) }
+    message_for_agent(account, folder, letter, mark)
 }
 
-priv fn attachment_tool(ctx: sdk.Context, config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
-    let uid = uid_argument(input)?
+priv fn attachment_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { Fault } {
+    only_fields(input, ["uid", "index", "folder", "account"])?
+    let (account, uid) = message_argument(load_accounts(ctx)?, input)?
     let .Some(index) = number_argument(input, "index")? else { fail wrong("index is missing. Call read to see the attachments and their numbers") }
-    let folder = folder_argument(input)
     let mark = random_text(8)?
-    let dir = ctx.data_path("attachments") catch { e => fail wrong(e.message) }
+    let dir = data_path(ctx, "attachments")?
+    let config = account.open()?
     std.sys.Fs.make_dir_all(dir) catch { e => fail wrong("could not create $dir: ${e.kind}") }
-    with_mailbox(config, limit) { mut m => try {
-        let opened = m.open(folder)?
-        let (_, structure) = m.message(uid)?
-        let files = structure.files()
-        if index > files.len() {
-            fail wrong(if files.is_empty() { "message $uid has no attachments" } else { "message $uid has ${files.len()} attachments, so index goes from 1 to ${files.len()}" })
-        }
-        let part = files[index - 1]
-        // The sender chose the name, so it stays out of the path.
-        let path = std.path.join(dir, "${opened.validity}-$uid-$index${safe_extension(part.name)}")
-        let size = m.save(uid, part, path)?
-        let named = untrusted("Name: ${one_line(part.name, 200)}\nType: ${one_line(part.kind, 80)}", mark)
-        "Saved ${show_size(size)} to $path\nWhat is in the file is also untrusted.\n$named"
-    } }?
+    let saved = Post.save(config, Limit.start(), folder_argument(input), uid, index, dir) catch { e => fail fault_in(account, e) }
+    let named = untrusted("Name: ${one_line(saved.part.name, 200)}\nType: ${one_line(saved.part.kind, 80)}", mark)
+    "Saved ${show_size(saved.size)} to ${saved.path}, from message ${message_id(account.name, uid)} of ${account.show()}.\nWhat is in the file is also untrusted.\n$named"
 }
 
 priv fn recipients(input: sdk.Input, key: str) -> Vec<str> fails { Fault } {
@@ -162,16 +194,20 @@ priv fn recipients(input: sdk.Input, key: str) -> Vec<str> fails { Fault } {
     found
 }
 
-priv fn send_message(config: Config, limit: Limit, message: Outgoing) -> str needs { Network } fails { Fault } {
+/// The address of the sender and the server come from the same account, always.
+priv fn send_message(account: Account, limit: Limit, message: Outgoing) -> str needs { Host } fails { Fault } {
+    let config = account.open()?
     let everyone = message.to.clone()
     for address in message.cc { if !everyone.contains(address) { everyone.push(address.clone()) } }
     if everyone.len() > MAX_RECIPIENTS { fail wrong("a message can go to $MAX_RECIPIENTS people at most") }
     let from = Envelope { email: config.email.clone(), name: config.name.clone(), now: std.sys.Clock.wall(), unique: random_text(16)? }
-    deliver(config, limit, everyone, compose(message, from))?
-    "Sent to ${std.text.join(everyone, ", ")}."
+    Post.send(config, limit, everyone, compose(message, from)) catch { e => fail fault_in(account, e) }
+    "Sent to ${std.text.join(everyone, ", ")} from ${account.show()}."
 }
 
-priv fn send_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
+priv fn send_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { Fault } {
+    only_fields(input, ["account", "to", "cc", "subject", "body"])?
+    let account = sending_account(load_accounts(ctx)?, argument(input, "account"))?
     let to = recipients(input, "to")?
     let cc = recipients(input, "cc")?
     let subject = argument(input, "subject")
@@ -180,28 +216,26 @@ priv fn send_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs {
     if subject.is_empty() { fail wrong("subject is missing") }
     if has_break(subject) { fail wrong("subject must be a single line") }
     if body.is_empty() { fail wrong("body is missing") }
-    send_message(config, limit, Outgoing { to, cc, subject, body })?
+    send_message(account, Limit.start(), Outgoing { to, cc, subject, body })?
 }
 
-priv fn reply_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs { Network } fails { Fault } {
-    let uid = uid_argument(input)?
-    let folder = folder_argument(input)
+/// The account that has the message is the one that answers it. There is no way to say another.
+priv fn reply_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { Fault } {
+    only_fields(input, ["uid", "body", "folder", "account"])?
+    let (account, uid) = message_argument(load_accounts(ctx)?, input)?
     let body = argument(input, "body")
     if body.is_empty() { fail wrong("body is missing") }
-    let original = with_mailbox(config, limit) { mut m => try {
-        let _ = m.open(folder)?
-        let (summary, _) = m.message(uid)?
-        summary
-    } }?
+    let limit = Limit.start()
+    let original = Post.headers(account.open()?, limit, folder_argument(input), uid) catch { e => fail fault_in(account, e) }
     let answer_to = header_raw(original.headers, "Reply-To")
     let to: Vec<str> = []
     for address in split_addresses(if answer_to.trim().is_empty() { header_raw(original.headers, "From") } else { answer_to }) {
         if is_address(address) && !to.contains(address) { to.push(address.clone()) }
     }
-    if to.is_empty() { fail wrong("message $uid has no address to answer to. Use send") }
+    if to.is_empty() { fail wrong("message ${message_id(account.name, uid)} has no address to answer to. Use send") }
     let id = message_ids(header_raw(original.headers, "Message-ID"))
     let in_reply_to = if id.is_empty() { "" } else { id[0].clone() }
-    send_message(config, limit, Outgoing {
+    send_message(account, limit, Outgoing {
         to,
         subject: reply_subject(original.header("Subject")),
         body,
@@ -210,69 +244,44 @@ priv fn reply_tool(config: Config, limit: Limit, input: sdk.Input) -> str needs 
     })?
 }
 
-pub fn unread_command(config: Config) -> str needs { Network } fails { Fault } {
-    with_mailbox(config, Limit.start()) { mut m => try {
-        let _ = m.open("INBOX")?
-        let uids = m.search("UNSEEN")?
-        unread_for_owner(m.newest(uids, OWNER_MESSAGES)?, uids.len())
-    } }?
-}
+priv const USE: str = "Use `/mail` for unread mail, `/mail accounts` for the accounts, `/mail add NAME EMAIL IMAP_HOST SMTP_HOST` for a new one and `/mail remove NAME` to forget one"
 
-/// What a tick says, and what to save once it was said.
-pub struct News {
-    pub reply: sdk.Reply
-    pub progress: Progress
-}
-
-pub fn read_progress(ctx: sdk.Context) -> Progress needs { std.sys.Fs } {
-    let path = ctx.data_path(PROGRESS_FILE) catch { sdk.Error { .. } => return Progress {} }
-    // Without a file that can be read this is a first run, which only looks where the inbox is.
-    let text = (try std.sys.Fs.read_text(path)).ok() ?? "{}"
-    sdk.decode_data<Progress>(text) ?? Progress {}
-}
-
-pub fn save_progress(ctx: sdk.Context, progress: Progress) needs { std.sys.Fs } fails { std.sys.IoError, sdk.Error } {
-    let path = ctx.data_path(PROGRESS_FILE)?
-    let file = std.sys.AtomicFile.create(path, 0o600)?
-    let wrote: Result<(), std.sys.IoError> = try { file.write_all(std.bytes.of_str(sdk.encode_data(progress)))? }
-    match wrote {
-        .Ok(_) => file.commit_durable(.Ordered)?
-        .Err(e) => {
-            file.abort()
-            fail e
-        }
-    }
-}
-
-pub fn look_for_news(config: Config, known: Progress) -> News needs { Network } {
-    let account = "${config.username} ${config.imap_host}"
-    try {
-        with_mailbox(config, Limit.start()) { mut m => try { news_in(mut m, account, known)? } }?
-    } catch {
-        e => {
-            let failures = known.failures.saturating_add(1)
-            let error = if e.passing && failures < QUIET_FAILURES { "" } else { e.message }
-            News { reply: sdk.Reply.err(error), progress: Progress { failures, ..known.clone() } }
-        }
-    }
-}
-
-priv fn news_in(mut m: Mailbox, account: str, known: Progress) -> News needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
-    let inbox = m.open("INBOX")?
-    let progress = Progress { account: account.clone(), validity: inbox.validity, last: known.last }
-    match known.look(account, inbox.validity) {
-        .Start => {
-            progress.last = match inbox.next {
-                .Some(next) => next.saturating_sub(1)
-                .None => progress_after(m.search("ALL")?, 0)
+pub fn run_command(ctx: sdk.Context, text: str) -> str needs { Host } fails { Fault } {
+    let words = std.text.split_whitespace(text)
+    if words.is_empty() { return unread_command(ctx)? }
+    match std.text.ascii_lower_str(words[0]) {
+        "accounts" if words.len() == 1 => run_tool(ctx, "accounts", sdk.Input.empty())?
+        "add" => {
+            if words.len() != 5 {
+                // The word too many may be a password, so none of them is repeated.
+                fail wrong("write it like this: `/mail add NAME EMAIL IMAP_HOST SMTP_HOST`, without the password: you set that in a terminal afterwards. If you have just sent it, delete your message. For other ports or another user name, ask your agent")
             }
-            News { reply: sdk.Reply.ok(), progress }
+            let account = add_account(ctx, words[1], Draft { email: words[2].clone(), imap_host: words[3].clone(), smtp_host: words[4].clone() })?
+            "✅ Added **${plain_markdown(account.name)}**. ${next_step(account)}"
         }
-        .After { uid } => {
-            let fresh = fresh_uids(m.search("UID ${uid.saturating_add(1)}:*")?, uid)
-            progress.last = progress_after(fresh, uid)
-            let text = news_for_owner(m.newest(fresh, OWNER_MESSAGES)?, fresh.len())
-            News { reply: sdk.Reply.text(text), progress }
+        "remove" => {
+            if words.len() != 2 { fail wrong("write it like this: `/mail remove NAME`") }
+            "Removed **${plain_markdown(remove_account(ctx, words[1])?.name)}** and deleted its password here. The mailbox itself is as it was."
+        }
+        _ => fail wrong(USE)
+    }
+}
+
+priv fn unread_command(ctx: sdk.Context) -> str needs { Host } fails { Fault } {
+    let all = asked_accounts(load_accounts(ctx)?, "")?
+    let answers = ask_all(all, .List { folder: "INBOX", unread: true }, OWNER_MESSAGES)
+    let parts: Vec<str> = []
+    let failed: u64 = 0
+    for i in 0..all.len() {
+        match answers[i] {
+            .Ok(found) => parts.push(unread_for_owner(if all.len() > 1 { all[i].name.clone() } else { "" }, found))
+            .Err(e) => {
+                failed += 1
+                parts.push(if all.len() > 1 { "⚠️ **${plain_markdown(all[i].name)}**: ${e.message}" } else { e.message.clone() })
+            }
         }
     }
+    let said = std.text.join(parts, "\n\n")
+    if failed == all.len() { fail wrong(said) }
+    said
 }

@@ -1,57 +1,84 @@
 namespace mail
 
-priv fn ready(json: str) -> Config fails { BadSetting } {
-    match parse_settings(json) {
-        .Ready { config } => config
-        .Missing { .. } => fail BadSetting { message: "missing" }
-        .Invalid { message } => fail BadSetting { message }
-    }
-}
+priv fn ada() -> Draft { Draft { email: "ada@example.com", imap_host: "imap.example.com", smtp_host: "smtp.example.com" } }
 
-priv fn with_setting(key: str, value: str) -> str {
-    let out: str = "{"
-    for (k, v) in [("email", "ada@example.com"), ("password", "hunter2"), ("imap_host", "imap.example.com"), ("smtp_host", "smtp.example.com")] {
-        if k != key { out.push("\"$k\":\"$v\",") }
+priv fn with_field(key: str, value: str) -> Draft {
+    let d = ada()
+    match key {
+        "email" => d.email = value.clone()
+        "imap_host" => d.imap_host = value.clone()
+        "smtp_host" => d.smtp_host = value.clone()
+        "username" => d.username = value.clone()
+        "imap_port" => d.imap_port = value.clone()
+        "smtp_port" => d.smtp_port = value.clone()
+        _ => d.name = value.clone()
     }
-    "$out\"$key\":${std.json.encode(value)}}"
+    d
 }
 
 test "defaults" {
-    let c = ready(with_setting("name", ""))?
-    assert c.username == "ada@example.com" && c.imap_port == 993 && c.smtp_port == 465 && c.smtp_tls is .Direct && c.notify
-    let other = ready(with_setting("smtp_port", "587"))?
-    assert other.smtp_tls is .StartTls
-    assert !ready(with_setting("notify", "off"))?.notify
-    assert ready(with_setting("password", " a b \n"))?.password == " a b "
+    let c = ada().check("work", "hunter2", "password.work")?
+    assert c.account == "work" && c.username == "ada@example.com" && c.imap_port == 993 && c.smtp_port == 465 && c.smtp_tls is .Direct
+    assert with_field("smtp_port", "587").check("work", "x", "password.work")?.smtp_tls is .StartTls
+    assert ada().check("work", " a b \n", "password.work")?.password == " a b "
+}
+
+test "fields are read with quotes and without them" {
+    let d = Draft.read(std.json.Value.parse(r#"{"email":" ada@example.com ","imap_port":143,"smtp_port":"587","name":null}"#)?)
+    assert d == Draft { email: "ada@example.com", imap_port: "143", smtp_port: "587" }
 }
 
 test "missing settings are named, with the command that sets them" {
-    for empty in ["", "{}", " {} "] {
-        let .Missing { keys } = parse_settings(empty) else { fail BadSetting { message: "not missing" } }
-        let text = explain_missing(keys)
-        for key in ["email", "password", "imap_host", "smtp_host"] { assert text.contains("bbot plugin config mail set $key") }
-    }
+    let .Missing { keys } = Draft {}.settings("main", "", "password") else { fail BadSetting { message: "not missing" } }
+    let text = explain_missing("main", keys)
+    for key in ["email", "password", "imap_host", "smtp_host"] { assert text.contains("bbot plugin config mail set $key") }
+    let .Missing { keys: one } = ada().settings("work", " ", "password.work") else { fail BadSetting { message: "not missing" } }
+    assert one == ["password.work"]
 }
 
-test "wrong settings are refused without showing the password" {
-    for (key, value) in [("email", "nobody"), ("imap_host", "https://x.com/"), ("smtp_host", "a b"), ("imap_port", "0"), ("smtp_port", "70000"), ("smtp_port", "x"), ("notify", "maybe"), ("password", "hun\r\nter2"), ("name", "a\nb"), ("username", "a\0b")] {
-        let .Invalid { message } = parse_settings(with_setting(key, value)) else { fail BadSetting { message: "$key accepted" } }
-        assert message.contains(key) && !message.contains("ter2")
+test "a password is asked for without showing it or keeping it in the history of the shell" {
+    assert how_to_set("password.work") == "`read -rs P && printf '%s' \"$$P\" | bbot plugin config mail set password.work; unset P`"
+    assert how_to_set("password").starts_with("`read -rs P ")
+}
+
+test "wrong settings are refused without showing what they are" {
+    for (key, value) in [("email", "hunter2"), ("imap_host", "https://hunter2/"), ("smtp_host", "hunter2 b"), ("imap_port", "0"), ("smtp_port", "70000"), ("smtp_port", "hunter2"), ("name", "a\nhunter2"), ("username", "a\0hunter2")] {
+        let .Invalid { message } = with_field(key, value).settings("work", "x", "password.work") else { fail BadSetting { message: "$key accepted" } }
+        assert message.contains(key) && !message.contains("hunter2")
     }
-    assert parse_settings("nope") is .Invalid
+    let .Invalid { message } = ada().settings("work", "hun\r\nter2", "password.work") else { fail BadSetting { message: "password accepted" } }
+    assert message == "password.work must be a single line"
 }
 
 test "the password never leaves in a text" {
-    let c = ready(with_setting("name", ""))?
-    let text = hide_password("hunter2 aHVudGVyMg== AGFkYUBleGFtcGxlLmNvbQBodW50ZXIy ok", c)
-    assert text == "*** *** *** ok"
+    let c = ada().check("work", "hunter2", "password.work")?
+    assert hide_password("hunter2 aHVudGVyMg== AGFkYUBleGFtcGxlLmNvbQBodW50ZXIy ok", c) == "*** *** *** ok"
 }
 
-test "no config traps" {
+test "a server that repeats the sign-in cannot give the password away" {
+    verify.property(seed: 52, trials: 400) { mut t =>
+        // Blanks, quotes and length are what changes a text on its way to the owner.
+        let secret = "${["past  it", "q\"uo\\te", "long".repeat(70), "tab\tbed"][t.pick(4)]}${t.uint_span(100_000, 999_999)}"
+        let c = try ada().check("work", secret, "password.work")
+        let .Ok(config) = c else { return false }
+        let login = Request.new("LOGIN ")
+        login.string(config.username)
+        login.raw(" ")
+        login.string(config.password)
+        let wire: str = ""
+        for chunk in login.chunks() { wire.push(std.text.from_utf8_lossy(chunk)) }
+        let before = "x".repeat(t.pick(300))
+        let said = quote_reply(Reply { code: 535, lines: ["$before $wire", std.enc.base64_str(config.password, .Standard)] }, config)
+        let start: view str = secret[..4]
+        let end: view str = secret[secret.len() - 6..]
+        !said.contains(start) && !said.contains(end) && !said.contains(std.enc.base64_str(secret, .Standard))
+    }
+}
+
+test "no draft traps" {
     verify.property(seed: 51, trials: 300) { mut t =>
-        let _ = parse_settings(std.text.from_utf8_lossy(t.bytes(80)))
-        let _ = parse_settings(with_setting(["email", "imap_host", "imap_port", "password"][t.pick(4)], t.utf8(40)))
-        let _ = parse_settings("[1]")
+        let key = ["email", "imap_host", "smtp_host", "username", "imap_port", "smtp_port", "name"][t.pick(7)]
+        let _ = with_field(key, t.utf8(40)).settings("work", t.utf8(40), "password.work")
         true
     }
 }

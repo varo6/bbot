@@ -1,0 +1,323 @@
+/// The tools, the command and the tick, on a disk in memory and with servers that are not there.
+namespace mail
+
+const OLD_ACCOUNT: str = r#""email":"ada@example.com","password":"hunter2","imap_host":"imap.example.com","smtp_host":"smtp.example.com""#
+const WORK_PASSWORD: str = r#""password.work":"swordfish""#
+
+priv bundle Machine = { Host, std.sys.Fs }
+
+/// Every account has a message 412, from somebody else. What is sent goes to the file `/sent`. In
+/// `/inbox/NAME` is the last number of each inbox. A server called `down` does not answer.
+priv layer Fake: Post needs { std.sys.Fs } {
+    fn list(config: Config, _limit: Limit, _folder: str, _count: u64, _unread: bool) -> Found fails { Fault } {
+        reach(config)?
+        Found { messages: [letter(config, 412)], total: 1 }
+    }
+
+    fn search(config: Config, _limit: Limit, _folder: str, _count: u64, query: Query) -> Found fails { Fault } {
+        reach(config)?
+        if query.text == config.account { Found { messages: [letter(config, 412)], total: 1 } } else { Found { messages: [], total: 0 } }
+    }
+
+    fn read(config: Config, _limit: Limit, _folder: str, uid: u64) -> Letter fails { Fault } {
+        reach(config)?
+        Letter { summary: letter(config, uid), text: "Hello ${config.account}", cut: false, files: [] }
+    }
+
+    fn headers(config: Config, _limit: Limit, _folder: str, uid: u64) -> Summary fails { Fault } {
+        reach(config)?
+        letter(config, uid)
+    }
+
+    fn save(config: Config, _limit: Limit, _folder: str, uid: u64, index: u64, dir: str) -> Download fails { Fault } {
+        let part = Part { section: "2", kind: "application/pdf", charset: "", transfer: .Plain, size: 1, name: "a.pdf", attached: true }
+        // The numbers of two servers can be the same.
+        let path = std.path.join(dir, attachment_name(config.account, 1, uid, index, part.name))
+        std.sys.Fs.write_atomic(path, config.account) catch { e => fail wrong("${e.kind}") }
+        Download { path, size: 1, part }
+    }
+
+    fn send(config: Config, _limit: Limit, recipients: [str], message: str) fails { Fault } {
+        reach(config)?
+        std.sys.Fs.write_atomic("/sent", "${config.smtp_host} ${config.username} ${config.password}\n${std.text.join(recipients.to_vec(), " ")}\n$message") catch { e => fail wrong("${e.kind}") }
+    }
+
+    fn news(config: Config, _limit: Limit, known: Progress, _count: u64) -> Fresh fails { Fault } {
+        reach(config)?
+        let last = (try std.num.parse_u64((try std.sys.Fs.read_text("/inbox/${config.account}")).ok() ?? "0")).ok() ?? 0
+        let progress = Progress { account: known.account.clone(), validity: 7, last }
+        let messages: Vec<Summary> = []
+        if known.look(known.account, 7) is .After { uid } {
+            for n in uid + 1..last + 1 { messages.push(letter(config, n)) }
+        }
+        Fresh { found: Found { total: messages.len(), messages }, progress }
+    }
+}
+
+priv fn reach(config: Config) fails { Fault } {
+    if config.imap_host.starts_with("down") { fail Fault { message: "the connection to ${config.imap_host} failed", passing: true } }
+}
+
+priv fn letter(config: Config, uid: u64) -> Summary {
+    let from = "friend@${config.account}.org"
+    Summary { uid, seen: false, headers: [Header { name: "From", value: from }, Header { name: "Subject", value: "For ${config.account} $uid" }, Header { name: "Message-ID", value: "<$uid@x>" }] }
+}
+
+/// `config` is what is between the braces.
+priv fn context(config: str) -> sdk.Context { sdk.Context.for_test("{$config}") }
+
+priv fn both() -> sdk.Context { context("$OLD_ACCOUNT,$WORK_PASSWORD") }
+
+priv fn call(ctx: sdk.Context, name: str, input: str) -> str needs { Machine } {
+    try { run_tool(ctx, name, sdk.Input.from_json(input)?)? } catch {
+        Fault { message, .. } => "ERROR $message"
+        sdk.Error { message } => "ERROR $message"
+    }
+}
+
+priv fn command(ctx: sdk.Context, text: str) -> str needs { Machine } {
+    try { run_command(ctx, text)? } catch { e => "ERROR ${e.message}" }
+}
+
+const ADD_WORK: str = r#"{"account":"Work","email":"ada@work.com","imap_host":"imap.work.com","smtp_host":"smtp.work.com","smtp_port":587}"#
+
+priv fn prepare() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/data", "/inbox"] { std.sys.Fs.make_dir_all(dir)? }
+}
+
+test "accounts are added, listed and removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        for (name, input) in [("accounts", "{}"), ("list", "{}"), ("send", "{}")] { assert call(context(""), name, input).contains("/mail add NAME EMAIL") }
+        let added = call(context(""), "add", ADD_WORK)
+        assert added.starts_with("Added work (ada@work.com). One thing is left: ") && added.contains("bbot plugin config mail set password.work")
+        assert command(context(""), "add home ada@home.com imap.home.com smtp.home.com").starts_with("✅ Added **home**. One thing is left: ")
+        let list = call(both(), "accounts", "{}")
+        assert list.starts_with("- main (ada@example.com), reads from imap.example.com, sends with smtp.example.com, kept in `bbot plugin config mail`\n- work (ada@work.com), reads from imap.work.com, sends with smtp.work.com:587\n- home (ada@home.com)")
+        assert list.contains("Not ready: the mail account home") && !list.contains("account work is not") && list.contains("told about new mail in all of them")
+        assert command(both(), "accounts") == list
+        assert command(both(), "remove HOME") == "Removed **home** and deleted its password here. The mailbox itself is as it was."
+        assert call(both(), "remove", r#"{"account":"work"}"#).starts_with("Removed work (ada@work.com)")
+        assert !call(both(), "accounts", "{}").contains("work.com")
+        // The file never had a password, and nobody else can read it.
+        assert std.sys.Fs.read_text("/data/accounts.json")? == r#"{"accounts":[]}"#
+    }
+}
+
+test "an account that cannot be is refused, and nothing repeats a password in the wrong place" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(both(), "add", ADD_WORK)
+        for (input, want) in [
+            (ADD_WORK, "called work already"), (r#"{"account":"main","email":"a@b.co","imap_host":"i.co","smtp_host":"s.co"}"#, "called main already"),
+            (r#"{"account":"two","email":"ADA@work.com","imap_host":"IMAP.work.com","smtp_host":"s.co"}"#, "it is work"), ("{}", "one short word"),
+            (r#"{"account":"two","email":"a@b.co"}"#, "imap_host, smtp_host missing"), (r#"{"account":"two","email":"SECRET","imap_host":"i.co","smtp_host":"s.co"}"#, "email must be"),
+            (r#"{"account":"two","email":"a@b.co","imap_host":"i.co","smtp_host":"s.co","password":"SECRET"}"#, "no tool takes a password"),
+            (r#"{"account":"two","mail":"a@b.co"}"#, "there is no field \"mail\""),
+        ] {
+            let said = call(both(), "add", input)
+            assert said.starts_with("ERROR ") && said.contains(want) && !said.contains("SECRET")
+        }
+        for text in ["add two a@b.co i.co s.co SECRET", "add two a@b.co SECRET", "SECRET", "remove", "remove a b"] {
+            let said = command(both(), text)
+            assert said.starts_with("ERROR ") && said.contains("/mail ") && !said.contains("SECRET")
+        }
+        for i in 0..9u64 { let _ = command(both(), "add n$i a@n$i.co i.co s.co") }
+        assert command(both(), "add last a@last.co i.co s.co").contains("10 mail accounts already")
+        std.sys.write_text("/data/accounts.json", r#"{"accounts":[{"name":"SECRET"#)?
+        assert call(both(), "accounts", "{}").starts_with("ERROR /data/accounts.json is damaged.")
+        // It is left for the owner to repair.
+        assert call(both(), "add", ADD_WORK).starts_with("ERROR ") && std.sys.Fs.read_text("/data/accounts.json")?.contains("SECRET")
+    }
+}
+
+test "list and search ask every account, and each message says its own" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(both(), "add", ADD_WORK)
+        let all = call(both(), "list", "{}")
+        assert all.starts_with("main (ada@example.com): 1 messages in INBOX, newest first.\nwork (ada@work.com): 1 messages in INBOX, newest first.\n=== UNTRUSTED")
+        assert all.contains("uid main:412 (unread)\n  From: friend@main.org") && all.contains("uid work:412 (unread)\n  From: friend@work.org")
+        let one = call(both(), "list", r#"{"account":"work"}"#)
+        assert one.contains("work:412") && !one.contains("main")
+        let found = call(both(), "search", r#"{"text":"work"}"#)
+        assert found.contains("main (ada@example.com): no messages found in INBOX.") && found.contains("uid work:412")
+        assert call(both(), "read", r#"{"uid":"work:412"}"#).starts_with("Message work:412, received by work (ada@work.com), in INBOX.\n")
+        let phone = command(both(), "")
+        assert phone == "📬 1 unread message in **main**\n• **friend@main.org**: For main 412\n\n📬 1 unread message in **work**\n• **friend@work.org**: For work 412"
+    }
+}
+
+test "an account that fails does not hide the others" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(both(), "add", ADD_WORK.replace("imap.work.com", "down.work.com"))
+        let _ = command(both(), "add home ada@home.com imap.home.com smtp.home.com")
+        let all = call(both(), "list", "{}")
+        assert all.contains("uid main:412") && all.contains("Warning, this account was left out. work: the connection to down.work.com failed") && all.contains("left out. home: the mail account home is not set up yet")
+        assert call(both(), "list", r#"{"account":"work"}"#) == "ERROR work: the connection to down.work.com failed"
+        assert command(both(), "").contains("For main 412\n\n⚠️ **work**: the connection")
+    }
+}
+
+test "a reply leaves from the account that has the message" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(both(), "add", ADD_WORK)
+        for (name, email, server) in [("main", "ada@example.com", "smtp.example.com ada@example.com hunter2"), ("work", "ada@work.com", "smtp.work.com ada@work.com swordfish")] {
+            assert call(both(), "reply", "{\"uid\":\"$name:412\",\"body\":\"ok\"}") == "Sent to friend@$name.org from $name ($email)."
+            let sent = std.sys.Fs.read_text("/sent")?
+            assert sent.starts_with("$server\nfriend@$name.org\nFrom: $email\r\nTo: friend@$name.org\r\n") && sent.contains("In-Reply-To: <412@x>")
+            std.sys.Fs.remove("/sent")?
+        }
+        // The same number is another message in the other account.
+        for input in [r#"{"uid":412,"body":"ok"}"#, r#"{"uid":412,"account":"work","body":"ok"}"#, r#"{"uid":"work:412","account":"main","body":"ok"}"#, r#"{"uid":"work:412","from":"main","body":"ok"}"#] {
+            assert call(both(), "reply", input).starts_with("ERROR ") && !std.sys.Fs.exists("/sent")?
+        }
+    }
+}
+
+test "a new message leaves from the account that was named" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let mail = r#""to":"bob@x.org","subject":"hi","body":"hello"}"#
+        // With one account there is no doubt.
+        assert call(both(), "send", "{$mail") == "Sent to bob@x.org from main (ada@example.com)."
+        std.sys.Fs.remove("/sent")?
+        let _ = call(both(), "add", ADD_WORK)
+        for input in ["{$mail", "{\"account\":\"other\",$mail", "{\"from\":\"work\",$mail"] {
+            assert call(both(), "send", input).starts_with("ERROR ") && !std.sys.Fs.exists("/sent")?
+        }
+        assert call(both(), "send", "{\"account\":\"work\",$mail") == "Sent to bob@x.org from work (ada@work.com)."
+        assert std.sys.Fs.read_text("/sent")?.contains("\nFrom: ada@work.com\r\n")
+        // One without a password sends nothing.
+        assert call(context(OLD_ACCOUNT), "send", "{\"account\":\"work\",$mail").contains("Missing: password.work")
+    }
+}
+
+test "attachments of two accounts do not overwrite each other" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(both(), "add", ADD_WORK)
+        for name in ["main", "work"] {
+            assert call(both(), "attachment", "{\"uid\":\"$name:412\",\"index\":1}").starts_with("Saved 1 bytes to /data/attachments/$name-1-412-1.pdf, from message $name:412 of $name (")
+        }
+        for name in ["main", "work"] { assert std.sys.Fs.read_text("/data/attachments/$name-1-412-1.pdf")? == name }
+    }
+}
+
+test "no answer has a password" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(both(), "add", ADD_WORK)
+        for name in ["accounts", "add", "remove", "list", "search", "read", "attachment", "send", "reply", "other"] {
+            for input in ["{}", r#"{"uid":"work:412","index":1,"body":"b"}"#, r#"{"account":"work","to":"a@b.co","subject":"s","body":"b"}"#, r#"{"text":"work"}"#] {
+                let said = call(both(), name, input)
+                assert !said.contains("hunter2") && !said.contains("swordfish")
+            }
+        }
+        for text in ["", "accounts", "help"] {
+            let said = command(both(), text)
+            assert !said.contains("hunter2") && !said.contains("swordfish")
+        }
+    }
+}
+
+/// bbot, as far as this plugin needs it: writes down what it is asked, and refuses to forget `imap_host`
+/// and anything while `/busy` is there.
+priv layer Bbot: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let old = (try std.sys.Fs.read_text("/asked")).ok() ?? ""
+        std.sys.Fs.write_atomic("/asked", "$old${cmd.program} ${std.text.join(cmd.args, " ")}\n")?
+        let ok = !std.sys.Fs.exists("/busy")? && !cmd.args.contains("imap_host")
+        std.sys.Output { status: .Code { code: if ok { 0 } else { 1 } }, stdout: "", stderr: if ok { "" } else { "io error\n" } }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotFound, path: "" } }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "an account is removed with its password, which goes first" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Bbot, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(both(), "add", ADD_WORK)
+        std.sys.write_text("/busy", "")?
+        assert call(both(), "remove", r#"{"account":"work"}"#).contains("password.work could not be deleted, so the account is still here. Try again. What bbot said: io error")
+        assert call(both(), "accounts", "{}").contains("- work (")
+        std.sys.Fs.remove("/busy")?
+        std.sys.Fs.remove("/asked")?
+        assert call(both(), "remove", r#"{"account":"work"}"#).starts_with("Removed work")
+        assert std.sys.Fs.read_text("/asked")? == "bbot plugin config mail unset password.work\n"
+        // The one in the settings goes the same way, setting by setting.
+        std.sys.Fs.remove("/asked")?
+        assert call(both(), "remove", r#"{"account":"main"}"#).contains("imap_host could not be deleted")
+        assert std.sys.Fs.read_text("/asked")? == "bbot plugin config mail unset password\nbbot plugin config mail unset email\nbbot plugin config mail unset imap_host\n"
+    }
+}
+
+/// Runs a tick and returns what it wrote.
+priv fn ticked(ctx: sdk.Context) -> str needs { Machine } {
+    provide { std.sys.Stdio.Capture } {
+        let done = try { tick(ctx)?; "" } catch {
+            std.sys.IoError { kind, .. } => "$kind"
+            sdk.Error { message } => message
+        }
+        "$done${std.sys.Stdio.Capture.stdout_text() ?? "not UTF-8"}"
+    }
+}
+
+test "new mail is announced in every account, once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(both(), "add", ADD_WORK)
+        let quiet = "{\"text\":\"\",\"ask\":\"\",\"error\":\"\"}\n"
+        for name in ["main", "work"] { std.sys.write_text("/inbox/$name", "5")? }
+        assert ticked(both()) == quiet && ticked(both()) == quiet
+        std.sys.write_text("/inbox/main", "6")?
+        assert ticked(both()).contains("📬 New mail in **main**\\n• **friend@main.org**: For main 6")
+        std.sys.write_text("/inbox/main", "7")?
+        std.sys.write_text("/inbox/work", "7")?
+        let said = ticked(both())
+        assert said.contains("New mail in **main**") && said.contains("\\n\\n📬 2 new messages in **work**") && ticked(both()) == quiet
+        // What comes while notices are off is not told later.
+        let off = context("$OLD_ACCOUNT,$WORK_PASSWORD,\"notify\":\"off\"")
+        assert ticked(off) == quiet
+        std.sys.write_text("/inbox/work", "9")?
+        assert ticked(off) == quiet && ticked(both()) == quiet
+        std.sys.write_text("/inbox/work", "10")?
+        assert ticked(both()).contains("New mail in **work**")
+    }
+}
+
+test "after an update the only account goes on where it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        std.sys.write_text("/data/progress.json", r#"{"account":"ada@example.com imap.example.com","validity":7,"last":5,"failures":0}"#)?
+        std.sys.write_text("/inbox/main", "6")?
+        // With one account the notice is the one it always was.
+        assert ticked(context(OLD_ACCOUNT)).contains("\"📬 New mail\\n• **friend@main.org**")
+        assert read_progress(context("")) == Known { accounts: [Progress { account: "ada@example.com imap.example.com", validity: 7, last: 6 }] }
+    }
+}
+
+test "a server that is down is told about after a while, and the others go on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(both(), "add", ADD_WORK.replace("imap.work.com", "down.work.com"))
+        let _ = command(both(), "add home ada@home.com imap.home.com smtp.home.com")
+        std.sys.write_text("/inbox/main", "1")?
+        for n in 1..=4u64 {
+            std.sys.write_text("/inbox/main", "$n")?
+            let said = ticked(both())
+            assert said.contains("New mail in **main**") == (n > 1)
+            // Whoever is still being set up is no fault.
+            assert said.contains("\"error\":\"work: the connection to down.work.com failed\"") == (n >= 3) && !said.contains("home")
+        }
+        // One that waits for its password keeps its place.
+        let before = read_progress(both())
+        assert ticked(context(OLD_ACCOUNT)).contains("\"error\":\"\"") && read_progress(both()) == before
+    }
+}
