@@ -1,0 +1,42 @@
+namespace video
+
+/// Messages of yt-dlp 2026.12.12, most of them seen on 2026-12-25.
+test "the messages of yt-dlp become reasons" {
+    for (said, cause) in [
+        ("ERROR: [youtube] BaW_jenozKc: This video is unavailable", Cause.Removed),
+        ("ERROR: [Reddit] 6rrwyj: Account authentication is required. Use --cookies-from-browser or --cookies for the authentication", .NeedsAccount),
+        ("ERROR: [vimeo] 56015672: The web client only works when logged-in. Use --cookies, --cookies-from-browser", .NeedsAccount),
+        ("ERROR: [twitter] 657991469417025536: Video #1 is unavailable", .NoVideo),
+        ("ERROR: [twitter] 1: No video could be found in this tweet", .NoVideo),
+        ("WARNING: [generic] Falling back\nERROR: Unsupported URL: https://example.com/", .Unsupported),
+        ("ERROR: [generic] video: Unable to download webpage: HTTPSConnection(host='nonexistent.invalid', port=443): Failed to resolve 'nonexistent.invalid'", .Network),
+        ("ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video. Use --cookies-from-browser or --cookies", .Private),
+        ("ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies", .NeedsAccount),
+        ("ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication", .Blocked),
+        ("ERROR: [youtube] x: The uploader has not made this video available in your country", .Country),
+        ("ERROR: [youtube] x: This live event will begin in 3 hours.", .Upcoming),
+        ("ERROR: [youtube] x: Join this channel to get access to members-only content like this video", .NeedsAccount),
+        ("ERROR: This video is DRM protected", .Protected),
+        ("ERROR: [Instagram] x: Instagram sent an empty media response. Use --cookies", .NeedsAccount),
+        ("ERROR: unable to download video data: HTTP Error 429: Too Many Requests", .Blocked),
+        ("WARNING: [youtube] No supported JavaScript runtime could be found.\nERROR: [youtube] x: Requested format is not available", .NoRuntime),
+        ("ERROR: [TikTok] x: Unable to extract webpage video data", .Unknown),
+        ("", .Unknown),
+    ] {
+        assert "$said: ${read_fault(said).cause}" == "$said: $cause"
+    }
+}
+
+test "without words of ours the owner reads what yt-dlp said, as text of others" {
+    assert read_fault("ERROR: [x] *boom*\nmore").explain(false) == "The download failed. yt-dlp says: \\[x\\] \\*boom\\*"
+    assert read_fault("Traceback").explain(false) == "The download failed without a reason"
+}
+
+test "property: any output gives a reason" {
+    verify.property(seed: 31, trials: 400) { mut t =>
+        let raw = t.vec(200, { mut t => t.draw<u8>() })
+        let said = "ERROR:${std.text.from_utf8_lossy(raw)}"
+        let words = read_fault(said).explain(t.pick(2) == 1)
+        !words.is_empty() && words.len() < 700 && !words.contains("\n")
+    }
+}

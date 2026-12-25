@@ -1,0 +1,42 @@
+namespace video
+
+test "moments are read as people write them" {
+    for (text, seconds) in [("80", 80u64), ("1:20", 80), ("01:20", 80), ("1:02:03", 3_723), ("90s", 90), ("1m20s", 80), ("2h", 7_200), ("1H2M3S", 3_723), (" 0:05 ", 5), ("0", 0)] {
+        assert parse_clock(text) == .Some(seconds)
+    }
+    for text in ["", "abc", "1:60", "1:2:3:4", ":", "1:", "-5", "20s1m", "1m20", "s", "1.5", "99999999999", "999999h", "1:20x"] {
+        assert parse_clock(text) == .None
+    }
+}
+
+test "property: a moment that is shown is read back" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let n = t.pick(MAX_SECONDS + 1)
+        parse_clock(show_clock(n)) == .Some(n)
+    }
+}
+
+test "file names keep the title and nothing that a shell, a folder or an option would notice" {
+    assert file_name("Me at the zoo") == "Me at the zoo"
+    assert file_name("../../etc/passwd") == "etc passwd"
+    assert file_name("--exec rm -rf") == "exec rm -rf"
+    assert file_name("¿Qué? \"Día\" 1/2 🤩") == "¿Qué Día 1 2 🤩"
+    assert file_name("$(reboot)\n`id`") == "(reboot) id"
+    assert file_name("///") == "video"
+    assert file_name("") == "video"
+    assert file_name("...") == "video"
+}
+
+test "property: any title becomes a file name that is safe" {
+    verify.property(seed: 12, trials: 400) { mut t =>
+        let raw = t.vec(300, { mut t => t.draw<u8>() })
+        let name = file_name(std.text.from_utf8_lossy(raw))
+        !name.is_empty() && name.len() <= 80 && !name.contains("/") && !name.contains("\n") && !name.contains("\"") && !name.starts_with("-") && !name.starts_with(".")
+    }
+}
+
+test "sizes are short" {
+    assert show_size(24_000_000) == "24 MB"
+    assert show_size(300_000) == "less than 1 MB"
+    assert show_size(1_540_000_000) == "1.5 GB"
+}

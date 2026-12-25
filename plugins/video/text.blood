@@ -1,0 +1,119 @@
+/// Words, numbers and names. Pure.
+namespace video
+
+/// Why something cannot be done, and what to do instead.
+@derive(Eq, Show)
+pub struct Wrong { pub message: str }
+
+pub fn wrong(message: str) -> Wrong { Wrong { message: message.clone() } }
+
+/// Characters that show nothing, or change the order of what is shown.
+priv fn is_hidden(c: u32) -> bool {
+    c < 32
+        || (c >= 0x7F && c < 0xA0)
+        || c == 0xAD
+        || (c >= 0x200B && c <= 0x200F)
+        || (c >= 0x2028 && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F)
+        || c == 0xFEFF
+        || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// `text` as one visible line of about `max` bytes.
+pub fn one_line(text: str, max: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        if c == '\n' || c == '\t' || c == '\r' { out.push_byte(' ') } else if !is_hidden(c) { out.push_scalar(c) }
+    }
+    let line = std.bytes.Bytes.into_str_lossy(move out).trim()
+    if line.len() <= max { return line }
+    let cut: view str = line[..line.floor_char_boundary(max)]
+    "${cut.trim()}..."
+}
+
+/// Stops Markdown in the text of other people.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    for c in bytes {
+        match c {
+            '\\' | '`' | '*' | '_' | '~' | '[' | ']' | '|' | '#' | '>' => out.push_byte('\\')
+            _ => {}
+        }
+        out.push_byte(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv const MAX_FILE_NAME: u64 = 80
+
+/// A title as the name of a file, which the owner sees when they save it.
+pub fn file_name(title: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(title.len())
+    for c in one_line(title, 4_000).chars() {
+        let is_plain = c == ' ' || c == '-' || c == '_' || c == '.' || c == ',' || c == '(' || c == ')'
+        if c >= 128 || is_plain || (c < 128 && std.text.is_ascii_alnum(c.to_u8())) { out.push_scalar(c) } else { out.push_byte(' ') }
+    }
+    let words = std.bytes.Bytes.into_str_lossy(move out).split_whitespace()
+    let name = std.text.join(words, " ")
+    let cut: view str = name[..name.floor_char_boundary(std.num.min<u64>(name.len(), MAX_FILE_NAME))]
+    // A leading dot hides the file, and a leading dash looks like an option.
+    let clean = cut.to_owned().trim_matches(" .-")
+    if clean.is_empty() { "video" } else { clean }
+}
+
+pub fn show_size(bytes: u64) -> str {
+    let mb = (bytes / 100_000 + 5) / 10
+    if mb == 0 { return "less than 1 MB" }
+    if mb < 1_000 { return "$mb MB" }
+    "${mb / 1_000}.${mb % 1_000 / 100} GB"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A moment or a length, as players show it: 1:20, 1:02:03.
+pub fn show_clock(seconds: u64) -> str {
+    if seconds < 3_600 { return "${seconds / 60}:${two(seconds % 60)}" }
+    "${seconds / 3_600}:${two(seconds % 3_600 / 60)}:${two(seconds % 60)}"
+}
+
+/// Longer than any video, and far from where sums overflow.
+pub const MAX_SECONDS: u64 = 360_000
+
+/// Reads 80, 1:20, 1:02:03, 90s and 1h2m3s.
+pub fn parse_clock(text: str) -> Option<u64> {
+    let t = std.text.ascii_lower_str(text.trim())
+    if t.is_empty() || t.len() > 12 { return .None }
+    let total: u64 = 0
+    if t.contains(":") {
+        let parts = t.split(":")
+        if parts.len() > 3 { return .None }
+        for i in 0..parts.len() {
+            let n = (try std.num.parse_u64(parts[i])).ok() ?? return .None
+            if n > MAX_SECONDS || (i > 0 && n > 59) { return .None }
+            total = total * 60 + n
+        }
+        return if total <= MAX_SECONDS { .Some(total) } else { .None }
+    }
+    let digits = ""
+    let last: u64 = 3_601
+    let bytes: [u8] = t
+    for c in bytes {
+        if c >= '0' && c <= '9' {
+            digits.push_byte(c)
+            continue
+        }
+        let unit: u64 = match c { 'h' => 3_600, 'm' => 60, 's' => 1, _ => return .None }
+        if unit >= last { return .None }
+        let n = (try std.num.parse_u64(digits)).ok() ?? return .None
+        if n > MAX_SECONDS { return .None }
+        total += n * unit
+        last = unit
+        digits = ""
+    }
+    if !digits.is_empty() {
+        if last <= 3_600 { return .None }
+        total = (try std.num.parse_u64(digits)).ok() ?? return .None
+    }
+    if total <= MAX_SECONDS { .Some(total) } else { .None }
+}
