@@ -1,14 +1,15 @@
-/// Helpers for writing bbot plugins in Blood.
-/// Declares `needs` on host-facing entry points so the package itself stays `caps: []`.
+/// Pure helpers for writing bbot plugins in Blood (`caps: []`).
+/// Plugins implement a `layer` for `sdk.Plugin`, pass stdin bytes and environment context to
+/// `sdk.serve_bytes`, and get typed access to config, tool inputs and safe data-folder paths.
 namespace sdk
 
 /// The plugin protocol version this package speaks.
 pub const API: u64 = 1
 
-/// Maximum stdin request payload accepted by `read_request` (1 MiB).
+/// Maximum stdin request payload recommended when reading stdin (1 MiB).
 pub const MAX_REQUEST_BYTES: u64 = 1_048_576
 
-/// Error returned by SDK request, config, input and data helpers.
+/// Error returned by SDK request, config, input and data-path helpers.
 @derive(Eq)
 pub struct Error {
     pub message: str
@@ -167,10 +168,10 @@ pub fn Reply.err(message: str) -> Reply {
 /// Execution context for a plugin invocation: preloaded config, data folder, and `bbot` binary path.
 @derive(Eq, Show)
 pub struct Context {
-    pub config_path: str
-    pub config_json: str
-    pub data_dir: str
-    pub bbot_bin: str
+    pub config_path: str = ""
+    pub config_json: str = "{}"
+    pub data_dir: str = ""
+    pub bbot_bin: str = "bbot"
 }
 
 /// Builds a synthetic `Context` for unit tests without touching host environment variables.
@@ -212,7 +213,7 @@ pub fn Context.config_value(ctx: Context) -> std.json.Value fails { Error } {
 
 /// Looks up one string key in the plugin's config without requiring a full config struct.
 pub fn Context.config_str(ctx: Context, key: str) -> Option<str> {
-    let val = ctx.config_value() catch { _ => return .None }
+    let val = ctx.config_value() catch { Error { .. } => return .None }
     match val.get_view(key) {
         .Some(v) => v.as_str()
         .None => .None
@@ -251,48 +252,16 @@ pub fn Context.data_path(ctx: Context, rel: str) -> str fails { Error } {
     std.path.join(ctx.data_dir, rel)
 }
 
-/// Checks whether a relative path exists inside `ctx.data_dir`.
-pub fn Context.data_exists(ctx: Context, rel: str) -> bool needs { std.sys.Fs } fails { Error } {
-    let path = ctx.data_path(rel)?
-    std.sys.Fs.exists(path) catch {
-        e => fail Error { message: "cannot check ${rel}: ${e}" }
+/// Decodes a JSON data file's text into any `@derive(std.Json)` type.
+pub fn decode_data<T: std.Json>(text: str) -> T fails { Error } {
+    std.json.decode<T>(text) catch {
+        e => fail Error { message: "invalid data JSON: ${e}" }
     }
 }
 
-/// Reads raw bytes from a relative path inside `ctx.data_dir`.
-pub fn Context.read_data(ctx: Context, rel: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    let path = ctx.data_path(rel)?
-    std.sys.Fs.read(path) catch {
-        e => fail Error { message: "cannot read ${rel}: ${e}" }
-    }
-}
-
-/// Reads a UTF-8 text file from a relative path inside `ctx.data_dir`.
-pub fn Context.read_data_text(ctx: Context, rel: str) -> str needs { std.sys.Fs } fails { Error } {
-    let path = ctx.data_path(rel)?
-    std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { kind, path: p } => fail Error { message: "cannot read ${p}: ${kind}" }
-        std.Malformed { at } => fail Error { message: "invalid UTF-8 in ${rel} at byte ${at}" }
-    }
-}
-
-/// Atomically writes raw bytes to a relative path inside `ctx.data_dir`, creating parent folders.
-pub fn Context.write_data(ctx: Context, rel: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
-    let path = ctx.data_path(rel)?
-    let parent = std.path.parent(path) catch { NotFound => ctx.data_dir.clone() }
-    std.sys.Fs.make_dir_all(parent) catch {
-        e => fail Error { message: "cannot create data directory: ${e}" }
-    }
-    std.sys.Fs.write(path, bytes) catch {
-        e => fail Error { message: "cannot write ${rel}: ${e}" }
-    }
-}
-
-/// Atomically writes UTF-8 text to a relative path inside `ctx.data_dir`.
-pub fn Context.write_data_text(ctx: Context, rel: str, text: str) needs { std.sys.Fs } fails { Error } {
-    let buf = std.bytes.Bytes.with_capacity(text.len())
-    buf.push_str(text)
-    ctx.write_data(rel, std.bytes.Bytes.into_vec(move buf))?
+/// Encodes any `@derive(std.Json)` value for saving into the plugin data folder.
+pub fn encode_data<T: std.Json>(value: T) -> str {
+    std.json.encode(value)
 }
 
 /// Service implemented by a Blood plugin layer. Override only the event handlers you need.
@@ -303,7 +272,7 @@ pub service Plugin {
     fn tick(_ctx: Context) -> Reply { Reply.ok() }
 }
 
-/// Decodes one JSON plugin request from text.
+/// Decodes one JSON plugin request from UTF-8 text.
 pub fn decode_request(text: str) -> Request fails { Error } {
     let trimmed = text.trim()
     if trimmed.is_empty() {
@@ -382,6 +351,14 @@ pub fn decode_request(text: str) -> Request fails { Error } {
     Request { api: api_val, kind: kind_val, name, text: body_text, chat, input }
 }
 
+/// Decodes one JSON plugin request from raw stdin bytes without trapping on invalid UTF-8.
+pub fn decode_request_bytes(bytes: [u8]) -> Request fails { Error } {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { at } => fail Error { message: "invalid UTF-8 in stdin request at byte ${at}" }
+    }
+    decode_request(text)?
+}
+
 /// Encodes a `Reply` as compact JSON (without trailing newline).
 pub fn encode_reply(reply: Reply) -> str {
     let out = std.bytes.Bytes.with_capacity(64)
@@ -407,65 +384,14 @@ pub fn dispatch(ctx: Context, req: Request) -> Reply needs { Plugin } {
     }
 }
 
-/// Loads `Context` from `BBOT_PLUGIN_CONFIG`, `BBOT_PLUGIN_DATA`, and `BBOT_BIN`.
-pub fn load_context() -> Context needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    let config_path = std.sys.Env.var("BBOT_PLUGIN_CONFIG") ?? ""
-    let data_dir = std.sys.Env.var("BBOT_PLUGIN_DATA") ?? ""
-    let bbot_bin = std.sys.Env.var("BBOT_BIN") ?? "bbot"
-    let config_json: str = if config_path.is_empty() {
-        "{}"
-    } else {
-        std.sys.Fs.read_text(config_path) catch {
-            std.sys.IoError { kind, path } => {
-                if kind is .NotFound {
-                    "{}"
-                } else {
-                    fail Error { message: "cannot read config ${path}: ${kind}" }
-                }
-            }
-            std.Malformed { at } => fail Error { message: "invalid UTF-8 in config at byte ${at}" }
-        }
-    }
-    Context { config_path, config_json, data_dir, bbot_bin }
-}
-
-/// Reads and decodes one JSON request from stdin (bounded by `MAX_REQUEST_BYTES`).
-pub fn read_request() -> Request needs { std.sys.Stdio } fails { Error } {
-    let buf = std.bytes.Bytes.with_capacity(256)
-    loop {
-        let got = std.sys.Stdio.read_in(mut buf) catch {
-            e => fail Error { message: "failed reading stdin: ${e}" }
-        }
-        if buf.len() > MAX_REQUEST_BYTES {
-            fail Error { message: "request exceeded ${MAX_REQUEST_BYTES} byte limit" }
-        }
-        if got == 0 { break }
-    }
-    let text = std.bytes.Bytes.into_str(move buf) catch {
-        std.Malformed { at } => fail Error { message: "invalid UTF-8 in stdin request at byte ${at}" }
-    }
-    decode_request(text)?
-}
-
-/// Writes one JSON reply line to stdout.
-pub fn write_reply(reply: Reply) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let line = "${encode_reply(reply)}\n"
-    std.sys.Stdio.write_out(line)?
-}
-
-/// Runs one plugin event: loads context, reads stdin request, dispatches to `Plugin`, writes stdout reply.
-pub fn run() -> u8 needs { Plugin, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+/// Decodes raw stdin bytes, dispatches to the active `Plugin` layer, and returns the reply JSON line.
+/// Any request decoding failure is encoded cleanly as a `Reply.err(...)` JSON line.
+pub fn serve_bytes(ctx: Context, stdin_bytes: [u8]) -> str needs { Plugin } {
     let reply: Reply = try {
-        let ctx = load_context()?
-        let req = read_request()?
+        let req = decode_request_bytes(stdin_bytes)?
         dispatch(ctx, req)
     } catch {
         Error { message } => Reply.err(message)
     }
-    try {
-        write_reply(reply)?
-        0
-    } catch {
-        _ => 1
-    }
+    "${encode_reply(reply)}\n"
 }
