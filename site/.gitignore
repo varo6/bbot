@@ -23,7 +23,9 @@ yarn-error.log*
 # others
 .env*.local
 .vercel
-next-env.d.ts.wrangler
+next-env.d.ts
+
+.wrangler
 
 # written by scripts/sync.mjs from the rest of the repository
 /content/docs/plugins/*.md
