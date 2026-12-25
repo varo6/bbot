@@ -35,3 +35,13 @@ test "inbox names never leave the folder" {
         !name.contains("/") && name.starts_with("1-") && name.len() <= 82
     }
 }
+
+test "only a voice note gets the name of one" {
+    assert inbox_name(7, Attachment { kind: .Voice, file_id: "x" }) == "7-voice.ogg"
+    for kind in [AttachmentKind.Document, .Audio, .Video] {
+        for name in ["voice.ogg", "/voice.ogg", "1-voice.ogg", "1-2-voice.ogg"] {
+            let saved = inbox_name(7, Attachment { kind, file_id: "x", file_name: name.clone() })
+            assert saved != "7-voice.ogg" && saved.ends_with("voice.ogg")
+        }
+    }
+}

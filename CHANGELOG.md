@@ -2,6 +2,10 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- A document that somebody named `voice.ogg` no longer passes for a voice note of yours.
+
 ## 0.1.3
 
 - A forwarded voice note or file no longer counts as your own words. Before, only forwarded text was marked.

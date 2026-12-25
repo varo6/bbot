@@ -126,6 +126,8 @@ pub fn inbox_name(update_id: i64, attachment: Attachment) -> str {
         })
         return out
     }
+    // Plugins know the owner's own voice by this name, and a sender chooses the name of a document.
+    if attachment.file_name == "voice.ogg" { out.push("file-") }
     let taken: u64 = 0
     for c in attachment.file_name.chars() {
         if taken == 80 { break }
