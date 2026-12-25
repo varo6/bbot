@@ -60,14 +60,18 @@ jobs:
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
           "$HOME/.local/blood/blood" --version
 
+      # A checkout made anew loses the store Blood keeps for a folder, so this names one. Nothing but
+      # this checkout may use it: a store builds the folder it was made for.
       - name: Cache Blood store
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: .blood
-          key: blood-store-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}-${{ github.sha }}
+          path: |
+            ~/.blood-store
+            ~/.cache/blood
+          key: blood-build-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}-${{ github.sha }}
           restore-keys: |
-            blood-store-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}-
-            blood-store-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+            blood-build-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}-
+            blood-build-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
 
       - name: Check shell scripts
         run: |
@@ -78,6 +82,7 @@ jobs:
       - name: Check, test, and lint
         run: |
           set -euo pipefail
+          export BLOOD_DB="$HOME/.blood-store"
           blood pkg fetch
           blood check
           blood test
