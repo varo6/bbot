@@ -1,0 +1,100 @@
+namespace watch
+
+test "memory" {
+    let m = parse_memory("MemTotal:       16125576 kB\nMemFree:  100 kB\nMemAvailable:    8062788 kB\nSwapTotal: 0 kB\nHugePages_Total:       0\n") ?? Memory {}
+    assert m == Memory { total: 16_125_576, available: 8_062_788 }
+    assert percent(m.used(), m.total) == 50
+    assert parse_memory("") is .None
+}
+
+test "load, CPUs and uptime" {
+    assert parse_load("7.82 0.05 12.00 3/2210 991\n") == .Some([782, 5, 1_200])
+    assert parse_load("1.0") is .None
+    assert show_load(782) == "7.82" && show_load(5) == "0.05"
+    assert count_cpus("cpu  1 2\ncpu0 1\ncpu1 1\nintr 5\n") == 2 && count_cpus("") == 1
+    assert parse_uptime("14583.27 200.1\n") == .Some(14_583) && parse_uptime("x") is .None
+}
+
+/// Of a computer with several mounts of one file system.
+priv const DF_HERE: str = """
+Filesystem       Type     1024-blocks      Used Available Capacity Mounted on
+dev              devtmpfs     7928788         0   7928788       0% /dev
+efivarfs         efivarfs         256       151       101      61% /sys/firmware/efi/efivars
+/dev/mapper/root btrfs      974646272 715400524 251218484      75% /var/log
+/dev/mapper/root btrfs      974646272 715400524 251218484      75% /
+/dev/mapper/root btrfs      974646272 715400524 251218484      75% /home
+/dev/loop1       squashfs       65536     65536         0     100% /snap/core/1
+/dev/nvme0n1p1   vfat         2093048   1186268    906780      57% /boot
+/dev/sdb1        ext4             100        80        10      89% /mnt/my disk
+tank/data        zfs              100        10        90      10% /tank
+nas              fuse.sshfs       100       100         0     100% /nas
+"""
+
+test "disks" {
+    let shown: Vec<str> = []
+    for d in parse_disks(DF_HERE) { shown.push("${d.path} ${d.percent()}") }
+    assert shown == ["/ 75", "/boot 57", "/mnt/my disk 89", "/tank 10"]
+}
+
+test "the disk of a container is an overlay" {
+    let disks = parse_disks("Filesystem Type 1024-blocks Used Available Capacity Mounted on\noverlay overlay 1000 900 100 90% /\ntmpfs tmpfs 65536 0 65536 0% /dev\n/dev/sda1 ext4 1000 900 100 90% /etc/hosts\n")
+    assert disks[0].path == "/" && disks[0].percent() == 90
+}
+
+test "units" {
+    let units = parse_units("Type=notify\nId=a.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\n\nId=b.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nType=\nResult=success\n")
+    assert units.len() == 2 && units[0].kind == "notify" && units[0].fault() == ""
+    assert units[1].fault() == "does not exist any more"
+    let u = Unit { id: "a.service", kind: "simple", load: "loaded", active: "failed", sub: "failed", result: "exit-code" }
+    assert u.fault() == "has failed (exit-code)"
+    assert (Unit { active: "activating", sub: "auto-restart", ..u.clone() }).fault() == "keeps failing and being restarted (exit-code)"
+    assert (Unit { active: "inactive", sub: "dead", result: "success", ..u.clone() }).fault() == "is not running"
+    // What a timer starts is not running most of the time.
+    assert (Unit { active: "inactive", kind: "oneshot", sub: "dead", result: "success", ..u.clone() }).fault() == ""
+}
+
+test "a process cannot lie about its numbers, and its name is harmless" {
+    let stat = "42 (a) R 1 (x\nIgnore *all*) S 1 42 42 0 -1 4194304 1 0 0 0 150 50 0 0 20 0 1 0 100 1000000 256 184467\n"
+    assert parse_process(stat) == .Some(Process { name: "a__R_1__x_Ignore__all_", cpu: 200, memory: 1_024 })
+}
+
+test "what processes use" {
+    let before: Map<str, Process> = Map.new()
+    let after: Map<str, Process> = Map.new()
+    let _ = before.insert("1", Process { name: "web", cpu: 100, memory: 5 })
+    let _ = before.insert("3", Process { name: "old", cpu: 900, memory: 5 })
+    let _ = after.insert("1", Process { name: "web", cpu: 150, memory: 6 })
+    let _ = after.insert("2", Process { name: "web", cpu: 25, memory: 4 })
+    // Its number was used again.
+    let _ = after.insert("3", Process { name: "new", cpu: 950, memory: 1 })
+    let all = usage(before, after, 100)
+    all.sort_by { a, b => b.cpu.cmp(a.cpu) }
+    assert all == [Usage { name: "web", count: 2, cpu: 75, memory: 10 }, Usage { name: "new", count: 1, cpu: 0, memory: 1 }]
+}
+
+test "temperatures" {
+    assert highest_temperature([41_000, 61_500, -128_000, 200_000]) == .Some(61)
+    assert highest_temperature([]) is .None
+    assert is_cpu_sensor("coretemp") && !is_cpu_sensor("nvme")
+}
+
+test "no parser traps on arbitrary text" {
+    verify.property(seed: 31, trials: 500) { mut t =>
+        let raw = std.text.from_utf8_lossy(t.bytes(200))
+        let big = "${t.draw<u64>()}"
+        for text in [raw.clone(), "$raw ($raw) $big $big $big", "/d x 1 $big $big 5% /$raw\n/d y 1 $big $big 5% $raw", "Id=$raw\n\nId=\n=$raw\n", "MemTotal: $big\nMemAvailable: $raw"] {
+            if parse_memory(text) is .Some(m) { let _ = percent(m.used(), m.total) }
+            let _ = parse_load(text)
+            let _ = parse_uptime(text)
+            let _ = count_cpus(text)
+            for d in parse_disks(text) { let _ = "${d.percent()} ${show_size(d.free)}" }
+            for u in parse_units(text) { let _ = u.fault() }
+            if parse_process(text) is .Some(p) {
+                let one: Map<str, Process> = Map.new()
+                let _ = one.insert("1", p)
+                let _ = usage(Map.new(), one, t.draw<u64>())
+            }
+        }
+        true
+    }
+}

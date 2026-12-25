@@ -1,0 +1,264 @@
+/// What is being watched. Pure.
+namespace watch
+
+@derive(Eq, Show)
+pub enum Target {
+    /// Every disk without a watch of its own.
+    Disks
+    Disk { path: str }
+    Memory
+    Load
+    /// Every systemd unit that fails, without a watch of its own.
+    Units
+    Unit { name: str, user: bool }
+    Reboot
+    Web { url: str }
+}
+
+/// As saved in `watches.json`. The settings are 0 or empty when the owner gave none.
+@derive(Eq, Show, std.Json)
+pub struct Saved {
+    pub what: str
+    pub limit: u64 = 0
+    pub status: u64 = 0
+    pub text: str = ""
+    pub minutes: u64 = 0
+    /// When it was added, in Unix seconds.
+    pub added: i64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Mute {
+    /// Empty for everything.
+    pub what: str = ""
+    pub until: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Book {
+    pub watches: Vec<Saved>
+    pub mutes: Vec<Mute> = []
+}
+
+/// One thing to watch, ready to use.
+@derive(Eq, Show)
+pub struct Watch {
+    pub target: Target
+    /// Its name for the owner and the agent, which [[Target.parse]] reads back.
+    pub name: str
+    pub limit: u64
+    pub status: u64
+    pub text: str
+    pub minutes: u64
+    pub added: i64
+}
+
+/// Why something the agent asked for cannot be done, and what to do instead.
+pub struct Wrong { pub message: str }
+
+pub const MAX_WATCHES: u64 = 40
+pub const MAX_MINUTES: u64 = 1_440
+priv const MAX_NAME: u64 = 500
+priv const UNIT_TYPES: [str; 11] = [".service", ".timer", ".socket", ".mount", ".target", ".path", ".slice", ".scope", ".swap", ".automount", ".device"]
+priv const KINDS: str = "Use a web address (example.com), a systemd unit (nginx.service), one disk (disk:/data), or one of: disk, memory, load, units, reboot"
+
+pub fn wrong(message: str) -> Wrong { Wrong { message: message.clone() } }
+
+/// What is watched before the owner asks for anything.
+pub fn Book.standard() -> Book {
+    let watches: Vec<Saved> = []
+    for what in ["disk", "memory", "units", "reboot"] { watches.push(Saved { what: what.clone() }) }
+    Book { watches }
+}
+
+pub fn Target.name(t: Target) -> str {
+    match t {
+        .Disks => "disk"
+        .Disk { path } => "disk:$path"
+        .Memory => "memory"
+        .Load => "load"
+        .Units => "units"
+        .Unit { name, user } => if user { "user_unit:$name" } else { "unit:$name" }
+        .Reboot => "reboot"
+        .Web { url } => url.clone()
+    }
+}
+
+/// Reads what an agent wrote, or a name from `list`.
+pub fn Target.parse(text: str) -> Target fails { Wrong } {
+    let what = text.trim()
+    if what.is_empty() { fail wrong("what is missing. $KINDS") }
+    if what.len() > MAX_NAME { fail wrong("what is too long. $KINDS") }
+    match std.text.ascii_lower_str(what) {
+        "disk" | "disks" => return .Disks
+        "memory" | "ram" => return .Memory
+        "load" | "cpu" => return .Load
+        "units" => return .Units
+        "reboot" | "restart" => return .Reboot
+        _ => {}
+    }
+    if what.starts_with("/") { return .Disk { path: disk_path(what)? } }
+    if after(what, "disk:") is .Some(path) { return .Disk { path: disk_path(path)? } }
+    if after(what, "user_unit:") is .Some(name) { return .Unit { name: unit_name(name)?, user: true } }
+    if after(what, "unit:") is .Some(name) { return .Unit { name: unit_name(name)?, user: false } }
+    if !what.contains("/") {
+        for kind in UNIT_TYPES { if what.ends_with(kind) { return .Unit { name: unit_name(what)?, user: false } } }
+    }
+    if what.contains(".") || what.contains(":") || what == "localhost" { return .Web { url: web_address(what)? } }
+    if (try unit_name(what)).is_err() { fail wrong("I do not know what \"${one_line(what, 80)}\" is. $KINDS") }
+    // As systemctl understands a name without an ending.
+    .Unit { name: "$what.service", user: false }
+}
+
+priv fn after(text: str, prefix: str) -> Option<str> {
+    if !text.starts_with(prefix) { return .None }
+    let rest: view str = text[prefix.len()..]
+    .Some(rest.trim())
+}
+
+priv fn disk_path(text: str) -> str fails { Wrong } {
+    if !text.starts_with("/") || one_line(text, MAX_NAME) != text { fail wrong("the path of a disk starts with /, as in disk:/data") }
+    let path = std.path.normalize(text)
+    if path.is_empty() { "/" } else { path }
+}
+
+/// Unit names go into a command line, so nothing that looks like an option or a pattern.
+priv fn unit_name(text: str) -> str fails { Wrong } {
+    let bytes: [u8] = text
+    let good = bytes.len() > 0 && bytes.len() <= 255 && bytes[0] != '-'
+    for c in bytes {
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '-' && c != '_' && c != '@' && c != ':' && c != '\\' { good = false }
+    }
+    if !good { fail wrong("\"${one_line(text, 80)}\" is not the name of a systemd unit. Use a full name such as nginx.service") }
+    text.clone()
+}
+
+priv fn web_address(text: str) -> str fails { Wrong } {
+    let address = text.clone()
+    if !text.contains("://") {
+        let parsed = (try http.parse_url("http://$text")).ok()
+        let host = if parsed is .Some(url) { url.host.clone() } else { "" }
+        // What is on this machine or has no name seldom has a certificate.
+        let plain = host == "localhost" || http.parse_ip(host.replace("[", "").replace("]", "")).is_some()
+        address = if plain { "http://$text" } else { "https://$text" }
+    }
+    let url = http.parse_url(address) catch {
+        http.BadUrl { .. } => fail wrong("\"${one_line(text, 100)}\" is not a web address I can use. Write it like https://example.com/path, without a user or password. A name with accents goes in its xn-- form")
+    }
+    http.url_text(url)
+}
+
+pub fn Watch.open(s: Saved) -> Watch fails { Wrong } {
+    let target = Target.parse(s.what)?
+    let web = target is .Web
+    let percent = target is .Disks | .Disk | .Memory
+    if s.limit != 0 && !percent && !(target is .Load) { fail wrong("limit is only for disk, memory and load") }
+    if percent && s.limit > 99 { fail wrong("limit is a percentage from 1 to 99") }
+    if s.limit > 10_000 { fail wrong("limit is a load average, for example 8") }
+    if (s.status != 0 || !s.text.is_empty()) && !web { fail wrong("status and text are only for web addresses") }
+    if s.status != 0 && (s.status < 100 || s.status > 599) { fail wrong("status is an HTTP status such as 200 or 401") }
+    if s.text.len() > MAX_NAME { fail wrong("text is too long. A few words are enough") }
+    if s.minutes > MAX_MINUTES { fail wrong("minutes can be $MAX_MINUTES at most, which is a day") }
+    if s.minutes != 0 && target is .Reboot { fail wrong("minutes makes no sense for a reboot") }
+    let limit = if s.limit != 0 { s.limit } else {
+        match target { .Disks | .Disk => 90, .Memory => 95, _ => 0 }
+    }
+    // A busy minute is not worth a message.
+    let minutes: u64 = if s.minutes == 0 && target is .Load { 15 } else { s.minutes }
+    Watch {
+        name: target.name()
+        target
+        limit
+        status: s.status
+        text: s.text.clone()
+        minutes
+        added: s.added
+    }
+}
+
+pub fn Watch.rule(w: Watch) -> Rule { Rule.standard((w.minutes * 60).to_i64()) }
+
+/// Every watch, or why the file cannot be used. Whoever edits it by hand has to hear of a mistake.
+pub fn Book.open(b: Book) -> Vec<Watch> fails { Wrong } {
+    let watches: Vec<Watch> = []
+    for saved in b.watches { watches.push(Watch.open(saved)?) }
+    watches
+}
+
+/// Adds a watch, or changes the one with the same name. Says whether it was there.
+pub fn Book.put(mut b: Book, saved: Saved) -> bool fails { Wrong } {
+    let watch = Watch.open(saved)?
+    let entry = Saved { what: watch.name.clone(), ..saved.clone() }
+    for i in 0..b.watches.len() {
+        if b.watches[i].what == entry.what {
+            b.watches[i] = entry
+            return true
+        }
+    }
+    if b.watches.len() >= MAX_WATCHES { fail wrong("there are $MAX_WATCHES watches already, which is the limit. Remove one first") }
+    b.watches.push(entry)
+    false
+}
+
+/// The name in `names` that `text` means.
+pub fn find_name(names: [str], text: str) -> str fails { Wrong } {
+    let what = text.trim()
+    if what.is_empty() { fail wrong("what is missing. The names are: ${std.text.join(std.slice.to_vec(names), ", ")}") }
+    let meant = match try Target.parse(what) { .Ok(target) => target.name(), .Err(_) => "" }
+    for wanted in [what.clone(), meant] {
+        for name in names { if name == wanted { return name.clone() } }
+    }
+    // An agent seldom knows whose unit it is.
+    if (try Target.parse(what)).ok() is .Some(.Unit { name: unit, user: false }) {
+        let users = "user_unit:$unit"
+        for name in names { if name == users { return users } }
+    }
+    fail wrong("\"${one_line(what, 80)}\" is not being watched. The names are: ${std.text.join(std.slice.to_vec(names), ", ")}")
+}
+
+pub fn Book.names(b: Book) -> Vec<str> {
+    let names: Vec<str> = []
+    for w in b.watches { names.push(w.what.clone()) }
+    names
+}
+
+pub fn Book.drop(mut b: Book, name: str) {
+    b.watches.retain { w => w.what != name }
+    b.mutes.retain { m => m.what != name }
+}
+
+/// Mutes `what` until a moment, which ends it when that has passed.
+pub fn Book.mute(mut b: Book, what: str, until: i64, now: i64) {
+    b.mutes.retain { m => m.what != what && m.until > now }
+    if until > now { b.mutes.push(Mute { what: what.clone(), until }) }
+}
+
+/// Whether nobody wants to hear about a problem now.
+pub fn Book.is_muted(b: Book, watch: str, key: str, now: i64) -> bool {
+    b.mutes.any({ m => m.until > now && (m.what.is_empty() || m.what == watch || m.what == key) })
+}
+
+pub const MAX_MUTE: i64 = 31_536_000
+
+/// Seconds in a text such as `30m`, `2 hours` or `1d`.
+pub fn parse_duration(text: str) -> i64 fails { Wrong } {
+    let help = "for is a time such as 30m, 2h or 1d, or 0 to end it now"
+    let what = std.text.ascii_lower_str(text.trim())
+    let bytes: [u8] = what
+    let digits: u64 = 0
+    while digits < bytes.len() && std.text.is_ascii_digit(bytes[digits]) { digits += 1 }
+    let number: view str = what[..digits]
+    let rest: view str = what[digits..]
+    let count = std.num.parse_u64(number) catch { _ => fail wrong(help) }
+    if count == 0 { return 0 }
+    let unit: u64 = match rest.trim() {
+        "m" | "min" | "mins" | "minute" | "minutes" => 60
+        "h" | "hour" | "hours" => 3_600
+        "d" | "day" | "days" => 86_400
+        "w" | "week" | "weeks" => 604_800
+        _ => fail wrong(help)
+    }
+    let seconds = std.u64.saturating_mul(count, unit)
+    if seconds > MAX_MUTE.to_u64() { fail wrong("for can be 365d at most") }
+    seconds.to_i64()
+}

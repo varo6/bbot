@@ -1,0 +1,64 @@
+/// Words and numbers for people.
+namespace watch
+
+/// Characters that show nothing, or change the order of what is shown.
+priv fn is_hidden(c: u32) -> bool {
+    c < 32
+        || (c >= 0x7F && c < 0xA0)
+        || c == 0xAD
+        || (c >= 0x200B && c <= 0x200F)
+        || (c >= 0x2028 && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F)
+        || c == 0xFEFF
+        || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// `text` as one visible line of about `max` bytes.
+pub fn one_line(text: str, max: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        if c == '\n' || c == '\t' || c == '\r' { out.push_byte(' ') } else if !is_hidden(c) { out.push_scalar(c) }
+    }
+    let line = std.bytes.Bytes.into_str_lossy(move out).trim()
+    if line.len() <= max { return line }
+    let cut: view str = line[..line.floor_char_boundary(max)]
+    "${cut.trim()}..."
+}
+
+/// Stops Markdown in a name.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    for c in bytes {
+        match c {
+            '\\' | '`' | '*' | '_' | '~' | '[' | ']' | '|' | '#' | '>' => out.push_byte('\\')
+            _ => {}
+        }
+        out.push_byte(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A length of time in one unit, which is all a message needs.
+pub fn show_time(seconds: i64) -> str {
+    let s = std.num.max<i64>(seconds, 0)
+    if s < 60 { return "$s s" }
+    if s < 5_400 { return "${(s + 30) / 60} min" }
+    if s < 129_600 { return "${(s + 1_800) / 3_600} h" }
+    "${s.saturating_add(43_200) / 86_400} days"
+}
+
+pub fn show_size(kib: u64) -> str {
+    if kib < 1_048_576 { return "${kib / 1_024} MB" }
+    let tenths = std.u64.saturating_mul(kib, 10) / 1_048_576
+    if tenths < 100 { return "${tenths / 10}.${tenths % 10} GB" }
+    if tenths < 10_240 { return "${tenths / 10} GB" }
+    "${tenths / 10_240}.${tenths % 10_240 / 1_024} TB"
+}
+
+/// `part` of `whole` in percent, rounded up, as `df` does.
+pub fn percent(part: u64, whole: u64) -> u64 {
+    if whole == 0 { return 0 }
+    let share = (part.to_f64() * 100.0 / whole.to_f64()).ceil()
+    std.num.min<f64>(share, 100.0).to_u64()
+}

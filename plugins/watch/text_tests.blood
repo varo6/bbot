@@ -1,0 +1,18 @@
+namespace watch
+
+test "times and sizes" {
+    for (seconds, text) in [(-5i64, "0 s"), (59, "59 s"), (60, "1 min"), (5_399, "90 min"), (7_200, "2 h"), (86_400, "24 h"), (172_800, "2 days"), (std.i64.MAX, "106751991167300 days")] { assert show_time(seconds) == text }
+    for (kib, text) in [(0u64, "0 MB"), (1_048_575, "1023 MB"), (1_048_576, "1.0 GB"), (1_572_864, "1.5 GB"), (251_218_484, "239 GB"), (2_147_483_648, "2.0 TB")] { assert show_size(kib) == text }
+    assert percent(1, 1_000) == 1 && percent(0, 0) == 0 && percent(5, 1) == 100
+}
+
+test "a line is one line and Markdown stays off" {
+    verify.property(seed: 41, trials: 500) { mut t =>
+        let raw = std.text.from_utf8_lossy(t.bytes(80))
+        let line = one_line(raw, 30)
+        let _ = "${show_time(t.draw<i64>())} ${show_size(t.draw<u64>())} ${percent(t.draw<u64>(), t.draw<u64>())}"
+        line.len() <= 33 && !line.contains("\n") && plain(raw).replace("\\", "") == raw.replace("\\", "")
+    }
+    assert plain("a_b*[x](y)") == "a\\_b\\*\\[x\\](y)"
+    assert one_line("a\u{202E}b\r\nc", 30) == "ab  c"
+}
