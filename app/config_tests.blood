@@ -1,0 +1,33 @@
+namespace app
+
+test "config is private and state survives a round trip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bbot")?
+        defer dir.close() ?? ()
+        let home = dir.path()
+        let config = Config { token: "1:x", owner: 42, channel: -100 }
+        save_config(home, config)?
+        assert load_config(home)? == config
+        assert std.sys.Fs.stat(std.path.join(home, "config.json"))?.mode % 0o1000 == 0o600
+
+        let state = load_state(home)?
+        assert state == State {}
+        let at = state.chat(42, 0)
+        state.chats[at].session = "abc"
+        assert state.chat(42, 0) == at
+        assert state.chat(42, 7) != at
+        save_state(home, state)?
+        assert load_state(home)? == state
+    }
+}
+
+test "a missing or broken config says what to do" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let missing = try { let _ = load_config("/h")?; "" } catch { e => e.describe() }
+        assert missing.contains("bbot setup")
+        std.sys.write_text("/h/config.json", "{")?
+        let broken = try { let _ = load_config("/h")?; "" } catch { e => e.describe() }
+        assert broken.contains("/h/config.json is not valid")
+    }
+}

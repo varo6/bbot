@@ -1,0 +1,99 @@
+/// Settings and per-chat state. Both are small JSON files, replaced whole by rename.
+namespace app
+
+@derive(std.Json, Eq)
+pub struct Config {
+    pub token: str
+    /// The only Telegram user bbot answers. 0 until `bbot setup` pairs one.
+    pub owner: i64 = 0
+    /// Where release notes are posted. 0 posts nowhere.
+    pub channel: i64 = 0
+    pub engine: str = "claude"
+    /// Default working folder for agents. Empty means `workspace/`.
+    pub cwd: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatState {
+    pub chat: i64
+    pub thread: i64 = 0
+    pub engine: str = ""
+    pub session: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub cwd: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct State {
+    /// The next Telegram update to ask for.
+    pub offset: i64 = 0
+    pub chats: Vec<ChatState> = []
+    /// The newest release already announced, so a restart does not post it twice.
+    pub announced: str = ""
+}
+
+@derive(Show)
+pub enum ConfigError { Missing { path: str }, Invalid { path: str, why: str }, Io { error: std.sys.IoError } }
+
+pub fn ConfigError.describe(e: ConfigError) -> str {
+    match e {
+        .Missing { path } => "no config at $path. Run `bbot setup` first"
+        .Invalid { path, why } => "$path is not valid: $why"
+        .Io { error } => "$error"
+    }
+}
+
+pub fn home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BBOT_HOME") is .Some(dir) && !dir.is_empty() { return dir }
+    std.path.join(std.sys.Env.var("HOME") ?? "/", ".bbot")
+}
+
+pub fn load_config(home: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let path = std.path.join(home, "config.json")
+    load_json<Config>(path)? ?? fail .Missing { path }
+}
+
+pub fn save_config(home: str, config: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_private(std.path.join(home, "config.json"), std.json.encode(config))?
+}
+
+pub fn load_state(home: str) -> State needs { std.sys.Fs } fails { ConfigError } {
+    load_json<State>(std.path.join(home, "state.json"))? ?? State {}
+}
+
+pub fn save_state(home: str, state: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_private(std.path.join(home, "state.json"), std.json.encode(state))?
+}
+
+/// The chat's entry, added on first use.
+pub fn State.chat(mut s: State, chat: i64, thread: i64) -> u64 {
+    let at: u64 = 0
+    for c in s.chats {
+        if c.chat == chat && c.thread == thread { return at }
+        at += 1
+    }
+    s.chats.push(ChatState { chat, thread })
+    at
+}
+
+priv fn load_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fails { ConfigError } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        .Some(std.json.decode<T>(std.sys.Fs.read_text(path)?)?)
+    } catch {
+        std.sys.IoError { kind, path: at } => fail .Io { error: std.sys.IoError { kind, path: at } }
+        std.Malformed { .. } => fail .Invalid { path: path.clone(), why: "it is not UTF-8" }
+        bad => fail .Invalid { path: path.clone(), why: bad.format() }
+    }
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    let failed: Option<std.sys.IoError> = try { file.write_all(text)?; .None } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        file.abort()
+        fail e
+    }
+    file.commit()?
+}
