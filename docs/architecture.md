@@ -1,0 +1,130 @@
+# Architecture
+
+bbot is a small Telegram front end for coding agents that are already installed and signed in on the machine. It has no agent loop, no model API and no API keys of its own. The core stays small, and everything else is a plugin.
+
+## A message, end to end
+
+1. The daemon long-polls Telegram and drops every update that does not come from the owner.
+2. A slash command goes to the core or to the plugin that declares it. Anything else becomes a turn.
+3. A turn starts one agent process, feeds the prompt on stdin and reads newline-delimited JSON from stdout.
+4. Text is streamed into one Telegram message by editing it. The process exits when the turn ends.
+
+There is no resident agent process, so an idle bbot is a single process waiting on a socket.
+
+## Packages
+
+| Package | What it holds | Host access |
+|---|---|---|
+| `core` | Types, decoders, state machines, formatting | None (`caps: []`) |
+| `app` | The `bbot` binary: network, processes, files | Yes |
+| `sdk` | Helpers for plugins written in Blood | None (`caps: []`) |
+
+Anything that can be a pure function lives in `core`, where it is covered by property tests and, for state machines, by exhaustive model checking with `verify`.
+
+## Files on disk
+
+`BBOT_HOME` defaults to `~/.bbot`.
+
+```text
+config.json                 0600: token, owner id, channel id, default engine
+state.json                  per-chat session, engine, model; Telegram offset
+bin/bbot                    the running binary; bin/bbot.previous after an update
+workspace/                  where agents run: AGENTS.md, CLAUDE.md, src/<plugin>/
+inbox/                      files sent by the owner
+plugins/<name>/versions/<n>/   an installed build, never modified
+plugins/<name>/current         symlink to the active version
+plugins/<name>/previous        symlink to the version before it
+plugins/<name>/config.json     0600: settings and secrets
+plugins/<name>/data/           the plugin's own files, kept across versions
+```
+
+Every write to `config.json`, `state.json` and the symlinks goes to a temporary name in the same folder, followed by a rename. A crash leaves the old file or the new one, never half of one.
+
+## Plugins
+
+A plugin is a folder with a `plugin.json` and a program in any language. bbot starts the program for one event, writes one JSON object to its stdin, reads one JSON object from its stdout and waits for it to exit. A crash or a hang in a plugin cannot take the core down, and an idle plugin uses no memory.
+
+```json
+{
+  "api": 1,
+  "name": "weather",
+  "version": "0.1.0",
+  "description": "Weather by city",
+  "run": ["./weather"],
+  "build": ["blood", "build", "-o", "weather"],
+  "test": ["blood", "test"],
+  "commands": [{ "name": "weather", "description": "Forecast for a city" }],
+  "tools": [{ "name": "forecast", "description": "Forecast for a city", "input": { "city": "city name" } }],
+  "every": 0,
+  "config": [{ "key": "units", "description": "metric or imperial", "secret": false, "required": false }]
+}
+```
+
+- `name` matches `[a-z][a-z0-9-]{0,31}`. Command and tool names match `[a-z][a-z0-9_]{0,31}`.
+- `run` is required. `build`, `test`, `commands`, `tools`, `every` and `config` are optional.
+- `every` is a period in seconds for a `tick` event. `0` means never, and the minimum is 15.
+- `input` describes the tool's arguments, one entry per argument.
+
+Request, on stdin:
+
+```json
+{ "api": 1, "kind": "command", "name": "weather", "text": "Madrid", "chat": 42, "input": {} }
+```
+
+`kind` is `check`, `command`, `tool` or `tick`. `text` holds what followed a command. `input` holds a tool's arguments.
+
+Reply, on stdout:
+
+```json
+{ "text": "18 degrees and sunny", "ask": "", "error": "" }
+```
+
+- `text` is Markdown for the owner, or the result of a tool call. Empty means there is nothing to say.
+- `ask` starts an agent turn with this prompt.
+- `error` reports a failure.
+
+The program runs with its version folder as the working directory and with `BBOT_PLUGIN_CONFIG` (path of its config file), `BBOT_PLUGIN_DATA` (path of its data folder) and `BBOT_BIN`. It has 60 seconds to answer.
+
+### Installing
+
+`bbot plugin install DIR` copies `DIR` to a staging folder, runs `build`, runs `test`, sends a `check` event and requires a reply without an error. Only then does it move the folder to `versions/<n>` and switch `current`. Any failure leaves the active version untouched. `bbot plugin rollback NAME` switches back to `previous`.
+
+### How agents use plugins
+
+Agents call a tool with `bbot call PLUGIN TOOL '{"city":"Madrid"}'` from their shell. The system prompt lists the installed tools in one line each. That works the same in Claude Code, Codex and Antigravity and needs no MCP server.
+
+### How bbot improves itself
+
+When the owner asks for a feature, the agent writes a plugin in `workspace/src/<name>`, with tests, and installs it with the same command. The new plugin is active for the next message. bbot reports what changed and offers an undo button. Agents never edit the core, so core updates always apply cleanly.
+
+## Commands of the binary
+
+```text
+bbot run                       start the daemon
+bbot setup                     write the config and pair the owner
+bbot doctor                    check config, engines, plugins and network
+bbot update [--check]          install the latest release; bbot rollback undoes it
+bbot call PLUGIN TOOL [JSON]   call a plugin tool
+bbot send [--file PATH] TEXT   message the owner
+bbot plugin new|install|list|remove|rollback|config
+```
+
+## Commands in Telegram
+
+`/new`, `/stop`, `/engine`, `/model`, `/effort`, `/cd`, `/plugins`, `/update`, `/status`, `/help`, plus one per plugin command.
+
+## Updates
+
+Releases are GitHub releases with a `bbot-linux-x86_64` binary and a `SHA256SUMS` file. The daemon checks every six hours, posts new release notes to the updates channel and offers the owner an update button. An update verifies the checksum, runs the new binary's `version` command, keeps the old binary as `bbot.previous` and restarts through systemd.
+
+## Module ownership
+
+| Files | Contents |
+|---|---|
+| `core/types.blood` | Shared types |
+| `core/engine.blood`, `app/runner.blood` | Command lines, event decoding, running a turn |
+| `core/telegram.blood`, `core/format.blood`, `app/telegram.blood` | Bot API types, Markdown to Telegram HTML, HTTP calls |
+| `core/plugin.blood`, `app/plugins.blood`, `sdk/` | Manifest, protocol, install and rollback |
+| `core/turn.blood` | The per-chat turn state machine |
+| `core/release.blood`, `app/update.blood` | Versions, checksums, self-update |
+| `app/config.blood`, `app/daemon.blood`, `app/main.blood` | Config, state, the daemon loop, the command line |

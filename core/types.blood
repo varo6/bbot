@@ -1,0 +1,56 @@
+/// The vocabulary every bbot module shares. Data only: no I/O, no clocks.
+namespace core
+
+pub const VERSION: str = "0.1.0"
+
+/// The agent programs bbot can drive. Each is the vendor's own binary, using the login it already has.
+@derive(Copy, Eq, Show)
+pub enum Engine { Claude, Codex, Antigravity }
+
+pub fn Engine.name(e: Engine) -> str {
+    match e {
+        .Claude => "claude"
+        .Codex => "codex"
+        .Antigravity => "antigravity"
+    }
+}
+
+pub fn Engine.parse(name: str) -> Option<Engine> {
+    match name {
+        "claude" => .Some(.Claude)
+        "codex" => .Some(.Codex)
+        "antigravity" | "agy" => .Some(.Antigravity)
+        _ => .None
+    }
+}
+
+/// One user message on its way to an agent. An empty `session` starts a new conversation; an empty
+/// `model` or `effort` keeps the agent's own default.
+@derive(Eq, Show)
+pub struct TurnRequest {
+    pub engine: Engine
+    pub prompt: str
+    pub system: str
+    pub cwd: str
+    pub session: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+}
+
+/// A process to start for one turn. The prompt travels on stdin so it never shows up in `ps`.
+@derive(Eq, Show)
+pub struct Invocation { pub program: str, pub args: Vec<str>, pub stdin: str, pub cwd: str }
+
+/// What an agent says while it works, the same for every engine.
+@derive(Eq, Show)
+pub enum EngineEvent {
+    /// The id to pass as `TurnRequest.session` next time.
+    Session { id: str }
+    /// Text to append to the message being written.
+    Delta { text: str }
+    /// A finished message. Replaces the deltas since the previous `Message`.
+    Message { text: str }
+    Tool { name: str, detail: str }
+    Done
+    Failed { message: str }
+}

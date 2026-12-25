@@ -1,0 +1,6 @@
+namespace core
+
+test "engine names round-trip" {
+    for e in [Engine.Claude, Engine.Codex, Engine.Antigravity] { assert Engine.parse(e.name()) == .Some(e) }
+    assert Engine.parse("nope") == .None
+}

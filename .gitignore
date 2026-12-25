@@ -1,0 +1,5 @@
+.blood/
+/bin/
+/dist/
+*.o
+.audit/

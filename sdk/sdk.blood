@@ -1,0 +1,5 @@
+/// Helpers for writing bbot plugins in Blood.
+namespace sdk
+
+/// The plugin protocol version this package speaks.
+pub const API: u64 = 1
