@@ -1,16 +1,10 @@
 namespace video
 
-priv fn check() needs { std.sys.Env, std.sys.Fs } fails { Wrong } {
-    for program in ["ffmpeg", "ffprobe"] {
-        if std.sys.which(program, .AllowScripts) is .None { fail wrong("$program is missing on this machine. Install it with `sudo apt install ffmpeg`, or as your system does, and install the plugin again") }
-    }
-}
-
 priv fn answer(ctx: sdk.Context, request: sdk.Request) -> sdk.Reply needs { Host } {
     try {
         match request.kind {
             .Check => {
-                check()?
+                check_programs()?
                 sdk.Reply.ok()
             }
             .Command => sdk.Reply.text(run_command(ctx, request.text)?)

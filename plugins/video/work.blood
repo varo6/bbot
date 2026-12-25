@@ -109,6 +109,7 @@ priv fn is_hopeless(why: str) -> bool {
 /// Downloads a video, whatever that takes: the account of the owner only when the site asks for one,
 /// and a newer yt-dlp when this one may be too old.
 priv fn fetch_job(ctx: sdk.Context, job: Job) -> Outcome needs { Reach } fails { Fault } {
+    check_programs() catch { e => fail ours(e.message) }
     let free = free_space(ctx.data_dir)
     if free < LEAST_FREE { fail ours("The disk of the server is almost full (${show_size(free * 1_024)} free), so nothing was downloaded") }
     if (current_engine(ctx) catch { e => fail ours(e.message) }) is .None {

@@ -24,6 +24,13 @@ priv fn environment(folder: str) -> Vec<str> needs { std.sys.Env } {
     out
 }
 
+/// Fails when a program that every download needs is not there.
+pub fn check_programs() needs { std.sys.Env, std.sys.Fs } fails { Wrong } {
+    for program in ["ffmpeg", "ffprobe"] {
+        if std.sys.which(program, .AllowScripts) is .None { fail wrong("$program is missing on this machine. Install it with `sudo apt install ffmpeg`, or as your system does, and try again") }
+    }
+}
+
 pub fn run(task: Task) -> Ended needs { Host } {
     let cmd = std.sys.argv_command(task.argv)
     std.sys.in_dir(mut cmd, task.folder)
