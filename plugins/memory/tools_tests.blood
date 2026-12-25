@@ -96,6 +96,22 @@ test "a document, its versions and its way back" {
     }
 }
 
+test "a preference reaches the note for every conversation, and leaves it when forgotten" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        assert call(root, "save", r#"{"text":"Trabaja en Acme","topic":"work"}"#).starts_with("Saved")
+        assert !std.sys.Fs.exists("$root/prompt.md")?
+        assert call(root, "save", r#"{"text":"Sin emojis","topic":"preferencias"}"#).starts_with("Saved")
+        assert read_note(root).ends_with("\n- Sin emojis")
+        assert std.sys.Fs.stat("$root/prompt.md")?.mode & 0o777 == 0o600
+        let id = open_draft(root)?.draft.book.entries().filter { f => f.topic == "preferences" }[0].entry.id()
+        let _ = call(root, "forget", "{\"id\":\"$id\"}")
+        assert read_note(root) == ""
+    }
+}
+
 test "a file that cannot be read stops nothing else, and stays as it is" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("memory")?

@@ -84,6 +84,16 @@ pub fn replace_file(folder: str, name: str, bytes: [u8]) needs { std.sys.Fs } fa
     } catch { e => fail io_fault(e) }
 }
 
+/// bbot tells every agent what is in this file of a plugin's data folder.
+pub const NOTE: str = "prompt.md"
+
+pub fn read_note(root: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root, NOTE), 65_536) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes)
+        .Err(_) => ""
+    }
+}
+
 /// Writes the pages in their order.
 pub fn commit(root: str, writes: Vec<Write>, unread: Vec<str>) needs { std.sys.Fs } fails { Fault } {
     for write in writes {

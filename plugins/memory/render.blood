@@ -128,3 +128,21 @@ pub fn show_profile(topics: Vec<str>, entries: Vec<Found>, documents: Vec<Docume
     }
     out.trim()
 }
+
+/// bbot cuts a note that is longer, and it could cut in the middle of a line.
+priv const MAX_NOTE: u64 = 1_000
+
+/// What every conversation is told, or nothing. A page or a document must not be able to give orders to
+/// every conversation, so only what the owner said themselves counts. The newest come first, because
+/// they are the ones to keep when there are too many.
+pub fn show_preferences(entries: Vec<Found>) -> str {
+    let own = entries.filter { f => f.topic == "preferences" && f.entry.until is .None && !f.entry.text.contains("[source:") }
+    sort_entries(mut own)
+    let out = ""
+    for found in own {
+        let line = "\n- ${shorten(found.entry.text, 200)}"
+        if out.len() + line.len() > MAX_NOTE { break }
+        out.push(line)
+    }
+    if out.is_empty() { "" } else { "How the owner likes things. What they ask for in a message comes first.$out" }
+}

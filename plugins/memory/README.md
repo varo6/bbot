@@ -22,6 +22,8 @@ In Telegram:
 | `/memory forget ID` | Delete a fact, or a document with all its versions |
 | `/memory restore ID` | Bring it back, for 30 days. Without an ID, list what was deleted |
 
+What you like, such as "no emojis" or "answer in Spanish", is told to the agent in every conversation, and not only when it searches. Preferences that came from a page or a document are left out.
+
 The agent has six tools: `save`, `search`, `profile`, `keep_document`, `get_document` and `forget`.
 
 ## Install

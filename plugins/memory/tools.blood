@@ -67,6 +67,8 @@ priv fn open_draft(root: str) -> Opened needs { Host } fails { Fault } {
 priv fn Opened.close(mut o: Opened, root: str, day: i64) needs { Host } fails { Fault } {
     o.draft.expire(day)
     commit(root, o.draft.writes(), o.unread)?
+    let note = show_preferences(o.draft.book.entries())
+    if note != read_note(root) { replace_file(root, NOTE, std.bytes.of_str(note).view_of())? }
     expire_documents(root, day)?
 }
 
