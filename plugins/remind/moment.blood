@@ -1,0 +1,181 @@
+/// When something happens and how it repeats. No clock and no files in here.
+namespace remind
+
+/// What is wrong, for the agent or the owner, with what to do about it.
+pub struct Wrong { pub message: str }
+
+pub const MINUTE: i64 = 60
+pub const HOUR: i64 = 3_600
+pub const DAY: i64 = 86_400
+
+/// The time zone the owner's times are in.
+pub struct Zone {
+    pub name: str
+    pub rules: time.TimeZone
+    /// False when it is only the server's, which need not be where the owner lives.
+    pub chosen: bool = true
+}
+
+/// What the owner's clock and calendar show.
+@derive(Copy, Eq, Hash, Show)
+pub struct Wall {
+    /// Days since 1970-01-01.
+    pub day: i64
+    /// Minutes since midnight.
+    pub minute: i64
+}
+
+/// A time on the wall is kept as it was said, not as an instant. So 09:00 is still 09:00 after the
+/// clocks change, after an update of the time zone rules, and after the owner sets `timezone`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Moment {
+    /// Seconds since 1970, for what counts from now: "in 20 minutes".
+    Instant { unix: i64 }
+    OnWall { wall: Wall }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Repeat {
+    Once
+    /// Time that passes, whatever the clock on the wall does.
+    Minutes { n: i64 }
+    Days { n: i64 }
+    /// Bit 0 is Monday. Never empty.
+    Weekdays { mask: u8 }
+    /// Shorter months use their last day.
+    Monthly { day: i64 }
+}
+
+/// When it starts, as the agent wrote it.
+@derive(Copy, Eq, Show)
+pub enum Start {
+    Unsaid
+    AfterMinutes { n: i64 }
+    AfterDays { n: i64 }
+    At { day: DayWord, minute: i64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DayWord {
+    /// Only a time was given: the next one.
+    Any
+    Today
+    Tomorrow
+    /// 0 is Monday.
+    Weekday { index: i64 }
+    Date { day: i64 }
+}
+
+pub fn Zone.wall(z: Zone, unix: i64) -> Wall {
+    let local = unix + z.rules.offset_at(unix).offset_secs.to_i64()
+    Wall { day: std.i64.div_floor(local, DAY), minute: std.i64.rem_floor(local, DAY) / MINUTE }
+}
+
+/// The instant a clock on the wall shows `w`. When it shows it twice, the first one. When it never
+/// does, because the clocks went forward, as much later as they were moved: 02:30 becomes 03:30.
+pub fn Zone.unix(z: Zone, w: Wall) -> i64 {
+    let local = w.day * DAY + w.minute * MINUTE
+    let info = match z.rules.resolve_local(local) {
+        .Unique(only) => only
+        .Ambiguous { earlier, .. } => earlier
+        .Gap { before, .. } => before
+    }
+    local - info.offset_secs.to_i64()
+}
+
+pub fn Zone.instant(z: Zone, at: Moment) -> i64 {
+    match at { .Instant { unix } => unix, .OnWall { wall } => z.unix(wall) }
+}
+
+/// 0 is Monday. 1970 began on a Thursday.
+pub fn weekday_of(day: i64) -> i64 { std.i64.rem_floor(day + 3, 7) }
+
+/// The day of a month, or its last one.
+priv fn day_in_month(year: i32, month: std.time.Month, day: i64) -> i64 {
+    let last = std.time.days_in_month(year, month).to_i64()
+    std.time.days_from_civil(std.time.Date { year, month, day: 1 }) + std.num.min<i64>(day, last) - 1
+}
+
+/// The first day after `day` that the repetition falls on.
+priv fn Repeat.next_day(r: Repeat, day: i64) -> i64 {
+    match r {
+        .Once | .Minutes { .. } => day + 1
+        .Days { n } => day + n
+        .Weekdays { mask } => {
+            for ahead in 1u8..=7 {
+                let index = weekday_of(day + ahead.to_i64()).to_u8()
+                if (mask >> index) & 1 == 1 { return day + ahead.to_i64() }
+            }
+            day + 7
+        }
+        .Monthly { day: wanted } => {
+            let date = std.time.civil_from_days(day)
+            let here = day_in_month(date.year, date.month, wanted)
+            if here > day { return here }
+            let next = std.time.add_months(std.time.Date { year: date.year, month: date.month, day: 1 }, 1)
+            day_in_month(next.year, next.month, wanted)
+        }
+    }
+}
+
+/// The first repetition after `now`, however many went by since `at`. None if it does not repeat.
+pub fn next_after(at: Moment, repeat: Repeat, zone: Zone, now: i64) -> Option<Moment> {
+    match repeat {
+        .Once => .None
+        .Minutes { n } => {
+            let from = zone.instant(at)
+            let step = n * MINUTE
+            let passed = if now < from { 0 } else { (now - from) / step }
+            .Some(.Instant(from + (passed + 1) * step))
+        }
+        _ => {
+            let wall = match at { .Instant { unix } => zone.wall(unix), .OnWall { wall: same } => same }
+            loop {
+                wall.day = repeat.next_day(wall.day)
+                if zone.unix(wall) > now { return .Some(.OnWall(wall)) }
+            }
+        }
+    }
+}
+
+/// The first time of what the agent asked for. Fails if there is none after `now`.
+pub fn first_time(start: Start, repeat: Repeat, zone: Zone, now: i64) -> Moment fails { Wrong } {
+    let here = zone.wall(now)
+    let first: Moment = match start {
+        .Unsaid => match repeat {
+            .Minutes { n } => .Instant(now + n * MINUTE)
+            _ => fail Wrong { message: "`when` is missing. $WHEN_HELP" }
+        }
+        .AfterMinutes { n } => .Instant(now + n * MINUTE)
+        .AfterDays { n } => .OnWall(Wall { day: here.day + n, minute: here.minute })
+        .At { day, minute } => {
+            let wall = Wall { day: here.day, minute }
+            match day {
+                .Any => if zone.unix(wall) <= now { wall.day += 1 }
+                .Today => {}
+                .Tomorrow => wall.day += 1
+                .Weekday { index } => {
+                    wall.day += std.i64.rem_floor(index - weekday_of(here.day), 7)
+                    if zone.unix(wall) <= now { wall.day += 7 }
+                }
+                .Date { day: date } => wall.day = date
+            }
+            .OnWall(wall)
+        }
+    }
+    match repeat {
+        .Once => {
+            if zone.instant(first) <= now { fail Wrong { message: "${say_time(zone, zone.instant(first))} is in the past. Now it is ${say_time(zone, now)}" } }
+            return first
+        }
+        .Minutes { .. } => {}
+        // "In 3 days, on weekdays" is about days, and so is what the agent gets back.
+        .Days { .. } => first = .OnWall(match first { .Instant { unix } => zone.wall(unix), .OnWall { wall } => wall })
+        .Weekdays { .. } | .Monthly { .. } => {
+            let wall = match first { .Instant { unix } => zone.wall(unix), .OnWall { wall: same } => same }
+            first = .OnWall(Wall { day: repeat.next_day(wall.day - 1), minute: wall.minute })
+        }
+    }
+    if zone.instant(first) > now { return first }
+    next_after(first, repeat, zone, now) ?? first
+}

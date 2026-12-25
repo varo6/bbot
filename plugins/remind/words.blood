@@ -1,0 +1,245 @@
+/// Reading times and repetitions, and writing them. What is saved is written in the same words the
+/// agent uses, so there is one reader for both.
+namespace remind
+
+pub const WHEN_HELP: str = "Write it in the owner's local time, without a zone: \"09:00\", \"tomorrow 09:00\", \"fri 09:00\" or \"2027-01-31 09:00\". Or as a wait: \"in 20 minutes\", \"in 2 hours\", \"in 3 days\""
+pub const REPEAT_HELP: str = "Use \"30 minutes\", \"2 hours\", \"3 days\", \"2 weeks\", \"daily\", \"weekdays\", \"mon,wed,fri\" or \"monthly 15\". Leave it out for something that happens once"
+
+/// Keeps every sum far from overflow. The longest is a thousand weeks.
+priv const MAX_COUNT: u64 = 1_000
+/// The last second of the year 9999.
+priv const LAST_SECOND: i64 = 253_402_300_799
+
+priv const WORKDAYS: u8 = 0b1_1111
+priv const DAY_NAMES: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+priv const DAY_SHORT: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Lower-case words, without the ones that add nothing.
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in std.text.split_whitespace(std.text.ascii_lower_str(text).replace(",", " ")) {
+        if word == "at" || word == "on" || word == "and" { continue }
+        out.push(word.clone())
+    }
+    out
+}
+
+/// A number of one to `digits` digits.
+priv fn small_number(text: str, digits: u64) -> Option<i64> {
+    if text.is_empty() || text.len() > digits { return .None }
+    let n: i64 = 0
+    for b in std.bytes.of_str(text) {
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// "09:00" as minutes since midnight.
+priv fn read_clock(text: str) -> Option<i64> {
+    let parts = text.split(":")
+    if parts.len() != 2 || parts[1].len() != 2 { return .None }
+    let hour = small_number(parts[0], 2)?
+    let minute = small_number(parts[1], 2)?
+    if hour > 23 || minute > 59 { return .None }
+    .Some(hour * 60 + minute)
+}
+
+/// "2027-01-31" as days since 1970.
+priv fn read_date(text: str) -> Option<i64> {
+    if text.len() != 10 { return .None }
+    let day = std.time.days_from_civil((try std.time.parse_date(text)).ok()?)
+    if day < 0 { .None } else { .Some(day) }
+}
+
+priv fn read_weekday(word: str) -> Option<i64> {
+    for i in 0..DAY_NAMES.len() {
+        if word.len() >= 3 && DAY_NAMES[i].starts_with(word) { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum Unit { Minutes, Hours, Days, Weeks }
+
+priv fn read_unit(word: str) -> Option<Unit> {
+    match word {
+        "m" | "min" | "mins" | "minute" | "minutes" => .Some(.Minutes)
+        "h" | "hr" | "hrs" | "hour" | "hours" => .Some(.Hours)
+        "d" | "day" | "days" => .Some(.Days)
+        "w" | "week" | "weeks" => .Some(.Weeks)
+        _ => .None
+    }
+}
+
+/// "20 minutes", "20m", "an hour" or just "hour".
+priv fn read_span(words: [str]) -> Option<(i64, Unit)> {
+    let count = ""
+    let unit = ""
+    match words.len() {
+        1 => for c in words[0].chars() {
+            if unit.is_empty() && c >= '0' && c <= '9' { std.text.push_char(mut count, c) } else { std.text.push_char(mut unit, c) }
+        }
+        2 => {
+            count = words[0].clone()
+            unit = words[1].clone()
+        }
+        _ => return .None
+    }
+    if count.is_empty() || count == "a" || count == "an" { count = "1" }
+    let n = (try std.num.parse_u64(count)).ok()?
+    if n == 0 || n > MAX_COUNT { return .None }
+    .Some((n.to_i64(), read_unit(unit)?))
+}
+
+priv fn read_start(words: [str]) -> Option<Start> {
+    if words.len() == 0 { return .Some(.Unsaid) }
+    let wait = if words[0] == "in" { words[1..] } else { words }
+    if read_span(wait) is .Some((n, unit)) {
+        return .Some(match unit {
+            .Minutes => .AfterMinutes(n)
+            .Hours => .AfterMinutes(n * 60)
+            .Days => .AfterDays(n)
+            .Weeks => .AfterDays(n * 7)
+        })
+    }
+    if words.len() == 1 { return .Some(.At { day: .Any, minute: read_clock(words[0])? }) }
+    if words.len() != 2 { return .None }
+    let minute = read_clock(words[1])?
+    let day: DayWord = match words[0] {
+        "today" => .Today
+        "tomorrow" => .Tomorrow
+        other => match read_weekday(other) {
+            .Some(index) => .Weekday(index)
+            .None => .Date(read_date(other)?)
+        }
+    }
+    .Some(.At { day, minute })
+}
+
+pub fn parse_start(text: str) -> Start fails { Wrong } {
+    let words = words_of(text)
+    // 2027-01-31T09:00 is what many programs write.
+    if words.len() == 1 && words[0].contains("-") { words = words[0].split("t") }
+    read_start(words) ?? fail Wrong { message: "`when` is \"${clip(text, 60)}\", which I cannot read. $WHEN_HELP" }
+}
+
+priv fn read_repeat(words: [str]) -> Option<Repeat> {
+    let rest = if words.len() > 0 && (words[0] == "every" || words[0] == "each") { words[1..] } else { words }
+    if rest.len() == 0 { return if words.len() == 0 { .Some(.Once) } else { .None } }
+    if rest.len() == 2 && rest[0] == "monthly" {
+        let day = small_number(rest[1], 2)?
+        return if day >= 1 && day <= 31 { .Some(.Monthly(day)) } else { .None }
+    }
+    if rest.len() == 1 {
+        match rest[0] {
+            "once" | "none" => return .Some(.Once)
+            "daily" => return .Some(.Days(1))
+            "weekly" => return .Some(.Days(7))
+            "weekday" | "weekdays" => return .Some(.Weekdays(WORKDAYS))
+            _ => {}
+        }
+    }
+    if read_span(rest) is .Some((n, unit)) {
+        return .Some(match unit {
+            .Minutes => .Minutes(n)
+            .Hours => .Minutes(n * 60)
+            .Days => .Days(n)
+            .Weeks => .Days(n * 7)
+        })
+    }
+    let mask: u8 = 0
+    for word in rest { mask |= 1u8 << read_weekday(word)?.to_u8() }
+    .Some(.Weekdays(mask))
+}
+
+pub fn parse_repeat(text: str) -> Repeat fails { Wrong } {
+    read_repeat(words_of(text)) ?? fail Wrong { message: "`repeat` is \"${clip(text, 60)}\", which I cannot read. $REPEAT_HELP" }
+}
+
+/// A moment as it is saved: `2027-01-31 09:00`, or seconds since 1970 as `@1801382400`.
+pub fn write_moment(at: Moment) -> str {
+    match at {
+        .Instant { unix } => "@$unix"
+        .OnWall { wall } => "${std.time.format_date(std.time.civil_from_days(wall.day))} ${write_clock(wall.minute)}"
+    }
+}
+
+pub fn read_moment(text: str) -> Option<Moment> {
+    if text.starts_with("@") {
+        let unix = (try std.num.parse_i64(text.replace("@", ""))).ok()?
+        return if unix >= 0 && unix <= LAST_SECOND { .Some(.Instant(unix)) } else { .None }
+    }
+    let .At { day: .Date { day }, minute } = read_start(words_of(text))? else { return .None }
+    .Some(.OnWall(Wall { day, minute }))
+}
+
+/// A repetition in words [[parse_repeat]] reads back.
+pub fn write_repeat(repeat: Repeat) -> str {
+    match repeat {
+        .Once => ""
+        .Minutes { n } => if n % 60 == 0 { "${n / 60} hours" } else { "$n minutes" }
+        .Days { n } => if n % 7 == 0 { "${n / 7} weeks" } else { "$n days" }
+        .Weekdays { mask } => day_list(mask, ",")
+        .Monthly { day } => "monthly $day"
+    }
+}
+
+priv fn day_list(mask: u8, between: str) -> str {
+    let names: Vec<str> = []
+    for i in 0..DAY_SHORT.len() { if (mask >> i.to_u8()) & 1 == 1 { names.push(DAY_SHORT[i].clone()) } }
+    std.text.join(names, between)
+}
+
+/// A repetition for people.
+pub fn say_repeat(repeat: Repeat) -> str {
+    match repeat {
+        .Once => "once"
+        .Weekdays { mask } => "every ${day_list(mask, ", ")}"
+        .Monthly { day } => if day > 28 { "monthly on day $day, or the last day of a shorter month" } else { "monthly on day $day" }
+        _ => {
+            let text = write_repeat(repeat)
+            // "1 days" reads badly, and it is the most common one.
+            if text.starts_with("1 ") { "every ${text[2..text.len() - 1]}" } else { "every $text" }
+        }
+    }
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn write_clock(minute: i64) -> str { "${two_digits(minute / 60)}:${two_digits(minute % 60)}" }
+
+/// "Fri 1 Jan 2027, 09:00 CET"
+pub fn say_time(zone: Zone, unix: i64) -> str {
+    let wall = zone.wall(unix)
+    let date = std.time.civil_from_days(wall.day)
+    let weekday = DAY_SHORT[weekday_of(wall.day).to_u64()]
+    let month = MONTHS[date.month.to_u64() - 1]
+    "$weekday ${date.day.to_u64()} $month ${date.year}, ${write_clock(wall.minute)} ${zone.rules.offset_at(unix).abbrev}"
+}
+
+/// "in 7 days"
+pub fn say_wait(zone: Zone, now: i64, unix: i64) -> str {
+    let left = unix - now
+    if left <= 0 { return "due now" }
+    if left < HOUR { return "in ${std.num.max<i64>((left + MINUTE / 2) / MINUTE, 1)} min" }
+    if left < DAY {
+        let minutes = left % HOUR / MINUTE
+        return if minutes == 0 { "in ${left / HOUR} h" } else { "in ${left / HOUR} h $minutes min" }
+    }
+    let days = zone.wall(unix).day - zone.wall(now).day
+    if days == 1 { "in 1 day" } else { "in $days days" }
+}
+
+/// The first `max` characters.
+pub fn clip(text: str, max: u64) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for c in text.chars() {
+        if taken == max { return "$out…" }
+        std.text.push_char(mut out, c)
+        taken += 1
+    }
+    out
+}
