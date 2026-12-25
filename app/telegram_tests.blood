@@ -1,0 +1,298 @@
+namespace app
+
+priv fn scripted_queue_new(items: Vec<http.StubReply>) -> std.sync.Mutex<Vec<http.StubReply>> {
+    let out: Vec<http.StubReply> = items.clone()
+    out.reverse()
+    std.sync.Mutex.new(move out)
+}
+
+/// Sequential reply wrapper over `http.Client.Stub` for multi-attempt tests (retries, fallbacks).
+priv layer ScriptedReplies(replies: Vec<http.StubReply>): http.Client
+    needs { http.Client, http.ClientStubCtrl }
+{
+    let queue: std.sync.Mutex<Vec<http.StubReply>> = scripted_queue_new(replies)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let next: Option<http.StubReply> = std.sync.Mutex.with(queue) { mut q =>
+            try { .Some(q.pop()?) } catch { std.NotFound {} => .None }
+        }
+        http.ClientStubCtrl.set_default_reply(next)
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+priv fn stub_ok_json(status: u16, body: str) -> http.StubReply {
+    .Ok { status, body: std.bytes.of_str(body) }
+}
+
+priv fn request_body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } => data.clone()
+        .Text { data } => data.clone()
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? ""
+        .Empty => ""
+    }
+}
+
+test "bot get_me, get_updates, send, edit, answer_callback, set_commands, typing, delete_message" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        let tok: str = "111:TEST_TOKEN"
+        let bot: Bot = Bot.new(tok)
+
+        http.ClientStubCtrl.on_get("/bot111:TEST_TOKEN/getMe", 200u16, r#"{"ok":true,"result":{"id":7,"username":"bbot_test","first_name":"bbot"}}"#)
+        let me = bot.get_me()?
+        assert me == core.BotUser { id: 7i64, username: "bbot_test", first_name: "bbot" }
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/getUpdates", 200u16, r#"{"ok":true,"result":[{"update_id":10,"message":{"message_id":1,"chat":{"id":42,"type":"private"},"text":"hi"}}]}"#)
+        let updates = bot.get_updates(10i64, 25u64)?
+        assert updates.len() == 1u64
+        assert updates[0].text == "hi"
+        let reqs = http.ClientStubCtrl.requests()
+        let poll_req = reqs[reqs.len() - 1u64]
+        assert poll_req.timeout.headers_ms > 25_000u64
+        assert poll_req.timeout.total_ms > 25_000u64
+        let poll_json = std.json.Value.parse(request_body_text(poll_req))?
+        assert poll_json.get_view("offset") is .Some(v) && v.as_i64() == .Some(10i64)
+        assert poll_json.get_view("timeout") is .Some(v) && v.as_u64() == .Some(25u64)
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/sendMessage", 200u16, r#"{"ok":true,"result":{"message_id":555}}"#)
+        let mid = bot.send(42i64, "<b>hello</b>", .Some("HTML"), .Some(3i64), [[core.InlineButton { text: "OK", callback_data: "ok" }]])?
+        assert mid == 555i64
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/editMessageText", 200u16, r#"{"ok":true,"result":{"message_id":555}}"#)
+        bot.edit(42i64, 555i64, "<b>updated</b>")?
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/answerCallbackQuery", 200u16, r#"{"ok":true,"result":true}"#)
+        bot.answer_callback("cb-1", "done")?
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/setMyCommands", 200u16, r#"{"ok":true,"result":true}"#)
+        bot.set_commands([core.BotCommand { command: "help", description: "Show help" }])?
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/sendChatAction", 200u16, r#"{"ok":true,"result":true}"#)
+        bot.typing(42i64, .Some(3i64))?
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/deleteMessage", 200u16, r#"{"ok":true,"result":true}"#)
+        bot.delete_message(42i64, 555i64)?
+    }
+}
+
+test "bot retries once on 429 honouring retry_after (bounded)" {
+    let replies: Vec<http.StubReply> = [
+        stub_ok_json(429u16, r#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":4}}"#)
+        stub_ok_json(200u16, r#"{"ok":true,"result":{"message_id":88}}"#)
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies) } {
+            let bot: Bot = bot_with_retry_limits(Bot.new("111:TOK"), 10u64, 250u64)
+            let t0: u64 = std.sys.Clock.Test.reading()
+            let mid: i64 = bot.send(42i64, "hello")?
+            let t1: u64 = std.sys.Clock.Test.reading()
+            assert mid == 88i64
+            assert http.ClientStubCtrl.request_count() == 2u64
+            assert t1 - t0 == 4_000_000_000u64
+        }
+    }
+
+    // Retry sleep is capped at max_retry_after_s, and only retries once.
+    let replies2: Vec<http.StubReply> = [
+        stub_ok_json(429u16, r#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":999}}"#)
+        stub_ok_json(429u16, r#"{"ok":false,"error_code":429,"description":"Still limited","parameters":{"retry_after":5}}"#)
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies2) } {
+            let bot: Bot = bot_with_retry_limits(Bot.new("111:TOK"), 7u64, 250u64)
+            let t0: u64 = std.sys.Clock.Test.reading()
+            let res = try bot.send(42i64, "hello")
+            let t1: u64 = std.sys.Clock.Test.reading()
+            assert res is .Err(.RateLimited { retry_after: 5u64, .. })
+            assert http.ClientStubCtrl.request_count() == 2u64
+            assert t1 - t0 == 7_000_000_000u64
+        }
+    }
+}
+
+test "bot retries transient network errors only for safe-to-repeat calls" {
+    let replies_safe: Vec<http.StubReply> = [
+        .Err { kind: .Transport { detail: "connection reset" } }
+        stub_ok_json(200u16, r#"{"ok":true,"result":{"id":1,"username":"ok","first_name":"ok"}}"#)
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies_safe) } {
+            let bot: Bot = Bot.new("111:TOK")
+            let me = bot.get_me()?
+            assert me.id == 1i64
+            assert http.ClientStubCtrl.request_count() == 2u64
+        }
+    }
+
+    // send is NOT safe to repeat on transient network errors (avoid duplicate messages).
+    let replies_unsafe: Vec<http.StubReply> = [
+        .Err { kind: .Transport { detail: "connection reset" } }
+        stub_ok_json(200u16, r#"{"ok":true,"result":{"message_id":99}}"#)
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies_unsafe) } {
+            let bot: Bot = Bot.new("111:TOK")
+            let res = try bot.send(42i64, "do not duplicate")
+            assert res is .Err(.Transport { retryable: true, .. })
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+}
+
+test "bot falls back to plain text on BadHtml and treats NotModified as success" {
+    let replies_send: Vec<http.StubReply> = [
+        stub_ok_json(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: bad tag"}"#)
+        stub_ok_json(200u16, r#"{"ok":true,"result":{"message_id":77}}"#)
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies_send) } {
+            let bot: Bot = Bot.new("111:TOK")
+            let mid = bot.send(42i64, "<b>broken")?
+            assert mid == 77i64
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            let first_json = std.json.Value.parse(request_body_text(reqs[0]))?
+            let second_json = std.json.Value.parse(request_body_text(reqs[1]))?
+            assert first_json.get_view("parse_mode") is .Some(v) && v.as_str() == .Some("HTML")
+            assert second_json.get_view("parse_mode").is_none()
+            assert second_json.get_view("text") is .Some(v) && v.as_str() == .Some("<b>broken")
+        }
+    }
+
+    let replies_edit: Vec<http.StubReply> = [
+        stub_ok_json(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}"#)
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies_edit) } {
+            let bot: Bot = Bot.new("111:TOK")
+            bot.edit(42i64, 77i64, "same")?
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+
+    let replies_edit_fb: Vec<http.StubReply> = [
+        stub_ok_json(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}"#)
+        stub_ok_json(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}"#)
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies_edit_fb) } {
+            let bot: Bot = Bot.new("111:TOK")
+            bot.edit(42i64, 77i64, "<b>same")?
+            assert http.ClientStubCtrl.request_count() == 2u64
+        }
+    }
+}
+
+test "bot download writes file and enforces 20 MB limit" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/inbox")?
+        let bot: Bot = Bot.new("111:TOK")
+        http.ClientStubCtrl.on_post("/bot111:TOK/getFile", 200u16, r#"{"ok":true,"result":{"file_id":"f1","file_path":"docs/hello.txt","file_size":11}}"#)
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/file/bot111:TOK/docs/hello.txt" }, 200u16, std.bytes.of_str("hello world"))
+
+        let n: u64 = bot.download("f1", "/inbox/hello.txt")?
+        assert n == 11u64
+        assert std.sys.Fs.read_text("/inbox/hello.txt")? == "hello world"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[1].max_response_bytes == core.TELEGRAM_MAX_FILE_BYTES
+    }
+
+    // Reject file reported > 20 MB before downloading.
+    provide { std.sys.Clock.Test, std.sys.MemFs(), http.Client.Stub(.empty()) } {
+        let bot: Bot = Bot.new("111:TOK")
+        http.ClientStubCtrl.on_post("/bot111:TOK/getFile", 200u16, r#"{"ok":true,"result":{"file_id":"big","file_path":"docs/big.bin","file_size":20971521}}"#)
+        let res = try bot.download("big", "/inbox/big.bin")
+        assert res == .Err(.FileTooLarge { size: 20971521u64, limit: core.TELEGRAM_MAX_FILE_BYTES })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "bot send_file builds multipart upload and falls back on BadHtml caption" {
+    let replies: Vec<http.StubReply> = [
+        stub_ok_json(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}"#)
+        stub_ok_json(200u16, r#"{"ok":true,"result":{"message_id":321}}"#)
+    ]
+    provide { std.sys.Clock.Test, std.sys.MemFs(), http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies) } {
+            std.sys.Fs.make_dir_all("/tmp")?
+            std.sys.Fs.write("/tmp/note.txt", std.bytes.of_str("file payload"))?
+            let bot: Bot = Bot.new("111:TOK")
+            let mid: i64 = bot.send_file(42i64, "/tmp/note.txt", "<b>cap", .Some("HTML"), .Some(9i64))?
+            assert mid == 321i64
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            let ct0: str = reqs[0].headers.get("Content-Type") ?? ""
+            assert ct0.starts_with("multipart/form-data; boundary=")
+            let body0: str = request_body_text(reqs[0])
+            assert body0.contains("name=\"chat_id\"\r\n\r\n42")
+            assert body0.contains("name=\"message_thread_id\"\r\n\r\n9")
+            assert body0.contains("name=\"parse_mode\"\r\n\r\nHTML")
+            assert body0.contains("filename=\"note.txt\"")
+            assert body0.contains("file payload")
+
+            let body1: str = request_body_text(reqs[1])
+            assert !body1.contains("name=\"parse_mode\"")
+            assert body1.contains("name=\"caption\"\r\n\r\n<b>cap")
+        }
+    }
+}
+
+test "bot token never leaks in any error string or Show output" {
+    let secret: str = "987654321:SUPER_SECRET_BOT_TOKEN_DO_NOT_LEAK"
+    let bad_url_echo: str = "failure on https://api.telegram.org/bot${secret}/getMe"
+    let cases: Vec<http.StubReply> = [
+        .Err { kind: .Transport { detail: bad_url_echo.clone() } }
+        .Err { kind: .Connect { detail: bad_url_echo.clone() } }
+        .Err { kind: .Dns { host: "api.telegram.org", detail: bad_url_echo.clone() } }
+        .Err { kind: .Tls { kind: .Handshake, detail: bad_url_echo.clone() } }
+        .Err { kind: .Timeout { phase: .Header } }
+        .Err { kind: .Cancelled }
+        stub_ok_json(401u16, "{\"ok\":false,\"error_code\":401,\"description\":\"Unauthorized for ${secret}\"}")
+        stub_ok_json(429u16, "{\"ok\":false,\"error_code\":429,\"description\":\"Rate limit ${secret}\",\"parameters\":{\"retry_after\":1}}")
+        stub_ok_json(400u16, "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: can't parse entities ${secret}\"}")
+        stub_ok_json(500u16, "<html>500 ${secret}</html>")
+        stub_ok_json(200u16, "not-json ${secret}")
+    ]
+    for c in cases {
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.set_default_reply(.Some(c.clone()))
+            let bot: Bot = bot_with_retry_limits(Bot.new(secret), 0u64, 0u64)
+            let res = try bot.get_me()
+            assert res.is_err()
+            if res is .Err(err) {
+                let shown: str = "$err"
+                let described: str = err.describe()
+                assert !shown.contains(secret)
+                assert !described.contains(secret)
+            }
+        }
+    }
+}
+
+@tag("network")
+test "live api.telegram.org getMe with invalid token returns typed 401 and reuses keep-alive connection" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig.default())
+    } {
+        let bot: Bot = Bot.new("1:x")
+        let r1 = try bot.get_me()
+        assert r1 is .Err(.Unauthorized { .. })
+        let r2 = try bot.get_me()
+        assert r2 is .Err(.Unauthorized { .. })
+        // Verify keep-alive pooling reused the TLS connection across both requests.
+        assert http.ClientReactorCtrl.dials() == 1u64
+        assert http.ClientReactorCtrl.reuses() == 1u64
+    }
+
+    provide { http.Client.Host } {
+        let bot: Bot = Bot.new("1:x")
+        let r = try bot.get_me()
+        assert r is .Err(.Unauthorized { .. })
+    }
+}
