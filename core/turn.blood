@@ -1,0 +1,151 @@
+/// Per-chat turn state machine. Pure logic: no I/O, no timers, no host access.
+namespace core
+
+pub const DEFAULT_QUEUE_LIMIT: u64 = 16
+
+/// Whether a chat is idle or currently running an agent turn.
+@derive(Copy, Eq, Hash, Show)
+pub enum TurnPhase {
+    Idle
+    Running { id: u64 }
+}
+
+/// The full scheduling state for one chat.
+@derive(Eq, Show)
+pub struct ChatState {
+    pub phase: TurnPhase = .Idle
+    pub next_turn: u64 = 1
+    pub session: str = ""
+    pub queue: Vec<str> = []
+    pub queue_limit: u64 = DEFAULT_QUEUE_LIMIT
+}
+
+/// Events fed into the turn state machine.
+@derive(Eq, Show)
+pub enum TurnInput {
+    Message { text: str }
+    Finished { id: u64, session: str }
+    Failed { id: u64 }
+    Stop
+    New
+    Restarted
+}
+
+/// Stable user-facing message keys emitted via `TurnEffect.Tell`.
+@derive(Copy, Eq, Hash, Show)
+pub enum TellKey {
+    QueueFull
+    Stopped
+    NothingRunning
+    NewSession
+}
+
+/// Side effects requested by `step`. The caller executes them in order.
+@derive(Eq, Show)
+pub enum TurnEffect {
+    StartTurn { id: u64, prompt: str, session: str }
+    CancelTurn { id: u64 }
+    SaveSession { session: str }
+    Tell { key: TellKey }
+}
+
+pub fn ChatState.new(queue_limit: u64 = DEFAULT_QUEUE_LIMIT) -> ChatState {
+    ChatState { queue_limit }
+}
+
+pub fn ChatState.is_running(s: ChatState) -> bool {
+    s.phase is .Running { .. }
+}
+
+pub fn ChatState.running_id(s: ChatState) -> Option<u64> {
+    match s.phase {
+        .Idle => .None
+        .Running { id } => .Some(id)
+    }
+}
+
+priv fn alloc_turn_id(mut state: ChatState) -> u64 {
+    // Turn ids stay non-zero and wrap safely without trapping on u64.MAX.
+    let id: u64 = if state.next_turn == 0 { 1 } else { state.next_turn }
+    state.next_turn = if id == std.u64.MAX { 1 } else { id + 1 }
+    id
+}
+
+priv fn start_next_from_queue(mut state: ChatState, mut effects: Vec<TurnEffect>) {
+    if state.queue.is_empty() {
+        state.phase = .Idle
+        return
+    }
+    let prompt = std.text.join(state.queue, "\n\n")
+    state.queue.clear()
+    let id = alloc_turn_id(mut state)
+    state.phase = .Running { id }
+    effects.push(.StartTurn { id, prompt, session: state.session.clone() })
+}
+
+/// Advances one chat's state by one event and returns the ordered effects to execute.
+pub fn step(mut state: ChatState, input: TurnInput) -> Vec<TurnEffect> {
+    let effects: Vec<TurnEffect> = []
+    match input {
+        .Message { text } => {
+            match state.phase {
+                .Idle => {
+                    let id = alloc_turn_id(mut state)
+                    state.phase = .Running { id }
+                    effects.push(.StartTurn { id, prompt: text.clone(), session: state.session.clone() })
+                }
+                .Running { .. } => {
+                    if state.queue.len() >= state.queue_limit {
+                        effects.push(.Tell { key: .QueueFull })
+                    } else {
+                        state.queue.push(text.clone())
+                    }
+                }
+            }
+        }
+        .Finished { id, session } => {
+            if state.phase is .Running { id: cur } && cur == id {
+                if !session.is_empty() {
+                    state.session = session.clone()
+                    effects.push(.SaveSession { session: state.session.clone() })
+                }
+                start_next_from_queue(mut state, mut effects)
+            }
+        }
+        .Failed { id } => {
+            if state.phase is .Running { id: cur } && cur == id {
+                start_next_from_queue(mut state, mut effects)
+            }
+        }
+        .Stop => {
+            match state.phase {
+                .Running { id } => {
+                    state.phase = .Idle
+                    state.queue.clear()
+                    effects.push(.CancelTurn { id })
+                    effects.push(.Tell { key: .Stopped })
+                }
+                .Idle => {
+                    state.queue.clear()
+                    effects.push(.Tell { key: .NothingRunning })
+                }
+            }
+        }
+        .New => {
+            if state.phase is .Running { id } {
+                state.phase = .Idle
+                effects.push(.CancelTurn { id })
+            }
+            state.queue.clear()
+            state.session = ""
+            effects.push(.SaveSession { session: "" })
+            effects.push(.Tell { key: .NewSession })
+        }
+        .Restarted => {
+            // A restarted daemon has no live child processes or volatile queue, but keeps its saved session.
+            state.phase = .Idle
+            state.queue.clear()
+        }
+    }
+    effects
+}
