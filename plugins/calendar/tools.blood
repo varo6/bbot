@@ -1,0 +1,241 @@
+/// The tools and the `/calendar` command.
+namespace calendar
+
+/// An argument as text. Agents write numbers with quotes and without them.
+priv fn argument(input: sdk.Input, key: str) -> str {
+    match input.value.get_view(key) {
+        .Some(.Str { value }) => value.trim()
+        .Some(.Null) | .None => ""
+        .Some(other) => std.json.encode(other)
+    }
+}
+
+/// A wrong name must not pass for a missing one: the answer would be about another day.
+priv fn only_fields(input: sdk.Input, known: [str]) fails { Wrong } {
+    let .Object { keys, .. } = input.value else { return }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !known.any({ k => k == key }) {
+            fail wrong("there is no field \"${one_line(key, 40)}\". ${if known.is_empty() { "This tool takes none" } else { "Use ${std.text.join(known.to_vec(), ", ")}" }}")
+        }
+    }
+}
+
+priv const HOW_TO_ADD: str = "The owner adds one by writing to bbot in Telegram: `/calendar add NAME LINK`. The link is the calendar's private address in iCal format. It is a secret, so it goes there and not to an agent"
+
+/// Everything an answer needs, read once.
+priv struct Open {
+    zone: Zone
+    now: i64
+    books: Vec<Book>
+    warnings: Vec<str>
+}
+
+priv fn open_all(ctx: sdk.Context) -> Open needs { Host } fails { Wrong } {
+    let settings = load_settings(ctx)?
+    let zone = find_zone(ctx)?
+    if settings.calendars.is_empty() { fail wrong("there are no calendars yet. $HOW_TO_ADD") }
+    refresh(ctx, settings, ANSWER_AGE, ANSWER_SECONDS)?
+    let now = now_seconds()
+    let open = Open { zone, now, books: [], warnings: [] }
+    for source in settings.calendars {
+        let book = open_book(ctx, source, open.zone)?
+        let warning = copy_warning(source.name, load_notes(ctx, source.id)?, book, open.zone, now)
+        if !warning.is_empty() { open.warnings.push(warning) }
+        if book is .Some(b) { open.books.push(b) }
+    }
+    if open.books.is_empty() { fail wrong(std.text.join(open.warnings, "\n")) }
+    open
+}
+
+priv fn Open.head(o: Open) -> str {
+    let server = if o.zone.chosen { "" } else { " (the server's: if the owner lives elsewhere, set it with: $SET_ZONE)" }
+    "Now it is ${say_time(o.zone, o.now)}. Time zone: ${o.zone.name}$server.\n"
+}
+
+/// What strangers wrote goes between markers, and what this program says around them.
+priv fn Open.answer(o: Open, days: Days, said: str, events: str, after: str) -> str needs { std.sys.Random } fails { Wrong } {
+    let out = "${o.head()}$said\n"
+    let inside = "$events${list_doubts(days)}"
+    if !inside.is_empty() {
+        let random = std.sys.Random.bytes(8) catch { _ => fail wrong("the system gave no random numbers") }
+        out.push("${untrusted(inside, std.enc.hex_str(random))}\n")
+    }
+    out.push(after)
+    if !days.doubts.is_empty() { out.push("$DOUBT_HELP\n") }
+    if days.cut { out.push("$CUT\n") }
+    for warning in o.warnings { out.push("Warning: $warning\n") }
+    out.trim()
+}
+
+priv const CUT: str = "There is more in these days than this plugin reads, so events are missing here. Ask for fewer days."
+
+priv const LONGEST: i64 = 366
+
+priv fn events_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host, std.sys.Random } fails { Wrong } {
+    only_fields(input, ["from", "to"])?
+    let open = open_all(ctx)?
+    let today = open.zone.wall(open.now).day
+    let from = argument(input, "from")
+    let first = if from.is_empty() { today } else { parse_day(from, today, today)? }
+    let to = argument(input, "to")
+    let last = if to.is_empty() { first } else { parse_day(to, today, first)? }
+    if last < first { fail wrong("`to` is ${say_day(last)}, before `from`, which is ${say_day(first)}") }
+    if last - first > LONGEST { fail wrong("that is more than a year. Ask for fewer days, or use find") }
+    let days = look(open.books, open.zone, Window.of(open.zone, first, last), [])
+    let span = if first == last { say_day(first) } else { "${say_day(first)} to ${say_day(last)}" }
+    let said = if days.entries.is_empty() { "There is nothing on $span." } else { "Events on $span:" }
+    open.answer(days, said, list_days(days, open.zone, Window.of(open.zone, first, last)), left_out(days))?
+}
+
+/// Where `find` looks.
+priv const DAYS_BACK: i64 = 365
+priv const DAYS_AHEAD: i64 = 730
+
+priv fn find_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host, std.sys.Random } fails { Wrong } {
+    only_fields(input, ["text"])?
+    let words = std.text.split_whitespace(fold(argument(input, "text")))
+    if words.is_empty() { fail wrong("`text` is missing: words of the event's title, place or notes") }
+    let open = open_all(ctx)?
+    let today = open.zone.wall(open.now).day
+    let days = look(open.books, open.zone, Window.of(open.zone, today - DAYS_BACK, today + DAYS_AHEAD), words)
+    let said = if days.entries.is_empty() {
+        "Nothing has all of these words, from a year ago to two years from now. Try fewer words, or only a part of one."
+    } else { "Events with all of these words, from a year ago to two years from now:" }
+    open.answer(days, said, list_found(days, open.zone, open.now), "")?
+}
+
+/// The hours a day has when nobody says which.
+priv const MORNING: str = "08:00"
+priv const NIGHT: str = "22:00"
+
+priv fn free_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host, std.sys.Random } fails { Wrong } {
+    only_fields(input, ["day", "from", "to"])?
+    let from = argument(input, "from")
+    let to = argument(input, "to")
+    let start = parse_clock(if from.is_empty() { MORNING } else { from })?
+    let end = parse_clock(if to.is_empty() { NIGHT } else { to })?
+    if end <= start { fail wrong("`to` is ${say_clock(end)}, which is not after `from`, ${say_clock(start)}. For a night, ask for each day") }
+    let open = open_all(ctx)?
+    let today = open.zone.wall(open.now).day
+    let asked = argument(input, "day")
+    let day = if asked.is_empty() { today } else { parse_day(asked, today, today)? }
+    let all = Stretch { from: open.zone.unix(Wall { day, second: start }), to: open.zone.unix(Wall { day, second: end }) }
+    let w = Window { first: day, last: day, start: all.from, end: all.to }
+    let days = look(open.books, open.zone, w, [])
+    let said = "${say_day(day)}, ${say_clock(start)} to ${say_clock(end)}. ${say_free(days, open.zone, all)}"
+    let has_whole = days.entries.any({ e => e.whole })
+    open.answer(days, said, list_busy(days, open.zone, w), if !has_whole { "" } else { "What takes the whole day is counted as free time: see whether it is a birthday or a trip.\n" })?
+}
+
+priv fn say_notice(minutes: Option<u64>) -> str {
+    match minutes {
+        .Some(0) => "The owner is told when an event starts"
+        .Some(n) => "The owner is told ${say_length(n.to_i64() * MINUTE)} before each event"
+        .None => "The owner is not told before events"
+    }
+}
+
+priv fn calendars_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { Wrong } {
+    only_fields(input, [])?
+    let settings = load_settings(ctx)?
+    let zone = find_zone(ctx)?
+    let now = now_seconds()
+    let out = if settings.calendars.is_empty() { "There are no calendars yet.\n" } else { "" }
+    for source in settings.calendars {
+        let notes = load_notes(ctx, source.id)?
+        let read = if notes.good_at == 0 { "never read" } else { "read ${say_length(now - notes.good_at)} ago" }
+        let failing = if notes.fault.is_empty() { "" } else { ", failing since ${say_time(zone, notes.failing_since)}: ${notes.fault}" }
+        out.push("- ${source.name}, from ${host_of(source.link)}, $read$failing\n")
+    }
+    "$out${say_notice(settings.notice_minutes)}. Events of a whole day are quiet.\n$HOW_TO_ADD."
+}
+
+priv fn notice_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { std.sys.Fs } fails { Wrong } {
+    only_fields(input, ["minutes"])?
+    let text = std.text.ascii_lower_str(argument(input, "minutes"))
+    let minutes: Option<u64> = if text == "off" { .None } else {
+        let n = (try std.num.parse_u64(text)).ok() ?? 1_441
+        if n > 1_440 { fail wrong("`minutes` is how long before an event the owner is told: 0 to 1440, or off") }
+        .Some(n)
+    }
+    change_settings(ctx) { mut s => s.notice_minutes = minutes }?
+    "${say_notice(minutes)}."
+}
+
+/// Its name as the owner wrote it.
+priv fn remove_calendar(ctx: sdk.Context, name: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    if name.is_empty() { fail wrong("say which calendar: its name in the list") }
+    let gone = change_settings(ctx) { mut s =>
+        let .Some(source) = s.find(name) else {
+            fail wrong("there is no calendar called \"${one_line(name, 40)}\". ${if s.calendars.is_empty() { "There are none" } else { "There are: ${std.text.join(s.calendars.map({ c => c.name.clone() }), ", ")}" }}")
+        }
+        s.calendars.retain({ c => c.id != source.id })
+        source
+    }?
+    // Now nobody writes them again: see [[save_copy]].
+    remove_copy(ctx, gone.id)?
+    gone.name
+}
+
+pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> str needs { Host, std.sys.Random } fails { Wrong } {
+    match name {
+        "events" => events_tool(ctx, input)?
+        "find" => find_tool(ctx, input)?
+        "free" => free_tool(ctx, input)?
+        "calendars" => calendars_tool(ctx, input)?
+        "notice" => notice_tool(ctx, input)?
+        "remove" => {
+            only_fields(input, ["calendar"])?
+            "${remove_calendar(ctx, argument(input, "calendar"))?} is removed, with its copy here. The calendar itself is as it was."
+        }
+        _ => fail wrong("there is no tool called ${one_line(name, 40)}")
+    }
+}
+
+priv const USE: str = "Use `/calendar` for today and tomorrow, `/calendar add NAME LINK` for a new calendar and `/calendar remove NAME` to forget one"
+
+pub fn run_command(ctx: sdk.Context, text: str, testing: bool) -> str needs { Host } fails { Wrong } {
+    let words = std.text.split_whitespace(text)
+    if words.is_empty() {
+        if load_settings(ctx)?.calendars.is_empty() { return "There are no calendars yet. Add one with `/calendar add NAME LINK`. $LINK_HELP." }
+        return today_and_tomorrow(ctx)?
+    }
+    match std.text.ascii_lower_str(words[0]) {
+        "add" => {
+            if words.len() != 3 { fail wrong("write it like this: `/calendar add NAME LINK`, with a name of one word. $LINK_HELP") }
+            // People write them in either order.
+            let first = if words[1].contains("://") { 2 } else { 1 }
+            added(ctx, parse_name(words[first])?, parse_link(words[3 - first], testing)?)?
+        }
+        "remove" => {
+            if words.len() != 2 { fail wrong("write it like this: `/calendar remove NAME`") }
+            "Removed **${plain(remove_calendar(ctx, words[1])?)}**. The calendar itself is as it was."
+        }
+        _ => fail wrong(USE)
+    }
+}
+
+priv fn added(ctx: sdk.Context, name: str, link: str) -> str needs { Host } fails { Wrong } {
+    let book = add_calendar(ctx, name, link)?
+    let zone = find_zone(ctx)?
+    let events = book.calendar.events.len()
+    let now = now_seconds()
+    let warning = copy_warning(name, Notes { good_at: now }, .Some(move book), zone, now)
+    let out = "✅ Added **${plain(name)}**, with ${count(events, "event")}.\n"
+    if !warning.is_empty() { out.push("⚠️ $warning\n") }
+    if !zone.chosen { out.push("Times are in the server's time zone, ${zone.name}. If you live elsewhere, tell your agent where.\n") }
+    out.push("Now delete your message: whoever has that link can read the whole calendar.")
+    out
+}
+
+priv fn today_and_tomorrow(ctx: sdk.Context) -> str needs { Host } fails { Wrong } {
+    let open = open_all(ctx)?
+    let today = open.zone.wall(open.now).day
+    let days = look(open.books, open.zone, Window.of(open.zone, today, today + 1), [])
+    let out = "${day_for_owner(days, open.zone, today, "Today")}\n${day_for_owner(days, open.zone, today + 1, "Tomorrow")}"
+    if !days.doubts.is_empty() { out.push("\n⚠️ ${plain(list_doubts(days))}$DOUBT_HELP\n") }
+    if days.cut { out.push("\n⚠️ $CUT\n") }
+    for warning in open.warnings { out.push("\n⚠️ $warning\n") }
+    out.trim()
+}
