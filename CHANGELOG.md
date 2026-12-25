@@ -2,7 +2,7 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
-## Next
+## 0.1.11
 
 - A new bbot says hello and asks whether to recommend a few plugins or to build one with you. You can answer with the button or in your own words.
 
