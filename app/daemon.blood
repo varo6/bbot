@@ -98,7 +98,7 @@ priv struct Daemon {
 /// Runs until an update is installed. Fails only if the configuration cannot be used.
 pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: str = TELEGRAM_API_BASE)
     needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
-    fails { ConfigError, std.sys.IoError }
+    fails { ConfigError }
 {
     let config = load_config(home)?
     if config.owner == 0 {
@@ -107,7 +107,8 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
     let state = load_state(home)?
     let owner = config.owner
     let offset = state.offset
-    prepare_workspace(home, bbot)?
+    // The old guide still serves, and a full disk is when the owner needs bbot to answer.
+    prepare_workspace(home, bbot) catch { e => log("could not write the guide for the agents: ${e.path}: ${e.kind}") }
     let inbox = std.path.join(home, "inbox")
 
     let bot = Bot.new(config.token, telegram_api)

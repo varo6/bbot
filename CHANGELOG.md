@@ -5,6 +5,7 @@ Each section is published as the notes of its GitHub release and in the updates 
 ## Next
 
 - A document that somebody named `voice.ogg` no longer passes for a voice note of yours.
+- bbot starts and answers on a full disk. Before, one restart in that state left it silent.
 
 ## 0.1.3
 

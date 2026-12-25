@@ -55,7 +55,6 @@ priv fn command_line(args: Vec<str>, telegram_api: str)
             let bbot = store.bbot_bin.clone()
             try { run_daemon(home, bbot, move store, telegram_api)? } catch {
                 ConfigError.Io { error } => fail Failure { message: "$error" }
-                std.sys.IoError { kind, path } => fail Failure { message: "$path: $kind" }
                 e => fail Failure { message: e.describe() }
             }
         }
