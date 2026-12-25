@@ -1,0 +1,127 @@
+/// Telling the owner before something starts, once.
+///
+/// A notice is written down as **trying**, then sent, and then written down as **told**. `bbot send` ends
+/// well only after Telegram took the message. So a notice is never lost: whatever dies on the way, the
+/// next tick finds it still to be told. The price is a second one when the plugin dies between Telegram
+/// taking the message and the last write, which nobody can tell from dying just before it. The first
+/// write is what lets that second one say so. It also comes before the message so that a full disk stops
+/// the message: one that cannot be written down as told would come again on every tick.
+namespace calendar
+
+/// Something that will start. Texts are as strangers wrote them, on one line.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Coming {
+    /// Which event and when. One that is moved is told again.
+    pub key: str
+    pub start: i64
+    pub title: str
+    pub place: str = ""
+    pub tag: str = ""
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct Told { pub key: str, pub start: i64 }
+
+/// The next hours, worked out from the calendars once, so that a tick only has to read this. Saved in
+/// `agenda.json`, which only ticks write.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Agenda {
+    /// What it was worked out from. When that changes, it is worked out again.
+    pub made_from: str = ""
+    /// It has everything that starts before this.
+    pub until: i64 = 0
+    pub coming: Vec<Coming> = []
+    pub told: Vec<Told> = []
+    /// Notices that were about to be sent. After the tick is over there are none, unless it died.
+    pub trying: Vec<str> = []
+    /// Notices of a tick that died: nobody knows whether they arrived. They stay until they are told.
+    pub unsure: Vec<str> = []
+}
+
+/// A notice for something that began a moment ago still helps. The server may have been off.
+pub const GRACE: i64 = 600
+
+/// What the owner should hear about now, `ahead` seconds before it starts.
+pub fn Agenda.due(a: Agenda, now: i64, ahead: i64) -> Vec<Coming> {
+    let out: Vec<Coming> = []
+    for c in a.coming {
+        if c.start - ahead > now || c.start + GRACE <= now { continue }
+        if a.told.any({ t => t.key == c.key }) { continue }
+        out.push(c.clone())
+    }
+    out
+}
+
+pub fn Agenda.try_to_tell(mut a: Agenda, due: [Coming], now: i64) {
+    for key in a.trying { if !a.unsure.contains(key) { a.unsure.push(key.clone()) } }
+    // What is long over cannot be due again.
+    a.told.retain({ t => t.start + GRACE > now })
+    a.unsure.retain({ key => a.coming.any({ c => c.key == key && c.start + GRACE > now }) })
+    a.trying.clear()
+    for c in due { a.trying.push(c.key.clone()) }
+}
+
+/// Whether an earlier tick died with one of these in its hands, so that the owner may have it already.
+pub fn Agenda.may_repeat(a: Agenda, due: [Coming]) -> bool { due.any({ c => a.unsure.contains(c.key) }) }
+
+pub fn Agenda.settle(mut a: Agenda, due: [Coming], sent: bool) {
+    a.trying.clear()
+    if !sent { return }
+    for c in due {
+        a.told.push(Told { key: c.key.clone(), start: c.start })
+        a.unsure.retain({ key => key != c.key })
+    }
+}
+
+/// Another agenda for the same owner, who has heard what they have heard.
+pub fn Agenda.renew(mut a: Agenda, made_from: str, until: i64, move coming: Vec<Coming>) {
+    a.made_from = made_from.clone()
+    a.until = until
+    a.coming = coming
+}
+
+/// What a tick does with notices, one act after another.
+@derive(Copy, Eq, Hash, Show)
+pub enum Act {
+    WriteTrying
+    Send
+    /// With what Telegram said.
+    WriteTold { sent: bool }
+    Done
+}
+
+/// `went_well` is how the act went. A tick that cannot write at the end dies, and gets no further.
+pub fn Act.next(act: Act, went_well: bool) -> Act {
+    match act {
+        .WriteTrying => if went_well { .Send } else { .Done }
+        .Send => .WriteTold(went_well)
+        .WriteTold { .. } | .Done => .Done
+    }
+}
+
+/// How many a phone shows at once.
+priv const MAX_TOLD: u64 = 8
+
+/// The message to the owner. Titles are by strangers, so they cannot use Markdown.
+pub fn notice_text(due: [Coming], zone: Zone, now: i64, may_repeat: bool) -> str {
+    let out = ""
+    for i in 0..std.num.min<u64>(due.len(), MAX_TOLD) {
+        let c = due[i]
+        let wall = zone.wall(c.start)
+        let day = if wall.day == zone.wall(now).day { "" } else { "${say_day(wall.day)}, " }
+        out.push("🗓 **${plain(if c.title.is_empty() { "(no title)" } else { c.title.clone() })}**\n$day${say_clock(wall.second)}, ${say_start(c.start - now)}")
+        if !c.place.is_empty() { out.push("\n📍 ${plain(c.place)}") }
+        if !c.tag.is_empty() { out.push(" · ${plain(c.tag)}") }
+        out.push("\n\n")
+    }
+    if due.len() > MAX_TOLD { out.push("…and ${due.len() - MAX_TOLD} more: /calendar\n\n") }
+    if may_repeat { out.push("_You may have had this already: I was cut off while I sent it._") }
+    out.trim()
+}
+
+priv fn say_start(seconds: i64) -> str {
+    if seconds <= -MINUTE { return "began ${say_length(-seconds)} ago" }
+    if seconds < MINUTE { return "now" }
+    // To the nearest minute, because a tick comes some seconds after its time.
+    "in ${say_length((seconds + MINUTE / 2) / MINUTE * MINUTE)}"
+}
