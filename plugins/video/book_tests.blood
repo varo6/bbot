@@ -1,0 +1,69 @@
+namespace video
+
+priv fn wish(link: str) -> Wish { Wish { link: link.clone() } }
+
+test "the same wish is taken once, and another one of the same link is not the same" {
+    let b = Book {}
+    assert b.add(wish("a"), 0)? == 1
+    assert b.add(wish("a"), 0)? == 1
+    assert b.add(Wish { audio: true, ..wish("a") }, 0)? == 2
+    assert b.jobs.len() == 2
+}
+
+test "there is a limit" {
+    let b = Book {}
+    for i in 0..MAX_JOBS { let _ = b.add(wish("$i"), 0)? }
+    assert (try b.add(wish("more"), 0)) is .Err(_)
+    // One that is there already is not one more.
+    assert b.add(wish("0"), 0)? == 1
+}
+
+test "what is ready leaves first, and the rest goes in order" {
+    let b = Book {}
+    for link in ["a", "b", "c"] { let _ = b.add(wish(link), 0)? }
+    assert b.due(0) == .Some(1)
+    let _ = b.begin(2, 0)
+    b.settle(2, .Downloaded { file: "f", caption: "c" })
+    assert b.due(0) == .Some(2)
+    assert b.begin(2, 0) is .Some(_)
+    // It waits before it is sent again, and meanwhile the others go on.
+    b.settle(2, .Unsent)
+    assert b.due(29) == .Some(1)
+    assert b.due(30) == .Some(2)
+}
+
+test "who asked hears a failure first, and then nobody else does" {
+    let b = Book {}
+    let id = b.add(wish("a"), 45)?
+    let _ = b.begin(id, 0)
+    b.settle(id, .Broken { why: "It is private" })
+    assert b.due(10) == .None
+    assert b.due(45) == .Some(id)
+    assert b.take_failure(id) == .Some("It is private")
+    assert b.due(45) == .None
+    b.settle(id, .Told)
+}
+
+test "a failure does not stop the owner from asking again" {
+    let b = Book {}
+    let _ = b.add(wish("a"), 0)?
+    b.settle(1, .Broken { why: "w" })
+    assert b.add(wish("a"), 0)? == 2
+}
+
+test "once nobody waits, the owner hears a failure at once" {
+    let b = Book {}
+    let id = b.add(wish("a"), 45)?
+    b.leave(id)
+    b.settle(id, .Broken { why: "w" })
+    assert b.due(1) == .Some(id)
+}
+
+test "a second one who asks for the same is waited for as well" {
+    let b = Book {}
+    let id = b.add(wish("a"), 45)?
+    let _ = b.add(wish("a"), 60)?
+    b.settle(id, .Broken { why: "w" })
+    assert b.due(50) == .None
+    assert b.due(60) == .Some(id)
+}

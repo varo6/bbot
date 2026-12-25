@@ -1,0 +1,160 @@
+/// The videos on their way, and what happens to each one. Pure.
+///
+/// Every step is noted before it is tried and again when it is over, so a plugin, a bbot or a
+/// machine that dies at any point leaves a video that the next worker goes on with. The one thing
+/// that can happen twice is a message: when everything dies between the moment in which Telegram
+/// takes it and the note that it did. `book_model_tests.blood` proves it for this code.
+namespace video
+
+@derive(Eq, Hash, Show, std.Json)
+pub enum Stage {
+    /// Has to be downloaded.
+    Wanted
+    /// Is on the disk, ready to be sent.
+    Ready { file: str, caption: str }
+    /// The owner has to hear why it did not work.
+    Failed { why: str }
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct Job {
+    pub id: u64
+    pub wish: Wish
+    pub stage: Stage = .Wanted
+    /// How often the current stage was tried.
+    pub tries: u64 = 0
+    /// Not to be tried before this moment, in Unix seconds.
+    pub after: i64 = 0
+    /// Until this moment somebody waits for news, and gets them before the owner does.
+    pub heard_by: i64 = 0
+    /// What is coming, once that is known. The title is the text of whoever published it.
+    pub title: str = ""
+    pub facts: str = ""
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct Book {
+    pub last: u64 = 0
+    pub jobs: Vec<Job> = []
+}
+
+/// How a step ended.
+@derive(Eq, Hash, Show)
+pub enum Outcome {
+    Downloaded { file: str, caption: str }
+    Sent
+    Told
+    /// It makes no sense to try again.
+    Broken { why: str }
+    /// Telegram could not be reached.
+    Unsent
+}
+
+pub const MAX_JOBS: u64 = 20
+/// A download that ended without a word this often, because something killed it, is given up.
+pub const MAX_DOWNLOADS: u64 = 4
+/// Together with the waits, an hour for a video and most of a day for a few words.
+pub const MAX_SENDS: u64 = 8
+pub const MAX_TELLS: u64 = 20
+priv const FIRST_WAIT: i64 = 30
+priv const LONGEST_WAIT: i64 = 3_600
+
+priv fn wait_after(tries: u64) -> i64 {
+    let wait = FIRST_WAIT
+    for _ in 1..tries { wait = std.num.min<i64>(wait * 2, LONGEST_WAIT) }
+    wait
+}
+
+priv fn Book.position(b: Book, id: u64) -> Option<u64> { b.jobs.find_index({ j => j.id == id }) }
+
+pub fn Book.find(b: Book, id: u64) -> Option<Job> {
+    match b.position(id) { .Some(i) => .Some(b.jobs[i].clone()), .None => .None }
+}
+
+/// Notes a wish and gives the number of its job. One that is on its way already is not taken twice.
+pub fn Book.add(mut b: Book, wish: Wish, heard_by: i64) -> u64 fails { Wrong } {
+    for i in 0..b.jobs.len() {
+        if b.jobs[i].wish != wish || b.jobs[i].stage is .Failed { continue }
+        b.jobs[i].heard_by = std.num.max<i64>(b.jobs[i].heard_by, heard_by)
+        return b.jobs[i].id
+    }
+    if b.jobs.len() >= MAX_JOBS { fail wrong("there are $MAX_JOBS videos on their way already. Wait until some have arrived") }
+    b.last += 1
+    b.jobs.push(Job { id: b.last, wish: wish.clone(), heard_by })
+    b.last
+}
+
+/// The next job that can go on. What is ready leaves before anything else is downloaded.
+pub fn Book.due(b: Book, now: i64) -> Option<u64> {
+    let wanted: Option<u64> = .None
+    for j in b.jobs {
+        if j.after > now { continue }
+        match j.stage {
+            .Ready => return .Some(j.id)
+            .Failed => if j.heard_by <= now { return .Some(j.id) }
+            .Wanted => if wanted is .None { wanted = .Some(j.id) }
+        }
+    }
+    wanted
+}
+
+priv fn Book.drop(mut b: Book, id: u64) { b.jobs.retain({ j => j.id != id }) }
+
+priv fn Job.enter(mut j: Job, move stage: Stage) {
+    j.stage = stage
+    j.tries = 0
+    j.after = 0
+}
+
+/// Notes that a step begins. Gives the job as it is then, or nothing when it was tried too often.
+pub fn Book.begin(mut b: Book, id: u64, now: i64) -> Option<Job> {
+    let .Some(i) = b.position(id) else { return .None }
+    let tries = b.jobs[i].tries
+    let most: u64 = match b.jobs[i].stage { .Wanted => MAX_DOWNLOADS, .Ready => MAX_SENDS, .Failed => MAX_TELLS }
+    if tries >= most {
+        match b.jobs[i].stage {
+            .Wanted => b.jobs[i].enter(.Failed { why: "Something on the server stopped the download $tries times" })
+            .Ready => b.jobs[i].enter(.Failed { why: "It was downloaded, but Telegram did not take it" })
+            // There is nobody to tell.
+            .Failed => b.drop(id)
+        }
+        return .None
+    }
+    b.jobs[i].tries = tries + 1
+    // A download that was cut goes on at once. A message waits, whether it is lost or not.
+    if !(b.jobs[i].stage is .Wanted) { b.jobs[i].after = now + wait_after(tries + 1) }
+    .Some(b.jobs[i].clone())
+}
+
+/// Notes how a step ended.
+pub fn Book.settle(mut b: Book, id: u64, outcome: Outcome) {
+    // Whoever waited for it may have taken it.
+    let .Some(i) = b.position(id) else { return }
+    match outcome {
+        .Downloaded { file, caption } => b.jobs[i].enter(.Ready { file: file.clone(), caption: caption.clone() })
+        .Sent | .Told => b.drop(id)
+        .Broken { why } => b.jobs[i].enter(.Failed { why: why.clone() })
+        .Unsent => {}
+    }
+}
+
+/// Notes what is coming, for whoever asks.
+pub fn Book.describe(mut b: Book, id: u64, title: str, facts: str) {
+    let .Some(i) = b.position(id) else { return }
+    b.jobs[i].title = title.clone()
+    b.jobs[i].facts = facts.clone()
+}
+
+/// Nobody waits for it any more, so the owner hears at once if it fails.
+pub fn Book.leave(mut b: Book, id: u64) {
+    if b.position(id) is .Some(i) { b.jobs[i].heard_by = 0 }
+}
+
+/// Takes a failure out, to answer with it. The owner does not hear it a second time.
+pub fn Book.take_failure(mut b: Book, id: u64) -> Option<str> {
+    let i = b.position(id) ?? return .None
+    let .Failed { why } = b.jobs[i].stage else { return .None }
+    let reason = why.clone()
+    b.drop(id)
+    .Some(reason)
+}
