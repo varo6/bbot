@@ -115,7 +115,7 @@ priv fn save(root: str, inputs: Map<str, str>) -> str needs { Host } fails { Fau
     let topic = pick_topic(given(inputs, "topic"), there)
     match opened.draft.save(topic, text, change, distinct, day) {
         .NoSuch { id } => fail refuse("nothing was saved: there is no entry with the id $id. An id changes when its entry does, so search for it again")
-        .Alike { entries } => fail refuse("nothing was saved, because this is nearly the same as:\n${show_all(entries, 5)}\nIf nothing changed, leave it. If the entry is wrong or badly put, save again with its id in corrects. If it was true until now, with its id in replaces. If yours is another fact, with \"none\" in corrects")
+        .Alike { entries } => fail refuse("nothing was saved, because this is nearly the same as:\n${show_all(entries, 5)}\nIf nothing changed, leave it. If the entry is wrong or badly put, save again with its id in corrects. If it was true until now, with its id in replaces. If yours is another fact, with \"none\" in corrects.\n$CAUTION")
         .Stored { entry, known, old } => {
             opened.close(root, day)?
             let out: str = if known { "This was there already:\n${entry.show()}" } else { "Saved:\n${entry.show()}" }
@@ -125,7 +125,7 @@ priv fn save(root: str, inputs: Map<str, str>) -> str needs { Host } fails { Fau
                 .Nothing => {
                     let near = neighbours(opened.draft.book.entries(), entry)
                     if !near.is_empty() {
-                        out.push("\nAlso there:\n${show_all(near, 3)}\nIf this makes one of them old, save the same text again with its id in replaces.")
+                        out.push("\nAlso there:\n${show_all(near, 3)}\nIf this makes one of them old, save the same text again with its id in replaces.\n$CAUTION")
                     }
                 }
             }
@@ -330,8 +330,8 @@ pub fn run_tool(root: str, name: str, input: sdk.Input) -> str needs { Host } fa
         "forget" => {
             let inputs = read_inputs(name, input, ["id", "undo"])?
             match given(inputs, "undo") {
-                "true" => restore(root, given(inputs, "id"))?
-                "" | "false" => "${forget(root, given(inputs, "id"))?}\nFor $DAYS_KEPT days, the same call with undo set to true brings it back."
+                "true" => "$CAUTION\n${restore(root, given(inputs, "id"))?}"
+                "" | "false" => "$CAUTION\n${forget(root, given(inputs, "id"))?}\nFor $DAYS_KEPT days, the same call with undo set to true brings it back."
                 _ => fail refuse("undo is true or nothing")
             }
         }
