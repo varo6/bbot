@@ -10,6 +10,12 @@ test "the checksum is the one of that file" {
     assert find_sum(sums, "yt-dlp_linux_aarch64") is .None
 }
 
+test "each system gets its own yt-dlp" {
+    assert engine_asset(.Linux, "x86_64") == .Some("yt-dlp_linux") && engine_asset(.Linux, "aarch64") == .Some("yt-dlp_linux_aarch64")
+    assert engine_asset(.MacOs, "arm64") == .Some("yt-dlp_macos")
+    assert engine_asset(.Linux, "riscv64") is .None && engine_asset(.Windows, "x86_64") is .None
+}
+
 test "property: a list of anything gives a checksum or nothing" {
     verify.property(seed: 61, trials: 300) { mut t =>
         let sums = std.text.from_utf8_lossy(t.bytes(300).view_of())

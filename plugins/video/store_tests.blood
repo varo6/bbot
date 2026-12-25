@@ -1,0 +1,32 @@
+namespace video
+
+test "the programs of a job are found by the folder they work in" {
+    let listing = "p1\nfcwd\nn/\np7\nfcwd\nn/data/work/3\np8\nfcwd\nn/data/work/3/tmp/á b\np9\nfcwd\nn/data/work/31\n"
+    assert processes_in(listing, "/data/work/3") == [7, 8]
+}
+
+test "property: a listing of anything never traps" {
+    verify.property(seed: 62, trials: 300) { mut t =>
+        let text = std.text.from_utf8_lossy(t.bytes(200).view_of())
+        let _ = processes_in(text, text)
+        processes_in("$text\np5\nn/r/x\n$text", "/r").contains(5)
+    }
+}
+
+test "what still works in the folder of a job is killed before the folder goes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("video-work-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = tmp.join("é 1")?
+        std.sys.Fs.make_dir_all(folder)?
+        let cmd = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "60")
+        std.sys.in_dir(mut cmd, folder)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        clear_folder(folder)
+        let ended = try child.wait_within(5_000_000_000)
+        child.abort()
+        assert ended is .Ok(.Some(_))
+        assert !std.sys.Fs.exists(folder)?
+    }
+}

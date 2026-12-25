@@ -42,7 +42,7 @@ This changes from week to week, and a server in a data centre is refused more of
 It needs ffmpeg, and for YouTube also [Deno](https://deno.com) 2.3 or later or Node.js 22 or later. The Node.js of Ubuntu 24.04 is older than that. Without one of them YouTube still works for many videos, but not for all.
 
 ```sh
-sudo apt install ffmpeg
+sudo apt install ffmpeg   # on a Mac: brew install ffmpeg
 ```
 
 From a copy of this repository, with Blood 0.0.23 and clang 16 or later:
@@ -88,4 +88,4 @@ The plugin never reads the cookies of a browser.
 - 10 videos of a playlist at a time.
 - A piece of more than 10 minutes can start a few seconds early.
 - What is only published in a format that phones do not play is converted, up to 10 minutes of it.
-- It works on Linux, on x86-64 and arm64.
+- It works on Linux, on x86-64 and arm64, and on macOS.
