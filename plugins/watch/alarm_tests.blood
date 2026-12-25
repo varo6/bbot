@@ -1,0 +1,89 @@
+namespace watch
+
+priv const MINUTE: i64 = 60
+
+/// Feeds one reading a minute and says what the owner heard, one letter per reading: `A`lert,
+/// `R`ecovery, `r`eminder or `.`.
+priv fn heard(marks: str) -> str {
+    let a = Alarm {}
+    let rule = Rule.standard(CONFIRM)
+    let now: i64 = 1_000_000
+    let out: str = ""
+    for c in marks.chars() {
+        now += MINUTE
+        a.observe(now, if c == 'x' { .Bad } else if c == '~' { .Between } else if c == '?' { .Unknown } else { .Good }, rule, false)
+        let news = a.due(now, rule)
+        out.push(match news { .None => ".", .Some(.Alert) => "A", .Some(.Reminder) => "r", .Some(.Recovery) => "R" })
+        if news.is_some() { a.heard(now) }
+    }
+    out
+}
+
+test "one message when it goes bad and one when it is over" {
+    assert heard("--xxxx-------") == "...A.....R..."
+    // One bad reading is nothing, and one good reading does not end anything.
+    assert heard("-x-x-x-x-") == "........."
+    assert heard("-xx-xx-xx-xx----") == "..A............R"
+    // Near the limit it stays as it was.
+    assert heard("~~xx~~~~~----") == "...A........R"
+    // No reading changes nothing, and does not delay anything either.
+    assert heard("x?x???----") == "..A......R"
+}
+
+test "what comes back again and again is told less and less" {
+    let round = "xx--------"
+    let text: str = ""
+    for _ in 0..60u64 { text.push(round) }
+    let said = heard(text)
+    let alerts: u64 = 0
+    for c in said.chars() { if c == 'A' { alerts += 1 } }
+    // 60 outages in 10 hours.
+    assert alerts <= 4
+    assert said.starts_with(".A...R....")
+}
+
+test "it insists once a day" {
+    let text: str = ""
+    for _ in 0..4320u64 { text.push("x") }
+    let said = heard(text)
+    let reminders: u64 = 0
+    for c in said.chars() { if c == 'r' { reminders += 1 } }
+    assert reminders == 2
+}
+
+test "a longer wait before the alert" {
+    let a = Alarm {}
+    let rule = Rule.standard(900)
+    for minute in 0i64..15 {
+        a.observe(1_000_000 + minute * MINUTE, .Bad, rule, false)
+        assert a.due(1_000_000 + minute * MINUTE, rule) is .None
+    }
+    a.observe(1_000_000 + 900, .Bad, rule, false)
+    assert a.phase == .Ill { since: 1_000_000, told: .None }
+}
+
+test "the length of a problem does not count the waiting" {
+    let a = Alarm {}
+    let rule = Rule.standard(CONFIRM)
+    for (at, mark) in [(100i64, Mark.Bad), (160, .Bad), (220, .Good), (280, .Good), (400, .Good)] {
+        a.observe(at, mark, rule, false)
+        if a.due(at, rule) is .Some(.Alert) { a.heard(at) }
+    }
+    assert a.phase == .Over { since: 100, until: 220, told: .Some(160) }
+}
+
+test "no clock and no saved state traps" {
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let a = Alarm { bad: t.draw<bool>(), run: t.draw<i64>(), ended: t.draw<i64>(), bouts: t.draw<u8>(), tried: t.draw<bool>(), phase: match t.pick(3) {
+            0 => .Well
+            1 => .Ill { since: t.draw<i64>(), told: .Some(t.draw<i64>()) }
+            _ => .Over { since: t.draw<i64>(), until: t.draw<i64>(), told: .None }
+        } }
+        for _ in 0..4u64 {
+            let now = t.draw<i64>()
+            a.observe(now, [Mark.Good, .Bad, .Between, .Unknown][t.pick(4)], Rule.standard(t.draw<i64>()), t.draw<bool>())
+            if a.due(now, Rule.standard(0)).is_some() { a.heard(now) }
+        }
+        (std.json.decode<Alarm>(std.json.encode(a)) ?? Alarm {}) == a
+    }
+}

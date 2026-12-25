@@ -1,0 +1,209 @@
+/// Every way a tick can go for one problem: any reading, any wait, muted or not, a Telegram that
+/// cannot be reached, and a plugin, a bbot or a machine that dies at any point. Only what is on disk
+/// survives a tick, so a restart is nothing special here.
+namespace watch
+
+/// The same machine with a short rule, so that every state can be visited.
+priv const SHORT: Rule = Rule { confirm: 1, settle: 2, repeat: 4, calm: 5, max_bouts: 1 }
+/// Older than this makes no difference to that rule.
+priv const OLD: i64 = 6
+/// Times are kept as if it were always this moment.
+priv const NOW: i64 = 100
+priv const AHEAD: i64 = 150
+
+/// Ways to do it that look reasonable and are wrong.
+@derive(Copy, Eq, Hash, Show)
+priv enum Way {
+    Right
+    /// Saves that the owner knows, and then sends.
+    SavesFirst
+    /// Does not look at whether it was sent.
+    TrustsTheSend
+    /// One reading is enough.
+    Hasty
+    /// Does not note that a message is on its way.
+    ForgetsTheTry
+    /// Does not keep its state when bbot restarts.
+    StartsOver
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Fate {
+    Works
+    DiesBeforeSaving
+    DiesBeforeSending
+    /// The message arrives, and the plugin does not live to note it.
+    DiesAfterSending
+    /// Telegram does not take it.
+    NotSent
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    Tick { mark: Mark, wait: i64, muted: bool, fate: Fate }
+    ClockBack
+}
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    /// On disk.
+    pub alarm: Alarm
+    /// What the owner believes after the messages so far.
+    pub believes_bad: bool = false
+    /// Counted apart from the code: what the readings on disk say, whether more than one in a row
+    /// says it, and for how long.
+    pub bad: bool = false
+    pub twice: bool = true
+    pub age: i64 = 0
+    /// The last tick had a reading, nothing muted it and nothing went wrong.
+    pub calm: bool = false
+    pub fault: Fault = .Nothing
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Fault { Nothing, AlertTooSoon, AlertTwice, RecoveryTooSoon, RecoveryFromNothing, ReminderFromNothing }
+
+@derive(Copy)
+priv struct AlarmModel { priv way: Way }
+
+priv fn fresh() -> Alarm { Alarm { run: NOW - OLD, ended: NOW - OLD } }
+
+/// How `t` looks after `wait`, or once the clock was set back when that is less than nothing.
+priv fn moment(t: i64, wait: i64) -> i64 { if wait < 0 { AHEAD } else { std.num.max<i64>(t - wait, NOW - OLD) } }
+
+/// The start of a problem is only for the text, so it does not make a state of its own.
+priv fn aged(a: Alarm, wait: i64) -> Alarm {
+    Alarm {
+        run: moment(a.run, wait)
+        ended: moment(a.ended, wait)
+        phase: match a.phase {
+            .Well => .Well
+            .Ill { told: .Some(t), .. } => .Ill { since: 0, told: .Some(moment(t, wait)) }
+            .Ill { .. } => .Ill { since: 0, told: .None }
+            .Over { told: .Some(t), .. } => .Over { since: 0, until: 0, told: .Some(moment(t, wait)) }
+            .Over { .. } => .Over { since: 0, until: 0, told: .None }
+        }
+        ..a
+    }
+}
+
+priv fn World.pass(mut w: World, wait: i64) {
+    if w.alarm.run > NOW { return }
+    w.alarm = aged(w.alarm, wait)
+    w.age = std.num.min<i64>(w.age + wait, OLD)
+}
+
+/// The owner reads a message. `known` is the state it was already in, which was not told in time.
+priv fn World.read(mut w: World, news: News, known: Phase, maybe_before: bool) {
+    match news {
+        .Alert => {
+            if w.believes_bad && !maybe_before { w.fault = .AlertTwice }
+            if !w.bad || !(w.twice || known is .Ill) { w.fault = .AlertTooSoon }
+            w.believes_bad = true
+        }
+        .Reminder => if !w.believes_bad { w.fault = .ReminderFromNothing }
+        .Recovery => {
+            if w.bad || !(w.twice || known is .Over) { w.fault = .RecoveryTooSoon }
+            if !w.believes_bad && !maybe_before && known is .Well { w.fault = .RecoveryFromNothing }
+            w.believes_bad = false
+        }
+    }
+}
+
+/// One tick, in the order of `tick.blood`.
+priv fn World.tick(mut w: World, way: Way, mark: Mark, muted: bool, fate: Fate) {
+    w.calm = false
+    if fate is .DiesBeforeSaving { return }
+    let a = w.alarm
+    let known = a.phase
+    a.observe(NOW, mark, if way is .Hasty { Rule { confirm: 0, ..SHORT } } else { SHORT }, muted)
+    if !(mark is .Unknown) {
+        let bad = mark is .Bad || (mark is .Between && known is .Ill)
+        w.twice = bad == w.bad
+        if !w.twice { w.age = 0 }
+        w.bad = bad
+    }
+    let news: Option<News> = if muted { .None } else { a.due(NOW, SHORT) }
+    if news is .Some(what) {
+        let maybe_before = a.tried
+        if !(way is .ForgetsTheTry) { a.tried = true }
+        if way is .SavesFirst { a.heard(NOW) }
+        if fate is .Works | .DiesAfterSending { w.read(what, known, maybe_before) }
+        if fate is .Works || (way is .TrustsTheSend && fate is .NotSent) { a.heard(NOW) }
+    }
+    w.alarm = aged(a, 0)
+    w.calm = fate is .Works && !muted && !(mark is .Unknown)
+}
+
+impl verify.Model<World, Act> for AlarmModel {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World { alarm: fresh() }) }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        if !(w.fault is .Nothing) { return }
+        out.push(.ClockBack)
+        for mark in [Mark.Good, .Bad, .Between, .Unknown] {
+            for wait in [1i64, 2, OLD] {
+                for muted in [false, true] {
+                    for fate in [Fate.Works, .DiesBeforeSaving, .DiesBeforeSending, .DiesAfterSending, .NotSent] {
+                        out.push(.Tick { mark, wait, muted, fate })
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, w: World, act: Act) -> Option<World> {
+        let next = w.clone()
+        match act {
+            .ClockBack => {
+                next.alarm = aged(w.alarm, -1)
+                next.age = 0
+                next.calm = false
+            }
+            .Tick { mark, wait, muted, fate } => {
+                next.pass(wait)
+                if m.way is .StartsOver && wait == OLD { next.alarm = fresh() }
+                next.tick(m.way, mark, muted, fate)
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let lasted = w.calm && w.twice
+        let fault = if lasted && w.bad && w.age >= SHORT.confirm && !w.believes_bad {
+            "alert_lost"
+        } else if lasted && !w.bad && w.age >= SHORT.settle * 2 && w.believes_bad {
+            "recovery_lost"
+        } else {
+            match w.fault {
+                .Nothing => return
+                .AlertTooSoon => "alert_too_soon"
+                .AlertTwice => "alert_twice"
+                .RecoveryTooSoon => "recovery_too_soon"
+                .RecoveryFromNothing => "recovery_from_nothing"
+                .ReminderFromNothing => "reminder_from_nothing"
+            }
+        }
+        broken.push(verify.FailureId.invariant("alarm", .Custom(fault)))
+    }
+}
+
+impl verify.Named<Act> for AlarmModel {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+priv fn alarm_proof(way: Way) -> verify.Proof<Act> {
+    verify.spec<AlarmModel, World, Act>(AlarmModel { way }).try_explore(.{ name: "watch_alarm" }).verdict
+}
+
+test "exhaustive model: no alert is lost, none comes twice without a reason, and every alert has its end" {
+    alarm_proof(.Right).assert_proved()
+    verify.assert_all_break([
+        verify.breaks("saves_first", alarm_proof(.SavesFirst), .{ kind: .Some(.Custom("alert_lost")) }),
+        verify.breaks("trusts_the_send", alarm_proof(.TrustsTheSend), .{ kind: .Some(.Custom("alert_lost")) }),
+        verify.breaks("hasty", alarm_proof(.Hasty), .{ kind: .Some(.Custom("alert_too_soon")) }),
+        verify.breaks("forgets_the_try", alarm_proof(.ForgetsTheTry), .{ kind: .Some(.Custom("alert_twice")) }),
+        verify.breaks("starts_over", alarm_proof(.StartsOver), .{ kind: .Some(.Custom("alert_lost")) }),
+    ])
+}
