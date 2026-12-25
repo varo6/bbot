@@ -1,0 +1,126 @@
+namespace sdk
+
+@derive(std.Json, Eq, Show)
+priv struct TestCfg {
+    pub greeting: str = "Hello"
+    pub repeat: u64 = 1
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GreetArgs {
+    pub city: str
+    pub days: u64 = 1
+}
+
+priv layer EchoPlugin: Plugin needs { std.sys.Fs } {
+    fn check(_ctx: Context) -> Reply {
+        Reply.ok()
+    }
+
+    fn command(ctx: Context, _name: str, text: str) -> Reply {
+        let cfg = ctx.config<TestCfg>() catch { e => return Reply.err(e.message) }
+        let target = text.trim()
+        let who = if target.is_empty() { "world" } else { target }
+        Reply.text("${cfg.greeting}, ${who}!")
+    }
+
+    fn tool(ctx: Context, name: str, input: Input) -> Reply {
+        if name != "forecast" {
+            return Reply.err("unknown tool: ${name}")
+        }
+        let args = input.decode<GreetArgs>() catch { e => return Reply.err(e.message) }
+        ctx.write_data_text("last.txt", args.city) catch { e => return Reply.err(e.message) }
+        Reply.text("${args.city} (${args.days}d)")
+    }
+
+    fn tick(ctx: Context) -> Reply {
+        if (ctx.data_exists("last.txt") ?? false) {
+            let last = ctx.read_data_text("last.txt") catch { e => return Reply.err(e.message) }
+            Reply.ask("Check updates for ${last}")
+        } else {
+            Reply.ok()
+        }
+    }
+}
+
+priv layer MinimalPlugin: Plugin {}
+
+test "decode_request and encode_reply handle all event kinds" {
+    let req = decode_request(r#"{"api":1,"kind":"tool","name":"forecast","text":"","chat":42,"input":{"city":"Madrid","days":3}}"#)?
+    assert req.api == 1
+    assert req.kind == .Tool
+    assert req.name == "forecast"
+    assert req.chat == 42
+    assert req.input.get_str("city") == .Some("Madrid")
+    assert req.input.get_u64("days") == .Some(3)
+
+    let args = req.input.decode<GreetArgs>()?
+    assert args == GreetArgs { city: "Madrid", days: 3 }
+
+    assert encode_reply(Reply.text("hi")) == r#"{"text":"hi","ask":"","error":""}"#
+    assert encode_reply(Reply.ask("next")) == r#"{"text":"","ask":"next","error":""}"#
+    assert encode_reply(Reply.err("boom")) == r#"{"text":"","ask":"","error":"boom"}"#
+
+    for bad in ["", "[]", r#"{"api":2,"kind":"check"}"#, r#"{"api":1,"kind":"bogus"}"#, r#"{"api":1,"kind":"tool","input":123}"#] {
+        assert (try decode_request(bad)).is_err()
+    }
+}
+
+test "context provides typed config and safe data folder access" {
+    provide { std.sys.MemFs } {
+        let ctx = Context.for_test(r#"{"greeting":"Hola","repeat":2}"#, "/plugin/data")
+        let cfg = ctx.config<TestCfg>()?
+        assert cfg == TestCfg { greeting: "Hola", repeat: 2 }
+        assert ctx.config_str("greeting") == .Some("Hola")
+        assert ctx.config_str("missing") == .None
+
+        // Empty config falls back to struct defaults.
+        let empty_ctx = Context.for_test("", "/plugin/data")
+        assert empty_ctx.config<TestCfg>()? == TestCfg { greeting: "Hello", repeat: 1 }
+
+        // Path traversal is refused.
+        assert (try ctx.data_path("../secret")).is_err()
+        assert (try ctx.data_path("/etc/passwd")).is_err()
+        assert (try ctx.data_path("")).is_err()
+
+        assert !(ctx.data_exists("notes/today.txt")?)
+        ctx.write_data_text("notes/today.txt", "sunny")?
+        assert ctx.data_exists("notes/today.txt")?
+        assert ctx.read_data_text("notes/today.txt")? == "sunny"
+    }
+}
+
+test "dispatch routes check, command, tool and tick through Plugin layer" {
+    provide { std.sys.MemFs, EchoPlugin } {
+        let ctx = Context.for_test(r#"{"greeting":"Hi"}"#, "/data")
+        assert dispatch(ctx, Request.check()) == Reply.ok()
+        assert dispatch(ctx, Request.command("hello", "Ada")) == Reply.text("Hi, Ada!")
+        let inp = Input.from_json(r#"{"city":"Madrid","days":2}"#)?
+        assert dispatch(ctx, Request.tool("forecast", move inp)) == Reply.text("Madrid (2d)")
+        assert dispatch(ctx, Request.tick()) == Reply.ask("Check updates for Madrid")
+    }
+
+    provide { MinimalPlugin } {
+        let ctx = Context.for_test()
+        assert dispatch(ctx, Request.check()) == Reply.ok()
+        assert dispatch(ctx, Request.tick()) == Reply.ok()
+        assert !dispatch(ctx, Request.command("nope", "")).error.is_empty()
+        assert !dispatch(ctx, Request.tool("nope", Input.empty())).error.is_empty()
+    }
+}
+
+test "sdk.run reads env, config, stdin and writes reply JSON to stdout" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, EchoPlugin } {
+        std.sys.Fs.make_dir_all("/p/data")?
+        std.sys.write_text("/p/config.json", r#"{"greeting":"Hey"}"#)?
+        std.sys.Env.Test.set("BBOT_PLUGIN_CONFIG", "/p/config.json")
+        std.sys.Env.Test.set("BBOT_PLUGIN_DATA", "/p/data")
+        std.sys.Env.Test.set("BBOT_BIN", "/usr/local/bin/bbot")
+        std.sys.Stdio.Capture.feed_text(r#"{"api":1,"kind":"command","name":"hello","text":"bbot","chat":7,"input":{}}"#)
+
+        let code = run()
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "{\"text\":\"Hey, bbot!\",\"ask\":\"\",\"error\":\"\"}\n"
+    }
+}

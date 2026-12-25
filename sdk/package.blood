@@ -1,4 +1,5 @@
 Package {
     name: "sdk"
     caps: []
+    test_caps: [.Fs]
 }
