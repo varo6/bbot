@@ -84,3 +84,10 @@ test "the rest of a turn is recognized as one" {
 test "an agent without plugins knows what each ready one does" {
     for p in ready_plugins() { assert starter_note().contains("\n- ${p.name}: ${p.description}") }
 }
+
+test "an agent is told to have bbot ask for a secret, and never to ask itself" {
+    let prompt = system_prompt("/h", "/b/bbot", "")
+    assert prompt.contains("never ask the owner to write one to you") && prompt.contains("`/b/bbot plugin config NAME ask KEY --why TEXT`")
+    let guide = workspace_guide("/b/bbot")
+    assert guide.contains("`/b/bbot plugin config NAME ask KEY --why TEXT`") && guide.contains("not end-to-end encrypted")
+}

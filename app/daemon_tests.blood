@@ -35,7 +35,7 @@ priv fn Rig.close(move r: Rig) {
 priv fn Rig.message(mut r: Rig, id: i64, text: str)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
-    on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Message, chat_id: 42, sender_id: .Some(42), text: text.clone() }, file: "" })
+    on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Message, chat_id: 42, sender_id: .Some(42), message_id: .Some(id), text: text.clone() }, file: "" })
 }
 
 priv fn Rig.press(mut r: Rig, id: i64, data: str)
@@ -62,10 +62,11 @@ priv fn Rig.sent(r: Rig) -> str {
     let out = ""
     for post in r.d.outbox {
         match post {
-            .Say { at, text, keyboard } => {
-                out.push("to ${at.chat}: $text")
+            .Say { at, text, keyboard, wants_reply } => {
+                out.push("to ${at.chat}${if wants_reply { ", to answer" } else { "" }}: $text")
                 for row in keyboard { for b in row { out.push(" [${b.callback_data}]") } }
             }
+            .Erase { at, message, text } => out.push("erase $message in ${at.chat}: $text")
             .Menu { commands } => for c in commands { out.push("/${c.command} ") }
             .Pressed { callback } => out.push("pressed $callback")
             .Start { job } => out.push("start ${job.turn}")
@@ -901,5 +902,310 @@ test "run_due waits WAKE_NS before rescanning plugins" {
             assert r.d.plugins.len() == 1
             r.close()
         }
+    }
+}
+
+priv const SECRET: str = "/hunter2 _x_"
+
+/// A rig with a plugin that has a secret setting, and an agent at work in the private chat.
+priv fn secret_rig(home: str) -> Rig needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, PluginError } {
+    let src = std.path.join(home, "src")
+    std.sys.Fs.make_dir_all(src)?
+    std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"post","version":"1.0","commands":[{"name":"letters"}],"config":[{"key":"email"},{"key":"password","secret":true},{"key":"token","secret":true}],"run":["sh","-c","cat >/dev/null; echo '{}'"]}"#)?
+    let r = rig(home)
+    let failed: Option<PluginError> = try { let _ = r.d.store.install(src)?; .None } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        r.close()
+        fail move e
+    }
+    r.message(1, "read my letters")
+    let _ = r.next_turn()
+    r
+}
+
+/// Does as the agent of a turn that is running: `bbot plugin config post ask ARGS`. Returns why not, or nothing.
+priv fn Rig.ask_secret(r: Rig, chat: u64, turn: u64, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let env = std.sys.EnvPatch.new().set("BBOT_TURN", turn_path(r.d, chat, turn)) catch { std.Malformed { .. } => return "bad name" }
+    provide { std.sys.Env.Overlay(move env) } {
+        let failed: Option<str> = try { ask_secret(r.d.store, "post", args)?; .None } catch {
+            Failure { message } => .Some(message)
+            e => .Some("$e")
+        }
+        failed ?? ""
+    }
+}
+
+/// Ends the turn and lets the loop look at what is due.
+priv fn Rig.end(mut r: Rig, chat: u64, turn: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    on_event(mut r.d, r.q, .Ended { chat, turn })
+    run_due(mut r.d, r.q)
+}
+
+priv fn Rig.is_set(r: Rig, key: str) -> bool needs { std.sys.Fs } {
+    ((try r.d.store.config_list("post")).ok() ?? []).any({ e => e.key == key && e.is_set })
+}
+
+/// The files below `dir` that have `text` in them.
+priv fn files_with(dir: str, text: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind is .Dir { out.append_move(files_with(path, text)) } else if (std.sys.Fs.read_text(path) ?? "").contains(text) { out.push(path) }
+    }
+    out
+}
+
+/// A `?` would skip `Rig.close`.
+priv fn put(path: str, text: str) needs { std.sys.Fs } { assert (try std.sys.write_text(path, text)).is_ok() }
+
+priv fn in_group(id: i64, text: str) -> Event {
+    .Incoming { update: core.Update { update_id: id, kind: .Message, chat_id: -100, sender_id: .Some(42), message_id: .Some(id), text: text.clone() }, file: "" }
+}
+
+test "a secret goes to its setting and nowhere else, and the agent only hears that it is there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        assert r.ask_secret(0, 1, ["password", "--why", "to read your letters"]) == ""
+        // Nothing before the turn is over: its answer explains what is asked.
+        assert !r.sent().contains("asks for a secret")
+        r.end(0, 1)
+        assert r.sent().contains("to 42: 🔐 **bbot asks for a secret**") && r.sent().contains("`to read your letters`")
+        assert r.sent().contains(" [secret:write:1] [secret:cancel:1]") && r.next_turn() is .None
+
+        r.press(2, "secret:write:1")
+        assert r.sent().contains("to 42, to answer: 🔐")
+        // Another agent at work does not get it either, nor is it a command.
+        r.message(3, SECRET)
+        assert r.sent().contains("erase 3 in 42: ✅ `password` of **post** is saved.")
+        let next = r.next_turn()
+        assert next is .Some(j) && j.request.prompt == core.secret_saved_prompt(core.SecretAsk { plugin: "post", key: "password", why: "to read your letters" })
+        assert next is .Some(j) && !j.request.prompt.contains(SECRET) && !j.request.system.contains(SECRET)
+        assert !r.sent().contains(SECRET)
+        let config = std.path.join(dir.path(), "plugins/post/config.json")
+        assert (std.sys.Fs.read_text(config) ?? "").contains("\"$SECRET\"") && (try std.sys.Fs.stat(config)) is .Ok(stat) && stat.mode % 0o1000 == 0o600
+        assert files_with(dir.path(), "hunter2") == [config]
+
+        // It worked once. What comes after it is for the agent, and the button does nothing.
+        r.end(0, 2)
+        r.message(4, "thanks")
+        assert r.next_turn() is .Some(j) && j.request.prompt == "thanks"
+        r.press(5, "secret:write:1")
+        assert r.sent().contains("That request is over.") && !r.d.state.secrets.armed
+        r.close()
+    }
+}
+
+test "an agent can only ask for a secret setting, and only while it answers the owner" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        assert r.ask_secret(0, 1, ["email", "--why", "x"]).contains("`email` is not a secret setting of post")
+        assert r.ask_secret(0, 1, ["password"]).contains("usage:")
+        assert r.ask_secret(0, 9, ["password", "--why", "x"]).contains("the turn of this agent is over")
+        let outside: str = try { ask_secret(r.d.store, "post", ["password", "--why", "x"])?; "" } catch { Failure { message } => message, e => "$e" }
+        assert std.sys.Env.var_non_empty("BBOT_TURN").is_some() || outside.contains("Only an agent")
+
+        // What it writes there without the command is checked too, and a link is not followed.
+        let folder = turn_path(r.d, 0, 1)
+        put(std.path.join(folder, "secret-post.email"), "x")
+        put(std.path.join(folder, "secret-gone.password"), "x")
+        assert (try std.sys.Fs.symlink(std.path.join(dir.path(), "src/plugin.json"), std.path.join(folder, "secret-post.token"))).is_ok()
+        r.end(0, 1)
+        for _ in 0..3 { run_due(mut r.d, r.q) }
+        assert !r.sent().contains("asks for a secret") && r.sent().contains("is not a secret setting") && r.d.state.secrets.open is .None
+        r.close()
+    }
+}
+
+test "nobody answers for the owner, and a group never sees the request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        on_event(mut r.d, r.q, in_group(2, "read them here"))
+        let _ = r.next_turn()
+        assert r.ask_secret(1, 1, ["password", "--why", "x"]) == ""
+        r.end(1, 1)
+        assert r.sent().contains("to -100: 🔐 I ask you for `password` of **post** in your private chat with me.")
+        assert r.sent().contains("to 42: 🔐 **bbot asks for a secret**") && !r.sent().contains("to -100: 🔐 **bbot")
+        r.press(3, "secret:write:1")
+        on_event(mut r.d, r.q, in_group(4, "hello all"))
+        assert !r.is_set("password") && r.d.state.secrets.armed
+        assert r.next_turn() is .Some(j) && j.request.prompt == "hello all"
+        // The turn that goes on is one of the chat that asked.
+        r.message(5, SECRET)
+        assert r.is_set("password") && r.d.turns[1].queue.len() == 1 && r.d.turns[0].queue.is_empty()
+        r.close()
+    }
+}
+
+test "a secret written before a restart, or too late, still reaches no agent" {
+    provide { std.sys.Host } {
+        for in_time in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+            defer dir.close() ?? ()
+            let r = secret_rig(dir.path())?
+            let _ = r.ask_secret(0, 1, ["password", "--why", "x"])
+            r.end(0, 1)
+            r.press(2, "secret:write:1")
+            r.close()
+
+            let next = rig(dir.path())
+            next.d.state = saved(dir.path())
+            for c in next.d.state.chats {
+                next.d.turns.push(core.ChatState { session: c.session.clone() })
+                next.d.rests.push([])
+            }
+            assert next.d.state.secrets.armed
+            if !in_time {
+                next.d.state.secrets.until = 1
+                run_due(mut next.d, next.q)
+                assert next.sent().contains("⌛ The request for `password` of **post** ran out of time.")
+            }
+            next.message(3, SECRET)
+            assert next.is_set("password") == in_time && !next.sent().contains(SECRET)
+            let turn = next.next_turn()
+            assert turn.is_some() == in_time
+            if !in_time {
+                assert next.sent().contains("erase 3 in 42: I did not use what you wrote or pass it on")
+                assert files_with(dir.path(), "hunter2").is_empty()
+                next.message(4, "good morning")
+                assert next.next_turn() is .Some(j) && j.request.prompt == "good morning"
+            }
+            next.close()
+        }
+    }
+}
+
+test "the owner can say no, by the button, a word or a new conversation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        let turn: u64 = 1
+        let id: i64 = 10
+        for way in ["secret:cancel:1", "cancela", "/stop", "/new"] {
+            assert r.ask_secret(0, turn, ["password", "--why", "x"]) == ""
+            r.end(0, turn)
+            r.d.outbox.clear()
+            r.press(id, "secret:write:${turn}")
+            if way.starts_with("secret") { r.press(id + 1, way) } else { r.message(id + 1, way) }
+            assert r.sent().contains("over") && r.d.state.secrets.open is .None && !r.is_set("password")
+            assert r.next_turn() is .None
+            // They said no, so what they write now is meant for the agent.
+            r.message(id + 2, "go on")
+            assert r.next_turn() is .Some(j) && j.request.prompt == "go on"
+            turn += 1
+            id += 10
+        }
+        r.close()
+    }
+}
+
+test "what cannot be the secret is deleted and asked for again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        let _ = r.ask_secret(0, 1, ["password", "--why", "x"])
+        r.end(0, 1)
+        r.press(2, "secret:write:1")
+        let photo = std.path.join(dir.path(), "3-photo.jpg")
+        put(photo, "hunter2")
+        on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 3, kind: .Message, chat_id: 42, sender_id: .Some(42), message_id: .Some(3), attachment: .Some(core.Attachment { kind: .Photo, file_id: "x" }) }, file: photo.clone() })
+        on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 4, kind: .Message, chat_id: 42, sender_id: .Some(42), message_id: .Some(4), text: "hunter2", formatted: true }, file: "" })
+        assert r.sent().contains("erase 3 in 42: Nothing was saved: a file") && r.sent().contains("erase 4 in 42: Nothing was saved: Telegram")
+        assert (try std.sys.Fs.exists(photo)).ok() == .Some(false) && r.d.state.secrets.armed && !r.is_set("password") && r.next_turn() is .None
+
+        // Telegram cuts a long one in two, and neither half gets anywhere.
+        r.message(5, "x".repeat(4_096))
+        r.message(6, "the other half")
+        assert r.sent().contains("too long for one message") && r.sent().contains("erase 5 in 42") && r.sent().contains("erase 6 in 42")
+        assert !r.is_set("password") && r.next_turn() is .None
+        r.close()
+    }
+}
+
+test "commands work while bbot waits, and an answer to an old request is not passed on" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        r.message(2, "/secret")
+        assert r.sent().contains(core.NO_SECRET_OPEN)
+        let _ = r.ask_secret(0, 1, ["password", "--why", "x"])
+        r.end(0, 1)
+        r.press(3, "secret:write:1")
+        r.d.outbox.clear()
+        r.message(4, "/status")
+        r.message(5, "/letters today")
+        r.message(6, "/secret")
+        assert r.d.state.secrets.armed && r.d.calls == 1 && r.sent().contains("**bbot ${core.VERSION}**") && r.sent().contains("[secret:write:1]")
+        r.message(7, SECRET)
+        let _ = r.next_turn()
+
+        let late = core.Update { update_id: 8, kind: .Message, chat_id: 42, sender_id: .Some(42), message_id: .Some(8), text: "hunter3", reply_to_text: "🔐 bbot asks for a secret" }
+        on_event(mut r.d, r.q, .Incoming { update: late, file: "" })
+        assert r.sent().contains("erase 8 in 42") && r.d.turns[0].queue.is_empty() && files_with(dir.path(), "hunter3").is_empty()
+        r.close()
+    }
+}
+
+test "several secrets are asked for one by one, and one turn goes on after the last" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        assert r.ask_secret(0, 1, ["password", "--why", "x"]) == "" && r.ask_secret(0, 1, ["token", "--why", "y"]) == ""
+        r.end(0, 1)
+        let first = if r.d.state.secrets.open is .Some(o) { o.ask.key.clone() } else { "" }
+        assert r.sent().contains("[secret:write:1]") && !r.sent().contains("[secret:write:2]")
+        r.press(2, "secret:write:1")
+        r.message(3, "one")
+        assert r.is_set(first) && r.next_turn() is .None
+        run_due(mut r.d, r.q)
+        assert r.sent().contains("[secret:write:2]")
+        r.press(4, "secret:write:2")
+        r.message(5, "two")
+        assert r.is_set("password") && r.is_set("token") && r.next_turn().is_some()
+        r.close()
+    }
+}
+
+test "a secret that cannot be saved is deleted all the same, and the error does not carry it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        let _ = r.ask_secret(0, 1, ["password", "--why", "x"])
+        r.end(0, 1)
+        r.press(2, "secret:write:1")
+        put(std.path.join(dir.path(), "plugins/post/config.json"), "{ not json")
+        r.message(3, SECRET)
+        assert r.sent().contains("erase 3 in 42: ⚠️ `password` of **post** was not saved:") && !r.sent().contains("hunter2")
+        assert r.next_turn() is .None && files_with(dir.path(), "hunter2").is_empty()
+        r.close()
+    }
+}
+
+test "a request that a killed daemon had begun is not made twice, and a stopped one is not made" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        assert r.ask_secret(0, 1, ["password", "--why", "x"]) == "" && r.ask(0, 1, ["model", "opus", "--then", "go on"]) == ""
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
+        // The folder stays for the rest of the turn, and would be read again after a restart.
+        let again = close_turn("${turn_path(r.d, 0, 1)}$OVER")
+        assert again.asks.len() == 1 && again.secrets.is_empty() && r.d.state.secrets.waiting.len() == 1
+
+        let _ = r.next_turn()
+        assert r.ask_secret(0, 2, ["token", "--why", "x"]) == ""
+        r.message(3, "/stop")
+        assert r.sent().contains("Not done, because you stopped the agent: ask you for `token` of **post**") && r.d.state.secrets.waiting.len() == 1
+        r.close()
     }
 }

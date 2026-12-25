@@ -2,6 +2,11 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Unreleased
+
+- When a plugin needs a password, a token or an API key, the agent can have bbot ask you for it in the chat. Press the button and write it: bbot saves it in the plugin and deletes your message, and neither the agent nor the model gets to see it. Telegram does, so the message also tells you how to set it in a terminal instead.
+- `/secret` shows what bbot is asking you for, if anything, so you can tell a real request from a false one.
+
 ## 0.1.13
 
 - New plugin t3code: see, read, answer and start your T3 Code threads from Telegram, and hear when one finishes, fails or waits for an answer.

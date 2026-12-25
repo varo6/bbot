@@ -123,3 +123,15 @@ test "the final answer outlives an outage" {
         }
     }
 }
+
+test "the owner hears whether the message with a secret is gone" {
+    for (reply, told) in [(stub_ok_json(200, OK), "Saved. I deleted your message."), (stub_ok_json(400, GONE), "I could not delete your message.")] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+            provide { ScriptedReplies([reply.clone(), stub_ok_json(200, SENT)]) } {
+                erase(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, 7, "Saved.")
+                let (methods, last) = calls()
+                assert methods == "deleteMessage sendMessage " && last.contains(told)
+            }
+        }
+    }
+}

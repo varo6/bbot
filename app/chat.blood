@@ -62,20 +62,28 @@ pub fn open_turn(folder: str, may_leave_rest: bool) needs { std.sys.Fs } fails {
 }
 
 /// What a turn asked for, in the order in which it is to be done.
-pub struct Asked { pub folder: str, pub asks: Vec<core.ChatAsk> }
+pub struct Asked { pub folder: str, pub asks: Vec<core.ChatAsk> = [], pub secrets: Vec<core.SecretAsk> = [] }
 
 /// Closes the folder of a turn. What is in it stays until [[Asked.discard]], so that a daemon killed
 /// on the way does it after its restart.
 pub fn close_turn(folder: str) -> Asked needs { std.sys.Fs } {
     let over = if folder.ends_with(OVER) { folder.clone() } else { "$folder$OVER" }
     // In one step: `bbot chat` either came in time or fails.
-    if over != folder && (try std.sys.Fs.rename(folder, over)) is .Err(_) { return Asked { folder: over, asks: [] } }
+    if over != folder && (try std.sys.Fs.rename(folder, over)) is .Err(_) { return Asked { folder: over } }
     let asks: Vec<core.ChatAsk> = []
     for name in core.CHAT_ASKS {
         let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(over, name), 2 * core.MAX_ASK_BYTES)).ok() ?? continue
         if core.ChatAsk.decode(name, bytes.view_of()) is .Some(ask) { asks.push(ask) }
     }
-    Asked { folder: over, asks }
+    let secrets: Vec<core.SecretAsk> = []
+    for entry in (try std.sys.Fs.list(over)).ok() ?? [] {
+        // One more than can wait is enough to find out that there are too many.
+        if secrets.len() > core.MAX_WAITING_SECRETS { break }
+        if !entry.name.starts_with(core.SECRET_FILE) { continue }
+        let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(over, entry.name), core.MAX_ASK_BYTES)).ok() ?? continue
+        if core.SecretAsk.decode(entry.name, bytes.view_of()) is .Some(ask) { secrets.push(ask) }
+    }
+    Asked { folder: over, asks, secrets }
 }
 
 pub fn Asked.discard(a: Asked) needs { std.sys.Fs } { discard_tree(a.folder) }
@@ -142,6 +150,26 @@ pub fn chat_command(store: PluginStore, args: [str])
     }
     let then = if ask.rest.is_empty() { "" } else { " Then a new turn does the rest: leave that work to it." }
     print("Noted: ${"${ask.name} ${ask.value}".trim()}. bbot does it when your turn ends and says so in the chat.$then")
+}
+
+/// `bbot plugin config NAME ask KEY --why TEXT`, for the agent of a running turn. The owner is asked by
+/// the daemon, so nothing here ever has the secret.
+pub fn ask_secret(store: PluginStore, plugin: str, args: [str])
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Failure, PluginError }
+{
+    let .Some(ask) = core.SecretAsk.parse(plugin, args) else {
+        fail Failure { message: "usage: ${store.bbot_bin} plugin config NAME ask KEY --why TEXT" }
+    }
+    let folder = std.sys.Env.var(TURN_VAR) ?? ""
+    if core.turn_folder_chat(std.path.file_name(folder) ?? "") is .None {
+        fail Failure { message: "Only an agent that is answering the owner in a chat can ask. Here, set it with: ${store.bbot_bin} plugin config $plugin set ${ask.key}" }
+    }
+    if ask.refusal(store.get(plugin)?.manifest) is .Some(why) { fail Failure { message: "Nothing was asked. $why" } }
+    write_private(std.path.join(folder, ask.file()), ask.why) catch {
+        e => fail Failure { message: if e.kind is .NotFound { "Nothing was asked: the turn of this agent is over" } else { "Nothing was asked: $e" } }
+    }
+    print(core.secret_noted(ask, store.bbot_bin))
 }
 
 priv fn print_status(store: PluginStore, chat: i64, thread: i64)

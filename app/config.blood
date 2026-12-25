@@ -35,6 +35,8 @@ pub struct State {
     pub announced: str = ""
     /// The version that ran last, to tell the owner about an update that worked.
     pub version: str = ""
+    /// The secrets that agents asked for, but never what the owner answered.
+    pub secrets: core.SecretDesk = core.SecretDesk {}
 }
 
 @derive(Show)

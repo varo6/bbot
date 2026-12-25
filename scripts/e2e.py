@@ -34,6 +34,7 @@ import json, os, shlex, subprocess, sys, time
 from pathlib import Path
 root = Path(__file__).resolve().parents[2]
 prompt = sys.stdin.read()
+with open(root / "seen", "a") as f: f.write(json.dumps([sys.argv, prompt]) + "\n")
 def emit(o): print(json.dumps(o), flush=True)
 def text(t): emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}, "parent_tool_use_id": None})
 emit({"type": "system", "subtype": "init", "session_id": "s1"})
@@ -48,6 +49,10 @@ elif "INSTALL" in prompt:
     for args in (["plugin", "install", str(root / "echo")], ["call", "echo", "shout", '{"text":"hi"}']):
         done = subprocess.run([bbot, *args], capture_output=True, text=True)
         text(done.stdout + done.stderr)
+elif "SECRET " in prompt:
+    bbot = str(root / ".bbot/bin/bbot")
+    done = subprocess.run([bbot, "plugin", "config", *shlex.split(prompt.split("SECRET ")[1])], capture_output=True, text=True)
+    text(done.stdout + done.stderr)
 elif "CHAT " in prompt:
     bbot = str(root / ".bbot/bin/bbot")
     done = subprocess.run([bbot, "chat", *shlex.split(prompt.split("CHAT ")[1])], capture_output=True, text=True)
@@ -64,6 +69,7 @@ MANIFEST = {
     "build": ["perl", "-MPOSIX", "-e", "if (!fork) { setsid; open(F, '>', '../../../stray'); print F $$; close F; exec 'sleep', '300' } sleep 1"],
     "commands": [{"name": "echo", "description": "echo"}],
     "tools": [{"name": "shout", "description": "shout", "input": {"text": "words"}}],
+    "config": [{"key": "password", "secret": True}],
 }
 PLUGIN = """#!/usr/bin/env python3
 import json, sys
@@ -77,7 +83,7 @@ class World:
 
     def __init__(self):
         self.seen = threading.Condition()
-        self.updates, self.said, self.files = [], [], {}
+        self.updates, self.said, self.deleted, self.files = [], [], [], {}
 
 
 def serve(world):
@@ -112,6 +118,8 @@ def serve(world):
                         world.said.append(data["text"])
                         world.seen.notify_all()
                         result = {"message_id": len(world.said)}
+                    case "deleteMessage":
+                        world.deleted.append(data["message_id"])
             self.answer(json.dumps({"ok": True, "result": result}).encode())
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -183,6 +191,20 @@ def install_by_name(bbot, env, name):
     print(f"ok: plugin install {name} -> {said}")
 
 
+def give_secret(world, root):
+    """The agent asks, the owner answers, and the value is in the settings of the plugin and nowhere else."""
+    secret = "/s3cret_*x*"
+    ask(world, "SECRET echo ask password --why 'to shout louder'", "<code>to shout louder</code>")
+    ask(world, "secret:write:1", "Your next message", button=True)
+    ask(world, secret, "is saved. I deleted your message.")
+    assert world.deleted == [len(world.updates)], world.deleted
+    until("a new turn goes on", lambda: "it is saved. You do not get to see it" in (root / "seen").read_text())
+    ask(world, "SECRET echo", "password = ***")
+    holds = [str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and secret.encode() in p.read_bytes()]
+    assert holds == [".bbot/plugins/echo/config.json"], holds
+    assert not any(secret in said for said in world.said)
+
+
 def service_pid():
     shown = subprocess.run(["launchctl", "print", SERVICE], capture_output=True, text=True).stdout
     found = re.search(r"^\tpid = (\d+)", shown, re.M)
@@ -224,12 +246,13 @@ def main():
             subprocess.run(["launchctl", "setenv", "BBOT_TELEGRAM_API", url], check=True)
             subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(root / "Library/LaunchAgents/bbot.plist")], check=True)
         else:
-            daemon = subprocess.Popen([str(home / "bin/bbot"), "run"], env=env)
+            daemon = subprocess.Popen([str(home / "bin/bbot"), "run"], env=env, stderr=open(home / "bbot.log", "w"))
         until("a new bbot offers to recommend plugins", lambda: any("recommend a few" in said for said in world.said))
         ask(world, "recommend", "Good ones to start with", button=True)
         ask(world, "hello", "you said hello")
         ask(world, "INSTALL", "LOUD HI")
         ask(world, "/echo again", "LOUD AGAIN")
+        give_secret(world, root)
         until("what the build left behind is gone", lambda: is_gone((root / "stray").read_text()))
         ask(world, "/plugins", "Ready to install")
         ask(world, "add:remind", "New plugin", button=True)
@@ -265,11 +288,11 @@ def main():
         if MAC:
             subprocess.run(["launchctl", "bootout", SERVICE], capture_output=True)
             subprocess.run(["launchctl", "unsetenv", "BBOT_TELEGRAM_API"])
-            if (home / "bbot.log").exists():
-                print("--- bbot.log\n" + (home / "bbot.log").read_text())
         if daemon:
             daemon.kill()
             daemon.wait()
+        if (home / "bbot.log").exists():
+            print("--- bbot.log\n" + (home / "bbot.log").read_text())
         shutil.rmtree(root)
 
 

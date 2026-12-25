@@ -21,7 +21,7 @@ pub const PLUGIN_MAX_REPLY_BYTES: u64 = 1_048_576
 pub const SECRET_MASK: str = "***"
 
 /// Slash commands reserved by the bbot core (without leading `/`).
-pub const CORE_COMMANDS: [str; 11] = [
+pub const CORE_COMMANDS: [str; 12] = [
     "start",
     "new",
     "stop",
@@ -30,6 +30,7 @@ pub const CORE_COMMANDS: [str; 11] = [
     "effort",
     "cd",
     "plugins",
+    "secret",
     "update",
     "status",
     "help",

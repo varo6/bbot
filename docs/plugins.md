@@ -13,7 +13,7 @@ bbot runs one process per event, writes one JSON object to stdin, reads one JSON
 - **Note for the agents:** what a plugin writes to `prompt.md` in its data folder is added to the instructions of every conversation, up to 1,200 bytes. It costs tokens in all of them, so keep it for what must always count, and never put text from outside in it.
 - **Limits:** 60 seconds per invocation, 1 MiB maximum stdout reply. On timeout, oversized reply, or exit, bbot kills the entire process group. The reply counts when the program exits, so a child left in the background does not delay it, but does not survive either.
 - **Systems:** bbot runs on Linux and macOS. A plugin that cannot work on one of them, or lacks a program it needs, says so in its answer to `check`, and is then not installed.
-- **Secrets:** never print or log secret config values. bbot masks keys marked `"secret": true` whenever config is listed.
+- **Secrets:** never print or log secret config values. bbot masks keys marked `"secret": true` whenever config is listed. Mark every password, token and API key so: an agent can then have the owner give it with `bbot plugin config NAME ask KEY --why TEXT`, and [never sees the value](architecture.md#asking-for-a-secret). The owner reads the `description` of the key there, so say what it is and where to get it.
 
 ## Manifest (`plugin.json`)
 

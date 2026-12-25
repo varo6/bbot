@@ -24,9 +24,9 @@ priv const MAX_PAUSE_SECONDS: u64 = 86_400
 @derive(Copy, Eq, Show)
 pub struct Place { pub chat: i64, pub thread: Option<i64> }
 
-/// Sends Markdown, in as many messages as it takes. The buttons go under the last one. `bot` must be
-/// a `quick` one.
-pub fn say(bot: Bot, at: Place, markdown: str, keyboard: Vec<Vec<core.InlineButton>> = [])
+/// Sends Markdown, in as many messages as it takes. The buttons go under the last one. With
+/// `wants_reply` the phone gets ready to answer it. `bot` must be a `quick` one.
+pub fn say(bot: Bot, at: Place, markdown: str, keyboard: Vec<Vec<core.InlineButton>> = [], wants_reply: bool = false)
     needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     let parts = core.split_message(markdown)
@@ -34,10 +34,23 @@ pub fn say(bot: Bot, at: Place, markdown: str, keyboard: Vec<Vec<core.InlineButt
     for html in parts {
         left -= 1
         let sent: Result<(), core.TelegramError> = try deliver() {
-            (try bot.send(at.chat, html, .Some("HTML"), at.thread, if left == 0 { keyboard.clone() } else { [] })).map { move _ => () }
+            (try bot.send(at.chat, html, .Some("HTML"), at.thread, if left == 0 { keyboard.clone() } else { [] }, wants_reply)).map { move _ => () }
         }
         if sent is .Err(e) { return log("could not send a message: ${e.describe()}") }
     }
+}
+
+/// Deletes a message of the owner that was, or may have been, a secret. Says `text` and whether it is gone.
+pub fn erase(bot: Bot, at: Place, message: i64, text: str) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let erased: Result<(), core.TelegramError> = try deliver() { try bot.delete_message(at.chat, message) }
+    let gone = match erased {
+        .Ok(_) => "I deleted your message."
+        .Err(e) => {
+            log("could not delete a message: ${e.describe()}")
+            "⚠️ **I could not delete your message.** If it is still there, delete it yourself."
+        }
+    }
+    say(bot, at, "$text $gone")
 }
 
 /// Calls `send` until Telegram takes the message or refuses it. While Telegram is out of reach there

@@ -206,3 +206,23 @@ test "property: arbitrary bytes never trap update or error decoders" {
         true
     }
 }
+
+priv fn is_formatted(kinds: [str]) -> bool {
+    let entities: Vec<str> = []
+    for kind in kinds { entities.push("{\"type\":\"$kind\",\"offset\":0,\"length\":1}") }
+    let body = """
+{"ok":true,"result":[{"update_id":1,"message":{"message_id":2,"chat":{"id":42},"from":{"id":42},"text":"a","entities":[${std.text.join(entities, ",")}]}}]}
+"""
+    let updates = decode_updates(std.bytes.of_str(body).view_of()) ?? []
+    updates.any({ u => u.formatted })
+}
+
+test "a message says whether Telegram took signs out of it" {
+    assert !is_formatted([]) && !is_formatted(["url", "bot_command", "email", "phone_number"])
+    assert is_formatted(["bold"]) && is_formatted(["url", "code"]) && is_formatted(["one that is new"])
+}
+
+test "a message that wants an answer opens the keyboard" {
+    assert build_send_message(42, "x", .None, .None, [], true).contains(r#""reply_markup":{"force_reply":true}"#)
+    assert !build_send_message(42, "x").contains("reply_markup")
+}

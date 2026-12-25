@@ -105,6 +105,7 @@ The installer checks the download against its SHA-256, puts the program in `~/.b
 | `/model`, `/effort` | Choose the model and the reasoning effort |
 | `/cd` | Choose the working folder |
 | `/plugins` | Add, update and list plugins, or undo the last change to one |
+| `/secret` | Show the password or key that bbot is asking you for, if any |
 | `/update` | Update bbot |
 | `/status`, `/help` | What it is doing, and what it can do |
 

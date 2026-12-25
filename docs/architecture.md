@@ -49,8 +49,41 @@ A message that is only a word such as "stop" or "para" counts as `/stop` while a
 | `/plugins` and its undo button | `bbot plugin list`, and `bbot plugin rollback NAME`, which the owner sees with an undo of its own |
 | `/help` | The agent knows from its instructions and `bbot chat` |
 | Settings of a plugin | `bbot plugin config NAME` |
+| `/secret` | None. bbot answers it itself, so it tells a real [request](#asking-for-a-secret) from a message that looks like one |
 
 This gives an agent that was misled by a page or a mail no power over the machine that it did not have: it could already change these files or replace bbot. New is an easy way to leave a lasting change in its chat, such as another model or a folder whose instructions the next agent will read, and to start one more turn. Each of them shows in the chat.
+
+### Asking for a secret
+
+An agent never asks for a password, a token or an API key in words, because the answer would go to the model. It has bbot ask:
+
+1. `bbot plugin config NAME ask KEY --why TEXT` works only inside a turn and only for a setting that the plugin declares as `secret`. It leaves the file `secret-NAME.KEY` in the folder of the turn, with TEXT in it.
+2. When the turn ends, the daemon shows the owner a card in their private chat, also if the agent works in a group. It says which setting it is, what for in the words of the agent, and what happens to the value. Text from the agent and from the plugin is one line in a style of its own, so it cannot pass for the words of bbot.
+3. The owner presses **Write it now**. Their next message in the private chat is the secret. The daemon looks at this before anything else: it saves the value with `config_set`, deletes the message and says whether that worked.
+4. The next turn of the chat that asked begins with the news that the setting is saved, and never with the value.
+
+`SecretDesk` in `core/secret.blood` decides which request is open. It is saved in `state.json`, because the message with the secret may arrive after a restart. A request:
+
+- ends after 30 minutes, or 5 minutes after the button was pressed;
+- ends with its button **Do not give it**, with "cancel" or `/stop` once the owner has been told to write, or with a new conversation, agent or folder in the chat that asked;
+- is over the moment a message is taken for it, so nothing can answer it twice. The buttons carry its number, so an old one does nothing to a newer request;
+- is shown alone. Up to three others wait their turn.
+
+If the time runs out, or an agent starts a new conversation, after the button was pressed, the owner may be writing the secret just then. The next message is therefore deleted without being used, and the owner is told to send it again if it was something else. The same happens to a reply to an old request. The commands of bbot and the plugins keep working meanwhile.
+
+A message is refused, deleted and asked for again if it is a file, or if Telegram took signs in it for formatting, because the value would not be the one the owner wrote. One of more than 2,000 bytes ends the request: Telegram may have cut it, and the other half must not go to the agent either.
+
+What this gives and what it does not:
+
+| | |
+|---|---|
+| The value is not in a prompt, a conversation, a log, an error, the arguments of a process or `state.json` | It passes only through the memory of the daemon, and `config.json` of the plugin, 0600 |
+| Only the owner can answer | Updates from anyone else are dropped before the loop sees them |
+| Telegram sees the value | Chats with bots are not end-to-end encrypted. `deleteMessage` takes it out of the chat, and nobody outside Telegram can check what else is kept. The card says so and gives the command for a terminal |
+| The agent could read the file | It runs as the same user. Its instructions forbid it, and nothing else does |
+| An agent that was misled could imitate the card | It can write to the chat, and read the bot token from `config.json`. `/secret` shows whether a request is real, unless something on the machine tampers with bbot itself |
+
+The other ways were left out for what they need. A page served by bbot needs an address the phone can reach, with a certificate. Telegram's Mini Apps need a page on the public internet, whose author has to be trusted with the value instead.
 
 ## Files on disk
 
@@ -58,11 +91,11 @@ This gives an agent that was misled by a page or a mail no power over the machin
 
 ```text
 config.json                 0600: token, owner id, channel id, default engine
-state.json                  per-chat session, engine, model; Telegram offset
+state.json                  per-chat session, engine, model; Telegram offset; open requests for secrets, without values
 bin/bbot                    the running binary; bin/bbot.previous after an update
 bbot.log                    0600, macOS only: what the daemon printed; bbot.log.old before that
 workspace/                  where agents run: AGENTS.md, CLAUDE.md, src/<plugin>/
-turns/<turn>/               0700: what the agent of a running turn asked of bbot, one file per command
+turns/<turn>/               0700: what the agent of a running turn asked of bbot, one file per command or secret
 inbox/                      files sent by the owner, deleted after 30 days
 plugins/.build/             where plugins are built, one at a time
 plugins/.fetched/           where a ready plugin is unpacked and checked
@@ -152,11 +185,13 @@ bbot call PLUGIN TOOL [JSON]   call a plugin tool
 bbot send [--to CHAT/TOPIC] [--file PATH] TEXT
                                message the owner; MP4 and MP3 arrive as videos and songs
 bbot plugin new|install|list|remove|rollback|config
+bbot plugin config NAME ask KEY --why TEXT
+                               for an agent: have the owner give a secret in the chat
 ```
 
 ## Commands in Telegram
 
-`/new`, `/stop`, `/engine`, `/model`, `/effort`, `/cd`, `/plugins`, `/update`, `/status`, `/help`, plus one per plugin command.
+`/new`, `/stop`, `/engine`, `/model`, `/effort`, `/cd`, `/plugins`, `/secret`, `/update`, `/status`, `/help`, plus one per plugin command.
 
 ## Updates
 
@@ -184,10 +219,11 @@ Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64
 | `core/plugin.blood`, `app/plugins.blood`, `sdk/` | Manifest, protocol, install and rollback |
 | `core/ready.blood`, `app/ready.blood` | The plugins that a release carries, their archives, where an installed version came from |
 | `core/turn.blood` | The per-chat turn state machine |
+| `core/secret.blood` | Requests for secrets: their state machine and what the owner reads |
 | `core/release.blood`, `app/update.blood` | Versions, checksums, self-update |
 | `core/platform.blood` | What differs between Linux and macOS |
 | `core/reply.blood`, `core/command.blood`, `core/prompt.blood` | The answer being written, slash commands, what agents are told |
 | `app/config.blood` | Config and saved state |
 | `app/daemon.blood`, `app/live.blood` | The daemon loop and its workers, a running turn's messages |
-| `app/chat.blood` | `bbot chat`, and the folders in which it leaves requests for the daemon |
+| `app/chat.blood` | `bbot chat` and `bbot plugin config NAME ask`, and the folders in which they leave requests for the daemon |
 | `app/main.blood`, `app/setup.blood` | The command line, pairing and `doctor` |

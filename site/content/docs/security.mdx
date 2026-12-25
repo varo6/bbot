@@ -28,13 +28,23 @@ What bbot does make sure of is that changes show: a new plugin, another model, a
 
 The token is in `~/.bbot/config.json`, and the settings of each plugin in its own `config.json`. Only your user can read them. bbot never shows them, but the agents run as your user and could.
 
-To give a plugin a secret without passing it through the chat, use a terminal:
+What you write in the chat goes to Telegram, and to the company that runs the model. So do not write a password there, unless bbot itself asks for it.
+
+## When bbot asks you for a password
+
+If a plugin needs a password or a key, the agent has bbot ask you for it. The message says which one and what for. Press **Write it now** and send it:
+
+- bbot saves it in the settings of the plugin and deletes your message. The agent and the model never get it: they only hear that it is saved.
+- **Telegram does see it.** Chats with bots are not end-to-end encrypted, and nobody outside Telegram can tell whether a deleted message is really gone.
+- The request ends after a while, works once, and you can say no.
+
+Send `/secret` if you doubt that a request is real. bbot answers that one itself, without an agent.
+
+To keep a secret away from Telegram too, use a terminal:
 
 ```sh
 bbot plugin config mail set password < password.txt
 ```
-
-What you write in the chat goes to Telegram, and to the company that runs the model.
 
 ## Limits you should know
 

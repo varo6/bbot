@@ -117,6 +117,7 @@ pub fn core_menu() -> Vec<BotCommand> {
         BotCommand { command: "effort", description: "Choose the reasoning effort" }
         BotCommand { command: "cd", description: "Choose the working folder" }
         BotCommand { command: "plugins", description: "Add, update and list plugins, or undo a change" }
+        BotCommand { command: "secret", description: "Show the secret bbot asks you for, if any" }
         BotCommand { command: "update", description: "Update bbot" }
         BotCommand { command: "status", description: "Show what bbot is doing" }
         BotCommand { command: "help", description: "Show the commands" }

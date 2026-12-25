@@ -247,17 +247,18 @@ pub fn Bot.send(
     parse_mode: Option<str> = .Some("HTML"),
     thread_id: Option<i64> = .None,
     keyboard: Vec<Vec<core.InlineButton>> = [],
+    wants_reply: bool = false,
 ) -> i64
     needs { http.Client, std.sys.Clock }
     fails { core.TelegramError }
 {
-    let body: str = core.build_send_message(chat_id, text, parse_mode, thread_id, keyboard)
+    let body: str = core.build_send_message(chat_id, text, parse_mode, thread_id, keyboard, wants_reply)
     let attempt: Result<Vec<u8>, core.TelegramError> = try post_json(b, "sendMessage", body, default_api_timeout(), false)
     let raw: Vec<u8> = match move attempt {
         .Ok(bytes) => move bytes
         .Err(err) => {
             if err.is_bad_html() && parse_mode.is_some() {
-                let plain_body: str = core.build_send_message(chat_id, core.telegram_html_to_plain(text), .None, thread_id, keyboard)
+                let plain_body: str = core.build_send_message(chat_id, core.telegram_html_to_plain(text), .None, thread_id, keyboard, wants_reply)
                 post_json(b, "sendMessage", plain_body, default_api_timeout(), false)?
             } else {
                 fail move err

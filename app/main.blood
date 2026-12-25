@@ -21,6 +21,8 @@ usage: bbot COMMAND
   plugin config NAME                 list its settings
   plugin config NAME set KEY         read the value from stdin
   plugin config NAME unset KEY
+  plugin config NAME ask KEY --why TEXT
+                                     for an agent: have the owner give a secret in the chat
 """
 
 /// What the user is told before bbot exits with 1.
@@ -192,7 +194,7 @@ priv fn send_owner(home: str, args: Vec<str>, telegram_api: str)
 }
 
 priv fn plugin_command(store: PluginStore, args: Vec<str>)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Failure }
 {
     let name = arg(args, 2)
@@ -229,6 +231,7 @@ priv fn plugin_command(store: PluginStore, args: Vec<str>)
                 let p = store.rollback(name)?
                 print("${p.name} is back to ${p.manifest.version}")
             }
+            "config" if arg(args, 3) == "ask" => ask_secret(store, name, args.view_of()[4..])?
             "config" => plugin_config(store, name, arg(args, 3), arg(args, 4))?
             _ => fail Failure { message: USAGE.trim() }
         }

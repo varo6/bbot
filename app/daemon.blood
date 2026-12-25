@@ -72,7 +72,10 @@ priv enum TaskJob {
 
 /// Something the loop wants Telegram to have.
 priv enum Post {
-    Say { at: Place, text: str, keyboard: Vec<Vec<core.InlineButton>> }
+    /// With `wants_reply` the phone gets ready to answer it, and there are no buttons.
+    Say { at: Place, text: str, keyboard: Vec<Vec<core.InlineButton>>, wants_reply: bool = false }
+    /// Deletes what the owner wrote, and says `text` and whether that worked.
+    Erase { at: Place, message: i64, text: str }
     Menu { commands: Vec<core.BotCommand> }
     /// Stops the spinner on a button.
     Pressed { callback: str }
@@ -233,7 +236,8 @@ pub fn prepare_workspace(home: str, bbot: str) needs { std.sys.Fs } fails { std.
 priv fn send_posts(bot: Bot, posts: std.sync.Channel<Post>, turns: std.sync.Channel<TurnJob>) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while (try posts.recv()).ok() is .Some(post) {
         match post {
-            .Say { at, text, keyboard } => say(bot, at, text, keyboard)
+            .Say { at, text, keyboard, wants_reply } => say(bot, at, text, keyboard, wants_reply)
+            .Erase { at, message, text } => erase(bot, at, message, text)
             .Menu { commands } => {
                 let sent: Result<(), core.TelegramError> = try deliver() { try bot.set_commands(commands) }
                 if sent is .Err(e) { log("could not publish the commands: ${e.describe()}") }
@@ -532,8 +536,15 @@ priv fn sleep_for(d: Daemon) -> u64 needs { std.sys.Clock } {
     for s in d.schedule {
         if !s.busy { wait = std.num.min<u64>(wait, std.u64.saturating_sub(s.due, now)) }
     }
+    if d.state.secrets.open.is_some() {
+        let left = std.num.clamp<i64>(std.i64.saturating_sub(d.state.secrets.until, wall_seconds()), 0, 3_600)
+        wait = std.num.min<u64>(wait, left.to_u64() * SECOND_NS)
+    }
     wait
 }
+
+/// The time of day, because a request for a secret outlives a restart.
+priv fn wall_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
 priv fn run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let now = std.sys.Clock.now()
@@ -542,9 +553,10 @@ priv fn run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std
     if std.os.target() is .MacOs { trim_log(std.path.join(d.home, "bbot.log")) }
     if !d.restart && now >= d.next_check {
         d.next_check = std.u64.saturating_add(now, UPDATE_CHECK_NS)
-        sweep_inbox(std.path.join(d.home, "inbox"), std.sys.Clock.wall().ns / 1_000_000_000)
+        sweep_inbox(std.path.join(d.home, "inbox"), wall_seconds())
         let _ = q.tasks.send(.Check { asked: .None })
     }
+    if !d.restart { let _ = d.step_secrets(.Tick) }
     let at = d.owner_place()
     let chat = d.chat_at(at)
     for i in 0..d.schedule.len() {
@@ -686,7 +698,7 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
                 .Ok(p) => {
                     let missing = missing_settings(d.store, p) ?? []
                     if missing.is_empty() { return }
-                    d.say(at, "**$name** still needs its settings: ${std.text.join(missing, ", ")}. Set each in a terminal on the machine, and end the value with Ctrl-D:\n\n`bbot plugin config $name set ${missing[0]}`")
+                    d.say(at, "**$name** still needs its settings: ${std.text.join(missing, ", ")}. Tell me to set it up and I will ask you for them. Do not write a password here before bbot asks for it with a button.\n\nIn a terminal it is `bbot plugin config $name set ${missing[0]}`, and Ctrl-D ends the value.")
                 }
                 .Err(e) => {
                     let what = if d.plugins.any({ p => p.name == name }) { "was not updated and works as before" } else { "was not installed" }
@@ -752,6 +764,7 @@ priv fn Daemon.cancel(mut d: Daemon, q: Queues, chat: u64, turn: u64) needs { st
     for ask in asked.asks {
         d.say(d.place(chat), "Not done, because you stopped the agent: ${"${ask.name} ${ask.value}".trim()}")
     }
+    for ask in asked.secrets { d.say(d.place(chat), "Not done, because you stopped the agent: ask you for ${ask.describe()}") }
 }
 
 /// Does what the agent of a finished turn asked for, as the commands do. Returns whether that ends the
@@ -782,6 +795,13 @@ priv fn Daemon.carry_out(mut d: Daemon, q: Queues, chat: u64, asked: Asked) -> (
         if change is .Refused { refused = true }
         // An agent that asks for two things may add the same work to both.
         if !ask.rest.is_empty() && !rests.contains(ask.rest) { rests.push(ask.rest.clone()) }
+    }
+    // What the old conversation waited for is of no use to the new one.
+    if anew { let _ = d.step_secrets(.Drop { chat, by_owner: false }) }
+    for ask in asked.secrets {
+        d.ask_secret(chat, ask)
+        // It is in the saved state by now, and must not be asked for twice.
+        withdraw(asked.folder, ask.file())
     }
     let rest = std.text.join(rests, "\n\n")
     if rest.is_empty() || refused { asked.discard() }
@@ -857,6 +877,147 @@ priv fn Daemon.forget(mut d: Daemon, q: Queues, chat: u64) needs { std.sys.Clock
     d.save()
 }
 
+/// The owner began another conversation, and has not to give what the old one asked for.
+priv fn Daemon.start_over(mut d: Daemon, q: Queues, chat: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let _ = d.step_secrets(.Drop { chat, by_owner: true })
+    d.forget(q, chat)
+}
+
+/// Steps the requests for secrets, saves them and tells the owner. What only the caller can do, which
+/// has the message or the button, is left in what this returns.
+priv fn Daemon.step_secrets(mut d: Daemon, input: core.SecretInput) -> Vec<core.SecretEffect>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let before = d.state.secrets.clone()
+    let effects = d.state.secrets.step(input, wall_seconds())
+    if d.state.secrets != before { d.save() }
+    for effect in effects {
+        match effect {
+            .Show { request } => d.show_secret(request)
+            .Prompt { request } => d.outbox.push(.Say { at: d.secret_place(request.chat), text: core.secret_prompt(request.ask), keyboard: [], wants_reply: true })
+            .End { request, end } => d.say(d.secret_place(request.chat), core.secret_end_text(request.ask, end, d.bbot))
+            _ => {}
+        }
+    }
+    effects
+}
+
+/// Where the owner is asked: never in a group, where others would read it.
+priv fn Daemon.secret_place(d: Daemon, chat: u64) -> Place {
+    // The state is a file that anybody could have edited.
+    if chat >= d.state.chats.len() { return d.owner_place() }
+    let at = d.place(chat)
+    if at.chat == d.config.owner { at } else { d.owner_place() }
+}
+
+priv fn Daemon.show_secret(mut d: Daemon, request: core.SecretRequest) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let ask = request.ask
+    // The plugin may have changed or gone since the agent asked.
+    let card: Result<str, PluginError> = try {
+        let plugin = d.store.get(ask.plugin)?
+        if ask.refusal(plugin.manifest) is .Some(why) { .Err(PluginError.InvalidConfig { detail: why }) } else {
+            let is_set = d.store.config_list(ask.plugin)?.any({ e => e.key == ask.key && e.is_set })
+            .Ok(core.secret_card(ask, plugin.manifest, d.bbot, is_set))
+        }
+    } catch { e => .Err(e) }
+    match card {
+        .Ok(text) => d.say(d.secret_place(request.chat), text, core.secret_buttons(request.id))
+        .Err(e) => {
+            d.say(d.secret_place(request.chat), "⚠️ $e")
+            let _ = d.step_secrets(.Cancel { id: request.id })
+        }
+    }
+}
+
+/// `/secret`: the answer comes from bbot, so it tells a real request from a message that only looks like one.
+priv fn Daemon.show_open_secret(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // If its time is up, the owner hears that and gets the next one.
+    let is_shown = d.step_secrets(.Tick).any({ e => e is .Show { .. } })
+    let .Some(open) = d.state.secrets.open.clone() else { return d.say(at, core.NO_SECRET_OPEN) }
+    if !is_shown { d.show_secret(open) }
+    if at.chat != d.config.owner { d.say(at, "🔐 The request is in your private chat with me.") }
+}
+
+/// Lines up what the agent of a turn asked for.
+priv fn Daemon.ask_secret(mut d: Daemon, chat: u64, ask: core.SecretAsk) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let at = d.place(chat)
+    let effects = d.step_secrets(.Ask { chat, ask: ask.clone() })
+    if effects.any({ e => e is .Full }) { return d.say(at, "⚠️ Too many secrets are being asked for, so this one is not: ${ask.describe()}") }
+    if at.chat != d.config.owner { d.say(at, "🔐 I ask you for ${ask.describe()} in your private chat with me.") }
+}
+
+/// Takes a message out of the way of every agent and plugin if it is a secret or may be one. Returns
+/// false if it is like any other.
+priv fn Daemon.keep_secret(mut d: Daemon, q: Queues, update: core.Update, file: str) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    if update.chat_id != d.config.owner { return false }
+    let is_armed = d.state.secrets.armed
+    let is_late = core.answers_secret(update)
+    if !is_armed && !d.state.secrets.guard && !is_late { return false }
+    let at = Place { chat: update.chat_id, thread: update.thread_id }
+    let is_plain = update.attachment is .None && !update.forwarded
+    let is_stop = is_plain && core.Command.parse(update.text) is .Some(c) && c.name == "stop"
+    if is_plain && !(is_armed && is_stop) && d.is_command(update.text) { return false }
+    if !is_armed {
+        // Nobody writes a password into a photo or a voice note.
+        if update.attachment.is_some() { return false }
+        let effects = d.step_secrets(.Message { whole: core.is_whole(update) })
+        if !is_late && !effects.any({ e => e is .Withhold }) { return false }
+        d.withhold(at, update)
+        return true
+    }
+    if is_plain && d.state.secrets.open is .Some(open) && (is_stop || core.is_stop_word(update.text)) {
+        let _ = d.step_secrets(.Cancel { id: open.id })
+        return true
+    }
+    if core.is_whole(update) && core.secret_flaw(update) is .Some(why) {
+        // The poll has fetched it by now.
+        if !file.is_empty() { discard_tree(file) }
+        d.erase(at, update, "Nothing was saved: $why.")
+        return true
+    }
+    for effect in d.step_secrets(.Message { whole: core.is_whole(update) }) {
+        match effect {
+            .Take { request } => d.keep(q, at, update, request)
+            .Withhold => d.withhold(at, update)
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether bbot or a plugin has this command. Any other text with a slash in front can be a password.
+priv fn Daemon.is_command(d: Daemon, text: str) -> bool {
+    let .Some(command) = core.Command.parse(text) else { return false }
+    core.CORE_COMMANDS.any({ n => n == command.name }) || d.plugins.any({ p => p.manifest.commands.any({ c => c.name == command.name }) })
+}
+
+/// Puts the secret where it belongs. An error of the store names a file or a plugin, never the value.
+priv fn Daemon.keep(mut d: Daemon, q: Queues, at: Place, update: core.Update, request: core.SecretRequest)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let ask = request.ask
+    let saved = try d.store.config_set(ask.plugin, ask.key, update.text.trim())
+    if saved is .Err(e) { return d.erase(at, update, "⚠️ ${ask.describe()} was not saved: $e.") }
+    d.erase(at, update, "✅ ${ask.describe()} is saved.")
+    // One turn is enough for all that a conversation asked for.
+    if request.chat < d.state.chats.len() && !d.state.secrets.has_more(request.chat) {
+        d.feed(q, request.chat, .Message { text: core.secret_saved_prompt(ask) })
+    }
+}
+
+priv fn Daemon.withhold(mut d: Daemon, at: Place, update: core.Update) {
+    d.erase(at, update, "I did not use what you wrote or pass it on, in case it is a secret: I take one only right after you press the button. If it was not one, send it again. /secret shows the open request, if there is one.")
+}
+
+priv fn Daemon.erase(mut d: Daemon, at: Place, update: core.Update, text: str) {
+    match update.message_id {
+        .Some(message) => d.outbox.push(.Erase { at, message, text: text.clone() })
+        .None => d.say(at, text)
+    }
+}
+
 priv fn Daemon.on_ticked(mut d: Daemon, plugin: str, error: str) {
     for i in 0..d.schedule.len() {
         if d.schedule[i].plugin != plugin { continue }
@@ -897,6 +1058,8 @@ priv fn Daemon.on_checked(mut d: Daemon, result: Result<app.update.UpdateCheck, 
 priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: str)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
+    // First of all, so that a secret gets nowhere else.
+    if d.keep_secret(q, update, file) { return }
     let at = Place { chat: update.chat_id, thread: update.thread_id }
     let chat = d.chat_at(at)
     // It would wait behind the very work it is meant to stop.
@@ -918,13 +1081,17 @@ priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, comman
 {
     let args = command.args
     match command.name {
-        "new" => d.feed(q, chat, .New)
+        "new" => {
+            let _ = d.step_secrets(.Drop { chat, by_owner: true })
+            d.feed(q, chat, .New)
+        }
         "stop" => d.feed(q, chat, .Stop)
-        "engine" => if d.set_engine(chat, at, args) is .Ended { d.forget(q, chat) }
+        "engine" => if d.set_engine(chat, at, args) is .Ended { d.start_over(q, chat) }
         "model" => { let _ = d.set_model(chat, at, args) }
         "effort" => { let _ = d.set_effort(chat, at, args) }
-        "cd" => if d.set_folder(chat, at, args) is .Ended { d.forget(q, chat) }
+        "cd" => if d.set_folder(chat, at, args) is .Ended { d.start_over(q, chat) }
         "plugins" => d.list_plugins(at)
+        "secret" => d.show_open_secret(at)
         "update" => {
             let _ = q.tasks.send(.Check { asked: .Some(at) })
         }
@@ -954,7 +1121,7 @@ priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
     let chat = d.chat_at(at)
     let parts = update.callback_data.split(":")
     match parts.get_cloned(0) ?? "" {
-        "engine" => if d.set_engine(chat, at, parts.get_cloned(1) ?? "") is .Ended { d.forget(q, chat) }
+        "engine" => if d.set_engine(chat, at, parts.get_cloned(1) ?? "") is .Ended { d.start_over(q, chat) }
         "effort" => { let _ = d.set_effort(chat, at, parts.get_cloned(1) ?? "") }
         "update" => d.update(q, at)
         "plugins" => {
@@ -973,6 +1140,14 @@ priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
             let _ = q.tasks.send(.Add { name, at })
         }
         "recommend" => d.recommend(at)
+        "secret" => {
+            // No request has the number zero.
+            let id = (try std.num.parse_u64(parts.get_cloned(2) ?? "")).ok() ?? 0
+            let input: core.SecretInput = if parts.get_cloned(1) == .Some("write") { .Arm { id } } else { .Cancel { id } }
+            for effect in d.step_secrets(input) {
+                if effect is .Stale { d.say(at, "That request is over. /secret shows whether there is another one.") }
+            }
+        }
         "undo" => d.undo(at, parts.get_cloned(1) ?? "", parts.get_cloned(2) ?? "")
         _ => {}
     }
