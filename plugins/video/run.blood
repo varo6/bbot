@@ -1,0 +1,72 @@
+/// Runs yt-dlp, ffmpeg and the like, each with a time and a space of its own.
+namespace video
+
+pub struct Task {
+    pub argv: Vec<str>
+    /// Where it works, and where `out` and `err` keep what it writes.
+    pub folder: str
+    pub seconds: u64
+    /// The most bytes the folder may hold: the parts of a video and the whole one made of them.
+    pub most: u64 = 1_000_000_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ended { Well, Badly, Late, TooBig, Missing }
+
+priv const LOOK_EVERY: std.time.Duration = std.time.millis(100)
+
+/// A program gets the few variables it needs. Among the others can be proxies that lead around
+/// [[gate]], and secrets of the owner.
+priv fn environment(folder: str) -> Vec<str> needs { std.sys.Env } {
+    // Unpacked programs stay in the folder of the job, which is removed even after a crash.
+    let out: Vec<str> = ["TMPDIR=$folder/tmp", "LC_ALL=C.UTF-8"]
+    for name in ["PATH", "HOME"] { if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") } }
+    out
+}
+
+/// Fails when a program that every download needs is not there.
+pub fn check_programs() needs { std.sys.Env, std.sys.Fs } fails { Wrong } {
+    for program in ["ffmpeg", "ffprobe"] {
+        if std.sys.which(program, .AllowScripts) is .None { fail wrong("$program is missing on this machine. Install it with `sudo apt install ffmpeg`, or as your system does, and try again") }
+    }
+}
+
+pub fn run(task: Task) -> Ended needs { Host } {
+    let cmd = std.sys.argv_command(task.argv)
+    std.sys.in_dir(mut cmd, task.folder)
+    cmd.env = .Some(environment(task.folder))
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .File { path: "${task.folder}/out" }
+    options.stderr = .File { path: "${task.folder}/err" }
+    let .Ok(child) = move try std.sys.spawn_io(cmd, options) else { return .Missing }
+    let end = std.sys.Clock.now() + task.seconds * 1_000_000_000
+    let ended: Ended = loop {
+        match try child.try_wait() {
+            .Ok(.Some(exit)) => break if exit == (.Code { code: 0 }) { .Well } else { .Badly }
+            .Ok(.None) => {}
+            .Err(_) => break .Badly
+        }
+        if std.sys.Clock.now() >= end { break .Late }
+        if folder_size(task.folder) > task.most { break .TooBig }
+        // Waiting in the kernel for the child would stop the tasks of the gate as well.
+        std.time.sleep(LOOK_EVERY)
+    }
+    // Also ends what it left running.
+    child.abort()
+    ended
+}
+
+priv fn folder_size(folder: str) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for entry in (try std.sys.Fs.list(folder)).ok() ?? [] {
+        if entry.kind is .File && (try std.sys.Fs.stat("$folder/${entry.name}")).ok() is .Some(stat) { sum += stat.len }
+    }
+    sum
+}
+
+/// What the last program wrote to `out` or `err`. Nothing when that is more than `max`.
+pub fn read_written(folder: str, name: str, max: u64) -> str needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded("$folder/$name", max)).ok() ?? return ""
+    std.text.from_utf8_lossy(bytes.view_of())
+}

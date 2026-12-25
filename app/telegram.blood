@@ -470,6 +470,7 @@ priv fn build_send_file_multipart(
     chat_id: i64,
     filename: str,
     file_bytes: [u8],
+    media: core.Media,
     caption: str,
     parse_mode: Option<str>,
     thread_id: Option<i64>,
@@ -487,9 +488,23 @@ priv fn build_send_file_multipart(
             }
         }
     }
+    let field = match media {
+        .Document => "document"
+        .Audio { seconds } => {
+            push_multipart_field(mut out, boundary, "duration", "$seconds")
+            "audio"
+        }
+        .Video { width, height, seconds } => {
+            push_multipart_field(mut out, boundary, "width", "$width")
+            push_multipart_field(mut out, boundary, "height", "$height")
+            push_multipart_field(mut out, boundary, "duration", "$seconds")
+            push_multipart_field(mut out, boundary, "supports_streaming", "true")
+            "video"
+        }
+    }
     out.push_str("--")
     out.push_str(boundary)
-    out.push_str("\r\nContent-Disposition: form-data; name=\"document\"; filename=\"")
+    out.push_str("\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"")
     out.push_str(filename)
     out.push_str("\"\r\nContent-Type: application/octet-stream\r\n\r\n")
     out.push_bytes(file_bytes)
@@ -512,15 +527,19 @@ priv fn send_file_once(
     fails { core.TelegramError }
 {
     let boundary: str = choose_boundary(file_bytes, caption, filename)
-    let body: Vec<u8> = build_send_file_multipart(boundary, chat_id, filename, file_bytes, caption, parse_mode, thread_id)
+    let media: core.Media = core.read_media(filename, file_bytes)
+    let method: str = match media { .Document => "sendDocument", .Audio => "sendAudio", .Video => "sendVideo" }
+    let body: Vec<u8> = build_send_file_multipart(boundary, chat_id, filename, file_bytes, media, caption, parse_mode, thread_id)
+    // Big files get the time that a slow line needs, at 200 KB a second.
+    let total_ms: u64 = 120_000u64 + file_bytes.len() / 200u64
     let timeout: http.ClientTimeout = http.ClientTimeout {
         connect_ms: 10_000u64
-        headers_ms: 60_000u64
-        total_ms: 120_000u64
+        headers_ms: total_ms
+        total_ms
         idle_ms: 30_000u64
     }
     let req: http.ClientRequest = try {
-        http.ClientRequest.post(bot_method_url(b, "sendDocument"))
+        http.ClientRequest.post(bot_method_url(b, method))
             .with_header("Content-Type", "multipart/form-data; boundary=$boundary")?
             .with_bytes_body(move body)
             .with_timeout(timeout)
@@ -531,7 +550,7 @@ priv fn send_file_once(
     resp.body
 }
 
-/// Uploads a local file at `path` via `sendDocument` multipart form-data and returns `message_id`.
+/// Uploads a local file at `path` as a video, a song or a document, and returns `message_id`.
 /// If Telegram refuses an HTML caption (`BadHtml`), resends once with a plain-text caption.
 pub fn Bot.send_file(
     b: Bot,

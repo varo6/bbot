@@ -1,0 +1,54 @@
+namespace video
+
+test "a link is an address on the internet" {
+    assert parse_link(" https://youtu.be/jNQXAC9IVRw ")? == "https://youtu.be/jNQXAC9IVRw"
+    assert parse_link("<https://x.com/a/status/1?s=20>")? == "https://x.com/a/status/1?s=20"
+    assert parse_link("youtube.com/watch?v=jNQXAC9IVRw")? == "https://youtube.com/watch?v=jNQXAC9IVRw"
+    assert parse_link("HTTPS://YouTu.be/a")? == "HTTPS://YouTu.be/a"
+    for bad in [
+        "", "hello", "file:///etc/passwd", "ftp://example.com/a.mp4", "javascript:alert(1)", "ytsearch:cats", "ytsearch10:cats.com",
+        "http://", "https://exa mple.com/", "https://example.com/\n--exec", "http://localhost/a", "http://localhost:8080/", "http://127.0.0.1/",
+        "http://192.168.1.1/admin", "http://10.0.0.1:9000/", "http://169.254.169.254/latest/meta-data", "http://[::1]/", "http://[fd00::1]/",
+        "http://[::ffff:127.0.0.1]/", "http://router/", "http://nas.local/v.mp4", "http://printer.home.arpa/", "http://nas.local./v.mp4", "http://100.100.1.1/",
+        "--exec=reboot", "-o/etc/x.y/z",
+    ] {
+        if (try parse_link(bad)) is .Ok(link) && !link.starts_with("https://-") { std.test.fail_msg("accepted $bad") }
+    }
+}
+
+test "property: any bytes give a link that starts with http, or a reason" {
+    verify.property(seed: 21, trials: 500) { mut t =>
+        let raw = t.vec(80, { mut t => t.draw<u8>() })
+        let text = std.text.from_utf8_lossy(raw)
+        if t.pick(2) == 1 { text = "http://$text" }
+        match try parse_link(text) {
+            .Ok(link) => std.text.ascii_lower_str(link).starts_with("http") && !link.contains(" ") && !link.contains("\n")
+            .Err(e) => !e.message.is_empty()
+        }
+    }
+}
+
+test "qualities and pieces" {
+    assert parse_quality("720p")? == 720
+    assert parse_quality("1080")? == 1_080
+    assert parse_quality("4K")? == 2_160
+    assert (try parse_quality("good")) is .Err(_)
+    assert (try parse_quality("0")) is .Err(_)
+    assert parse_piece("1:20", "2:05")? == (80, 125)
+    assert parse_piece("1:20", "")? == (80, 0)
+    assert parse_piece("", "0:30")? == (0, 30)
+    assert parse_piece("", "")? == (0, 0)
+    assert (try parse_piece("2:05", "1:20")) is .Err(_)
+    assert (try parse_piece("", "0")) is .Err(_)
+    assert (try parse_piece("soon", "")) is .Err(_)
+}
+
+test "the command takes a link and a few words in any order" {
+    let link = "https://youtu.be/jNQXAC9IVRw"
+    let plain = Wish { link: link.clone() }
+    assert parse_command(link)? == plain
+    assert parse_command("$link audio")? == Wish { audio: true, ..plain.clone() }
+    assert parse_command("720p $link 1:20-2:05")? == Wish { quality: 720, from: 80, to: 125, ..plain.clone() }
+    assert parse_command("youtu.be/a-b")? == Wish { link: "https://youtu.be/a-b" }
+    for bad in ["", "audio", "$link please", "$link 2:05-1:20", "http://10.0.0.1/a"] { assert (try parse_command(bad)) is .Err(_) }
+}

@@ -1,0 +1,108 @@
+/// The plugin's own copy of yt-dlp, from its releases. Sites change all the time, so one that a
+/// system packaged months ago is of little use, and this one is replaced as soon as it stops working.
+namespace video
+
+priv const RELEASE: str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+priv const SUMS: str = "SHA2-256SUMS"
+priv const MAX_SUMS: u64 = 1_048_576
+priv const MAX_ENGINE: u64 = 134_217_728
+priv const FETCH_MS: u64 = 600_000
+priv const START_SECONDS: u64 = 60
+
+/// After a download fails, a copy that was not compared for this long may be to blame.
+pub const DOUBTFUL_AGE: i64 = 86_400
+/// Compared anyway, when there is nothing else to do.
+pub const STALE_AGE: i64 = 604_800
+
+/// Saved in `yt-dlp.json`.
+@derive(Eq, Show, std.Json)
+pub struct Engine {
+    pub sha: str = ""
+    pub version: str = ""
+    /// When it was last compared with the latest release, in Unix seconds.
+    pub checked: i64 = 0
+}
+
+pub fn engine_path(ctx: sdk.Context) -> str fails { Wrong } { data_path(ctx, "yt-dlp")? }
+
+/// The copy there is. Nothing when it was never fetched.
+pub fn current_engine(ctx: sdk.Context) -> Option<Engine> needs { std.sys.Fs } fails { Wrong } {
+    if !((try std.sys.Fs.exists(engine_path(ctx)?)).ok() ?? false) { return .None }
+    // Without its notes it still works, and the next comparison writes them again.
+    let notes = data_path(ctx, "yt-dlp.json")?
+    .Some(match try load<Engine>(notes) { .Ok(.Some(engine)) => engine.clone(), _ => Engine {} })
+}
+
+/// The checksum of `name` in a list like the one `sha256sum` writes.
+pub fn find_sum(sums: str, name: str) -> Option<str> {
+    for line in sums.split("\n") {
+        let words = line.split_whitespace()
+        if words.len() != 2 || words[1] != name { continue }
+        let sum = std.text.ascii_lower_str(words[0])
+        if sum.len() == 64 && (try std.text.from_hex(sum)).is_ok() { return .Some(sum) }
+    }
+    .None
+}
+
+priv fn fetch(name: str, max: u64) -> Vec<u8> needs { http.Client } fails { Wrong } {
+    let answer = try {
+        let ask = http.ClientRequest.get("$RELEASE/$name")
+            .with_header("User-Agent", "bbot-video")?
+            .with_max_response_bytes(max)
+            .with_timeout(http.ClientTimeout { total_ms: FETCH_MS })
+        http.execute_with_redirects(ask, http.RedirectConfig { max_redirects: 5 })?
+    } catch { _ => fail wrong("yt-dlp could not be fetched: github.com could not be reached") }
+    if !answer.is_ok() { fail wrong("yt-dlp could not be fetched: github.com answered with status ${answer.status}") }
+    answer.body
+}
+
+/// Compares the copy with the latest release, and replaces it if there is a newer one that runs on
+/// this machine. Says whether it did. Only the worker calls this, so there is one at a time.
+pub fn refresh_engine(ctx: sdk.Context) -> bool needs { Host, http.Client } fails { Wrong } {
+    let path = engine_path(ctx)?
+    let notes = data_path(ctx, "yt-dlp.json")?
+    let old = current_engine(ctx)?
+    let asset = match read_machine(ctx)? {
+        "x86_64" => "yt-dlp_linux"
+        "aarch64" | "arm64" => "yt-dlp_linux_aarch64"
+        other => fail wrong("there is no yt-dlp for this machine ($other)")
+    }
+    let sha = find_sum(std.text.from_utf8_lossy(fetch(SUMS, MAX_SUMS)?), asset) ?? fail wrong("the latest release of yt-dlp has no checksum for $asset")
+    if old is .Some(engine) && engine.sha == sha {
+        save(notes, std.json.encode(Engine { checked: unix_now(), ..engine.clone() }))?
+        return false
+    }
+    let bytes = fetch(asset, MAX_ENGINE)?
+    let digest = std.crypto.sha256(bytes.view_of())
+    if std.text.to_hex(std.slice.to_vec(digest)) != sha { fail wrong("the yt-dlp that arrived does not match its checksum") }
+    let fresh = "$path.new"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .Truncate, 0o700u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch { e => fail trouble(fresh, e) }
+    let version = ask_program(ctx, [fresh.clone(), "--ignore-config", "--version"])
+    if version.is_empty() {
+        let _ = (try std.sys.Fs.remove(fresh)).ok()
+        fail wrong("the latest yt-dlp does not run on this server")
+    }
+    std.sys.Fs.rename(fresh, path) catch { e => fail trouble(path, e) }
+    save(notes, std.json.encode(Engine { sha, version, checked: unix_now() }))?
+    true
+}
+
+priv fn read_machine(ctx: sdk.Context) -> str needs { Host } fails { Wrong } {
+    let machine = ask_program(ctx, ["uname", "-m"])
+    if machine.is_empty() { fail wrong("the kind of this machine could not be read") }
+    machine
+}
+
+/// The line a program answers with, or nothing when it does not run well.
+priv fn ask_program(ctx: sdk.Context, argv: Vec<str>) -> str needs { Host } {
+    let folder = data_path(ctx, "work/engine") ?? return ""
+    if (try std.sys.Fs.make_dir_all("$folder/tmp")) is .Err(_) { return "" }
+    defer clear_folder(folder)
+    if !(run(Task { argv: argv.clone(), folder: folder.clone(), seconds: START_SECONDS }) is .Well) { return "" }
+    one_line(read_written(folder, "out", 4_096), 60)
+}

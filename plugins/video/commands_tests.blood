@@ -1,0 +1,50 @@
+namespace video
+
+priv fn place() -> Place { Place { engine: "/d/yt-dlp", folder: "/d/work/1", cache: "/d/cache", proxy: "http://127.0.0.1:9" } }
+
+priv fn position(argv: Vec<str>, word: str) -> Option<u64> { argv.find_index({ a => a == word }) }
+
+/// Whether `name value` is in there, in that order.
+priv fn has(argv: Vec<str>, name: str, value: str) -> bool {
+    for i in 1..argv.len() { if argv[i - 1] == name && argv[i] == value { return true } }
+    false
+}
+
+test "the link is the last word, behind the one that ends the options" {
+    for link in ["https://x.test/a", "--exec=reboot", "-o/etc/passwd"] {
+        let argv = look_command(place(), Wish { link: link.clone() })
+        assert argv[argv.len() - 1] == link
+        assert argv[argv.len() - 2] == "--"
+    }
+}
+
+test "every command goes through the gate and ignores what is set up on the machine" {
+    let plan = Plan { format: "18", audio: false, size: 0, lines: 360, shrink: false, reduced: false }
+    for argv in [look_command(place(), Wish { link: "https://x.test/a" }), download_command(place(), Wish { link: "https://x.test/a" }, plan, 10)] {
+        assert argv[1] == "--ignore-config"
+        assert has(argv, "--proxy", "http://127.0.0.1:9")
+        assert position(argv, "--no-exec") is .Some(_)
+        assert position(argv, "--cookies") is .None
+    }
+    assert has(look_command(Place { has_cookies: true, ..place() }, Wish { link: "https://x.test/a" }), "--cookies", "/d/work/1/cookies.txt")
+}
+
+test "only a short piece is cut to the moment" {
+    let plan = Plan { format: "18", audio: false, size: 0, lines: 360, shrink: false, reduced: false }
+    let piece = Wish { link: "https://x.test/a", from: 80, to: 125 }
+    let argv = download_command(place(), piece, plan, 45)
+    assert has(argv, "--download-sections", "*80-125")
+    assert position(argv, "--force-keyframes-at-cuts") is .Some(_)
+    let long = download_command(place(), Wish { to: 0, ..piece.clone() }, plan, 5_000)
+    assert has(long, "--download-sections", "*80-inf")
+    assert position(long, "--force-keyframes-at-cuts") is .None
+    assert position(download_command(place(), Wish { link: "https://x.test/a" }, plan, 45), "--download-sections") is .None
+}
+
+test "files are named so that ffmpeg takes them for nothing else" {
+    let argv = finish_command("/d/work/1/got.mp4", "/d/work/1/sent/-a.mp4", Finish { audio: false, encode: .None, sound_kbps: .None, hevc: true })
+    assert has(argv, "-i", "file:/d/work/1/got.mp4")
+    assert argv[argv.len() - 1] == "file:/d/work/1/sent/-a.mp4"
+    assert has(argv, "-tag:v", "hvc1")
+    assert has(argv, "-protocol_whitelist", "file")
+}

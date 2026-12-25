@@ -4,6 +4,7 @@ namespace core
 
 /// Telegram's per-message length limit in UTF-16 code units after HTML entity parsing.
 pub const TELEGRAM_MAX_MESSAGE_LEN: u64 = 4096u64
+pub const TELEGRAM_MAX_CAPTION_LEN: u64 = 1024u64
 
 @derive(Copy, Eq)
 priv struct InlineCtx {

@@ -1,0 +1,88 @@
+/// What the owner wants from a link. Pure.
+namespace video
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct Wish {
+    pub link: str
+    /// Which video of a playlist, or of a post with several. The first is 1.
+    pub item: u64 = 1
+    pub audio: bool = false
+    /// The piece to take, in seconds. An end of 0 is the end of the video.
+    pub from: u64 = 0
+    pub to: u64 = 0
+    /// The most lines of resolution. 0 when the owner did not say.
+    pub quality: u64 = 0
+}
+
+pub const MAX_COUNT: u64 = 10
+priv const MAX_LINK: u64 = 2_000
+priv const EXAMPLE: str = "It must be the address of a page with a video, such as https://youtu.be/jNQXAC9IVRw"
+
+/// Names that only mean something inside a network. Every other name is looked up later, by [[gate]].
+priv fn is_inside(host: str) -> bool {
+    if http.is_private(host) || !(host.contains(".") || host.contains(":")) { return true }
+    for end in [".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".intranet", ".home.arpa"] { if host.ends_with(end) { return true } }
+    false
+}
+
+/// Only an address on the internet, over http or https.
+pub fn parse_link(text: str) -> str fails { Wrong } {
+    let link = text.trim().trim_matches("<>")
+    if link.is_empty() { fail wrong("url is missing. $EXAMPLE") }
+    if link.len() > MAX_LINK { fail wrong("the link is too long. $EXAMPLE") }
+    let bytes: [u8] = link
+    for c in bytes { if c <= ' ' || c == 0x7F || c == '\\' { fail wrong("the link has spaces or odd characters in it. $EXAMPLE") } }
+    let scheme = std.text.ascii_lower_str((try std.text.split_once(link, ":")).ok().map({ move p => p.before }) ?? "")
+    // Phones and people leave the scheme out.
+    if !link.contains("://") { link = "https://$link" } else if scheme != "http" && scheme != "https" { fail wrong("only links with http or https work. $EXAMPLE") }
+    let url = http.parse_url(link) catch { _ => fail wrong("that is not a link. $EXAMPLE") }
+    let host = std.text.ascii_lower_str(url.host).trim_matches("[].")
+    if is_inside(host) { fail wrong("that address is inside this machine or its network, and only addresses on the internet work") }
+    link
+}
+
+pub fn parse_quality(text: str) -> u64 fails { Wrong } {
+    let t = std.text.ascii_lower_str(text.trim())
+    if t == "4k" || t == "best" || t == "max" { return 2_160 }
+    let digits = std.text.strip_suffix(t, "p") ?? t
+    let n = (try std.num.parse_u64(digits)).ok() ?? 0
+    if n < 144 || n > 4_320 { fail wrong("quality must be a resolution such as 1080, 720 or 480") }
+    n
+}
+
+priv fn moment(name: str, text: str) -> u64 fails { Wrong } {
+    if text.trim().is_empty() { return 0 }
+    parse_clock(text) ?? fail wrong("$name must be a moment of the video, such as 1:20 or 80")
+}
+
+pub fn parse_piece(from: str, to: str) -> (u64, u64) fails { Wrong } {
+    let start = moment("from", from)?
+    let end = moment("to", to)?
+    if !to.trim().is_empty() && end <= start { fail wrong("to must be later than from") }
+    (start, end)
+}
+
+pub const USAGE: str = "Write /video and a link. After it you can put `audio`, a resolution such as `720p`, or a piece such as `1:20-2:05`"
+
+/// What follows `/video`.
+pub fn parse_command(text: str) -> Wish fails { Wrong } {
+    let wish = Wish { link: "" }
+    for word in text.split_whitespace() {
+        let w = std.text.ascii_lower_str(word)
+        if wish.link.is_empty() && w.contains(".") && (w.contains("/") || w.contains("://")) {
+            wish.link = parse_link(word)?
+        } else if w == "audio" || w == "mp3" {
+            wish.audio = true
+        } else if (try std.text.split_once(w, "-")).ok() is .Some(ends) {
+            let (from, to) = parse_piece(ends.before, ends.after)?
+            wish.from = from
+            wish.to = to
+        } else if (try parse_quality(w)).ok() is .Some(quality) {
+            wish.quality = quality
+        } else {
+            fail wrong("I do not understand \"${one_line(word, 60)}\". $USAGE")
+        }
+    }
+    if wish.link.is_empty() { fail wrong(USAGE) }
+    wish
+}

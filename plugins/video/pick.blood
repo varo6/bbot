@@ -1,0 +1,380 @@
+/// Chooses what to download, so that it fits in Telegram and plays on a phone. Pure.
+namespace video
+
+/// A bot can send 50 MB. The rest is for what surrounds the file, and for sizes that are guesses.
+pub const SEND_LIMIT: u64 = 49_500_000
+priv const FIT: u64 = 48_000_000
+/// The most to download in order to make it smaller afterwards.
+pub const MAX_SOURCE: u64 = 500_000_000
+/// How long a video can be to encode it again. The processor of a small server does 720 lines at
+/// several times the speed of the video, so this takes a few minutes at most.
+pub const MAX_ENCODE_SECONDS: u64 = 600
+priv const USUAL_QUALITY: u64 = 1_080
+/// Below this the best that fits is bad enough to make a smaller copy of a better one instead.
+priv const GOOD_LINES: u64 = 480
+/// Below this it is not worth sending.
+priv const LEAST_LINES: u64 = 240
+priv const LEAST_AUDIO_KBPS: u64 = 32
+priv const AUDIO_KBPS: u64 = 128
+
+@derive(Copy, Eq, Show)
+pub enum Picture { None, H264, Hevc, Other, Unknown }
+
+@derive(Copy, Eq, Show)
+pub enum Sound { None, Aac, Other, Unknown }
+
+@derive(Eq, Show)
+pub struct Format {
+    pub id: str
+    pub picture: Picture
+    pub sound: Sound
+    /// The short side of the picture. 0 when the site does not say, as in the other numbers.
+    pub lines: u64 = 0
+    pub kbps: u64 = 0
+    pub size: u64 = 0
+    /// Which language yt-dlp prefers: the original one comes first.
+    pub language: i64 = -1
+}
+
+/// What yt-dlp found behind a link.
+@derive(Eq, Show)
+pub struct Info {
+    pub title: str = ""
+    pub seconds: u64 = 0
+    pub live: str = ""
+    /// How many videos the playlist or post has. 0 for a single one.
+    pub count: u64 = 0
+    /// From worst to best.
+    pub formats: Vec<Format> = []
+}
+
+@derive(Eq, Show)
+pub struct Plan {
+    /// For the option `--format` of yt-dlp.
+    pub format: str
+    pub audio: bool = false
+    /// What will be sent. 0 when nobody knows yet.
+    pub size: u64 = 0
+    pub lines: u64 = 0
+    pub shrink: bool = false
+    /// The owner gets fewer lines than there are, or than they asked for.
+    pub reduced: bool = false
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(value) => value.as_str() ?? "", .None => "" }
+}
+
+/// Sites give numbers with and without decimals, and some that make no sense.
+priv fn number_of(v: std.json.Value, key: str) -> u64 {
+    let n = match v.get_view(key) { .Some(value) => value.as_f64() ?? 0.0, .None => 0.0 }
+    if n > 0.0 && n < 1.0e15 { n.ceil().to_u64() } else { 0 }
+}
+
+priv fn picture_of(v: std.json.Value) -> Picture {
+    let codec = std.text.ascii_lower_str(text_of(v, "vcodec"))
+    if codec == "none" { return .None }
+    if codec.starts_with("avc") || codec.starts_with("h264") { return .H264 }
+    if codec.starts_with("hev") || codec.starts_with("hvc") || codec.starts_with("h265") || codec.starts_with("bytevc1") { return .Hevc }
+    // X, Facebook and Instagram do not name what is in their MP4 files. It is H.264.
+    if !codec.is_empty() { return .Other }
+    match text_of(v, "ext") { "mp4" => .Unknown, "m4a" | "mp3" | "aac" | "opus" | "ogg" | "wav" | "flac" => .None, _ => .Other }
+}
+
+priv fn sound_of(v: std.json.Value) -> Sound {
+    let codec = std.text.ascii_lower_str(text_of(v, "acodec"))
+    if codec == "none" { return .None }
+    if codec.starts_with("mp4a") || codec.starts_with("aac") { return .Aac }
+    if codec.is_empty() { .Unknown } else { .Other }
+}
+
+priv fn read_format(v: std.json.Value) -> Option<Format> {
+    let f = Format { id: text_of(v, "format_id"), picture: picture_of(v), sound: sound_of(v) }
+    let is_drm = match v.get_view("has_drm") { .Some(value) => value.as_bool() ?? false, .None => false }
+    // Storyboards have neither picture nor sound.
+    if f.id.is_empty() || is_drm || (f.picture is .None && f.sound is .None) { return .None }
+    f.lines = std.num.min<u64>(number_of(v, "width"), number_of(v, "height"))
+    f.kbps = number_of(v, "tbr")
+    f.size = number_of(v, "filesize")
+    if f.size == 0 { f.size = number_of(v, "filesize_approx") }
+    if v.get_view("language_preference") is .Some(value) { f.language = value.as_i64() ?? -1 }
+    .Some(f)
+}
+
+/// Reads one line of `yt-dlp --dump-json`.
+pub fn read_info(json: str) -> Option<Info> {
+    let root = (try std.json.Value.parse(json)).ok() ?? return .None
+    if !(root is .Object { .. }) { return .None }
+    let info = Info { title: text_of(root, "title"), seconds: number_of(root, "duration"), live: text_of(root, "live_status"), count: number_of(root, "playlist_count") }
+    if root.get_view("formats") is .Some(.List { items }) {
+        for i in 0..items.len() { if read_format(items.get(i)) is .Some(f) { info.formats.push(f) } }
+    }
+    .Some(info)
+}
+
+/// The length of what the owner wants. 0 when nobody knows.
+pub fn Info.wanted(info: Info, wish: Wish) -> u64 {
+    if wish.to != 0 {
+        let end = if info.seconds == 0 { wish.to } else { std.num.min<u64>(wish.to, info.seconds) }
+        return end.saturating_sub(wish.from)
+    }
+    info.seconds.saturating_sub(wish.from)
+}
+
+/// Bytes of `f` in `seconds` of the video. 0 when nobody knows.
+priv fn Format.cost(f: Format, info: Info, seconds: u64) -> u64 {
+    if seconds != 0 && info.seconds != 0 && f.size != 0 { return std.u64.saturating_mul(f.size, seconds) / info.seconds }
+    if seconds == 0 { return f.size }
+    std.u64.saturating_mul(f.kbps * 125, seconds)
+}
+
+/// More than this is sound for more than two speakers.
+priv const STEREO_KBPS: u64 = 200
+
+/// How well the sound of `f` does on a phone without being touched.
+priv fn Format.ease(f: Format) -> u64 {
+    match f.sound {
+        .Aac => if f.kbps <= STEREO_KBPS || !(f.picture is .None) { 3 } else { 2 }
+        .Unknown => 1
+        _ => 0
+    }
+}
+
+/// A format with a picture, alone or with one that has the sound.
+priv struct Choice {
+    video: u64
+    audio: Option<u64>
+    lines: u64
+    cost: u64
+    /// Compared in this order.
+    rank: [u64; 5]
+}
+
+priv fn is_better(a: [u64; 5], b: [u64; 5]) -> bool {
+    for i in 0..5u64 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+priv fn Info.first_language(info: Info) -> i64 {
+    let best = std.i64.MIN
+    for f in info.formats { if !(f.sound is .None) { best = std.num.max<i64>(best, f.language) } }
+    best
+}
+
+priv fn Info.choices(info: Info, seconds: u64) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let language = info.first_language()
+    let sounds: Vec<u64> = []
+    for i in 0..info.formats.len() {
+        let f = info.formats[i]
+        if f.picture is .None && f.language == language { sounds.push(i) }
+    }
+    for i in 0..info.formats.len() {
+        let f = info.formats[i]
+        if f.picture is .None { continue }
+        let own = f.cost(info, seconds)
+        // Every phone plays H.264. One that plays HEVC too only gains from it when the other is poor.
+        let kind: u64 = match f.picture { .H264 if f.lines >= GOOD_LINES => 2, .Other => 0, _ => 1 }
+        if !(f.sound is .None) || sounds.is_empty() {
+            if f.language >= language || sounds.is_empty() { out.push(Choice { video: i, audio: .None, lines: f.lines, cost: own, rank: [kind, f.lines, f.ease(), i, 0] }) }
+            continue
+        }
+        for j in sounds {
+            let s = info.formats[j]
+            let extra = s.cost(info, seconds)
+            let cost = if own == 0 || extra == 0 { 0 } else { std.u64.saturating_add(own, extra) }
+            out.push(Choice { video: i, audio: .Some(j), lines: f.lines, cost, rank: [kind, f.lines, s.ease(), i, j] })
+        }
+    }
+    out
+}
+
+priv fn Info.format_of(info: Info, c: Choice) -> str {
+    match c.audio {
+        .Some(j) => "${info.formats[c.video].id}+${info.formats[j].id}"
+        .None => info.formats[c.video].id.clone()
+    }
+}
+
+priv fn best(choices: Vec<Choice>, fits: Choice -> bool) -> Option<Choice> {
+    let found: Option<Choice> = .None
+    for c in choices {
+        if !fits(c) { continue }
+        if found is .Some(f) && !is_better(c.rank, f.rank) { continue }
+        found = .Some(c)
+    }
+    found
+}
+
+/// What to download for `wish`, or why it cannot be sent and what can.
+pub fn choose(info: Info, wish: Wish) -> Plan fails { Wrong } {
+    let seconds = info.wanted(wish)
+    if info.seconds != 0 && wish.from >= info.seconds { fail wrong("The video is only ${show_clock(info.seconds)} long") }
+    let has_picture = info.formats.any({ f => !(f.picture is .None) })
+    if wish.audio || !has_picture { return choose_audio(info, seconds)? }
+    let cap = if wish.quality == 0 { USUAL_QUALITY } else { wish.quality }
+    let all = info.choices(seconds)
+    let choices: Vec<Choice> = []
+    for c in all { if c.lines <= cap { choices.push(c.clone()) } }
+    // Nothing that small: the smallest there is.
+    if choices.is_empty() {
+        let least = std.u64.MAX
+        for c in all { least = std.num.min<u64>(least, c.lines) }
+        for c in all { if c.lines == least { choices.push(c.clone()) } }
+    }
+    let top: u64 = 0
+    for c in choices { top = std.num.max<u64>(top, c.lines) }
+
+    let fit = best(choices, { c => c.rank[0] > 0 && c.cost != 0 && c.cost <= FIT })
+    if fit is .Some(c) && (c.lines >= GOOD_LINES || c.lines == top) {
+        return Plan { format: info.format_of(c), size: c.cost, lines: c.lines, reduced: c.lines < top }
+    }
+    let fit_lines = if fit is .Some(c) { c.lines } else { 0 }
+    if seconds != 0 && seconds <= MAX_ENCODE_SECONDS {
+        // The smallest one that is good: more would be thrown away.
+        let least: Option<Choice> = .None
+        for c in choices {
+            if c.cost == 0 || c.cost > MAX_SOURCE || c.lines <= fit_lines || c.lines < std.num.min<u64>(top, encoding(seconds, top).lines) { continue }
+            if least is .Some(l) && (l.lines < c.lines || (l.lines == c.lines && !is_better(c.rank, l.rank))) { continue }
+            least = .Some(c)
+        }
+        if least is .Some(c) {
+            let lines = encoding(seconds, c.lines).lines
+            return Plan { format: info.format_of(c), size: std.num.min<u64>(c.cost, FIT), lines, shrink: true, reduced: lines < top }
+        }
+    }
+    if fit is .Some(c) && c.lines >= LEAST_LINES { return Plan { format: info.format_of(c), size: c.cost, lines: c.lines, reduced: true } }
+    // The size shows during the download, and so does whether a short one has to be converted.
+    if best(choices, { c => c.cost == 0 && (c.rank[0] > 0 || seconds <= MAX_ENCODE_SECONDS) }) is .Some(c) { return Plan { format: info.format_of(c), lines: c.lines } }
+    if choices.is_empty() { fail wrong(Fault { cause: .Unknown }.explain(false)) }
+    if choices.any({ c => c.cost <= FIT && c.rank[0] == 0 }) { fail wrong("The site only has it in a format that phones do not play, and it is too long to convert here. What can be sent: only the audio, or a piece of up to ${show_clock(MAX_ENCODE_SECONDS)}") }
+    fail wrong(info.too_big(choices, seconds))
+}
+
+/// What can be sent instead of something that does not fit.
+priv fn Info.too_big(info: Info, choices: Vec<Choice>, seconds: u64) -> str {
+    let out = "It is too long to fit in the 50 MB that Telegram allows"
+    if seconds != 0 { out = "It is ${show_clock(seconds)} long, too much to fit in the 50 MB that Telegram allows" }
+    let offers: Vec<str> = []
+    if (try choose_audio(info, seconds)).ok() is .Some(plan) { offers.push("only the audio${if plan.size == 0 { "" } else { " (about ${show_size(plan.size)})" }}") }
+    let good = best(choices, { c => c.cost != 0 && c.lines <= 720 })
+    if seconds != 0 && good is .Some(c) { offers.push("a piece of up to ${show_clock(std.num.max<u64>(std.u64.saturating_mul(FIT, seconds) / c.cost / 10 * 10, 10))} in ${c.lines}p") } else { offers.push("a piece of it") }
+    "$out. What can be sent: ${std.text.join(offers, ", or ")}"
+}
+
+priv fn choose_audio(info: Info, seconds: u64) -> Plan fails { Wrong } {
+    let kbps = audio_kbps(seconds)
+    if kbps < LEAST_AUDIO_KBPS { fail wrong("It is ${show_clock(seconds)} long, and even its audio does not fit in the 50 MB that Telegram allows. Ask for a piece of it") }
+    let language = info.first_language()
+    let found: Option<(u64, [u64; 5])> = .None
+    for i in 0..info.formats.len() {
+        let f = info.formats[i]
+        if f.sound is .None || f.language < language { continue }
+        let cost = f.cost(info, seconds)
+        if cost > MAX_SOURCE { continue }
+        let alone = f.picture is .None
+        // AAC that fits goes as it is. Without audio alone, the smallest video has it too.
+        let ready: u64 = if alone && f.sound is .Aac && cost != 0 && cost <= FIT { 1 } else { 0 }
+        let rank: [u64; 5] = [if alone { 1 } else { 0 }, ready, if alone { f.ease() } else { std.u64.MAX - f.lines }, i, 0]
+        if found is .Some(old) && !is_better(rank, old.1) { continue }
+        found = .Some((i, rank))
+    }
+    let .Some((i, rank)) = found else { fail wrong("It has no sound") }
+    let f = info.formats[i]
+    Plan { format: f.id.clone(), audio: true, size: if rank[1] == 1 { f.cost(info, seconds) } else { kbps * 125 * seconds } }
+}
+
+/// The rate at which sound of this length fits.
+priv fn audio_kbps(seconds: u64) -> u64 {
+    if seconds == 0 { return AUDIO_KBPS }
+    std.num.min<u64>(FIT / 125 / seconds, AUDIO_KBPS)
+}
+
+/// What a file that arrived really is.
+@derive(Copy, Eq, Show)
+pub struct Probe {
+    pub seconds: u64 = 0
+    pub size: u64 = 0
+    pub picture: Picture = .None
+    pub sound: Sound = .None
+    pub lines: u64 = 0
+}
+
+/// Reads what `ffprobe` writes as JSON.
+pub fn read_probe(json: str) -> Option<Probe> {
+    let root = (try std.json.Value.parse(json)).ok() ?? return .None
+    let .Some(format) = root.get_view("format") else { return .None }
+    let numbers: [u64; 2] = [0, 0]
+    for (i, key) in [(0u64, "duration"), (1u64, "size")] {
+        let n = (try std.num.parse_f64(text_of(format, key))).ok() ?? 0.0
+        if n > 0.0 && n < 1.0e15 { numbers[i] = n.ceil().to_u64() }
+    }
+    let p = Probe { seconds: numbers[0], size: numbers[1] }
+    let .Some(.List { items }) = root.get_view("streams") else { return .None }
+    for i in 0..items.len() {
+        let s = items.get(i)
+        let codec = text_of(s, "codec_name")
+        match text_of(s, "codec_type") {
+            "video" => if p.picture is .None && !is_cover(s) {
+                // The other kinds of H.264 are for studios, and phones show nothing.
+                let is_usual = text_of(s, "pix_fmt") == "yuv420p" || text_of(s, "pix_fmt") == "yuvj420p"
+                p.picture = match codec { "h264" if is_usual => .H264, "hevc" => .Hevc, _ => .Other }
+                p.lines = std.num.min<u64>(number_of(s, "width"), number_of(s, "height"))
+            }
+            "audio" => if p.sound is .None { p.sound = if codec == "aac" { .Aac } else { .Other } }
+            _ => {}
+        }
+    }
+    .Some(p)
+}
+
+/// The cover of a song is a video stream too.
+priv fn is_cover(stream: std.json.Value) -> bool {
+    match stream.get_view("disposition") { .Some(d) => number_of(d, "attached_pic") != 0, .None => false }
+}
+
+/// How to encode a video so that it fits.
+@derive(Copy, Eq, Show)
+pub struct Encoding {
+    pub lines: u64
+    pub kbps: u64
+}
+
+priv const SOUND_KBPS: u64 = 96
+
+pub fn encoding(seconds: u64, lines: u64) -> Encoding {
+    let total = FIT / 125 / std.num.max<u64>(seconds, 1)
+    let left = total.saturating_sub(SOUND_KBPS)
+    let (most, enough): (u64, u64) = if left >= 2_500 { (1_080, 6_000) } else if left >= 1_200 { (720, 3_000) } else { (480, 1_500) }
+    Encoding { lines: std.num.min<u64>(lines, most), kbps: std.num.min<u64>(left, enough) }
+}
+
+/// What ffmpeg does to each part of a file. Nothing means to copy it as it is.
+@derive(Copy, Eq, Show)
+pub struct Finish {
+    pub audio: bool
+    pub encode: Option<Encoding> = .None
+    pub sound_kbps: Option<u64> = .None
+    pub hevc: bool = false
+}
+
+pub fn finish(p: Probe, audio: bool) -> Finish fails { Wrong } {
+    if audio || p.picture is .None {
+        if p.sound is .None { fail wrong("It has no sound") }
+        let kbps = audio_kbps(p.seconds)
+        if kbps < LEAST_AUDIO_KBPS { fail wrong("It is ${show_clock(p.seconds)} long, and even its audio does not fit in the 50 MB that Telegram allows. Ask for a piece of it") }
+        let fits = p.sound is .Aac && p.picture is .None && p.size <= SEND_LIMIT
+        return Finish { audio: true, sound_kbps: if fits { .None } else { .Some(kbps) } }
+    }
+    let plays = p.picture is .H264 | .Hevc
+    let out = Finish { audio: false, hevc: p.picture is .Hevc, sound_kbps: if p.sound is .Other { .Some(SOUND_KBPS) } else { .None } }
+    if plays && p.size <= SEND_LIMIT { return out }
+    if p.seconds == 0 || p.seconds > MAX_ENCODE_SECONDS {
+        let why = if plays { "too big for the 50 MB that Telegram allows (${show_size(p.size)})" } else { "in a format that phones do not play" }
+        fail wrong("It is $why, and too long to convert here. What can be sent: only the audio, or a piece of up to ${show_clock(MAX_ENCODE_SECONDS)}")
+    }
+    out.encode = .Some(encoding(p.seconds, p.lines))
+    out.sound_kbps = if p.sound is .None { .None } else { .Some(SOUND_KBPS) }
+    out.hevc = false
+    out
+}

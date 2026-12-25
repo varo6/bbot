@@ -497,7 +497,7 @@ pub fn decode_bot_user(body: [u8]) -> BotUser fails { TelegramError } {
     }
 }
 
-/// Decodes a `sendMessage` or `sendDocument` response body, returning its `message_id`.
+/// Decodes the response body of `sendMessage` or of a file that was sent, returning its `message_id`.
 pub fn decode_message_id(body: [u8]) -> i64 fails { TelegramError } {
     let root: std.json.Value = parse_json_envelope(body)?
     let .Some(res) = root.get_view("result") else {

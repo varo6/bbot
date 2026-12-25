@@ -1,0 +1,143 @@
+/// Every way one video can go: any result of each step, a tool that waits for news and one that does
+/// not, and a plugin, a bbot or a machine that dies at any point. Only the book survives a death.
+namespace video
+
+/// Ways to do it that look reasonable and are wrong.
+@derive(Copy, Eq, Hash, Show)
+priv enum Way {
+    Right
+    /// Notes that it was sent, and then sends.
+    SettlesFirst
+    /// Does not note that it is about to try.
+    ForgetsToBegin
+    /// Drops what could not be sent.
+    TrustsTheSend
+    /// Tells the owner what somebody is about to hear.
+    TalksOver
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Fate { Works, Refused, Unreachable, DiesBefore, DiesAfter }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    Work { fate: Fate }
+    /// Until the next step is due.
+    Wait
+    ToolLooks
+}
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    pub book: Book
+    pub now: i64 = 0
+    pub is_tool_waiting: bool
+    /// What the owner got, and how often that was not noted.
+    pub videos: u64 = 0
+    pub reasons: u64 = 0
+    pub deaths_after: u64 = 0
+    /// How often it was tried in vain to say why.
+    pub untold: u64 = 0
+}
+
+@derive(Copy)
+priv struct BookModel { priv way: Way }
+
+/// The end of the time in which the tool waits.
+priv const HEARD_BY: i64 = 5
+
+priv fn World.work(mut w: World, way: Way, fate: Fate) {
+    let id = w.book.due(if way is .TalksOver { w.now + HEARD_BY } else { w.now }) ?? return
+    let before = w.book.clone()
+    let job = w.book.begin(id, w.now) ?? return
+    if way is .ForgetsToBegin { w.book = before }
+    if job.stage is .Failed && !(fate is .Works | .DiesAfter) { w.untold += 1 }
+    if fate is .DiesBefore { return }
+    if way is .SettlesFirst { w.book.settle(id, if job.stage is .Ready { .Sent } else { .Told }) }
+    let done = fate is .Works | .DiesAfter
+    let outcome: Outcome = match job.stage {
+        .Wanted => if done { .Downloaded { file: "f", caption: "" } } else { .Broken { why: "w" } }
+        .Ready => {
+            if way is .SettlesFirst && fate is .DiesAfter { return }
+            if done { w.videos += 1 }
+            if done { .Sent } else if fate is .Refused { .Broken { why: "w" } } else { .Unsent }
+        }
+        .Failed => {
+            if done { w.reasons += 1 }
+            if done { .Told } else { .Unsent }
+        }
+    }
+    if fate is .DiesAfter {
+        if !(job.stage is .Wanted) { w.deaths_after += 1 }
+        return
+    }
+    if way is .TrustsTheSend && outcome is .Unsent { outcome = .Sent }
+    w.book.settle(id, outcome)
+}
+
+impl verify.Model<World, Act> for BookModel {
+    fn init(_m: Self, mut out: Vec<World>) {
+        for is_tool_waiting in [false, true] {
+            let book = Book {}
+            let _ = try book.add(Wish { link: "l" }, if is_tool_waiting { HEARD_BY } else { 0 })
+            out.push(World { book, is_tool_waiting })
+        }
+    }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        // Once it goes wrong there is no need to see how it goes on.
+        if w.book.jobs.is_empty() || w.videos > w.deaths_after + 1 { return }
+        for fate in [Fate.Works, .Refused, .Unreachable, .DiesBefore, .DiesAfter] { out.push(.Work { fate }) }
+        out.push(.Wait)
+        if w.is_tool_waiting && w.now < HEARD_BY { out.push(.ToolLooks) }
+    }
+
+    fn step(m: Self, w: World, act: Act) -> Option<World> {
+        let next = w.clone()
+        match act {
+            .Work { fate } => next.work(m.way, fate)
+            .Wait => {
+                let job = w.book.jobs[0].clone()
+                next.now = std.num.max<i64>(w.now, std.num.max<i64>(job.after, job.heard_by))
+            }
+            .ToolLooks => if next.book.take_failure(1) is .Some(_) { next.reasons += 1 }
+        }
+        if next == w { .None } else { .Some(next) }
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let fault = if w.book.jobs.is_empty() && w.videos + w.reasons == 0 && w.untold < MAX_TELLS {
+            "lost"
+        } else if w.videos > w.deaths_after + 1 || w.videos > MAX_SENDS {
+            "sent_twice"
+        } else if w.videos + w.reasons > w.deaths_after + 1 {
+            "said_twice"
+        } else if w.is_tool_waiting && w.now < HEARD_BY && w.reasons > 0 && !w.book.jobs.is_empty() {
+            "owner_heard_first"
+        } else {
+            return
+        }
+        broken.push(verify.FailureId.invariant("book", .Custom(fault)))
+    }
+}
+
+impl verify.Named<Act> for BookModel {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+priv fn book_proof(way: Way) -> verify.Proof<Act> {
+    verify.spec<BookModel, World, Act>(BookModel { way }).try_explore(.{ name: "video_book" }).verdict
+}
+
+test "exhaustive model: a video arrives or the owner hears why, and nothing comes twice unless something died after sending" {
+    book_proof(.Right).assert_proved()
+}
+
+test "exhaustive model: other orders lose a video, repeat it or talk over the tool" {
+    verify.assert_all_break([
+        verify.breaks("settles_first", book_proof(.SettlesFirst), .{ kind: .Some(.Custom("lost")) }),
+        verify.breaks("forgets_to_begin", book_proof(.ForgetsToBegin), .{ kind: .Some(.Custom("sent_twice")) }),
+        verify.breaks("trusts_the_send", book_proof(.TrustsTheSend), .{ kind: .Some(.Custom("lost")) }),
+        verify.breaks("talks_over", book_proof(.TalksOver), .{ kind: .Some(.Custom("owner_heard_first")) }),
+    ])
+}

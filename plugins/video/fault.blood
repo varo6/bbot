@@ -1,0 +1,138 @@
+/// What yt-dlp says when it fails, in words for the owner. Pure.
+namespace video
+
+@derive(Copy, Eq, Show)
+pub enum Cause {
+    NeedsAccount
+    Private
+    Country
+    Removed
+    Live
+    Upcoming
+    Protected
+    NoVideo
+    Unsupported
+    NoRuntime
+    Blocked
+    Network
+    Inside
+    /// The playlist or post has fewer videos than were asked for.
+    NoMore
+    /// The detail is in words of ours.
+    Ours
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct Fault {
+    pub cause: Cause
+    /// What yt-dlp said, for when no words of ours fit. A site decides what is in it.
+    pub detail: str = ""
+}
+
+pub fn ours(message: str) -> Fault { Fault { cause: .Ours, detail: message.clone() } }
+
+/// Found in the message in this order, because one message can match several.
+priv const SIGNS: [(str, Cause); 47] = [
+    ("no longer valid", .NeedsAccount),
+    ("confirm you're not a bot", .Blocked),
+    ("confirm you’re not a bot", .Blocked),
+    ("drm protected", .Protected),
+    ("drm protection", .Protected),
+    ("this live event will begin", .Upcoming),
+    ("premieres in", .Upcoming),
+    ("is upcoming", .Upcoming),
+    ("not available in your country", .Country),
+    ("not available from your location", .Country),
+    ("not made this video available in your", .Country),
+    ("geo restriction", .Country),
+    ("geo-restrict", .Country),
+    ("blocked it in your country", .Country),
+    ("confirm your age", .NeedsAccount),
+    ("age-restricted", .NeedsAccount),
+    ("nsfw tweet requires", .NeedsAccount),
+    ("private video", .Private),
+    ("video is private", .Private),
+    ("private account", .Private),
+    ("account is private", .Private),
+    ("protected account", .Private),
+    ("not authorized to view", .Private),
+    ("--cookies", .NeedsAccount),
+    ("login required", .NeedsAccount),
+    ("requires authentication", .NeedsAccount),
+    ("requires login", .NeedsAccount),
+    ("logged-in", .NeedsAccount),
+    ("members-only", .NeedsAccount),
+    ("join this channel", .NeedsAccount),
+    ("empty media response", .NeedsAccount),
+    ("no video could be found", .NoVideo),
+    ("there is no video", .NoVideo),
+    ("video #1 is unavailable", .NoVideo),
+    ("no video formats found", .Unknown),
+    ("video unavailable", .Removed),
+    ("video is unavailable", .Removed),
+    ("video is not available", .Removed),
+    ("has been removed", .Removed),
+    ("has been deleted", .Removed),
+    ("no longer available", .Removed),
+    ("suspended", .Removed),
+    ("http error 404", .Removed),
+    ("http error 410", .Removed),
+    ("unsupported url", .Unsupported),
+    ("http error 429", .Blocked),
+    ("unable to connect to proxy", .Network),
+]
+
+priv const NETWORK_SIGNS: [str; 6] = ["failed to resolve", "timed out", "connection reset", "connection refused", "network is unreachable", "tunnel connection failed"]
+
+/// The last error in what yt-dlp wrote to stderr.
+pub fn read_fault(errors: str) -> Fault {
+    let last = ""
+    for line in errors.split("\n") { if line.starts_with("ERROR:") { last = line[6..].trim() } }
+    let low = std.text.lower(last)
+    let fault = Fault { cause: .Unknown, detail: last }
+    for (sign, cause) in SIGNS {
+        if low.contains(sign) {
+            fault.cause = cause
+            break
+        }
+    }
+    if fault.cause is .Unknown {
+        for sign in NETWORK_SIGNS { if low.contains(sign) { fault.cause = .Network } }
+        // Without a runtime YouTube shows fewer formats, or none.
+        if low.contains("format") && lacks_runtime(errors) { fault.cause = .NoRuntime }
+    }
+    fault
+}
+
+pub fn lacks_runtime(errors: str) -> bool { std.text.lower(errors).contains("no supported javascript runtime") }
+
+/// Whether a newer yt-dlp may do better. Sites change, and then the messages make little sense.
+pub fn Fault.may_be_old(f: Fault) -> bool { f.cause is .Unknown | .Unsupported | .Blocked | .NoVideo }
+
+pub const RUNTIME_HELP: str = "YouTube needs a JavaScript runtime on the server. Install Node.js 22 or later, or Deno, and restart bbot"
+
+pub fn Fault.explain(f: Fault, has_cookies: bool) -> str {
+    match f.cause {
+        .NeedsAccount => if has_cookies {
+            "The site asks for an account, and the cookies in the settings are not enough: they may have expired, or that account may not see this"
+        } else {
+            "The site only shows this to people who are signed in. The setting `cookies` of the plugin video can give it an account: see its README"
+        }
+        .Private => "It is private"
+        .Country => "It is not available in the country of the server"
+        .Removed => "It is not available: it was removed, or the link is wrong"
+        .Live => "It is live now. Ask again when it is over"
+        .Upcoming => "It has not started yet"
+        .Protected => "It is protected against copying (DRM), so it cannot be downloaded"
+        .NoVideo => "There is no video in it. Photos do not work"
+        .Unsupported => "No video was found there. What works: YouTube, X, Instagram, TikTok, Facebook, Twitch, Dailymotion and most sites with videos, with the link of the video itself"
+        .NoRuntime => RUNTIME_HELP
+        .Blocked => "The site refuses to serve this server for now. Try again later"
+        .Network => "The site could not be reached"
+        .Inside => "It leads to an address inside this machine or its network, which is not allowed"
+        .NoMore => "There are no more videos in it"
+        .Ours => f.detail.clone()
+        .Unknown => if f.detail.is_empty() { "The download failed without a reason" } else { "The download failed. yt-dlp says: ${plain(one_line(f.detail, 200))}" }
+    }
+}

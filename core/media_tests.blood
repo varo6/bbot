@@ -1,0 +1,74 @@
+namespace core
+
+priv fn boxed(name: str, content: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((content.len() + 8).to_u32())
+    out.push_str(name)
+    out.push_bytes(content)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn numbers(values: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for v in values { out.push_u32_be(v) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { for b in part { out.push(b) } }
+    out
+}
+
+priv fn track(kind: str, width: u32, height: u32, turned: bool) -> Vec<u8> {
+    let one: u32 = 0x10000
+    let turn: Vec<u32> = if turned { [0, one, 0, 0xffff0000, 0, 0, 0, 0, 0x40000000] } else { [one, 0, 0, 0, one, 0, 0, 0, 0x40000000] }
+    // Version, two dates, number, nothing, length, and three more.
+    let header: Vec<u32> = [7, 0, 0, 1, 0, 9_000, 0, 0, 0, 0]
+    for n in turn { header.push(n) }
+    header.push(width << 16)
+    header.push(height << 16)
+    let handler = joined([numbers([0, 0]), std.slice.to_vec(std.bytes.of_str(kind)), numbers([0, 0, 0])])
+    boxed("trak", joined([boxed("tkhd", numbers(header)), boxed("mdia", boxed("hdlr", handler))]))
+}
+
+priv fn movie(tracks: Vec<Vec<u8>>) -> Vec<u8> {
+    let inside: Vec<Vec<u8>> = [boxed("mvhd", numbers([0, 0, 0, 1_000, 63_500, 0]))]
+    for t in tracks { inside.push(t.clone()) }
+    joined([boxed("ftyp", numbers([1, 2])), boxed("moov", joined(inside)), boxed("mdat", numbers([1, 2, 3]))])
+}
+
+test "a video says how big and how long it is" {
+    let lying = movie([track("soun", 0, 0, false), track("vide", 1_920, 1_080, false)])
+    assert read_media("a b.MP4", lying) == .Video { width: 1_920, height: 1_080, seconds: 63 }
+    let upright = movie([track("vide", 1_920, 1_080, true)])
+    assert read_media("a.mp4", upright) == .Video { width: 1_080, height: 1_920, seconds: 63 }
+}
+
+test "sound is sent as sound, and what cannot be read as a document" {
+    assert read_media("a.m4a", movie([track("soun", 0, 0, false)])) == .Audio { seconds: 63 }
+    assert read_media("a.mp3", []) == .Audio { seconds: 0 }
+    assert read_media("a.mp4", []) == .Document
+    assert read_media("a.mp4", movie([])) == .Document
+    assert read_media("a.pdf", movie([track("vide", 1_920, 1_080, false)])) == .Document
+}
+
+test "the long forms are read as well" {
+    let long = numbers([0x01000000, 0, 0, 0, 0, 1_000, 0, 63_500])
+    // The size of the movie in 64 bits, and the rest of the file in the last one.
+    let inside = joined([boxed("mvhd", long), track("vide", 640, 360, false)])
+    let head = joined([numbers([1]), std.slice.to_vec(std.bytes.of_str("moov")), numbers([0, (inside.len() + 16).to_u32()])])
+    let rest = joined([numbers([0]), std.slice.to_vec(std.bytes.of_str("mdat")), numbers([5])])
+    assert read_media("a.mp4", joined([head, inside, rest])) == .Video { width: 640, height: 360, seconds: 63 }
+}
+
+test "property: a damaged file is read without a trap" {
+    let whole = movie([track("vide", 1_920, 1_080, false), track("soun", 0, 0, false)])
+    verify.property(seed: 71, trials: 800) { mut t =>
+        let bytes = whole.clone()
+        for _ in 0..t.pick(6) + 1 { bytes[t.pick(bytes.len())] = t.draw<u8>() }
+        let _ = read_media("a.mp4", bytes[..t.pick(bytes.len() + 1)])
+        let _ = read_media("a.mp4", t.bytes(60))
+        true
+    }
+}

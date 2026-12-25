@@ -1,0 +1,46 @@
+namespace video
+
+priv fn answer(ctx: sdk.Context, request: sdk.Request) -> sdk.Reply needs { Host } {
+    try {
+        match request.kind {
+            .Check => {
+                check_programs()?
+                sdk.Reply.ok()
+            }
+            .Command => sdk.Reply.text(run_command(ctx, request.text)?)
+            .Tool => sdk.Reply.text(run_tool(ctx, request.name, request.input)?)
+            .Tick => {
+                if has_work(ctx)? {
+                    // A worker that cannot save stops at once, and only this says so.
+                    change_book(ctx) { mut _book => () }?
+                    ensure_worker(ctx)?
+                }
+                sdk.Reply.ok()
+            }
+        }
+    } catch { Wrong { message } => sdk.Reply.err(message) }
+}
+
+priv fn reply_once(ctx: sdk.Context) needs { Host, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.sys.Stdio.read_all_bytes(sdk.MAX_REQUEST_BYTES)?
+    let reply = match try sdk.decode_request_bytes(raw) {
+        .Ok(request) => answer(ctx, request)
+        .Err(e) => sdk.Reply.err(e.message)
+    }
+    std.sys.Stdio.write_out("${sdk.encode_reply(reply)}\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ctx = sdk.Context {
+            config_path: std.sys.Env.var("BBOT_PLUGIN_CONFIG") ?? "",
+            data_dir: std.sys.Env.var("BBOT_PLUGIN_DATA") ?? "",
+            bbot_bin: std.sys.Env.var("BBOT_BIN") ?? "bbot",
+        }
+        // The plugin starts itself like this: see `work.blood`.
+        if (std.os.args().get_cloned(0) ?? "") != "work" { return if (try reply_once(ctx)).is_ok() { 0 } else { 1 } }
+        provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig {}) } {
+            if (try work(ctx)).is_ok() { 0 } else { 1 }
+        }
+    }
+}

@@ -110,7 +110,7 @@ bbot setup                     write the config and pair the owner
 bbot doctor                    check config, engines, plugins and network
 bbot update [--check]          install the latest release; bbot rollback undoes it
 bbot call PLUGIN TOOL [JSON]   call a plugin tool
-bbot send [--file PATH] TEXT   message the owner
+bbot send [--file PATH] TEXT   message the owner; MP4 and MP3 arrive as videos and songs
 bbot plugin new|install|list|remove|rollback|config
 ```
 
@@ -128,7 +128,7 @@ Releases are GitHub releases with a `bbot-linux-x86_64` binary and a `SHA256SUMS
 |---|---|
 | `core/types.blood` | Shared types |
 | `core/engine.blood`, `app/runner.blood` | Command lines, event decoding, running a turn |
-| `core/telegram.blood`, `core/format.blood`, `app/telegram.blood` | Bot API types, Markdown to Telegram HTML, HTTP calls |
+| `core/telegram.blood`, `core/format.blood`, `core/media.blood`, `app/telegram.blood` | Bot API types, Markdown to Telegram HTML, what a file is, HTTP calls |
 | `core/plugin.blood`, `app/plugins.blood`, `sdk/` | Manifest, protocol, install and rollback |
 | `core/turn.blood` | The per-chat turn state machine |
 | `core/release.blood`, `app/update.blood` | Versions, checksums, self-update |

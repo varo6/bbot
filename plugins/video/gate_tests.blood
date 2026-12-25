@@ -1,0 +1,71 @@
+namespace video
+
+test "what a proxy is asked for" {
+    assert read_ask("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n") == .Some(Ask { host: "example.com", port: 443 })
+    assert read_ask("CONNECT [::1]:443 HTTP/1.1\r\n\r\n") == .Some(Ask { host: "::1", port: 443 })
+    assert read_ask("GET http://example.com:8080/a?b HTTP/1.1\r\nHost: example.com:8080\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nRange: bytes=0-\r\n\r\n")
+        == .Some(Ask { host: "example.com", port: 8_080, head: "GET /a?b HTTP/1.1\r\nConnection: close\r\nHost: example.com:8080\r\nRange: bytes=0-\r\n\r\n" })
+    for bad in ["", "\r\n\r\n", "GET / HTTP/1.1\r\n\r\n", "GET https://example.com/ HTTP/1.1\r\n\r\n", "CONNECT", "CONNECT :443 HTTP/1.1\r\n\r\n"] {
+        assert read_ask(bad) == .None
+    }
+}
+
+test "property: any bytes are a request or not, without a trap" {
+    verify.property(seed: 51, trials: 500) { mut t =>
+        let text = std.text.from_utf8_lossy(t.vec(60, { mut t => t.draw<u8>() }))
+        let _ = read_ask(text)
+        let _ = read_ask("CONNECT $text HTTP/1.1\r\n$text\r\n\r\n")
+        match read_ask("GET http://$text HTTP/1.1\r\n$text\r\n\r\n") { .Some(ask) => ask.head.ends_with("\r\n\r\n"), .None => true }
+    }
+}
+
+/// Asks the proxy for `target` as a program would, and gives the first line of the answer.
+priv fn ask_gate(proxy: str, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let port = std.num.parse_u64(proxy.replace("http://127.0.0.1:", "")) ?? 0
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, request)?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut got)? > 0 {}
+    got.to_str()?
+}
+
+test "nothing inside the machine or its network is reached, whatever name it has" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Something that would answer.
+        let inside = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move inside)
+        let port = std.sys.Net.local_port(inside)?
+        for host in ["127.0.0.1", "localhost", "2130706433", "0x7f.1", "[::1]", "[::ffff:127.0.0.1]", "0.0.0.0", "10.0.0.1", "169.254.169.254"] {
+            for request in ["CONNECT $host:$port HTTP/1.1\r\n\r\n", "GET http://$host:$port/ HTTP/1.1\r\n\r\n"] {
+                let (answer, refused) = with_gate({ proxy => ask_gate(proxy, request) ?? "" })?
+                if answer.starts_with("HTTP/1.1 2") || (!refused && !answer.is_empty() && !answer.contains("502")) { std.test.fail_msg("$request gave $answer") }
+            }
+        }
+        std.sys.Net.set_nonblocking(inside, true)?
+        match move try std.sys.Net.accept(inside) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                std.test.fail_msg("somebody got in")
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+test "a gate that nobody uses, or that is left with an open connection, ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert with_gate({ _ => 7u64 })? == (7, false)
+        let (_, refused) = with_gate({ proxy =>
+            let port = std.num.parse_u64(proxy.replace("http://127.0.0.1:", "")) ?? 0
+            match move try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None) {
+                .Ok(fd) => {
+                    let _ = try std.sys.Net.send(fd, "CONNECT exam")
+                    std.sys.Net.close_quiet(move fd)
+                }
+                .Err(_) => {}
+            }
+        })?
+        assert !refused
+    }
+}

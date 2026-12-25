@@ -1,0 +1,102 @@
+/// The files of this plugin. Tools, commands, ticks and the worker are processes of their own, so
+/// the book is read and saved under a lock, and only who holds the lock of the worker downloads.
+///
+///     book.json     the videos on their way
+///     work/<id>/    what belongs to one of them, removed when it is over
+///     yt-dlp        see `engine.blood`
+namespace video
+
+bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+
+pub fn trouble(path: str, e: std.sys.IoError) -> Wrong { wrong("$path could not be used: ${e.kind}") }
+
+pub fn data_path(ctx: sdk.Context, name: str) -> str fails { Wrong } {
+    ctx.data_path(name) catch { e => fail wrong(e.message) }
+}
+
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+pub fn load<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fails { Wrong } {
+    try {
+        .Some(std.json.decode<T>(std.sys.Fs.read_text(path)?)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, path: at } => fail trouble(path, std.sys.IoError { kind, path: at })
+        _ => fail wrong("$path is damaged. Delete it to start again")
+    }
+}
+
+/// Replaces a file. The name on the way is fixed, so a write that was killed leaves nothing the next
+/// one does not reuse.
+pub fn save(path: str, text: str) needs { std.sys.Fs } fails { Wrong } {
+    let tmp = "$path.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        // Before the rename, or a power cut could leave an empty file.
+        std.sys.Fs.sync(fd, .Ordered)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch { e => fail trouble(path, e) }
+}
+
+pub fn current_book(ctx: sdk.Context) -> Book needs { std.sys.Fs } fails { Wrong } {
+    load<Book>(data_path(ctx, "book.json")?)? ?? Book {}
+}
+
+/// Changes the book with nobody else in between. Nothing is saved when `change` fails.
+pub fn change_book<R>(ctx: sdk.Context, change: |mut Book| -> R fails E) -> R needs { std.sys.Fs } fails { Wrong, E } {
+    let path = data_path(ctx, "book.json")?
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail trouble(path, e) }
+    defer lock.release()
+    let book = current_book(ctx)?
+    let result = change(mut book)?
+    save(path, std.json.encode(book))?
+    result
+}
+
+/// The right to be the one worker, or nothing while there is one.
+pub fn worker_lock(ctx: sdk.Context) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { Wrong } {
+    let path = data_path(ctx, "worker")?
+    std.sys.Fs.try_lock_path(path) catch { e => fail trouble(path, e) }
+}
+
+pub fn job_folder(ctx: sdk.Context, id: u64) -> str fails { Wrong } { data_path(ctx, "work/$id")? }
+
+/// The folders of jobs, as the numbers of those jobs.
+pub fn job_folders(ctx: sdk.Context) -> Vec<u64> needs { std.sys.Fs } fails { Wrong } {
+    let out: Vec<u64> = []
+    for entry in (try std.sys.Fs.list(data_path(ctx, "work")?)).ok() ?? [] {
+        if (try std.num.parse_u64(entry.name)).ok() is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+/// Removes the folder of a job, after killing whatever still works in it: when a worker is killed,
+/// yt-dlp and ffmpeg go on without it.
+pub fn clear_folder(folder: str) needs { std.sys.Fs, std.sys.Process } {
+    let root = (try std.sys.Fs.resolve(folder)).ok() ?? return
+    // One can start another one while they are being listed, so look again until none is left.
+    for _ in 0u64..5u64 {
+        let found = false
+        for entry in (try std.sys.Fs.list("/proc")).ok() ?? [] {
+            let pid = (try std.num.parse_u64(entry.name)).ok() ?? continue
+            let cwd = (try std.sys.Fs.read_link("/proc/$pid/cwd")).ok() ?? continue
+            if cwd != root && !cwd.starts_with("$root/") { continue }
+            if (try std.sys.Process.kill(pid, std.sys.SIGKILL)) is .Ok(_) { found = true }
+        }
+        if !found { break }
+    }
+    let _ = (try std.sys.Fs.remove_tree(root)).ok()
+}
+
+/// The cookies the owner gave, or nothing.
+pub fn read_cookies(ctx: sdk.Context) -> str needs { std.sys.Fs } fails { Wrong } {
+    let text = try { std.sys.Fs.read_text(ctx.config_path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ""
+        _ => fail wrong("the settings of the plugin could not be read")
+    }
+    // The details of a mistake in there would quote the secret.
+    let config = sdk.Context { config_json: text, ..ctx.clone() }
+    config.config_str("cookies") ?? ""
+}

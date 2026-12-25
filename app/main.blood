@@ -142,14 +142,15 @@ priv fn send_owner(home: str, args: Vec<str>, telegram_api: str)
     for i in (if file.is_empty() { 1u64 } else { 3u64 })..args.len() { words.push(arg(args, i)) }
     let text = std.text.join(words, " ")
     if text.is_empty() && file.is_empty() { text = read_stdin()? }
+    let messages: Vec<str> = if text.trim().is_empty() { [] } else { core.split_message(text) }
     let sent: Result<(), core.TelegramError> = try {
         if !file.is_empty() {
-            // Captions are short, so a long text follows the file as a message of its own.
-            let _ = bot.send_file(config.owner, file)?
+            // A longer text follows the file as a message of its own.
+            let fits = messages.len() == 1 && core.telegram_html_len(messages[0]) <= core.TELEGRAM_MAX_CAPTION_LEN
+            let _ = bot.send_file(config.owner, file, if fits { messages[0].clone() } else { "" })?
+            if fits { messages.clear() }
         }
-        if !text.trim().is_empty() {
-            for html in core.split_message(text) { let _ = bot.send(config.owner, html)? }
-        }
+        for html in messages { let _ = bot.send(config.owner, html)? }
     }
     if sent is .Err(e) { fail Failure { message: e.describe() } }
 }
