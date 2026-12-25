@@ -20,6 +20,10 @@ pub fn Bot.new(token: str, api_base: str = TELEGRAM_API_BASE) -> Bot {
     Bot { token: token.clone(), api_base: api_base.clone() }
 }
 
+/// The same bot, which reports a rate limit at once instead of sleeping: for callers that do their
+/// own waiting.
+pub fn Bot.quick(b: Bot) -> Bot { bot_with_retry_limits(b.clone(), 0, 0) }
+
 priv fn bot_with_retry_limits(move b: Bot, max_retry_after_s: u64, transient_backoff_ms: u64) -> Bot {
     Bot {
         token: b.token

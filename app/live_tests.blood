@@ -1,0 +1,91 @@
+namespace app
+
+priv const SENT: str = r#"{"ok":true,"result":{"message_id":7}}"#
+priv const OK: str = r#"{"ok":true,"result":true}"#
+priv const LATER: str = r#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":1}}"#
+priv const GONE: str = r#"{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}"#
+
+/// The methods called, in order, and the text of the last call.
+priv fn calls() -> (str, str) needs { http.ClientStubCtrl } {
+    let methods = ""
+    let last = ""
+    for req in http.ClientStubCtrl.requests() {
+        methods.push("${req.url.replace("https://api.telegram.org/bot1:T/", "")} ")
+        last = request_body_text(req)
+    }
+    (methods, last)
+}
+
+test "a message is sent again until Telegram takes it" {
+    let down: http.StubReply = .Err { kind: .Connect { detail: "refused" } }
+    let replies: Vec<http.StubReply> = [down, stub_ok_json(502, "bad gateway"), stub_ok_json(429, LATER), stub_ok_json(200, SENT)]
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies) } {
+            say(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, "hello")
+            assert http.ClientStubCtrl.request_count() == 4
+        }
+    }
+}
+
+test "a message Telegram refuses is not sent again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies([stub_ok_json(403, r#"{"ok":false,"error_code":403,"description":"blocked"}"#)]) } {
+            say(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, "hello")
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "a wait of any length can be asked for" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Cancelled first, so that this checks the arithmetic and not the clock.
+        for seconds in [1_000_000_000_000u64, std.u64.MAX] {
+            let waited = scope {
+                std.tasks.scope_token().cancel()
+                pause(.RateLimited { retry_after: seconds, description: "" }, 1)
+            }
+            assert !waited
+        }
+    }
+}
+
+/// A turn that is over as soon as it starts, so that it shows two things: that the agent uses a tool,
+/// and its answer.
+priv fn show_short_turn() needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let draft = std.sync.Mutex.new(Draft.new())
+    let over = std.sync.WaitFlag.new()
+    draft.with { mut d =>
+        d.apply(.Delta { text: "The answer" })
+        d.apply(.Tool { name: "Bash", detail: "" })
+    }
+    over.notify_all()
+    show_turn(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, draft, over)
+    std.sync.WaitFlag.close(move over)
+    let _ = std.sync.Mutex.into_inner(move draft)
+}
+
+test "the final answer is sent anew if its message was deleted" {
+    let replies: Vec<http.StubReply> = [stub_ok_json(200, OK), stub_ok_json(200, SENT), stub_ok_json(400, GONE), stub_ok_json(200, SENT)]
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies) } {
+            show_short_turn()
+            let (methods, last) = calls()
+            assert methods == "sendChatAction sendMessage editMessageText sendMessage "
+            assert last.contains("The answer")
+        }
+    }
+}
+
+test "the final answer outlives an outage" {
+    let down: http.StubReply = .Err { kind: .Connect { detail: "refused" } }
+    // An edit is tried twice at once before anyone waits.
+    let replies: Vec<http.StubReply> = [stub_ok_json(200, OK), stub_ok_json(200, SENT), down.clone(), down.clone(), stub_ok_json(429, LATER), stub_ok_json(200, SENT)]
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies) } {
+            show_short_turn()
+            let (methods, last) = calls()
+            assert methods == "sendChatAction sendMessage editMessageText editMessageText editMessageText editMessageText "
+            assert last.contains("The answer")
+        }
+    }
+}

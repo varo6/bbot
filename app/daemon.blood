@@ -1,5 +1,6 @@
-/// The daemon. One loop owns all the state and never waits on an agent or a plugin: those run in a
-/// fixed set of workers that report back through one channel.
+/// The daemon. One loop owns all the state and never waits on an agent, a plugin or Telegram: agents
+/// and plugins run in a fixed set of workers that report back through one channel, and what the loop
+/// has to say leaves through another.
 namespace app
 
 /// Agents that can run at once, each in its own chat or topic. More turns than this wait.
@@ -17,6 +18,9 @@ priv const WAKE_NS: u64 = 60_000_000_000
 priv const UPDATE_CHECK_NS: u64 = 21_600_000_000_000
 priv const SECOND_NS: u64 = 1_000_000_000
 priv const MAX_BACKOFF_SECONDS: u64 = 60
+
+/// How long a restart may wait for the last messages to leave.
+priv const FAREWELL_NS: u64 = 10_000_000_000
 
 priv const EFFORTS: [str; 4] = ["low", "medium", "high", "xhigh"]
 
@@ -44,6 +48,14 @@ priv enum TaskJob {
     Update { at: Place }
 }
 
+/// Something the loop wants Telegram to have.
+priv enum Post {
+    Say { at: Place, text: str, keyboard: Vec<Vec<core.InlineButton>> }
+    Menu { commands: Vec<core.BotCommand> }
+    /// Stops the spinner on a button.
+    Pressed { callback: str }
+}
+
 @derive(Copy, Eq)
 priv struct TurnKey { chat: u64, turn: u64 }
 
@@ -51,7 +63,7 @@ priv struct TurnKey { chat: u64, turn: u64 }
 priv linear struct Queues {
     turns: std.sync.Sink<TurnJob>
     tasks: std.sync.Sink<TaskJob>
-    /// Turns the owner stopped. Their worker takes them out when the agent is gone.
+    /// Turns the owner stopped and whose agent may still be there.
     stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>
 }
 
@@ -63,8 +75,9 @@ priv struct Daemon {
     user_home: str
     config: Config
     state: State
-    bot: Bot
     store: PluginStore
+    /// In the order it was said. The loop passes it on after every step.
+    outbox: Vec<Post> = []
     /// One per entry of `state.chats`, in the same order.
     turns: Vec<core.ChatState> = []
     /// Turns handed to the workers and not finished, stopped ones included.
@@ -90,29 +103,44 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
     let offset = state.offset
     prepare_workspace(home, bbot)?
     let inbox = std.path.join(home, "inbox")
-    std.sys.Fs.make_dir_all(inbox)?
 
     let bot = Bot.new(config.token, telegram_api)
+    let quick = bot.quick()
     let turns = std.sync.Channel.unbounded<TurnJob>()
     let tasks = std.sync.Channel.unbounded<TaskJob>()
     let events = std.sync.Channel.unbounded<Event>()
+    let posts = std.sync.Channel.unbounded<Post>()
+    let posted = std.sync.WaitFlag.new()
     let stopped = std.sync.Shared.new_mutex(no_turns())
     let q = Queues { turns: turns.sink(), tasks: tasks.sink(), stopped: stopped.share() }
     let user_home = std.sys.Env.var("HOME") ?? "/"
-    let d = Daemon { home: home.clone(), bbot: bbot.clone(), user_home, config, state, bot: bot.clone(), store: store.clone() }
+    let d = Daemon { home: home.clone(), bbot: bbot.clone(), user_home, config, state, store: store.clone() }
     for _ in d.state.chats { d.turns.push(core.ChatState.new()) }
     for i in 0..d.turns.len() { d.turns[i].session = d.state.chats[i].session.clone() }
 
     scope {
-        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = [fork { poll(bot, owner, offset, inbox, events) }]
-        for _ in 0..TURN_WORKERS { workers.push(fork { work_turns(bot, turns, events, stopped) }) }
-        for _ in 0..TASK_WORKERS { workers.push(fork { work_tasks(bot, store, bbot, tasks, events) }) }
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = [fork {
+            send_posts(quick, posts)
+            posted.notify_all()
+        }]
+        for _ in 0..TURN_WORKERS { workers.push(fork { work_turns(quick, turns, events, stopped) }) }
+        for _ in 0..TASK_WORKERS { workers.push(fork { work_tasks(quick, store, bbot, tasks, events) }) }
         d.start()
-        while !(d.restart && d.active == 0) {
-            let got = events.recv_timeout(d.sleep_for())
-            if move got is .Ok(event) { on_event(mut d, q, move event) }
-            d.run_due(q)
+        d.post(posts)
+        // The poll has a scope of its own, because cancelling a task cancels all of its scope.
+        scope {
+            let polling = fork { poll(bot, owner, offset, inbox, events) }
+            // A message already read from Telegram would not come again after the restart.
+            while !(d.restart && d.active == 0 && events.len() == 0) {
+                let got = events.recv_timeout(d.sleep_for())
+                if move got is .Ok(event) { on_event(mut d, q, move event) }
+                d.run_due(q)
+                d.post(posts)
+            }
+            std.tasks.Task.cancel(move polling)
         }
+        posts.close()
+        let _ = posted.wait_timeout(FAREWELL_NS)
         for w in move workers { std.tasks.Task.cancel(move w) }
     }
     let Queues { turns: turn_sink, tasks: task_sink, stopped: stop_handle } = move q
@@ -123,6 +151,8 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
     std.sync.Channel.release(move turns)
     std.sync.Channel.release(move tasks)
     std.sync.Channel.release(move events)
+    std.sync.Channel.release(move posts)
+    std.sync.WaitFlag.close(move posted)
 }
 
 priv fn no_turns() -> Vec<TurnKey> { [] }
@@ -135,19 +165,34 @@ pub fn prepare_workspace(home: str, bbot: str) needs { std.sys.Fs } fails { std.
     for name in ["AGENTS.md", "CLAUDE.md"] { std.sys.Fs.write_atomic(std.path.join(dir, name), guide)? }
 }
 
+/// Sends what the loop says, in order, until the channel closes.
+priv fn send_posts(bot: Bot, posts: std.sync.Channel<Post>) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while (try posts.recv()).ok() is .Some(post) {
+        match post {
+            .Say { at, text, keyboard } => say(bot, at, text, keyboard)
+            .Menu { commands } => {
+                let sent: Result<(), core.TelegramError> = try deliver() { try bot.set_commands(commands) }
+                if sent is .Err(e) { log("could not publish the commands: ${e.describe()}") }
+            }
+            .Pressed { callback } => { let _ = try bot.answer_callback(callback) }
+        }
+    }
+}
+
 /// Feeds Telegram updates to the loop. Attachments are downloaded here, so a file and the message
 /// after it stay in order without making the loop wait.
 priv fn poll(bot: Bot, owner: i64, start: i64, inbox: str, events: std.sync.Channel<Event>)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
+    let quick = bot.quick()
     let offset = start
     let backoff: u64 = 1
     while !std.tasks.scope_cancelled() {
-        let got: Result<Vec<core.Update>, core.TelegramError> = try bot.get_updates(offset, POLL_SECONDS)
+        let got: Result<Vec<core.Update>, core.TelegramError> = try quick.get_updates(offset, POLL_SECONDS)
         match move got {
             .Err(e) => {
                 log("could not read updates: ${e.describe()}")
-                std.time.sleep(std.time.seconds((e.retry_after() ?? backoff).to_i64()))
+                let _ = pause(e, backoff)
                 backoff = std.num.min<u64>(backoff * 2, MAX_BACKOFF_SECONDS)
             }
             .Ok(updates) => {
@@ -164,48 +209,64 @@ priv fn poll(bot: Bot, owner: i64, start: i64, inbox: str, events: std.sync.Chan
 }
 
 priv fn fetch_attachment(bot: Bot, inbox: str, update: core.Update) -> str
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     let .Some(attachment) = update.attachment else { return "" }
     let path = std.path.join(inbox, core.inbox_name(update.update_id, attachment))
-    let saved = try bot.download(attachment.file_id, path)
-    if saved is .Err(e) {
-        say(bot, Place { chat: update.chat_id, thread: update.thread_id }, "⚠️ I could not download the file: ${e.describe()}")
-        return ""
+    let failed: Option<str> = try {
+        // Made every time: the owner may empty the inbox by deleting it.
+        std.sys.Fs.make_dir_all(inbox)?
+        let _ = bot.download(attachment.file_id, path)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: at } => .Some("$at: $kind")
+        e => .Some(e.describe())
     }
-    path
+    let .Some(why) = failed else { return path }
+    say(bot.quick(), Place { chat: update.chat_id, thread: update.thread_id }, "⚠️ I could not download the file: $why")
+    ""
 }
 
 priv fn work_turns(bot: Bot, jobs: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
     needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
-    let impatient = bot_with_retry_limits(bot.clone(), 0, 0)
-    while (try jobs.recv()).ok() is .Some(job) {
-        let key = TurnKey { chat: job.chat, turn: job.turn }
-        let cancel = std.tasks.CancelSource.new()
-        if is_stopped(stopped, key) { cancel.cancel() }
-        let live = Live.new(job.at)
-        live.refresh(impatient)
-        run_turn(job.request.engine, core.invocation(job.request), .Some(cancel.token())) { move tick =>
+    while (try jobs.recv()).ok() is .Some(job) { take_turn(bot, job, core.invocation(job.request), events, stopped) }
+}
+
+priv fn take_turn(bot: Bot, job: TurnJob, inv: core.Invocation, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
+    needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let key = TurnKey { chat: job.chat, turn: job.turn }
+    let cancel = std.tasks.CancelSource.new()
+    if is_stopped(stopped, key) { cancel.cancel() }
+    let draft = std.sync.Mutex.new(Draft.new())
+    let over = std.sync.WaitFlag.new()
+    scope {
+        let showing = fork { show_turn(bot, job.at, draft, over) }
+        run_turn(job.request.engine, inv, .Some(cancel.token())) { move tick =>
             if tick is .Some(event) {
                 if event is .Session { id } {
                     let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone() })
                 }
-                live.apply(event)
+                draft.with { mut d => d.apply(event) }
             }
             if is_stopped(stopped, key) { cancel.cancel() }
-            live.refresh(impatient)
         }
-        std.tasks.CancelSource.close(move cancel)
-        std.sync.Shared.with_mutex(stopped) { mut keys => keys.retain { k => k != key } }
-        let shown: Result<(), core.TelegramError> = try live.finish(bot)
-        if shown is .Err(e) { log("could not show an answer: ${e.describe()}") }
-        let _ = events.send(.Ended { chat: job.chat, turn: job.turn })
+        over.notify_all()
+        showing.join_ok()
     }
+    std.tasks.CancelSource.close(move cancel)
+    std.sync.WaitFlag.close(move over)
+    let _ = std.sync.Mutex.into_inner(move draft)
+    let _ = events.send(.Ended { chat: job.chat, turn: job.turn })
 }
 
 priv fn Queues.stop(q: Queues, key: TurnKey) {
     std.sync.Shared.with_mutex(q.stopped) { mut keys => keys.push(key) }
+}
+
+priv fn Queues.forget(q: Queues, key: TurnKey) {
+    std.sync.Shared.with_mutex(q.stopped) { mut keys => keys.retain { k => k != key } }
 }
 
 priv fn is_stopped(stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>, key: TurnKey) -> bool {
@@ -213,7 +274,7 @@ priv fn is_stopped(stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>, key: 
 }
 
 priv fn work_tasks(bot: Bot, store: PluginStore, bbot: str, jobs: std.sync.Channel<TaskJob>, events: std.sync.Channel<Event>)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     while (try jobs.recv()).ok() is .Some(job) {
         match move job {
@@ -242,7 +303,7 @@ priv fn work_tasks(bot: Bot, store: PluginStore, bbot: str, jobs: std.sync.Chann
 
 /// Runs a plugin and passes on what it says. Returns its error, or nothing.
 priv fn answer(bot: Bot, store: PluginStore, plugin: InstalledPlugin, request: core.PluginRequest, chat: u64, at: Place, events: std.sync.Channel<Event>) -> str
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     let reply = store.invoke(plugin, request) catch { e => return "$e" }
     if !reply.text.trim().is_empty() { say(bot, at, reply.text) }
@@ -266,10 +327,13 @@ priv fn Daemon.chat_at(mut d: Daemon, at: Place) -> u64 {
     index
 }
 
-priv fn Daemon.say(d: Daemon, at: Place, text: str, keyboard: Vec<Vec<core.InlineButton>> = [])
-    needs { http.Client, std.sys.Clock, std.sys.Stdio }
-{
-    say(d.bot, at, text, keyboard)
+priv fn Daemon.say(mut d: Daemon, at: Place, text: str, keyboard: Vec<Vec<core.InlineButton>> = []) {
+    d.outbox.push(.Say { at, text: text.clone(), keyboard: keyboard.clone() })
+}
+
+/// Hands over what was said since the last time.
+priv fn Daemon.post(mut d: Daemon, posts: std.sync.Channel<Post>) {
+    for p in move std.mem.take(mut d.outbox) { let _ = posts.send(move p) }
 }
 
 priv fn Daemon.save(d: Daemon) needs { std.sys.Fs, std.sys.Stdio } {
@@ -277,7 +341,7 @@ priv fn Daemon.save(d: Daemon) needs { std.sys.Fs, std.sys.Stdio } {
     if saved is .Err(e) { log("could not save state.json: $e") }
 }
 
-priv fn Daemon.start(mut d: Daemon) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn Daemon.start(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if d.state.version != core.VERSION {
         if !d.state.version.is_empty() { d.say(d.owner_place(), "✅ bbot is now version ${core.VERSION}.") }
         d.state.version = core.VERSION
@@ -289,15 +353,14 @@ priv fn Daemon.start(mut d: Daemon) needs { http.Client, std.sys.Clock, std.sys.
     log("bbot ${core.VERSION} is running")
 }
 
-priv fn Daemon.publish_commands(d: Daemon) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+priv fn Daemon.publish_commands(mut d: Daemon) {
     let menu = core.core_menu()
     for p in d.plugins {
         for c in p.manifest.commands {
             menu.push(core.BotCommand { command: c.name.clone(), description: if c.description.is_empty() { p.name.clone() } else { core.clip(c.description, 200) } })
         }
     }
-    let sent = try d.bot.set_commands(menu)
-    if sent is .Err(e) { log("could not publish the commands: ${e.describe()}") }
+    d.outbox.push(.Menu { commands: menu })
 }
 
 /// Lines up the periodic plugins with the ones installed, keeping the clock of those that stay.
@@ -325,7 +388,7 @@ priv fn Daemon.sleep_for(d: Daemon) -> u64 needs { std.sys.Clock } {
     wait
 }
 
-priv fn Daemon.run_due(mut d: Daemon, q: Queues) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn Daemon.run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.refresh_plugins(d.owner_place())
     let now = std.sys.Clock.now()
     if now >= d.next_check {
@@ -347,7 +410,7 @@ priv fn Daemon.run_due(mut d: Daemon, q: Queues) needs { http.Client, std.sys.Cl
 
 /// Notices plugins that appeared, changed or went away since the last look, whoever did it, and tells
 /// the owner with a way back.
-priv fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let now = d.store.list() catch { e => return log("could not list plugins: $e") }
     let changed = false
     for p in now {
@@ -379,7 +442,7 @@ priv fn undo_button(p: InstalledPlugin) -> core.InlineButton {
 }
 
 priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     match move event {
         .Incoming { update, file } => {
@@ -395,6 +458,8 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
         .Began { chat, turn, session } => d.feed(q, chat, .Began { id: turn, session })
         .Ended { chat, turn } => {
             d.active -= 1
+            // Not in the worker, which may be done with the agent before the owner sends `/stop`.
+            q.forget(TurnKey { chat, turn })
             d.refresh_plugins(d.place(chat))
             d.feed(q, chat, .Ended { id: turn })
         }
@@ -413,7 +478,7 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
 
 /// Steps one chat's state machine and carries out what it asks for.
 priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio }
 {
     for effect in core.step(mut d.turns[chat], input) {
         match effect {
@@ -472,7 +537,7 @@ priv fn Daemon.forget(mut d: Daemon, q: Queues, chat: u64) needs { std.sys.Fs, s
     d.save()
 }
 
-priv fn Daemon.on_ticked(mut d: Daemon, plugin: str, error: str) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+priv fn Daemon.on_ticked(mut d: Daemon, plugin: str, error: str) {
     for i in 0..d.schedule.len() {
         if d.schedule[i].plugin != plugin { continue }
         d.schedule[i].busy = false
@@ -484,7 +549,7 @@ priv fn Daemon.on_ticked(mut d: Daemon, plugin: str, error: str) needs { http.Cl
 }
 
 priv fn Daemon.on_checked(mut d: Daemon, result: Result<app.update.UpdateCheck, app.update.UpdateError>, asked: Option<Place>)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio }
 {
     match result {
         .Err(e) => match asked {
@@ -510,7 +575,7 @@ priv fn Daemon.on_checked(mut d: Daemon, result: Result<app.update.UpdateCheck, 
 }
 
 priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: str)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     let at = Place { chat: update.chat_id, thread: update.thread_id }
     let chat = d.chat_at(at)
@@ -525,7 +590,7 @@ priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: s
 /// Runs a command. Returns false if neither bbot nor a plugin has it: the agents have slash commands
 /// of their own.
 priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, command: core.Command) -> bool
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     let args = command.args
     match command.name {
@@ -565,9 +630,9 @@ priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, comman
 }
 
 priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
-    let _ = try d.bot.answer_callback(update.callback_id)
+    d.outbox.push(.Pressed { callback: update.callback_id.clone() })
     let at = Place { chat: update.chat_id, thread: update.thread_id }
     let chat = d.chat_at(at)
     let parts = update.callback_data.split(":")
@@ -584,7 +649,7 @@ priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
 }
 
 priv fn Daemon.set_engine(mut d: Daemon, q: Queues, chat: u64, at: Place, name: str)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio }
 {
     let now = d.engine(chat)
     let .Some(engine) = core.Engine.parse(name) else {
@@ -605,7 +670,7 @@ priv fn Daemon.set_engine(mut d: Daemon, q: Queues, chat: u64, at: Place, name: 
 }
 
 priv fn Daemon.set_effort(mut d: Daemon, chat: u64, at: Place, level: str)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio }
 {
     if level.is_empty() {
         let now = d.state.chats[chat].effort
@@ -620,7 +685,7 @@ priv fn Daemon.set_effort(mut d: Daemon, chat: u64, at: Place, level: str)
 }
 
 priv fn Daemon.set_folder(mut d: Daemon, q: Queues, chat: u64, at: Place, path: str)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio }
 {
     if path.is_empty() {
         return d.say(at, "Folder: `${d.folder(chat)}`\n\n`/cd PATH` changes it and `/cd default` goes back.")
@@ -642,7 +707,7 @@ priv fn Daemon.set_folder(mut d: Daemon, q: Queues, chat: u64, at: Place, path: 
     d.say(at, "Working in `${d.folder(chat)}`, in a new conversation.")
 }
 
-priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.refresh_plugins(at)
     if d.plugins.is_empty() { return d.say(at, "No plugins yet. Ask for a feature and I will write one.") }
     let text = "**Plugins**"
@@ -657,7 +722,7 @@ priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { http.Client, std.s
 }
 
 priv fn Daemon.undo(mut d: Daemon, at: Place, name: str, version: str)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     let failed: Option<PluginError> = try {
         let plugin = d.store.get(name)?
