@@ -54,8 +54,11 @@ priv fn pair(bot: Bot, username: str) -> i64
             if u.chat_type != "private" || u.text != "/start $code" { continue }
             let .Some(owner) = u.sender_id else { continue }
             // Reading once more marks the message as handled, so the daemon does not see it.
-            let _ = try bot.get_updates(offset, 0)
-            let _ = try bot.send(owner, "✅ Paired. I only answer you.")
+            let told: Result<(), core.TelegramError> = try {
+                let _ = bot.get_updates(offset, 0)?
+                let _ = bot.send(owner, "✅ Paired. I only answer you.")?
+            }
+            if told is .Err(e) { print("Paired, but Telegram did not take the reply: ${e.describe()}") }
             return owner
         }
     }
@@ -64,7 +67,7 @@ priv fn pair(bot: Bot, username: str) -> i64
 
 /// Prints one line per check and fails if any of them did.
 pub fn doctor(store: PluginStore)
-    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { Failure }
 {
     let bad: u64 = 0

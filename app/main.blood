@@ -80,9 +80,9 @@ pub fn option_value(args: Vec<str>, name: str) -> Option<str> {
     .None
 }
 
-/// Output goes to a person or an agent. If they stopped reading there is nobody left to tell.
 pub fn print(text: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out("$text\n")
+    let written = try std.sys.Stdio.write_out("$text\n")
+    if written is .Err(e) { std.sys.Stdio.eprintln("could not write the output: $e") }
 }
 
 pub fn read_stdin() -> str needs { std.sys.Stdio } fails { Failure } {
