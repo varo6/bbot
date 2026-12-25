@@ -2,6 +2,12 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## 0.1.3
+
+- A forwarded voice note or file no longer counts as your own words. Before, only forwarded text was marked.
+- Files you send are deleted from the server after 30 days. Telegram keeps them, and so does the memory plugin if you ask for that.
+- The agent keeps its drafts in its own folder and not in `/tmp`, where other users of the machine could read them.
+
 ## 0.1.2
 
 - A new plugin now works in the conversation you already have. Before, the agent did not know about it until `/new`.

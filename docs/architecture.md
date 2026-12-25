@@ -34,7 +34,7 @@ config.json                 0600: token, owner id, channel id, default engine
 state.json                  per-chat session, engine, model; Telegram offset
 bin/bbot                    the running binary; bin/bbot.previous after an update
 workspace/                  where agents run: AGENTS.md, CLAUDE.md, src/<plugin>/
-inbox/                      files sent by the owner
+inbox/                      files sent by the owner, deleted after 30 days
 plugins/.build/             where plugins are built, one at a time
 plugins/<name>/versions/<n>/   an installed build, never modified
 plugins/<name>/current         symlink to the active version

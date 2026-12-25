@@ -15,6 +15,8 @@ priv const POLL_SECONDS: u64 = 50
 /// The loop wakes at least this often, to notice plugins installed from a terminal.
 priv const WAKE_NS: u64 = 60_000_000_000
 
+/// Telegram still has what the owner sent, and an agent that needs a file for longer copies it.
+priv const INBOX_SECONDS: i64 = 30 * 86_400
 priv const UPDATE_CHECK_NS: u64 = 21_600_000_000_000
 priv const SECOND_NS: u64 = 1_000_000_000
 priv const MAX_BACKOFF_SECONDS: u64 = 60
@@ -165,7 +167,7 @@ priv fn no_turns() -> Vec<TurnKey> { [] }
 /// Writes the guide agents read, under the names all three look for.
 pub fn prepare_workspace(home: str, bbot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.join(home, "workspace")
-    std.sys.Fs.make_dir_all(std.path.join(dir, "src"))?
+    for part in ["src", "tmp"] { std.sys.Fs.make_dir_all(std.path.join(dir, part))? }
     let guide = core.workspace_guide(bbot)
     for name in ["AGENTS.md", "CLAUDE.md"] { std.sys.Fs.write_atomic(std.path.join(dir, name), guide)? }
 }
@@ -415,6 +417,7 @@ priv fn run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std
     let now = std.sys.Clock.now()
     if now >= d.next_check {
         d.next_check = now + UPDATE_CHECK_NS
+        sweep_inbox(std.path.join(d.home, "inbox"), std.sys.Clock.wall().ns / 1_000_000_000)
         let _ = q.tasks.send(.Check { asked: .None })
     }
     let at = d.owner_place()
@@ -428,6 +431,23 @@ priv fn run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std
             d.calls += 1
             let _ = q.tasks.send(.Tick { plugin: p.clone(), chat, at })
         }
+    }
+}
+
+/// Deletes the owner's files that are older than [INBOX_SECONDS]. Only plain files: a folder is not ours.
+priv fn sweep_inbox(inbox: str, now: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = std.sys.Fs.list(inbox) catch {
+        e => {
+            if !(e.kind is .NotFound) { log("could not look at $inbox: ${e.kind}") }
+            return
+        }
+    }
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let path = std.path.join(inbox, entry.name)
+        let .Ok(stat) = try std.sys.Fs.lstat(path) else { continue }
+        if now - stat.modified.ns / 1_000_000_000 <= INBOX_SECONDS { continue }
+        std.sys.Fs.remove(path) catch { e => log("could not delete $path: ${e.kind}") }
     }
 }
 
