@@ -157,7 +157,6 @@ test "antigravity invocation prepends system text on first turn only" {
     })
     assert first.program == "agy"
     assert first.args == [
-        "--print",
         "--output-format",
         "stream-json",
         "--dangerously-skip-permissions",
@@ -176,7 +175,6 @@ test "antigravity invocation prepends system text on first turn only" {
         session: "conv-42",
     })
     assert second.args == [
-        "--print",
         "--output-format",
         "stream-json",
         "--dangerously-skip-permissions",

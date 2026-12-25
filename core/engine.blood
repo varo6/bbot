@@ -89,8 +89,8 @@ priv fn codex_invocation(req: TurnRequest) -> Invocation {
 }
 
 priv fn agy_invocation(req: TurnRequest) -> Invocation {
+    // No `--print`: it takes the prompt as its value. Without it, a prompt on stdin has the same effect.
     let args: Vec<str> = [
-        "--print",
         "--output-format",
         "stream-json",
         "--dangerously-skip-permissions",
