@@ -178,6 +178,7 @@ test "a failing periodic plugin complains once" {
         defer dir.close() ?? ()
         let r = rig(dir.path())
         r.d.schedule = [Schedule { plugin: "mail", due: 0, busy: true, error: "" }]
+        r.d.calls = 3
         for _ in 0..3 { on_event(mut r.d, r.q, .Ticked { plugin: "mail", error: "no server" }) }
         assert r.d.outbox.len() == 1
         assert !r.d.schedule[0].busy
@@ -281,6 +282,31 @@ priv fn ready_to_update(home: str) needs { http.ClientStubCtrl, std.sys.Fs } fai
 """)
     http.ClientStubCtrl.on_get("/varo6/bbot/bin", 200, script)
     http.ClientStubCtrl.on_get("/varo6/bbot/sums", 200, "${core.sha256_hex(std.crypto.sha256(script))}  bbot-linux-x86_64\n")
+}
+
+test "a restart waits for the plugins at work and starts no more" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let src = std.path.join(dir.path(), "src")
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"echo","version":"1.0","every":15,"commands":[{"name":"echo"}],"run":["sh","-c","cat >/dev/null; echo '{}'"]}"#)?
+        let r = rig(dir.path())
+        let _ = r.d.store.install(src) catch { _ => { assert false; return r.close() } }
+        r.message(1, "/echo")
+        assert r.d.calls == 1
+        r.d.restart = true
+        r.d.schedule[0].due = 0
+        run_due(mut r.d, r.q)
+        assert r.d.calls == 1 && sleep_for(r.d) > 0
+        r.d.restart = false
+        run_due(mut r.d, r.q)
+        assert r.d.calls == 2
+        on_event(mut r.d, r.q, .Answered)
+        on_event(mut r.d, r.q, .Ticked { plugin: "echo", error: "" })
+        assert r.d.calls == 0
+        r.close()
+    }
 }
 
 /// Telegram with one button press to deliver and, after it, a poll that is told to come back in ten
