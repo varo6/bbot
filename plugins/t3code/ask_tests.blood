@@ -1,0 +1,47 @@
+namespace t3code
+
+priv fn ended(code: u8, err: str, is_remote: bool = false) -> Fault { read_fault(Done { err: err.clone(), ended: .Code(code) }, is_remote) }
+
+/// The words of T3 Code 0.1.18, and of OpenSSH.
+test "what went wrong" {
+    assert ended(1, "No running T3 Code server uses /home/me/.t3. Start T3 Code, then retry.") is .NotRunning
+    assert ended(1, "Usage requires a running T3 Code server. Start t3 or select its --base-dir.") is .NotRunning
+    assert ended(1, "No T3 Code project matches '/usr'. Pass a project id or a path inside a project.") is .NoProject
+    assert ended(1, "Thread abc is no longer available. Thread ids belong to one environment") is .NoThread
+    assert ended(1, "\nERROR\n  Unknown subcommand \"thread\" for \"t3\"\n") is .TooOld
+    assert ended(1, "\nERROR\n  Unrecognized flag: --json in command t3 thread list\n") is .TooOld
+    assert ended(97, "") is .NotInstalled && ended(97, "", true) is .NotInstalled
+    assert ended(255, "Warning: x\nssh: connect to host 10.0.0.2 port 22: No route to host\n", true) == Fault.Unreachable { why: "ssh: connect to host 10.0.0.2 port 22: No route to host" }
+    assert ended(1, "Model x is not available\n\n") == Fault.Refused { said: "Model x is not available" }
+    // The first sentence, wherever T3 puts it.
+    let trace = "\nnode:internal/modules:12\n        throw err;\n        ^\n\nError: the database is locked\n    at Object.run (/a/b.js:1:2) {\n  code: 'X'\n}\n"
+    assert ended(1, trace) == Fault.Refused { said: "Error: the database is locked" }
+    let said = "{\n  \"thread\": null,\n  \"error\": {\n    \"message\": \"The server is busy\"\n  }\n}\n"
+    for done in [Done { out: said.clone(), ended: .Code(1) }, Done { err: said, ended: .Code(1) }] { assert read_fault(done, false) == Fault.Refused { said: "The server is busy" } }
+    assert ended(1, "{\n}\n") == Fault.Refused { said: "" } && ended(1, "{\nEBUSY\n}") == Fault.Refused { said: "EBUSY" }
+    assert read_fault(Done { ended: .Late }, true) is .Unreachable && read_fault(Done { ended: .Late }, false) is .Silent
+    assert read_fault(Done { ended: .Missing }, true) == Fault.Unreachable { why: "ssh is not installed" }
+}
+
+test "property: whatever a program says when it fails, one short line of it is shown" {
+    verify.property(seed: 71, trials: 500) { mut t =>
+        let line = telling_line(any_text(mut t, 300), "{\"error\":${std.json.encode(any_text(mut t, 300))}}")
+        line.len() <= 203 && line == one_line(line, 300)
+    }
+}
+
+test "programs run at once, and one that hangs or floods does not touch the others" {
+    provide { std.sys.Host } {
+        let started = std.sys.Clock.now()
+        let shell = [("echo half; sleep 20", 1u64), ("yes", 9), ("sleep 0.5; echo done", 5)]
+        let jobs: Vec<Job> = [Job { argv: ["/no/such/program"], seconds: 5 }, Job { argv: ["sh", "-c", "cat; echo no >&2; exit 3"], input: "é".repeat(50_000), seconds: 5 }]
+        for (script, seconds) in shell { jobs.push(Job { argv: ["sh", "-c", script.clone()], seconds }) }
+        let all = run_all(jobs)
+        assert std.sys.Clock.now() - started < 8_000_000_000
+        assert all[0] == Done { ended: .Missing }
+        // More than a pipe holds, both ways.
+        assert all[1] == Done { out: "é".repeat(50_000), err: "no\n", ended: .Code(3) }
+        assert all[2] == Done { out: "half\n", ended: .Late } && all[3].ended is .Broken
+        assert all[4] == Done { out: "done\n", ended: .Code(0) }
+    }
+}

@@ -12,6 +12,7 @@ const PLUGINS = [
   ['voice', 'Voice notes into text, on your machine'],
   ['video', 'The video of a link, in your chat'],
   ['mail', 'Read, search and send'],
+  ['t3code', 'Your T3 Code threads, from your phone'],
 ];
 
 const link = 'underline decoration-1 underline-offset-4 hover:decoration-2';

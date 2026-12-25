@@ -1,0 +1,89 @@
+namespace t3code
+
+priv fn pc() -> Vec<Machine> { [Machine {}, Machine { name: "pc", host: "me@10.0.0.2" }] }
+
+priv fn why<T>(r: Result<T, Wrong>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "the setting machines" {
+    assert parse_machines("")? == [Machine {}]
+    assert parse_machines(" pc = me@10.0.0.2,\nlap=laptop , ")? == [Machine {}, Machine { name: "pc", host: "me@10.0.0.2" }, Machine { name: "lap", host: "laptop" }]
+    // Nothing that ssh would read as an option, or as more than a host.
+    for bad in ["pc", "pc=", "=a", "pc=-oProxyCommand=x", "pc=me@-x", "pc=@a", "pc=a@", "pc=a b", "p c=a", "pc=a;b", "pc=a=b", "pc=a'b", "a=b,a=c", "pc=ssh://a/b"] {
+        assert why(try parse_machines(bad)).starts_with("the setting machines has")
+    }
+}
+
+test "property: any setting is read or refused, and no host is an option" {
+    verify.property(seed: 21, trials: 500) { mut t =>
+        let text = any_text(mut t, 30)
+        let _ = try parse_projects(text, pc())
+        let _ = try parse_place("pc:$text", pc())
+        match try parse_machines("pc=$text") {
+            .Ok(all) => all.all({ m => !m.host.starts_with("-") && !m.host.contains(" ") && !m.host.contains("@-") })
+            .Err(_) => true
+        }
+    }
+}
+
+test "what says where a project is" {
+    assert parse_place("/home/me/app/", pc())? == Place { project: "/home/me/app" }
+    assert parse_place("pc:~/code/../app", pc())? == Place { machine: "pc", project: "~/app" }
+    assert parse_place("mcp:12345678", pc())? == Place { project: "mcp:12345678" }
+    assert parse_projects("~/a, pc:/b", pc())? == [Place { project: "~/a" }, Place { machine: "pc", project: "/b" }]
+    for bad in ["", "app/x", "../x", "--json", "/a\nb", "other:~/x", "~/../.."] { assert !why(try parse_place(bad, pc())).is_empty() }
+}
+
+test "property: a shell gives every word back as it was" {
+    provide { std.sys.Host } {
+        // Many words for each shell, because starting one takes longer than all the rest.
+        for seed in 0u64..4u64 {
+            let words: Vec<str> = ["", "'", "\\", "\\'", "'\\''", "a b", "$$HOME `id` $$(id) \"x\" !! * ~ ;|&<>", "-n", "é\n'\t\\\\"]
+            verify.property(seed: 22 + seed, trials: 60) { mut t =>
+                words.push(any_text(mut t, 24).replace("\u{0}", ""))
+                true
+            }
+            let line = "printf '%s\\0'"
+            for w in words { line.push(" ${quote(w)}") }
+            let done = run_all([Job { argv: ["sh", "-c", line], seconds: 10 }])[0].clone()
+            assert done.ended == Ended.Code(0)
+            assert done.out == "${std.text.join(words, "\u{0}")}\u{0}"
+        }
+    }
+}
+
+/// How fish reads a word: a backslash means something between single quotes too.
+priv fn read_like_fish(line: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = line
+    let is_quoted = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        let escapes = c == '\\' && i + 1 < bytes.len() && (!is_quoted || bytes[i + 1] == '\\' || bytes[i + 1] == '\'')
+        if escapes {
+            i += 1
+            out.push_byte(bytes[i])
+        } else if c == '\'' {
+            is_quoted = !is_quoted
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "property: fish reads the same word" {
+    verify.property(seed: 27, trials: 500) { mut t =>
+        let text = "${any_text(mut t, 10)}\\${any_text(mut t, 10)}'\\"
+        read_like_fish(quote(text)) == text
+    }
+}
+
+test "another machine gets one command, and nothing after its name is for ssh" {
+    let line = t3_command(Machine { name: "pc", host: "me@10.0.0.2" }, ["thread", "show", "it's"], "/bin/ssh")
+    let at = line.index_of("--") ?? 0
+    assert line[0] == "/bin/ssh" && line.contains("BatchMode=yes") && line.len() == at + 3 && line[at + 1] == "me@10.0.0.2"
+    assert line[at + 2].starts_with("exec 'sh' '-c' 'PATH=") && line[at + 2].ends_with(" 't3' 'thread' 'show' 'it'\\''s'")
+    assert t3_command(Machine {}, ["a"], "ssh")[3..].len() == 2
+}

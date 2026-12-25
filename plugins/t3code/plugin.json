@@ -1,0 +1,58 @@
+{
+  "api": 1,
+  "name": "t3code",
+  "version": "0.1.0",
+  "description": "Handles your T3 Code threads, and tells you when one finishes, fails or waits for an answer",
+  "run": ["./t3code"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o t3code"],
+  "test": ["blood", "test"],
+  "commands": [
+    { "name": "t3", "description": "What your T3 Code threads are doing" }
+  ],
+  "tools": [
+    {
+      "name": "threads",
+      "description": "T3 Code runs coding agents in threads, each in a project (a folder). What they are doing: those that wait for an answer first, then the working ones and the last ones that ended",
+      "input": { "project": "its folder as an absolute or ~/ path, or its name once it was used here (default: every project used so far). Machine names, if any are set, go in front: pc:~/code/app" }
+    },
+    {
+      "name": "read",
+      "description": "How one thread is and its last messages",
+      "input": { "thread": "its id, or words of its title that no other one has", "messages": "how many, 20 at most (default 3)" }
+    },
+    {
+      "name": "send",
+      "description": "Write to a thread as the owner, only when they asked for it. A working one takes it as its next turn, and one that waits takes it as the answer. The owner is told by itself when it ends",
+      "input": { "thread": "as in read", "message": "the text, complete" }
+    },
+    {
+      "name": "start",
+      "description": "Start a thread, only when the owner asked for it. They are told by itself when it ends",
+      "input": {
+        "project": "as in threads",
+        "message": "what its agent has to do, complete: it knows nothing of this conversation",
+        "title": "leave out to get one made from the message",
+        "provider": "only if the owner names one, with model, both as threads shows them (claudeAgent/claude-opus-5-6)",
+        "model": "goes with provider",
+        "option": "goes with model: effort=high for Claude, reasoningEffort=high for Codex",
+        "worktree": "a branch or commit, to work in a new git worktree made from it",
+        "branch": "name of the new branch, with worktree"
+      }
+    },
+    {
+      "name": "follow",
+      "description": "Tell the owner by itself when a thread finishes, fails or waits for an answer, or whenever any thread of a project does. With no input: what is being followed",
+      "input": { "thread": "as in read", "project": "instead of thread, as in threads", "stop": "true to stop telling" }
+    },
+    {
+      "name": "limits",
+      "description": "How much is left of each AI subscription that T3 Code uses, and when it resets",
+      "input": {}
+    }
+  ],
+  "every": 30,
+  "config": [
+    { "key": "projects", "description": "Folders of projects to know from the start, with commas in between: ~/code/app, pc:~/code/web", "secret": false, "required": false },
+    { "key": "machines", "description": "Other machines with T3 Code, reached over ssh: pc=me@192.168.1.20, laptop=laptop", "secret": false, "required": false }
+  ]
+}

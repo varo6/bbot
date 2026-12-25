@@ -4,6 +4,7 @@ Each section is published as the notes of its GitHub release and in the updates 
 
 ## Next
 
+- New plugin t3code: see, read, answer and start your T3 Code threads from Telegram, and hear when one finishes, fails or waits for an answer.
 - While there are no plugins, the agent knows exactly what each ready one does, so it does not promise what they do not do.
 
 ## 0.1.11

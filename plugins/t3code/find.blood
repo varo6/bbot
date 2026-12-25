@@ -1,0 +1,221 @@
+/// Finds the project or the thread that somebody means.
+namespace t3code
+
+/// Seconds for the lists that a question needs, and for one thread. A tool has 60 in all.
+pub const LIST_SECONDS: u64 = 20
+pub const SHOW_SECONDS: u64 = 12
+
+/// The projects there are to ask about: those that were used here, the latest one first, and those of
+/// the settings.
+pub fn known_places(settings: Settings, book: Book) -> Vec<Place> {
+    let used = std.slice.to_vec(book.projects)
+    used.sort_by { a, b => b.used.cmp(a.used) }
+    let out: Vec<Place> = []
+    for p in used { if settings.machine(p.machine).is_some() && !p.id.is_empty() { out.push(Place { machine: p.machine.clone(), project: p.id.clone() }) } }
+    for place in settings.projects {
+        if !book.projects.any({ p => p.machine == place.machine && (p.folder == place.project || p.id == place.project) }) { out.push(place.clone()) }
+    }
+    out
+}
+
+/// Whether a name of an agent or the owner means the project with this folder.
+priv fn is_called(folder: str, name: str) -> bool {
+    std.text.lower((try std.path.file_name(folder)).ok() ?? "") == std.text.lower(name)
+}
+
+/// The project that `text` means: a folder, an id, or the name of a known one, each with or without
+/// the machine in front.
+pub fn find_place(text: str, settings: Settings, book: Book) -> Place fails { Wrong } {
+    let name = text.trim()
+    let machine: Option<str> = .None
+    for m in settings.machines {
+        if m.name.is_empty() || !name.starts_with("${m.name}:") { continue }
+        machine = .Some(m.name.clone())
+        name = name[m.name.len() + 1..].trim()
+        break
+    }
+    if is_folder(name) { return parse_place(text, settings.machines)? }
+    let found: Vec<Place> = []
+    let names: Vec<str> = []
+    for place in known_places(settings, book) {
+        let folder = place.project.clone()
+        for p in book.projects { if p.machine == place.machine && p.id == place.project { folder = p.folder.clone() } }
+        names.push(project_name(place.machine, folder, place.project))
+        if machine is .Some(wanted) && wanted != place.machine { continue }
+        if place.project == name || is_called(folder, name) { found.push(place.clone()) }
+    }
+    if found.len() == 1 { return found[0].clone() }
+    if found.len() > 1 { fail wrong("${named(name)} is the name of more than one project: ${std.text.join(names, ", ")}. Give the folder, with the machine in front if it is another one") }
+    // Ids of T3 have a colon or are long. Anything else is a name that nobody knows.
+    if is_id(name) && (name.contains(":") || name.len() >= 20) { return Place { machine: machine ?? "", project: name } }
+    let known = if names.is_empty() { "No project is known yet" } else { "Known ones: ${std.text.join(names, ", ")}" }
+    fail wrong("no project ${named(name)} is known here. $known. Find its folder on the disk and give its absolute path, or one that begins with ~/")
+}
+
+/// Asks for the threads of these projects, and notes what the answers say about them.
+pub fn list_projects(ctx: sdk.Context, settings: Settings, places: [Place]) -> Vec<Listed> needs { Host } fails { Wrong } {
+    let asks: Vec<Ask> = []
+    for p in places { asks.push(Ask { machine: settings.machine(p.machine) ?? Machine {}, args: list_args(p.project) }) }
+    let answers = ask_all(asks, LIST_SECONDS)
+    let now = unix_now()
+    let out: Vec<Listed> = []
+    for i in 0..places.len() {
+        let threads: Result<Vec<Thread>, Fault> = match answers[i] {
+            .Ok(text) => match read_threads(text) { .Some(all) => .Ok(all.clone()), .None => .Err(.Strange) }
+            .Err(fault) => .Err(fault.clone())
+        }
+        let id: str = if is_folder(places[i].project) { "" } else { places[i].project.clone() }
+        if threads is .Ok(all) { for t in all { if !t.project.is_empty() { id = t.project.clone() } } }
+        out.push(Listed { place: places[i].clone(), id, threads })
+    }
+    change_book(ctx) { mut book =>
+        for l in mut out {
+            let machine = l.place.machine.clone()
+            match l.threads {
+                .Ok(_) => {
+                    book.answered(machine)
+                    if !l.id.is_empty() { book.remember(machine, l.id, if is_folder(l.place.project) { l.place.project.clone() } else { "" }, now) }
+                }
+                .Err(fault) => if fault is .NoProject { book.forget_project(machine, l.place.project) }
+            }
+            for p in book.projects {
+                if p.machine != machine || p.id != l.id { continue }
+                l.folder = p.folder.clone()
+                l.is_followed = p.followed
+            }
+            if l.folder.is_empty() && is_folder(l.place.project) { l.folder = l.place.project.clone() }
+        }
+    }?
+    out
+}
+
+/// A thread, and where it is.
+pub struct Found {
+    pub machine: Machine
+    pub thread: Thread
+}
+
+/// Whether a text is the id of a thread and no word of a title.
+priv fn is_thread_id(text: str) -> bool {
+    let bytes: [u8] = text
+    let has_digit = false
+    for c in bytes { if std.text.is_ascii_digit(c) { has_digit = true } }
+    is_id(text) && bytes.len() >= 20 && has_digit
+}
+
+/// The id in a link of T3, or the text as it is.
+priv fn without_link(text: str) -> str {
+    if !text.contains("://") { return text.clone() }
+    let path = text.split("?")[0].split("#")[0].trim_matches("/")
+    let parts = path.split("/")
+    // The colon of an id is not written as one in a link.
+    parts[parts.len() - 1].replace("%3A", ":").replace("%3a", ":")
+}
+
+/// Asks for one thread by its id, where it is known to be or else on every machine.
+pub fn show_thread(ctx: sdk.Context, settings: Settings, id: str, messages: u64) -> (Machine, Shown) needs { Host } fails { Wrong } {
+    let book = current_book(ctx)?
+    let machines = settings.machines.clone()
+    for e in book.threads { if e.id == id && settings.machine(e.machine) is .Some(m) { machines = [m] } }
+    let asks: Vec<Ask> = []
+    for m in machines { asks.push(Ask { machine: m.clone(), args: show_args(id, messages) }) }
+    let answers = ask_all(asks, SHOW_SECONDS)
+    let why: str = ""
+    for i in 0..machines.len() {
+        match answers[i] {
+            .Ok(text) => match read_shown(text) {
+                .Some(shown) => return (machines[i].clone(), shown.clone())
+                .None => why = Fault.Strange.explain(machines[i].name)
+            }
+            .Err(fault) => if why.is_empty() || !(fault is .NoThread | .NotInstalled) { why = fault.explain(machines[i].name) }
+        }
+    }
+    fail wrong(why)
+}
+
+/// Adds with which questions these threads of a list wait. Without that nobody could tell later
+/// whether another one came.
+pub fn with_questions(machine: Machine, threads: [Thread]) -> Vec<Thread> needs { Host } fails { Wrong } {
+    let out: Vec<Thread> = []
+    let waiting: Vec<Thread> = []
+    let asks: Vec<Ask> = []
+    for t in threads {
+        if t.phase is .Waiting && t.questions is .None {
+            waiting.push(t.clone())
+            asks.push(Ask { machine: machine.clone(), args: show_args(t.id, 1) })
+        } else {
+            out.push(t.clone())
+        }
+    }
+    let answers = ask_all(asks, SHOW_SECONDS)
+    for i in 0..waiting.len() {
+        match answers[i] {
+            .Ok(text) => match read_shown(text) {
+                .Some(shown) => out.push(waiting[i].with(shown.thread))
+                .None => fail wrong(Fault.Strange.explain(machine.name))
+            }
+            .Err(.NoThread) => {}
+            .Err(fault) => fail wrong(fault.explain(machine.name))
+        }
+    }
+    out
+}
+
+/// Whether every word is in the title.
+priv fn has_words(title: str, words: [str]) -> bool {
+    let low = std.text.lower(title)
+    for w in words { if !low.contains(w) { return false } }
+    true
+}
+
+/// Those that these words can mean: the ones with exactly this title, or else those with all the words.
+pub fn match_title(threads: [Thread], text: str) -> Vec<u64> {
+    let low = std.text.lower(text.trim())
+    let exact: Vec<u64> = []
+    let some: Vec<u64> = []
+    let words = low.split_whitespace()
+    if words.is_empty() { return [] }
+    for i in 0..threads.len() {
+        if std.text.lower(threads[i].title.trim()) == low { exact.push(i) }
+        if has_words(threads[i].title, words) { some.push(i) }
+    }
+    if exact.is_empty() { some } else { exact }
+}
+
+/// The thread that `text` means: its id, its link, or words of its title.
+pub fn find_thread(ctx: sdk.Context, settings: Settings, text: str) -> Found needs { Host } fails { Wrong } {
+    let name = without_link(text.trim())
+    if name.is_empty() { fail wrong("thread is missing: its id, or words of its title") }
+    if is_thread_id(name) {
+        let (machine, shown) = show_thread(ctx, settings, name, 1)?
+        return Found { machine, thread: shown.thread }
+    }
+    let places = known_places(settings, current_book(ctx)?)
+    if places.is_empty() { fail wrong("no project is known yet, so titles cannot be looked up. Call threads with the folder of its project first, or give the id") }
+    let threads: Vec<Thread> = []
+    let machines: Vec<str> = []
+    let faults: Vec<str> = []
+    for l in list_projects(ctx, settings, places)? {
+        match l.threads {
+            .Ok(all) => for t in all {
+                threads.push(t.clone())
+                machines.push(l.place.machine.clone())
+            }
+            .Err(fault) => {
+                let why = fault.explain(l.place.machine)
+                if !faults.contains(why) { faults.push(why) }
+            }
+        }
+    }
+    let found = match_title(threads, name)
+    if found.len() == 1 {
+        let i = found[0]
+        return Found { machine: settings.machine(machines[i]) ?? Machine {}, thread: threads[i].clone() }
+    }
+    let missing = if faults.is_empty() { "" } else { ". Not everything could be asked: ${std.text.join(faults, ". ")}" }
+    if found.is_empty() { fail wrong("no thread of a known project has ${named(name)} in its title. The tool threads shows them$missing") }
+    let some: Vec<str> = []
+    for i in found { if some.len() < 8 { some.push("${named(threads[i].title)} ${state_of(threads[i])}, id ${threads[i].id}") } }
+    if found.len() > some.len() { some.push("and ${found.len() - some.len()} more") }
+    fail wrong("${named(name)} fits ${found.len()} threads. Ask the owner which one, or use its id: ${std.text.join(some, "; ")}. $NOTE")
+}

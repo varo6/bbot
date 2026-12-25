@@ -1,0 +1,410 @@
+/// What is known and followed, and what the owner has to be told about it. Pure.
+///
+/// T3 is looked at from time to time, so runs can end, begin and wait between two looks. What a look
+/// finds is told apart from what was already known by the names of the runs. A notice is written down
+/// in the same step as what it is about, and taken out once Telegram has it. So the one thing that can
+/// happen twice is a message: when everything dies between the moment in which Telegram takes it and
+/// the note that it did. `book_model_tests.blood` proves it for this code.
+namespace t3code
+
+/// A project that was used here.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Project {
+    pub machine: str = ""
+    /// What T3 calls it.
+    pub id: str
+    /// Empty when only a thread of it was named.
+    pub folder: str = ""
+    /// All its threads are followed.
+    pub followed: bool = false
+    /// When it was last used, and last looked at to follow something.
+    pub used: i64 = 0
+    pub looked: i64 = 0
+    pub rev: u64 = 0
+}
+
+/// A thread that is followed, by itself or with its project.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Entry {
+    pub machine: str = ""
+    pub project: str
+    pub id: str
+    pub title: str = ""
+    pub link: str = ""
+    /// Until a run ends. The end of the run `past` does not count: it was over, or it was going on when
+    /// the owner wrote, and the answer comes in a later one.
+    pub until_end: bool = false
+    pub past: str = ""
+    /// The last run whose end is no news.
+    pub over: str = ""
+    /// The run that was going on at the last look, if its end is news.
+    pub current: str = ""
+    /// The questions it waits with that are no news.
+    pub questions: Vec<str> = []
+    /// Something is about to change, so it is looked at more often.
+    pub busy: bool = false
+    /// The change of the book that last touched it. A look taken before that says nothing about it.
+    pub rev: u64 = 0
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub enum News {
+    Ended { end: End, run: str }
+    /// A run ended, and the next one is already going on.
+    WentOn { run: str }
+    Asks
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct Notice {
+    pub n: u64
+    pub machine: str = ""
+    pub thread: str
+    pub title: str = ""
+    pub link: str = ""
+    pub news: News
+    /// The start of what the agent said last.
+    pub said: str = ""
+}
+
+/// A machine whose T3 did not answer. It is asked less often, so that it costs nothing while it is off.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Down {
+    pub machine: str = ""
+    pub since: i64
+    pub until: i64
+    pub tries: u64 = 1
+    pub why: str = ""
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct Book {
+    /// Grows with every change that a tool makes, and with every notice.
+    pub rev: u64 = 0
+    pub projects: Vec<Project> = []
+    pub threads: Vec<Entry> = []
+    pub notices: Vec<Notice> = []
+    pub down: Vec<Down> = []
+}
+
+/// Known projects beyond this are forgotten, those that were not used for longest first.
+priv const MAX_PROJECTS: u64 = 20
+
+/// Seconds between two looks while something works, and while nothing does. A tick comes every 30, and
+/// not to the second.
+priv const SOON: i64 = 25
+priv const LATER: i64 = 115
+/// The longest that a machine is left alone.
+priv const MAX_DOWN: i64 = 600
+
+priv fn Entry.begin(t: Thread, machine: str) -> Entry {
+    let e = Entry { machine: machine.clone(), project: t.project.clone(), id: t.id.clone(), title: t.title.clone(), link: t.link.clone(), busy: t.phase is .Working }
+    match t.phase {
+        .Over => {
+            e.over = t.run.clone()
+            e.past = t.run.clone()
+        }
+        .Waiting => {
+            e.current = t.run.clone()
+            e.questions = questions_of(t)
+        }
+        .Working | .Unclear => e.current = t.run.clone()
+    }
+    e
+}
+
+/// Begins the name of a question that T3 has no name for. No name of T3 has a space.
+priv const UNNAMED: str = "in run "
+
+/// The names of what a thread waits with. What has none is known by the run it was asked in.
+priv fn questions_of(t: Thread) -> Vec<str> {
+    let names = t.questions.clone() ?? []
+    if names.is_empty() { ["$UNNAMED${t.run}"] } else { names }
+}
+
+/// Takes in how a thread is now. Gives the latest thing that the owner does not know, which says all
+/// that came before it as well.
+priv fn Entry.observe(mut e: Entry, t: Thread) -> Option<News> {
+    if !t.title.is_empty() { e.title = t.title.clone() }
+    if !t.link.is_empty() { e.link = t.link.clone() }
+    e.busy = t.phase is .Working
+    let gone: str = ""
+    if !e.current.is_empty() && !t.run.is_empty() && t.run != e.current {
+        gone = std.mem.take(mut e.current)
+        e.over = gone.clone()
+    }
+    match t.phase {
+        .Over { end } => {
+            e.questions = []
+            e.current = ""
+            // Without a name nobody can say whether it is the same run as before.
+            if t.run.is_empty() { return .None }
+            if t.run != e.past { e.until_end = false }
+            if t.run != e.over {
+                e.over = t.run.clone()
+                return .Some(.Ended { end, run: t.run.clone() })
+            }
+        }
+        .Waiting => {
+            if t.run != e.over { e.current = t.run.clone() }
+            if t.questions is .None {
+                // It cannot be told whether this is a new question, so the next look has to say it.
+                e.busy = true
+            } else {
+                let names = questions_of(t)
+                let is_new = names.any({ q => !e.questions.contains(q) })
+                e.questions = names
+                if is_new { return .Some(.Asks) }
+            }
+        }
+        .Working | .Unclear => {
+            if t.phase is .Working { e.questions = [] }
+            if t.run != e.over { e.current = t.run.clone() }
+        }
+    }
+    if gone.is_empty() { .None } else { .Some(.WentOn { run: gone }) }
+}
+
+priv fn Book.position(b: Book, machine: str, thread: str) -> Option<u64> { b.threads.find_index({ e => e.id == thread && e.machine == machine }) }
+
+pub fn Book.entry(b: Book, machine: str, thread: str) -> Option<Entry> {
+    match b.position(machine, thread) { .Some(i) => .Some(b.threads[i].clone()), .None => .None }
+}
+
+priv fn Book.project_position(b: Book, machine: str, id: str) -> Option<u64> { b.projects.find_index({ p => p.id == id && p.machine == machine }) }
+
+pub fn Book.is_followed(b: Book, machine: str, project: str) -> bool {
+    b.projects.any({ p => p.followed && p.id == project && p.machine == machine })
+}
+
+priv fn Book.is_in_use(b: Book, p: Project) -> bool {
+    p.followed || b.threads.any({ e => e.project == p.id && e.machine == p.machine })
+}
+
+/// Notes that a project was used. `folder` is empty when it is not known.
+pub fn Book.remember(mut b: Book, machine: str, id: str, folder: str, now: i64) {
+    match b.project_position(machine, id) {
+        .Some(i) => {
+            b.projects[i].used = now
+            // The first name stays: a folder inside the project leads to the same one.
+            if b.projects[i].folder.is_empty() { b.projects[i].folder = folder.clone() }
+        }
+        .None => b.projects.push(Project { machine: machine.clone(), id: id.clone(), folder: folder.clone(), used: now })
+    }
+    while b.projects.len() > MAX_PROJECTS {
+        let oldest: Option<u64> = .None
+        for i in 0..b.projects.len() {
+            let p = b.projects[i].clone()
+            if b.is_in_use(p) || (p.machine == machine && p.id == id) { continue }
+            if oldest is .None || b.projects[oldest ?? 0].used > p.used { oldest = .Some(i) }
+        }
+        let i = oldest ?? break
+        let _ = (try b.projects.remove(i)).ok()
+    }
+}
+
+/// T3 does not have it any more.
+pub fn Book.forget_project(mut b: Book, machine: str, id: str) {
+    b.projects.retain({ p => p.id != id || p.machine != machine })
+    b.threads.retain({ e => e.project != id || e.machine != machine })
+}
+
+/// Follows a thread until a run ends that has not ended yet.
+pub fn Book.follow(mut b: Book, machine: str, t: Thread, now: i64) {
+    b.remember(machine, t.project, "", now)
+    b.rev += 1
+    let i = b.position(machine, t.id) ?? {
+        b.threads.push(Entry.begin(t, machine))
+        b.threads.len() - 1
+    }
+    b.threads[i].until_end = true
+    // What it was told is kept, and with it what still has to be told.
+    b.threads[i].past = if t.phase is .Over { t.run.clone() } else { "" }
+    b.threads[i].rev = b.rev
+    b.look_soon(machine, t.project)
+}
+
+/// Follows a thread that the owner is about to write to, until the answer to that. `t` is how it is
+/// before that. Gives what [[Book.unwritten]] needs.
+pub fn Book.write(mut b: Book, machine: str, t: Thread, now: i64) -> Option<Entry> {
+    let before = b.entry(machine, t.id)
+    b.follow(machine, t, now)
+    // They know of the question, since they are answering it.
+    b.notices.retain({ n => n.thread != t.id || n.machine != machine || !(n.news is .Asks) })
+    let i = b.position(machine, t.id) ?? return before
+    b.threads[i].busy = true
+    if t.phase is .Waiting {
+        b.threads[i].questions = questions_of(t)
+        return before
+    }
+    // The message is taken once this run is over.
+    b.threads[i].past = t.run.clone()
+    if before is .None {
+        b.threads[i].over = t.run.clone()
+        b.threads[i].current = ""
+    }
+    before
+}
+
+/// T3 has the message. If the thread asks again without a name for it, that is another question.
+pub fn Book.written(mut b: Book, machine: str, thread: str) {
+    let i = b.position(machine, thread) ?? return
+    b.rev += 1
+    b.threads[i].questions.retain({ q => !q.starts_with(UNNAMED) })
+    b.threads[i].rev = b.rev
+}
+
+/// T3 did not take the message.
+pub fn Book.unwritten(mut b: Book, machine: str, thread: str, before: Option<Entry>) {
+    let i = b.position(machine, thread) ?? return
+    b.rev += 1
+    match before {
+        .Some(old) => {
+            b.threads[i].until_end = old.until_end
+            b.threads[i].past = old.past.clone()
+            b.threads[i].rev = b.rev
+        }
+        .None => { let _ = (try b.threads.remove(i)).ok() }
+    }
+}
+
+/// Follows a thread that was just started. All that comes is news.
+pub fn Book.started(mut b: Book, machine: str, t: Thread, now: i64) {
+    let is_known = b.position(machine, t.id).is_some()
+    b.follow(machine, t, now)
+    let i = b.position(machine, t.id) ?? return
+    b.threads[i].past = ""
+    b.threads[i].busy = true
+    if is_known { return }
+    b.threads[i].over = ""
+    b.threads[i].questions = []
+}
+
+/// Follows all the threads of a project, which are these now.
+pub fn Book.follow_project(mut b: Book, machine: str, id: str, threads: [Thread], now: i64) {
+    b.remember(machine, id, "", now)
+    b.rev += 1
+    for t in threads {
+        if b.position(machine, t.id).is_some() { continue }
+        let e = Entry.begin(t, machine)
+        e.project = id.clone()
+        e.rev = b.rev
+        b.threads.push(e)
+    }
+    let i = b.project_position(machine, id) ?? return
+    b.projects[i].followed = true
+    b.projects[i].rev = b.rev
+    b.projects[i].looked = 0
+}
+
+/// The owner does not want to hear of a thread any more, nor what was about to be told. In a project
+/// that is followed it would come back with the next look, so that one has to be stopped instead.
+pub fn Book.unfollow(mut b: Book, machine: str, thread: str) {
+    b.rev += 1
+    b.threads.retain({ e => e.id != thread || e.machine != machine })
+    b.notices.retain({ n => n.thread != thread || n.machine != machine })
+}
+
+pub fn Book.unfollow_project(mut b: Book, machine: str, id: str) {
+    let i = b.project_position(machine, id) ?? return
+    b.rev += 1
+    b.projects[i].followed = false
+    b.projects[i].rev = b.rev
+    let gone: Vec<str> = []
+    for e in b.threads { if e.project == id && e.machine == machine && !e.until_end { gone.push(e.id.clone()) } }
+    for thread in gone { b.unfollow(machine, thread) }
+}
+
+priv fn Book.look_soon(mut b: Book, machine: str, project: str) {
+    if b.project_position(machine, project) is .Some(i) { b.projects[i].looked = 0 }
+}
+
+/// A clock that was set back does not hold anything up.
+priv fn has_passed(since: i64, seconds: i64, now: i64) -> bool { since > now || now.saturating_sub(since) >= seconds }
+
+/// The projects with something to look at now.
+pub fn Book.due(b: Book, now: i64) -> Vec<Project> {
+    let out: Vec<Project> = []
+    for p in b.projects {
+        if !b.is_in_use(p) || b.is_down(p.machine, now) { continue }
+        let is_busy = b.threads.any({ e => e.busy && e.project == p.id && e.machine == p.machine })
+        if has_passed(p.looked, if is_busy { SOON } else { LATER }, now) { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn Book.is_down(b: Book, machine: str, now: i64) -> bool {
+    b.down.any({ d => d.machine == machine && d.until > now && d.until - now <= MAX_DOWN })
+}
+
+/// T3 did not answer on a machine.
+pub fn Book.failed(mut b: Book, machine: str, why: str, now: i64) {
+    let d = Down { machine: machine.clone(), since: now, until: 0, tries: 0 }
+    if b.down.find_index({ d => d.machine == machine }) is .Some(i) { d = b.down[i].clone() }
+    d.tries = std.num.min<u64>(d.tries + 1, 10)
+    let wait: i64 = 60
+    for _ in 1..d.tries { wait = std.num.min<i64>(wait * 2, MAX_DOWN) }
+    d.until = now + wait
+    d.why = why.clone()
+    b.answered(machine)
+    b.down.push(d)
+}
+
+pub fn Book.answered(mut b: Book, machine: str) { b.down.retain({ d => d.machine != machine }) }
+
+/// How a project was found.
+@derive(Eq, Show)
+pub struct Look {
+    pub machine: str = ""
+    pub project: str
+    /// The change of the book after which T3 was asked.
+    pub rev: u64
+    /// The listed ones, and followed ones that the list leaves out.
+    pub threads: Vec<Thread>
+    /// Those that T3 does not have any more.
+    pub gone: Vec<str> = []
+}
+
+/// Takes in a look, and gives what is new. The notices are in the book as well, without what was said.
+pub fn Book.take_in(mut b: Book, look: Look, now: i64) -> Vec<Notice> {
+    let out: Vec<Notice> = []
+    let p = b.project_position(look.machine, look.project) ?? return out
+    b.projects[p].looked = now
+    let is_followed = b.projects[p].followed && b.projects[p].rev <= look.rev
+    for id in look.gone { b.threads.retain({ e => e.id != id || e.machine != look.machine || e.rev > look.rev }) }
+    for t in look.threads {
+        let i = b.position(look.machine, t.id) ?? {
+            if !is_followed { continue }
+            // It was not there when the following began, so all of it is news.
+            b.threads.push(Entry { machine: look.machine.clone(), project: look.project.clone(), id: t.id.clone() })
+            b.threads.len() - 1
+        }
+        if b.threads[i].rev > look.rev { continue }
+        let news = b.threads[i].observe(t) ?? {
+            b.drop_if_done(i)
+            continue
+        }
+        b.rev += 1
+        let e = b.threads[i].clone()
+        // Only the latest one matters to somebody who has not heard any.
+        b.notices.retain({ n => n.thread != e.id || n.machine != e.machine })
+        let notice = Notice { n: b.rev, machine: e.machine.clone(), thread: e.id.clone(), title: e.title.clone(), link: e.link.clone(), news }
+        b.notices.push(notice.clone())
+        out.push(notice)
+        b.drop_if_done(i)
+    }
+    out
+}
+
+priv fn Book.drop_if_done(mut b: Book, i: u64) {
+    let e = b.threads[i].clone()
+    if !e.until_end && !b.is_followed(e.machine, e.project) { let _ = (try b.threads.remove(i)).ok() }
+}
+
+/// Telegram has these.
+pub fn Book.told(mut b: Book, sent: [Notice]) { b.notices.retain({ n => !sent.any({ s => s.n == n.n }) }) }
+
+/// Adds what the agent said last to a notice.
+pub fn Book.add_said(mut b: Book, n: u64, said: str) {
+    for i in 0..b.notices.len() { if b.notices[i].n == n { b.notices[i].said = said.clone() } }
+}

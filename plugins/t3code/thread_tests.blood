@@ -1,0 +1,75 @@
+namespace t3code
+
+priv const LIST: str = r#"[
+ {"threadId":"t-1","projectId":"mcp:p","title":"Fix\nthe *login*","link":"https://app.t3.codes/threads/e/t-1","status":"running","latestRunId":"run:1","providerInstanceId":"claudeAgent","model":"m","settled":false,"waitingForInput":false,"parentThreadId":null,"updatedAt":"1970-01-01T00:01:00Z","somethingNew":{"a":[1]}},
+ {"threadId":"t-2","status":"completed","latestRunId":"run:2","blockedOnThreadWait":true},
+ {"threadId":"t-3","status":"completed","latestRunId":"run:3","pendingBackgroundTasks":[]},
+ {"threadId":"t-4","status":"running","waitingForInput":true},
+ {"threadId":"t-5","status":"pondering","settled":true,"parentThreadId":"t-1"},
+ {"threadId":"--json","status":"running"}, {"status":"running"}, 7, null,
+ {"threadId":"t-6","status":7,"title":[],"latestRunId":{},"updatedAt":"never","link":"javascript:x"}
+]"#
+
+test "a list of threads" {
+    let all = read_threads(LIST) ?? []
+    assert all.len() == 6
+    assert all[0] == Thread { id: "t-1", project: "mcp:p", title: "Fix the *login*", link: "https://app.t3.codes/threads/e/t-1", run: "run:1", phase: .Working, word: "running", provider: "claudeAgent", model: "m", updated: 60 }
+    // It goes on once the other thread is done.
+    assert all[1].phase is .Working && all[2].phase == Phase.Over(.Finished) && all[3].phase is .Waiting
+    assert all[4].phase is .Unclear && all[4].is_away && all[4].is_child && state_of(all[4]) == "is \"pondering\""
+    assert all[5] == Thread { id: "t-6" } && all[3].questions is .None
+}
+
+test "the words of T3 for how a thread is" {
+    for (word, phase) in [("running", Phase.Working), ("Queued", .Working), ("completed", .Over(.Finished)), ("idle", .Over(.Finished)), ("failed", .Over(.Failed)), ("timed-out", .Over(.Failed)), ("Interrupted", .Over(.Stopped)), ("needs input", .Waiting), ("", .Unclear), ("new", .Unclear)] {
+        assert read_word(word) == phase
+    }
+}
+
+test "one thread with its messages" {
+    let s = read_shown(r#"{"thread":{"threadId":"t-1","status":"running","latestRunId":"run:3","activeRunId":"run:2","pendingRequestCount":1,"pendingQuestionRequestIds":["runtime-request:provider:a%3Ab",7,""]},
+        "messages":[{"role":"user","runId":"run:1","text":"do it"},{"role":"assistant","runId":"run:1","text":"one"},{"role":"assistant","runId":"run:2","text":"two"},{"role":"assistant","text":"  "},{"text":7},3],"error":null}"#) ?? Shown { thread: Thread { id: "" } }
+    assert s.thread.run == "run:2" && s.thread.phase is .Waiting && s.thread.questions == .Some(["runtime-request:provider:a%3Ab"]) && s.messages.len() == 3 && !s.messages[0].from_agent
+    assert s.answer("run:1") == "one" && s.answer("") == "two" && s.answer("run:9") == ""
+    assert read_started(r#"{"threadId":"t-9","projectId":"p"}"#) == .Some(Thread { id: "t-9", project: "p" })
+    assert read_started(r#"{"thread":{"threadId":"t-9"},"runId":"r"}"#) == .Some(Thread { id: "t-9" })
+    assert read_started("{}") is .None && read_shown("[]") is .None && read_threads("{}") is .None && read_threads("") is .None
+}
+
+test "limits, without any address" {
+    let all = read_limits(r#"{"accounts":[
+        {"driver":"claudeAgent","displayName":"me@example.com","email":"me@example.com","plan":"Team me@example.com","limits":{"windows":[
+            {"label":"Session","usedPercent":18,"remainingPercent":82,"resetsAt":"1970-01-01T02:00:00Z"},{"label":"Weekly","usedPercent":50.12},{"label":"Odd","usedPercent":1e300},{"label":"None"}]}},
+        {"displayName":"Codex","plan":null,"limits":null}, 3]}"#) ?? []
+    assert all[0].name == "claudeAgent, Team" && all[0].windows == [Window { label: "Session", left: 82, resets: 7_200 }, Window { label: "Weekly", left: 49 }, Window { label: "Odd", left: 0 }]
+    assert all[1] == Account { name: "Codex" }
+    let text = limits_text(all, 0)
+    assert text.starts_with("- claudeAgent, Team: Session 82% left, resets in 2 h; Weekly 49% left") && !text.contains("@")
+    assert read_limits("{}") is .None && read_limits(r#"{"accounts":[]}"#) == .Some([])
+}
+
+/// JSON with the right names and anything as their values.
+priv fn any_json(mut t: std.Tape) -> str {
+    let names = ["thread", "messages", "accounts", "limits", "windows", "threadId", "latestRunId", "activeRunId", "status", "title", "link", "updatedAt", "pendingRequestCount", "pendingBackgroundTasks", "pendingQuestionRequestIds", "usedPercent", "remainingPercent", "resetsAt", "text", "role"]
+    let values = ["null", "true", "-1", "1e999", "18446744073709551616", "\"\"", "\"completed\"", "\"a@b.c\"", "\"2026-13-45T99:99:99Z\"", "[]", "{}", "[[1]]", "\"\\ud83d\"", "\"\\u0000\""]
+    let depth = t.draw<u8>() % 4
+    let out = values[t.draw<u8>().to_u64() % values.len()].clone()
+    for _ in 0..depth {
+        let name = names[t.draw<u8>().to_u64() % names.len()]
+        let other = names[t.draw<u8>().to_u64() % names.len()]
+        out = if t.draw<u8>() % 3 == 0 { "[$out,{\"threadId\":\"t\",\"$other\":$out}]" } else { "{\"threadId\":\"t\",\"$other\":${values[t.draw<u8>().to_u64() % values.len()]},\"$name\":$out}" }
+    }
+    out
+}
+
+test "property: any bytes and any JSON are read without a trap" {
+    verify.property(seed: 31, trials: 2_000) { mut t =>
+        let text = if t.draw<u8>() % 4 == 0 { any_text(mut t, 80) } else { any_json(mut t) }
+        for all in [read_threads(text) ?? [], read_threads("[$text]") ?? []] { for x in all { if !is_id(x.id) { return false } } }
+        if read_shown(text) is .Some(s) { let _ = read_text("", s, 0) }
+        if read_shown("{\"thread\":$text,\"messages\":[$text]}") is .Some(s) { let _ = read_text("", s, std.i64.MAX) }
+        let _ = read_started(text)
+        let limits = "${limits_text(read_limits(text) ?? [], 0)}${limits_text(read_limits("{\"accounts\":[$text]}") ?? [], -1)}"
+        !limits.contains("@")
+    }
+}

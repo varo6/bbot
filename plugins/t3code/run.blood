@@ -1,0 +1,110 @@
+/// Runs several programs at once, each with a time of its own.
+namespace t3code
+
+pub struct Job {
+    pub argv: Vec<str>
+    pub input: str = ""
+    pub seconds: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ended {
+    /// By itself, with this status.
+    Code { code: u8 }
+    Late
+    /// It wrote more than is read, or something killed it.
+    Broken
+    /// It could not be started.
+    Missing
+}
+
+@derive(Eq, Show)
+pub struct Done {
+    pub out: str = ""
+    pub err: str = ""
+    pub ended: Ended
+}
+
+priv linear struct Child { process: std.sys.IoChild }
+
+/// The list of a project with thousands of threads.
+priv const MAX_OUTPUT: u64 = 16_777_216
+priv const MAX_ERRORS: u64 = 65_536
+priv const SECOND: u64 = 1_000_000_000
+/// For a program whose time ran out while others were waited for: what it wrote is still read.
+priv const LAST_LOOK: u64 = 20_000_000
+
+/// What a program gets. The rest of the variables of bbot is none of its business.
+priv fn environment() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR", "T3CODE_HOME", "BBOT_HOME", "BBOT_TELEGRAM_API"] {
+        if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") }
+    }
+    out
+}
+
+/// The results are in the order of the jobs. Those with the least time go first: a program that
+/// writes much stops until somebody reads it.
+pub fn run_all(jobs: [Job]) -> Vec<Done> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let started = std.sys.Clock.now()
+    let children: Vec<Option<Child>> = Vec.new_linear<Option<Child>>()
+    for job in jobs {
+        let cmd = std.sys.argv_command(job.argv)
+        cmd.env = .Some(environment())
+        std.sys.timeout(mut cmd, job.seconds * SECOND)
+        let options = std.sys.SpawnOptions.piped()
+        // The daemon kills the group of a plugin, and these must not outlive it.
+        options.own_group = false
+        match move try std.sys.spawn_io(cmd, options) {
+            .Ok(process) => {
+                // One that ends before it listened still says why.
+                let _ = (try process.write_all(std.bytes.of_str(job.input).view_of())).ok()
+                process.close_stdin()
+                children.push_linear(.Some(Child { process }))
+            }
+            .Err(_) => children.push_linear(.None)
+        }
+    }
+    let out: Vec<Done> = []
+    let i: u64 = 0
+    children.drain_with { move child =>
+        match move child {
+            .Some(Child { process }) => {
+                out.push(finish(mut process, started + jobs[i].seconds * SECOND))
+                process.abort()
+            }
+            .None => out.push(Done { ended: .Missing })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn finish(mut child: std.sys.IoChild, deadline: u64) -> Done needs { std.sys.Clock } {
+    let end = std.num.max<u64>(deadline, std.sys.Clock.now() + LAST_LOOK)
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let is_open = true
+    let ended: Ended = loop {
+        let now = std.sys.Clock.now()
+        if now >= end { break .Late }
+        if out.len() > MAX_OUTPUT || err.len() > MAX_ERRORS { break .Broken }
+        let got = if is_open { try child.read_stdout_within(mut out, end - now) } else { try child.read_stderr_within(mut err, end - now) }
+        match got {
+            .Ok(0) => {
+                if is_open {
+                    is_open = false
+                    continue
+                }
+                match try child.wait_within(end - now) {
+                    .Ok(.Some(.Code { code })) => break .Code { code }
+                    .Ok(.Some(_)) | .Err(_) => break .Broken
+                    .Ok(.None) => {}
+                }
+            }
+            .Ok(_) => {}
+            .Err(e) => if !(e.kind is .TimedOut) { break .Broken }
+        }
+    }
+    Done { out: std.text.from_utf8_lossy(out.view_of()), err: std.text.from_utf8_lossy(err.view_of()), ended }
+}

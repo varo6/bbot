@@ -128,6 +128,7 @@ The ready ones are in [`plugins/`](plugins), and each has a README:
 | 🖥️&nbsp;[watch](plugins/watch/README.md) | Says how the machine is, and warns you when a disk fills up, a service fails or a website goes down |
 | 🎤&nbsp;[voice](plugins/voice/README.md) | Understands your voice notes, turned into text on your own machine |
 | 🎬&nbsp;[video](plugins/video/README.md) | Downloads the video of a link from YouTube, X, Instagram, TikTok and more, and sends it to you |
+| 🧵&nbsp;[t3code](plugins/t3code/README.md) | Shows, reads, answers and starts your T3 Code threads, and tells you when one finishes, fails or waits for an answer |
 | ✉️&nbsp;[mail](plugins/mail/README.md) | Reads and sends mail over IMAP and SMTP |
 
 Send `/plugins` and press the ones you want, ask the agent for one, or use a terminal:

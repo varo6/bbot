@@ -1,0 +1,109 @@
+/// Words and numbers for people. Pure.
+namespace t3code
+
+/// Why something cannot be done, and what to do instead.
+@derive(Eq, Show)
+pub struct Wrong { pub message: str }
+
+pub fn wrong(message: str) -> Wrong { Wrong { message: message.clone() } }
+
+/// Characters that show nothing, or change the order of what is shown.
+priv fn is_hidden(c: u32) -> bool {
+    c < 32
+        || (c >= 0x7F && c < 0xA0)
+        || c == 0xAD
+        || (c >= 0x200B && c <= 0x200F)
+        || (c >= 0x2028 && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F)
+        || c == 0xFEFF
+        || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// `text` as one visible line of about `max` bytes.
+pub fn one_line(text: str, max: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        if c == '\n' || c == '\t' || c == '\r' { out.push_byte(' ') } else if !is_hidden(c) { out.push_scalar(c) }
+    }
+    let line = std.bytes.Bytes.into_str_lossy(move out).trim()
+    if line.len() <= max { return line }
+    let cut: view str = line[..line.floor_char_boundary(max)]
+    "${cut.trim()}..."
+}
+
+/// Stops Markdown in the text of others.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    for c in bytes {
+        match c {
+            '\\' | '`' | '*' | '_' | '~' | '[' | ']' | '|' | '#' | '>' | '<' => out.push_byte('\\')
+            _ => {}
+        }
+        out.push_byte(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A long text without its middle: how it begins says what it is about, and how it ends says what is
+/// wanted.
+pub fn clip(text: str, max: u64) -> str {
+    let whole = text.trim()
+    if whole.len() <= max { return whole }
+    let head: view str = whole[..whole.floor_char_boundary(max / 3 * 2)]
+    let tail: view str = whole[whole.floor_char_boundary(whole.len() - max / 3)..]
+    "${head.trim()}\n[... ${whole.len() - head.len() - tail.len()} bytes left out ...]\n${tail.trim()}"
+}
+
+/// The text of others for an agent. Each line of it is marked, so nothing in it can pass for a line
+/// of this plugin.
+pub fn quoted(text: str) -> str {
+    let lines: Vec<str> = []
+    // Every one of these begins a line for somebody.
+    let flat = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u{2028}", "\n").replace("\u{2029}", "\n").replace("\u{85}", "\n").replace("\u{b}", "\n").replace("\u{c}", "\n")
+    for line in flat.split("\n") { lines.push("> ${one_line(line, std.u64.MAX)}") }
+    std.text.join(lines, "\n")
+}
+
+/// The name of something of others, on one line of ours.
+pub fn named(text: str) -> str {
+    let line = one_line(text, 100).replace("\"", "'")
+    if line.is_empty() { "(no title)" } else { "\"$line\"" }
+}
+
+/// A length of time in one unit.
+pub fn show_time(seconds: i64) -> str {
+    let s = std.num.max<i64>(seconds, 0)
+    if s < 60 { return "$s s" }
+    if s < 5_400 { return "${(s + 30) / 60} min" }
+    if s < 129_600 { return "${(s + 1_800) / 3_600} h" }
+    "${s.saturating_add(43_200) / 86_400} days"
+}
+
+/// The seconds of a moment such as `2026-12-25T19:34:40.384Z`, or 0.
+pub fn read_moment(text: str) -> i64 {
+    match (try std.time.parse_rfc3339(text)).ok() { .Some(at) => at.ns / 1_000_000_000, .None => 0 }
+}
+
+/// What T3 calls things by. It goes in command lines, so it is never taken for an option.
+pub fn is_id(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 || bytes.len() > 200 || !std.text.is_ascii_alnum(bytes[0]) { return false }
+    for c in bytes { if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != ':' && c != '.' { return false } }
+    true
+}
+
+/// What T3 calls a run or a question by, or nothing. It is only compared, so any word will do: those of
+/// T3 have a `%` in them. One that is too long is not cut, or two could become the same.
+pub fn read_name(text: str) -> str { if text.contains(" ") || text != one_line(text, 2_000) { "" } else { text.clone() } }
+
+/// A link of T3 that can go in a message as it is, or nothing.
+pub fn read_link(text: str) -> str {
+    let bytes: [u8] = text
+    if !(text.starts_with("https://") || text.starts_with("http://")) || bytes.len() > 500 { return "" }
+    for c in bytes {
+        let is_plain = std.text.is_ascii_alnum(c) || c == ':' || c == '/' || c == '.' || c == '-' || c == '_' || c == '~' || c == '%' || c == '?' || c == '=' || c == '&' || c == '#'
+        if !is_plain { return "" }
+    }
+    text.clone()
+}

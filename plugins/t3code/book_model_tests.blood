@@ -1,0 +1,380 @@
+/// Every way it can go for one thread: whatever T3 does between two looks, a look that lands late, an
+/// owner who writes from here meanwhile, a T3 that lists the thread and then does not say what it asks,
+/// a Telegram that cannot be reached, and a plugin, a bbot or a
+/// machine that dies at any point. Only the book survives a death.
+namespace t3code
+
+/// Ways to do it that look reasonable and are wrong.
+@derive(Copy, Eq, Hash, Show)
+priv enum Way {
+    Right
+    /// Takes in a look that is older than what the owner did.
+    TrustsOldLooks
+    /// Notes that it was sent, whether it was or not.
+    TrustsTheSend
+    /// Does not note what there was when it began to follow.
+    StartsBlank
+    /// Follows a thread once T3 has the message, as it is then.
+    FollowsLate
+    /// Stops when the run ends that was going on when the owner wrote.
+    StopsEarly
+    /// Does not note that a question was answered, when it has no name.
+    ForgetsTheAnswer
+    /// Knows a question by its run alone.
+    ComparesRuns
+    /// Tells of a question that only the list spoke of.
+    TrustsTheList
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum State { Works, Waits, Rests }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Mode { Nothing, Thread, Project }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Writing { NotYet, Begun, Done }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    /// What happens in T3.
+    Begin
+    Ask
+    AnswerThere
+    End
+    /// The steps of a tick.
+    Look
+    /// Only the list answers, which says that it waits and not with what.
+    LookAtTheList
+    Note
+    Send
+    SendAndDie
+    SendInVain
+    /// The steps of the tool `send`.
+    Write
+    Arrive
+    Refuse
+}
+
+/// How a look found the thread.
+@derive(Copy, Eq, Hash, Show)
+priv struct Sight { pub run: u64, pub state: State, pub question: u64, pub is_listed: bool = false, pub rev: u64 }
+
+/// What the owner may expect. Counted apart from the code.
+@derive(Copy, Eq, Hash, Show)
+priv struct Promise {
+    pub mode: Mode
+    /// The first run whose end is news, and the first one with which a thread is no longer followed.
+    pub first: u64 = 1
+    pub goal: u64 = 1
+}
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    /// The thread in T3: the number of its latest run, and of its latest question.
+    pub run: u64 = 1
+    pub state: State
+    pub question: u64 = 0
+    pub book: Book = Book {}
+    pub promise: Promise
+    pub writing: Writing = .NotYet
+    pub before: Option<Entry> = .None
+    pub promise_before: Promise
+    pub sight: Option<Sight> = .None
+    /// How far the last tick got without anything else happening.
+    pub calm: u64 = 0
+    /// The latest question that the owner knows of without a notice.
+    pub known: u64 = 0
+    /// A question was answered in T3 and no look came in between, so another one in the same run looks
+    /// the same if it has no name. That one may be missed.
+    pub is_blurred: bool = false
+    pub excused: u64 = 0
+    /// The last run that a look found going on, and the one whose end the owner has to hear of, or a
+    /// later thing instead.
+    pub seen: u64 = 0
+    pub owed: u64 = 0
+    /// A notice about something that was no news.
+    pub is_old: bool = false
+    /// How often the owner heard of the end of each run and of each question.
+    pub ends: Vec<u64> = [0, 0, 0, 0]
+    pub asks: Vec<u64> = [0, 0, 0]
+    pub can_die: bool = false
+    pub deaths: u64 = 0
+}
+
+@derive(Copy)
+priv struct BookModel {
+    priv way: Way
+    priv start: State
+    /// Whether T3 has names for questions. For permissions it has none.
+    priv has_names: bool
+}
+
+/// The title says which question it is, which T3 does not. The code only passes titles on.
+priv fn BookModel.thread(m: BookModel, run: u64, state: State, question: u64, is_listed: bool = false) -> Thread {
+    let names: Vec<str> = if m.has_names && state is .Waits && !is_listed && !(m.way is .ComparesRuns) { ["q$question"] } else { [] }
+    let questions: Option<Vec<str>> = if is_listed && !(m.way is .TrustsTheList) { .None } else { .Some(names) }
+    Thread { questions, id: "t", project: "p", run: "$run", title: "$question", phase: match state { .Works => .Working, .Waits => .Waiting, .Rests => .Over(.Finished) } }
+}
+
+priv fn BookModel.now(m: BookModel, w: World) -> Thread { m.thread(w.run, w.state, w.question) }
+
+/// Numbers of changes only matter by their order, so the smallest ones that keep it are used.
+priv fn World.shorten(mut w: World) {
+    let all: Vec<u64> = [0]
+    for e in w.book.threads { all.push(e.rev) }
+    for p in w.book.projects { all.push(p.rev) }
+    for n in w.book.notices { all.push(n.n) }
+    if w.sight is .Some(s) { all.push(s.rev) }
+    // Only these two are given back.
+    if w.before is .Some(e) { w.before = .Some(Entry { project: "", id: "", until_end: e.until_end, past: e.past.clone() }) }
+    if w.writing is .Done {
+        w.before = .None
+        w.promise_before = w.promise
+    }
+    all.sort()
+    all.dedup()
+    for i in 0..w.book.threads.len() { w.book.threads[i].rev = all.index_of(w.book.threads[i].rev) ?? 0 }
+    for i in 0..w.book.projects.len() { w.book.projects[i].rev = all.index_of(w.book.projects[i].rev) ?? 0 }
+    for i in 0..w.book.notices.len() { w.book.notices[i].n = all.index_of(w.book.notices[i].n) ?? 0 }
+    if w.sight is .Some(s) { w.sight = .Some(Sight { rev: all.index_of(s.rev) ?? 0, ..s }) }
+    w.book.rev = all.len() - 1
+}
+
+/// What a notice is about: a run that ended, or a question.
+priv fn subject(n: Notice) -> (bool, u64) {
+    match n.news {
+        .Ended { run, .. } | .WentOn { run } => (true, std.num.parse_u64(run) ?? 0)
+        .Asks => (false, std.num.parse_u64(n.title) ?? 0)
+    }
+}
+
+priv fn World.hear(mut w: World) {
+    for n in w.book.notices {
+        let (is_end, i) = subject(n)
+        if is_end { w.ends[i] += 1 } else { w.asks[i] += 1 }
+    }
+}
+
+priv fn World.note(mut w: World, m: BookModel) {
+    let .Some(s) = w.sight else { return }
+    w.sight = .None
+    let rev = if m.way is .TrustsOldLooks { std.u64.MAX } else { s.rev }
+    let counts = match w.book.entry("", "t") { .Some(e) => e.rev <= rev, .None => false }
+    let is_asking = false
+    for n in w.book.take_in(Look { project: "p", rev, threads: [m.thread(s.run, s.state, s.question, s.is_listed)] }, 0) {
+        let (is_end, i) = subject(n)
+        if is_end && i < w.promise.first || !is_end && i <= w.known { w.is_old = true }
+        if !is_end { is_asking = true }
+        // It takes the place of what was not sent yet, and says as much.
+        if !is_end || i > w.owed { w.owed = 0 }
+    }
+    if !counts { return }
+    if s.state is .Rests {
+        w.owed = if s.run >= w.promise.first { s.run } else { 0 }
+        if w.promise.mode is .Thread && s.run >= w.promise.goal { w.promise.mode = .Nothing }
+    }
+    if (s.state is .Works || s.is_listed && !is_asking) && w.seen >= w.promise.first && w.seen < s.run && w.seen > 0 { w.owed = w.seen }
+    w.seen = if s.state is .Rests { 0 } else { s.run }
+    if s.state is .Works && s.run == w.run { w.is_blurred = false }
+}
+
+priv fn World.write(mut w: World, m: BookModel) {
+    w.writing = .Begun
+    w.promise_before = w.promise
+    let is_new = w.book.threads.is_empty()
+    if !(m.way is .FollowsLate) { w.before = w.book.write("", m.now(w), 0) }
+    if m.way is .StopsEarly { for i in 0..w.book.threads.len() { w.book.threads[i].past = "" } }
+    w.promise.goal = if w.state is .Waits { w.run } else { w.run + 1 }
+    if is_new { w.promise = Promise { mode: .Thread, first: w.promise.goal, goal: w.promise.goal } }
+    // They are answering it.
+    w.known = w.question
+    w.excused = w.question
+}
+
+impl verify.Model<World, Act> for BookModel {
+    fn init(m: Self, mut out: Vec<World>) {
+        let state = m.start
+        for mode in [Mode.Nothing, .Thread, .Project] {
+            let first: u64 = if state is .Rests { 2 } else { 1 }
+            let promise = Promise { mode, first, goal: first }
+            let w = World { state, promise, promise_before: promise }
+            if state is .Waits { w.question = 1 }
+            w.known = w.question
+            w.book.remember("", "p", "", 0)
+            match mode {
+                .Nothing => {}
+                .Thread => w.book.follow("", m.now(w), 0)
+                .Project => w.book.follow_project("", "p", [m.now(w)], 0)
+            }
+            if m.way is .StartsBlank && !(mode is .Nothing) {
+                w.book.threads[0].over = ""
+                w.book.threads[0].questions = []
+            }
+            if !(state is .Rests) && !(mode is .Nothing) { w.seen = 1 }
+            w.shorten()
+            out.push(w.clone())
+            // To the book, a death after sending is a send in vain. So the two kinds of world that
+            // follow have all there is, and are far fewer than all of it at once.
+            if !(mode is .Nothing) { out.push(World { writing: .Done, can_die: true, ..w }) }
+        }
+    }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        match w.state {
+            .Works => {
+                out.push(.End)
+                if w.question < 2 { out.push(.Ask) }
+            }
+            .Waits => out.push(.AnswerThere)
+            .Rests => if w.run < 3 { out.push(.Begin) }
+        }
+        // One that dies before it notes anything was no look at all.
+        out.push(if w.sight.is_some() { .Note } else { .Look })
+        if w.sight is .None && w.state is .Waits { out.push(.LookAtTheList) }
+        if !w.book.notices.is_empty() {
+            out.push(.Send)
+            out.push(.SendInVain)
+            if w.can_die && w.deaths == 0 { out.push(.SendAndDie) }
+        }
+        match w.writing {
+            .NotYet => if w.run < 3 { out.push(.Write) }
+            .Begun => {
+                out.push(.Arrive)
+                out.push(.Refuse)
+            }
+            .Done => {}
+        }
+    }
+
+    fn step(m: Self, w: World, act: Act) -> Option<World> {
+        let next = w.clone()
+        if !(act is .Look | .Note | .Send | .SendInVain | .SendAndDie) { next.calm = 0 }
+        match act {
+            .Begin => {
+                next.run += 1
+                next.state = .Works
+            }
+            .Ask => {
+                next.state = .Waits
+                next.question += 1
+                if w.is_blurred && !m.has_names { next.excused = next.question }
+            }
+            .AnswerThere => {
+                next.state = .Works
+                next.is_blurred = true
+            }
+            .End => {
+                next.state = .Rests
+                next.is_blurred = false
+            }
+            .Look => {
+                next.sight = .Some(Sight { run: w.run, state: w.state, question: w.question, rev: w.book.rev })
+                next.calm = 1
+            }
+            .LookAtTheList => {
+                next.sight = .Some(Sight { run: w.run, state: w.state, question: w.question, is_listed: true, rev: w.book.rev })
+                // What it asks is still to be found out.
+                next.calm = 0
+            }
+            .Note => {
+                next.note(m)
+                next.calm = if w.calm == 1 { 2 } else { 0 }
+            }
+            .Send => {
+                next.hear()
+                next.book.told(w.book.notices)
+            }
+            .SendAndDie => {
+                next.hear()
+                next.deaths += 1
+            }
+            .SendInVain => if m.way is .TrustsTheSend { next.book.told(w.book.notices) }
+            .Write => next.write(m)
+            .Arrive => {
+                next.writing = .Done
+                match w.state {
+                    .Waits => {
+                        next.state = .Works
+                        next.is_blurred = false
+                    }
+                    // It waits until the run is over.
+                    .Works => {}
+                    .Rests => {
+                        next.run += 1
+                        next.state = .Works
+                    }
+                }
+                if m.way is .FollowsLate { next.book.follow("", m.now(next), 0) } else if !(m.way is .ForgetsTheAnswer) { next.book.written("", "t") }
+            }
+            .Refuse => {
+                next.writing = .Done
+                next.book.unwritten("", "t", w.before)
+                // Unless what it was followed for has happened meanwhile.
+                if !(w.promise.mode is .Nothing) { next.promise = w.promise_before }
+            }
+        }
+        next.shorten()
+        if next.run > 3 || next == w { .None } else { .Some(next) }
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        // Nothing happened since the look, and what it found was sent.
+        let is_calm = w.calm == 2 && w.book.notices.is_empty() && w.writing is .NotYet | .Done
+        let fault = if w.is_old {
+            "old_news"
+        } else if w.ends.any({ n => n > 1 + w.deaths }) {
+            "end_twice"
+        } else if w.asks.any({ n => n > 1 + w.deaths }) {
+            "question_twice"
+        } else if !is_calm {
+            return
+        } else if w.owed > 0 && w.ends[w.owed] == 0 {
+            "end_lost"
+        } else if w.promise.mode is .Nothing {
+            return
+        } else if w.state is .Rests && w.run >= w.promise.first && w.ends[w.run] == 0 {
+            "end_lost"
+        } else if w.state is .Waits && w.question > w.excused && w.question > w.known && w.asks[w.question] == 0 {
+            "question_lost"
+        } else {
+            return
+        }
+        broken.push(verify.FailureId.invariant("book", .Custom(fault)))
+    }
+}
+
+impl verify.Named<Act> for BookModel {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+priv fn book_proof(way: Way, start: State = .Works, has_names: bool = true) -> verify.Proof<Act> {
+    verify.spec<BookModel, World, Act>(BookModel { way, start, has_names }).try_explore(.{ name: "t3code_book" }).verdict
+}
+
+// No end and no question is lost, none is told twice without a death, and none is old. In parts, which
+// run at the same time.
+test "exhaustive model: a thread that is working" { book_proof(.Right, .Works).assert_proved() }
+
+test "exhaustive model: a thread that waits for an answer" { book_proof(.Right, .Waits).assert_proved() }
+
+test "exhaustive model: a thread whose work is over" { book_proof(.Right, .Rests).assert_proved() }
+
+test "exhaustive model: a thread that is working, and questions without a name" { book_proof(.Right, .Works, false).assert_proved() }
+
+test "exhaustive model: a thread that waits for an answer, and questions without a name" { book_proof(.Right, .Waits, false).assert_proved() }
+
+test "exhaustive model: a thread whose work is over, and questions without a name" { book_proof(.Right, .Rests, false).assert_proved() }
+
+test "the model sees what goes wrong in other ways to do it" {
+    verify.assert_all_break([
+        verify.breaks("trusts_old_looks", book_proof(.TrustsOldLooks), .{ kind: .Some(.Custom("old_news")) }),
+        verify.breaks("trusts_the_send", book_proof(.TrustsTheSend), .{ kind: .Some(.Custom("end_lost")) }),
+        verify.breaks("starts_blank", book_proof(.StartsBlank, .Rests), .{ kind: .Some(.Custom("old_news")) }),
+        verify.breaks("follows_late", book_proof(.FollowsLate), .{ kind: .Some(.Custom("old_news")) }),
+        verify.breaks("stops_early", book_proof(.StopsEarly), .{ kind: .Some(.Custom("end_lost")) }),
+        verify.breaks("forgets_the_answer", book_proof(.ForgetsTheAnswer, .Works, false), .{ kind: .Some(.Custom("question_lost")) }),
+        verify.breaks("compares_runs", book_proof(.ComparesRuns), .{ kind: .Some(.Custom("question_lost")) }),
+        verify.breaks("trusts_the_list", book_proof(.TrustsTheList), .{ kind: .Some(.Custom("old_news")) }),
+    ])
+}

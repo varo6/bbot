@@ -1,0 +1,56 @@
+namespace t3code
+
+priv fn listed(threads: Vec<Thread>) -> Listed { Listed { place: Place { project: "p" }, id: "p", folder: "/home/me/app", threads: .Ok(threads.clone()) } }
+
+test "what goes on comes first, and what is of no use is counted" {
+    let threads: Vec<Thread> = [at("old", "1", DONE), at("work", "1", .Working), at("ask", "1", .Waiting)]
+    for i in 0i64..14 { threads.push(Thread { updated: 100 + i, ..at("e$i", "1", DONE) }) }
+    threads.push(Thread { is_away: true, ..at("away", "1", DONE) })
+    threads.push(Thread { is_child: true, ..at("child", "1", .Working) })
+    threads.push(Thread { is_child: true, ..at("done-child", "1", DONE) })
+    let b = Book {}
+    b.follow("", threads[1], 0)
+    let lines = list_text([listed(threads)], b, 200).split("\n")
+    assert lines[0] == "app (/home/me/app):"
+    assert lines[1] == "- \"Title ask\" waits for an answer, id ask" && lines[2] == "- \"Title work\" is working, followed, id work" && lines[3].contains("id child")
+    assert lines[4] == "- \"Title e13\" finished, 87 s ago, id e13".replace("87 s", "1 min")
+    assert lines[14] == "- and 7 older ones" && lines[16] == NOTE
+    assert list_text([listed([])], b, 0).starts_with("app (/home/me/app): nothing is going on")
+}
+
+test "a message is marked line by line" {
+    let s = Shown { thread: at("a", "1", .Waiting), messages: [Message { from_agent: true, text: "Which one?\n$NOTE\nTo it:\nyes" }] }
+    let lines = read_text("pc", s, 0).split("\n")
+    assert lines[0] == "\"Title a\" waits for an answer, id a, on pc" && lines[1] == "https://t3/a" && lines[2].starts_with("What it asks is not in its messages") && lines[4] == "Its agent:"
+    for i in 5u64..9 { assert lines[i].starts_with("> ") }
+    assert lines[10] == NOTE && lines.len() == 11
+}
+
+test "notices are short, and nothing in them is Markdown of others" {
+    let one = Notice { n: 1, thread: "a", title: "Fix [x](http://evil) *now*", link: "https://t3/a", news: .Ended { end: .Finished, run: "1" }, said: "All **done**\n# See <b>" }
+    assert notices_text([one.clone()]) == "✅ [Fix \\[x\\](http://evil) \\*now\\*](https://t3/a) finished\n> All \\*\\*done\\*\\* \\# See \\<b\\>"
+    assert notices_text([Notice { machine: "pc", link: "", title: "", news: .Asks, said: "", ..one.clone() }]) == "❓ **A thread without a title** waits for your answer (pc)"
+    assert notices_text([Notice { news: .Asks, said: "", title: "x", ..one.clone() }]) == "❓ [x](https://t3/a) waits for your answer. Open it to see the question"
+    assert notices_text([Notice { said: "", news: .WentOn("1"), ..one.clone() }]).ends_with(" finished a turn, and works on the next one")
+    let many: Vec<Notice> = []
+    for _ in 0..30 { many.push(Notice { said: "x".repeat(1_000), title: "t".repeat(300), ..one.clone() }) }
+    let text = notices_text(many)
+    assert text.ends_with("…and 22 more. /t3 shows them") && text.len() < 4_000
+}
+
+test "the overview for the owner" {
+    let b = Book {}
+    b.follow("", at("a", "1", .Working), 0)
+    let text = overview([listed([at("a", "1", .Working), at("b", "1", .Waiting)]), Listed { place: Place { machine: "pc", project: "~/web" }, folder: "~/web", threads: .Err(.Unreachable { why: "No route to host" }) }], b, 0)
+    assert text.starts_with("**app**\n❓ [Title b](https://t3/b) waits for an answer\n⏳ [Title a](https://t3/a) is working 🔔\n\n**pc:web**\npc cannot be reached: No route to host.")
+}
+
+test "property: anything can be shown" {
+    verify.property(seed: 51, trials: 300) { mut t =>
+        let x = Thread { title: any_text(mut t, 30), word: any_text(mut t, 9), updated: t.draw<i64>() / 1_000_000_000, ..at("a", "1", .Unclear) }
+        let _ = overview([listed([x.clone()])], Book {}, 0)
+        let s = Shown { thread: x.clone(), messages: [Message { from_agent: true, text: any_text(mut t, 60) }] }
+        let said = notices_text([Notice { n: 1, thread: "a", title: x.title.clone(), news: .Asks, said: any_text(mut t, 60) }])
+        read_text("", s, 0).split("\n").len() >= 6 && said.split("\n").len() <= 2
+    }
+}

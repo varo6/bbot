@@ -1,0 +1,71 @@
+/// The one file of this plugin, `book.json`. Tools, the command and ticks are processes of their own,
+/// so it is changed under a lock, which nobody holds while T3 or Telegram is being asked.
+namespace t3code
+
+/// What the owner has set.
+pub struct Settings {
+    pub machines: Vec<Machine>
+    pub projects: Vec<Place>
+}
+
+priv fn trouble(path: str, e: std.sys.IoError) -> Wrong { wrong("$path could not be used: ${e.kind}") }
+
+priv fn data_path(ctx: sdk.Context, name: str) -> str fails { Wrong } {
+    ctx.data_path(name) catch { e => fail wrong(e.message) }
+}
+
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+pub fn load_settings(ctx: sdk.Context) -> Settings fails { Wrong } {
+    if (try ctx.config_value()) is .Err(_) { fail wrong("the settings of the plugin could not be read") }
+    let machines = parse_machines(ctx.config_str("machines") ?? "")?
+    let projects = parse_projects(ctx.config_str("projects") ?? "", machines)?
+    Settings { machines, projects }
+}
+
+pub fn Settings.machine(s: Settings, name: str) -> Option<Machine> {
+    for m in s.machines { if m.name == name { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { Wrong } {
+    // The name on the way is fixed, so a write that was killed leaves nothing the next one does not reuse.
+    let tmp = "$path.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        // Before the rename, or a power cut could leave an empty file.
+        std.sys.Fs.sync(fd, .Ordered)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch { e => fail trouble(path, e) }
+}
+
+pub fn current_book(ctx: sdk.Context) -> Book needs { std.sys.Fs } fails { Wrong } {
+    let path = data_path(ctx, "book.json")?
+    try {
+        std.json.decode<Book>(std.sys.Fs.read_text(path)?)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => Book {}
+        std.sys.IoError { kind, path: at } => fail trouble(path, std.sys.IoError { kind, path: at })
+        _ => fail wrong("$path is damaged. Delete it to start again")
+    }
+}
+
+/// Changes the book with nobody else in between. Nothing is saved when `change` fails, or changes nothing.
+pub fn change_book<R>(ctx: sdk.Context, change: |mut Book| -> R fails E) -> R needs { std.sys.Fs } fails { Wrong, E } {
+    let path = data_path(ctx, "book.json")?
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail trouble(path, e) }
+    defer lock.release()
+    let book = current_book(ctx)?
+    let before = book.clone()
+    let result = change(mut book)?
+    if book != before { save(path, std.json.encode(book))? }
+    result
+}
+
+/// The right to be the one tick, or nothing while another one runs.
+pub fn try_tick_lock(ctx: sdk.Context) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { Wrong } {
+    let path = data_path(ctx, "tick")?
+    std.sys.Fs.try_lock_path(path) catch { e => fail trouble(path, e) }
+}

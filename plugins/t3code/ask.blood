@@ -1,0 +1,164 @@
+/// Asks T3 through its command `t3`, on this machine or on others.
+namespace t3code
+
+bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+
+pub struct Ask {
+    pub machine: Machine
+    /// For `t3`.
+    pub args: Vec<str>
+    /// The text of a message.
+    pub input: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Fault {
+    NotInstalled
+    NotRunning
+    TooOld
+    Unreachable { why: str }
+    Silent
+    NoProject
+    NoThread
+    /// It answered well, and with something else than this plugin knows.
+    Strange
+    Refused { said: str }
+}
+
+/// Each one keeps a processor busy for a second, and the machine has other things to do.
+priv const AT_ONCE: u64 = 4
+
+pub fn list_args(project: str) -> Vec<str> { ["thread", "list", "--project", project.clone(), "--json"] }
+
+pub fn show_args(thread: str, messages: u64) -> Vec<str> { ["thread", "show", thread.clone(), "--messages", "$messages", "--json"] }
+
+/// Why ssh failed: what comes before that are warnings.
+priv fn last_line(text: str) -> str {
+    let last: str = ""
+    for line in text.lines() { if !line.trim().is_empty() { last = one_line(line, 200) } }
+    last
+}
+
+/// Whether a line is a sentence, and no part of a stack trace, of code or of JSON.
+priv fn says_something(line: str) -> bool {
+    if line.starts_with("at ") || line.starts_with("file:") || line.starts_with("node:") || line.starts_with("/") || line.starts_with("\"") || line.ends_with(";") { return false }
+    let words: u64 = 0
+    for w in line.split_whitespace() {
+        let bytes: [u8] = w
+        let letters: u64 = 0
+        for c in bytes { if std.text.is_ascii_alpha(c) || c >= 128 { letters += 1 } }
+        if letters >= 2 { words += 1 }
+    }
+    words >= 2
+}
+
+/// The error in an answer in JSON.
+priv fn json_error(text: str) -> str {
+    let root = (try std.json.Value.parse(text)).ok() ?? return ""
+    let error = root.get_view("error") ?? return ""
+    match error {
+        .Str { value } => value.clone()
+        _ => match error.get_view("message") { .Some(.Str { value }) => value.clone(), _ => "" }
+    }
+}
+
+/// The line that tells most of what a program said when it failed: the first sentence, since a stack
+/// trace or the end of an object comes after it.
+pub fn telling_line(err: str, out: str) -> str {
+    for text in [err.clone(), json_error(out), json_error(err), out.clone()] {
+        for line in text.lines() { if says_something(line.trim()) { return one_line(line, 200) } }
+    }
+    // Then a single word is better than nothing, but not a bracket.
+    for text in [err.clone(), out.clone()] {
+        for line in text.lines() {
+            let bytes: [u8] = line
+            if bytes.any({ c => std.text.is_ascii_alnum(c) }) { return one_line(line, 200) }
+        }
+    }
+    ""
+}
+
+/// Why T3 gave no answer. Its words can change, and then they are shown as they are.
+pub fn read_fault(done: Done, is_remote: bool) -> Fault {
+    let said = std.text.ascii_lower_str("${done.err}\n${done.out}")
+    match done.ended {
+        .Missing => return if is_remote { .Unreachable { why: "ssh is not installed" } } else { .NotInstalled }
+        .Late => return if is_remote { .Unreachable { why: "no answer in time" } } else { .Silent }
+        .Code { code } if code == NO_T3 => return .NotInstalled
+        // That is ssh itself.
+        .Code { code: 255 } if is_remote => return .Unreachable { why: last_line(done.err) }
+        _ => {}
+    }
+    if said.contains("no running t3 code server") || said.contains("requires a running t3 code server") { return .NotRunning }
+    if said.contains("no t3 code project matches") { return .NoProject }
+    if said.contains("thread") && (said.contains("no longer available") || said.contains("not found")) { return .NoThread }
+    if said.contains("unknown subcommand") || said.contains("unrecognized flag") { return .TooOld }
+    .Refused { said: telling_line(done.err, done.out) }
+}
+
+/// Whether nothing else has to be asked on that machine now.
+pub fn Fault.is_of_machine(f: Fault) -> bool { f is .NotInstalled | .NotRunning | .TooOld | .Unreachable | .Silent }
+
+pub fn on(machine: str) -> str { if machine.is_empty() { "on this machine" } else { "on $machine" } }
+
+pub fn Fault.explain(f: Fault, machine: str) -> str {
+    let there = on(machine)
+    match f {
+        .NotInstalled => "T3 Code is not installed $there. It is looked for as the command t3, in ~/.local/bin and in ~/.t3/runtime"
+        .NotRunning => "T3 Code is not running $there. The owner has to open it, or set up its background service with: t3 up"
+        .TooOld => "T3 Code $there is too old for this. Update it with: t3 update"
+        .Unreachable { why } => "$machine cannot be reached: ${if why.is_empty() { "ssh failed" } else { why }}. It has to be on, and the user of bbot has to get in with ssh and without a password"
+        .Silent => "T3 Code $there did not answer in time"
+        .NoProject => "T3 Code $there has no project there. Give a folder that is open as a project in T3 Code, as an absolute path or one that begins with ~/. To make it one: t3 project add FOLDER"
+        .NoThread => "T3 Code $there has no thread with that id. The tool threads shows those there are"
+        .Strange => "T3 Code $there gave an answer that this plugin does not understand. One of the two may need an update"
+        .Refused { said } => "T3 Code $there refused: ${if said.is_empty() { "it did not say why" } else { said }}"
+    }
+}
+
+/// Asks everything in `seconds` at most. A machine that does not answer is asked only once, and does
+/// not hold up the others.
+pub fn ask_all(asks: [Ask], seconds: u64) -> Vec<Result<str, Fault>> needs { Host } {
+    let ssh = std.sys.which("ssh", .AllowScripts) ?? "ssh"
+    let end = std.sys.Clock.now() + seconds * 1_000_000_000
+    let out: Vec<Result<str, Fault>> = Vec.filled<Result<str, Fault>>(asks.len(), .Err(.Silent))
+    let down: Map<str, Fault> = Map.new()
+    let left: Vec<u64> = []
+    for i in 0..asks.len() { left.push(i) }
+    let is_first = true
+    while !left.is_empty() {
+        let batch: Vec<u64> = []
+        let later: Vec<u64> = []
+        for i in left {
+            if down.get_view(asks[i].machine.name) is .Some(fault) {
+                out[i] = .Err(fault.to_owned())
+                continue
+            }
+            let fits = if is_first { !batch.any({ k => asks[k].machine.name == asks[i].machine.name }) } else { batch.len() < AT_ONCE }
+            if fits { batch.push(i) } else { later.push(i) }
+        }
+        is_first = false
+        left = later
+        let now = std.sys.Clock.now()
+        // Those that nobody got to have no answer.
+        if end <= now + 1_000_000_000 { break }
+        let jobs: Vec<Job> = []
+        for i in batch { jobs.push(Job { argv: t3_command(asks[i].machine, asks[i].args, ssh), input: asks[i].input.clone(), seconds: (end - now) / 1_000_000_000 }) }
+        let done = run_all(jobs)
+        for k in 0..batch.len() {
+            let i = batch[k]
+            if done[k].ended == Ended.Code(0) {
+                out[i] = .Ok(done[k].out.clone())
+                continue
+            }
+            let fault = read_fault(done[k], !asks[i].machine.host.is_empty())
+            if fault.is_of_machine() { let _ = down.insert(asks[i].machine.name.clone(), fault.clone()) }
+            out[i] = .Err(fault)
+        }
+    }
+    out
+}
+
+pub fn ask(machine: Machine, args: Vec<str>, seconds: u64, input: str = "") -> Result<str, Fault> needs { Host } {
+    ask_all([Ask { machine: machine.clone(), args: args.clone(), input: input.clone() }], seconds)[0].clone()
+}

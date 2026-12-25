@@ -1,0 +1,52 @@
+namespace t3code
+
+priv fn any_text(mut t: std.Tape, max: u64) -> str { std.text.from_utf8_lossy(t.bytes(max).view_of()) }
+
+test "property: a text of others never gets out of its marks" {
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let text = "${any_text(mut t, 40)}\r${any_text(mut t, 40)}\u{2028}x\u{85}y"
+        quoted(text).split("\n").all({ line => line.starts_with("> ") && line == one_line(line, 10_000) || line == ">" || line == "> " })
+    }
+}
+
+test "property: a cut text is short, whole at its ends and never traps" {
+    verify.property(seed: 12, trials: 500) { mut t =>
+        let text = any_text(mut t, 300)
+        let max = t.draw<u8>().to_u64()
+        let cut = clip(text, max)
+        let line = one_line(text, max)
+        (cut == text.trim() || cut.len() <= max + 60) && line.len() <= max + 3 && !line.contains("\n")
+    }
+}
+
+test "a long text keeps how it begins and how it ends" {
+    let text = "Begin ${"é".repeat(500)} end?"
+    let cut = clip(text, 100)
+    assert cut.starts_with("Begin éé") && cut.ends_with("é end?") && cut.contains("bytes left out")
+    assert clip("  short ", 100) == "short"
+}
+
+test "only what T3 could have made is an id or a link" {
+    for id in ["12345678-1234-4123-8123-000000000000", "run:thread:1:ordinal:2", "mcp:a"] { assert is_id(id) }
+    for bad in ["", "-x", "--json", "a b", "a/b", "a\nb", "$$(x)", "é", "a".repeat(201)] { assert !is_id(bad) }
+    assert read_link("https://app.t3.codes/threads/a/b") == "https://app.t3.codes/threads/a/b"
+    for bad in ["", "javascript:x", "https://a.b/)[x](https://c.d", "https://a.b/ c", "http"] { assert read_link(bad) == "" }
+}
+
+test "a run and a question are known by any word" {
+    for name in ["run:thread:mcp%3A12345678-1234-4123-8123-000000000000:ordinal:1", "runtime-request:provider:a%2Fb~é"] { assert read_name(name) == name }
+    for bad in ["", "a b", "a\nb", "a\u{200b}b", "a".repeat(2_001)] { assert read_name(bad) == "" }
+}
+
+test "moments and lengths of time" {
+    assert read_moment("1970-01-01T00:01:00.500Z") == 60 && read_moment("soon") == 0 && read_moment("") == 0
+    assert show_time(-5) == "0 s" && show_time(90) == "2 min" && show_time(7_200) == "2 h" && show_time(std.i64.MAX).ends_with(" days")
+}
+
+test "property: any bytes are a moment or not, without a trap" {
+    verify.property(seed: 13, trials: 500) { mut t =>
+        let _ = read_moment(any_text(mut t, 40))
+        let _ = plain(any_text(mut t, 40))
+        named(any_text(mut t, 200)).len() <= 105
+    }
+}

@@ -1,0 +1,123 @@
+/// What `book_model_tests.blood` does not cover: more than one thread, and when to look.
+namespace t3code
+
+priv fn at(id: str, run: str, phase: Phase, project: str = "p") -> Thread {
+    Thread { id: id.clone(), project: project.clone(), title: "Title $id", link: "https://t3/$id", run: run.clone(), phase, questions: .Some([]) }
+}
+
+priv const DONE: Phase = .Over(.Finished)
+
+priv fn look(b: Book, threads: Vec<Thread>, project: str = "p") -> Look { Look { project: project.clone(), rev: b.rev, threads: threads.clone() } }
+
+test "a followed project tells of every thread, also of new ones, and of each run once" {
+    let b = Book {}
+    b.follow_project("", "p", [at("a", "1", DONE), at("b", "1", .Working)], 0)
+    // One that came and went, one that failed, and one whose run ended while the next one began.
+    let now: Vec<Thread> = [at("a", "1", DONE), at("b", "2", .Working), at("c", "1", .Over(.Failed)), at("d", "1", .Waiting)]
+    let news = b.take_in(look(b, now), 1)
+    assert news.map({ n => "${n.thread} ${n.news}" }) == ["b ${News.WentOn("1")}", "c ${News.Ended { end: .Failed, run: "1" }}", "d ${News.Asks}"]
+    assert b.notices == news && b.take_in(look(b, now), 2).is_empty()
+    b.told([news[0].clone(), news[2].clone()])
+    assert b.notices == [news[1].clone()]
+    b.unfollow_project("", "p")
+    assert b.threads.is_empty() && b.notices.is_empty() && b.due(1_000).is_empty()
+}
+
+test "a thread is forgotten when its work ends, and its latest notice takes the place of older ones" {
+    let b = Book {}
+    b.follow("", at("a", "1", .Working), 0)
+    assert b.take_in(look(b, [at("a", "1", .Waiting), at("z", "1", DONE)]), 1).len() == 1
+    let news = b.take_in(look(b, [at("a", "1", DONE)]), 2)
+    assert b.notices == news && news[0].news == News.Ended { end: .Finished, run: "1" } && news[0].link == "https://t3/a"
+    assert b.threads.is_empty()
+}
+
+priv fn waits(names: Option<Vec<str>>) -> Thread { Thread { questions: names.clone(), ..at("a", "1", .Waiting) } }
+
+test "each question is told once, also two in one run, and none by the list alone" {
+    let b = Book {}
+    b.follow("", at("a", "1", .Working), 0)
+    // The list says that it waits, and the next look comes soon to find out with what.
+    assert b.take_in(look(b, [waits(.None)]), 1).is_empty() && b.due(30).len() == 1
+    assert b.take_in(look(b, [waits(.Some(["q1"]))]), 30).len() == 1 && b.due(60).is_empty()
+    let same: Vec<Option<Vec<str>>> = [.Some(["q1"]), .None, .Some(["q1"])]
+    for names in same { assert b.take_in(look(b, [waits(names)]), 60).is_empty() }
+    // The first one was answered in T3, and nobody saw it work in between.
+    assert b.take_in(look(b, [waits(.Some(["q2"]))]), 90).len() == 1
+    // One of two that were asked together is still open.
+    assert b.take_in(look(b, [waits(.Some(["q2", "q3"]))]), 120).len() == 1 && b.take_in(look(b, [waits(.Some(["q3"]))]), 150).is_empty()
+    // T3 may take a moment to see that it was answered from here.
+    let _ = b.write("", waits(.Some(["q3"])), 160)
+    b.written("", "a")
+    assert b.take_in(look(b, [waits(.Some(["q3"]))]), 170).is_empty() && b.take_in(look(b, [waits(.Some(["q4"]))]), 180).len() == 1
+}
+
+test "a thread that T3 does not have any more is dropped without a word" {
+    let b = Book {}
+    b.follow("", at("a", "1", .Working), 0)
+    assert b.take_in(Look { gone: ["a"], ..look(b, []) }, 1).is_empty() && b.threads.is_empty()
+}
+
+test "what is missing in an answer makes no notice" {
+    let b = Book {}
+    b.follow("", at("a", "", .Unclear), 0)
+    for phase in [Phase.Unclear, .Working, DONE, .Unclear] { assert b.take_in(look(b, [at("a", "", phase)]), 1).is_empty() }
+    assert b.take_in(look(b, [at("a", "", .Waiting)]), 1).len() == 1 && b.take_in(look(b, [at("a", "", .Waiting)]), 1).is_empty()
+}
+
+test "the machine is asked often only while something works, and hardly when it does not answer" {
+    let b = Book {}
+    assert b.due(0).is_empty()
+    b.remember("", "p", "/p", 0)
+    assert b.due(1_000).is_empty()
+    b.follow("", at("a", "1", .Working), 1_000)
+    assert b.due(1_000).len() == 1
+    let _ = b.take_in(look(b, [at("a", "1", .Working)]), 1_000)
+    assert b.due(1_020).is_empty() && b.due(1_030).len() == 1
+    let _ = b.take_in(look(b, [at("a", "1", .Waiting)]), 1_030)
+    assert b.due(1_060).is_empty() && b.due(1_150).len() == 1
+    // A clock that was set back.
+    assert b.due(5).len() == 1
+
+    let waits: Vec<i64> = []
+    let now: i64 = 2_000
+    for _ in 0..6 {
+        b.failed("", "off", now)
+        waits.push(b.down[0].until - now)
+        assert b.due(now + 30).is_empty() && b.due(b.down[0].until).len() == 1 && b.down.len() == 1
+        now = b.down[0].until
+    }
+    assert waits == [60, 120, 240, 480, 600, 600] && b.down[0].since == 2_000
+    assert b.due(5).len() == 1
+    b.answered("")
+    assert b.down.is_empty()
+}
+
+test "projects that were not used for longest are forgotten, but not what is followed" {
+    let b = Book {}
+    b.follow("", at("a", "1", .Working, "old"), 0)
+    for i in 1i64..40 { b.remember("", "p$i", "/p$i", i) }
+    assert b.projects.len() == MAX_PROJECTS && b.projects.any({ p => p.id == "old" }) && b.projects.any({ p => p.id == "p39" }) && !b.projects.any({ p => p.id == "p5" })
+    b.remember("", "p39", "/p39/sub", 50)
+    assert b.projects.any({ p => p.id == "p39" && p.folder == "/p39" && p.used == 50 })
+}
+
+test "property: a book survives being written down" {
+    verify.property(seed: 41, trials: 200) { mut t =>
+        let b = Book {}
+        for _ in 0..t.draw<u8>() % 12 {
+            let id = "t${t.draw<u8>() % 3}"
+            let thread = Thread { title: any_text(mut t, 12), questions: if t.draw<bool>() { .Some([any_text(mut t, 5)]) } else { .None }, ..at(id, "${t.draw<u8>() % 3}", match t.draw<u8>() % 4 { 0 => .Working, 1 => .Waiting, 2 => DONE, _ => .Unclear }) }
+            match t.draw<u8>() % 8 {
+                0 => b.follow("", thread, 1)
+                1 => { let _ = b.write("m", thread, 2) }
+                2 => b.follow_project("", "p", [thread], 3)
+                3 => b.failed("m", any_text(mut t, 9), 4)
+                4 => b.unfollow("", id)
+                5 => b.started("", thread, 5)
+                _ => { let _ = b.take_in(look(b, [thread]), 6) }
+            }
+        }
+        (try std.json.decode<Book>(std.json.encode(b))).ok() == .Some(b)
+    }
+}

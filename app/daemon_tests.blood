@@ -751,7 +751,7 @@ test "/plugins offers the ready ones, and only the buttons that still make sense
         assert r.tasks.try_recv() is .Ok(.UpdatePlugins { .. })
         r.message(7, "hello")
         let job = r.next_turn()
-        assert job is .Some(j) && j.request.system.contains("plugin install NAME` (calendar, mail, memory, video,") && !j.request.system.contains("remind,")
+        assert job is .Some(j) && j.request.system.contains("plugin install NAME` (calendar, mail, memory, t3code, video,") && !j.request.system.contains("remind,")
         r.close()
     }
 }

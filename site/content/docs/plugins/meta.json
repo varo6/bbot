@@ -2,5 +2,5 @@
   "title": "Plugins",
   "defaultOpen": true,
   "pagesIndex": "index",
-  "pages": ["remind", "memory", "calendar", "watch", "voice", "video", "mail", "..."]
+  "pages": ["remind", "memory", "calendar", "watch", "voice", "video", "t3code", "mail", "..."]
 }

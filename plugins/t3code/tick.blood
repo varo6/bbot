@@ -1,0 +1,121 @@
+/// One look at everything that is followed, and the message about it.
+namespace t3code
+
+/// What is left of the 60 seconds of a tick after both rounds of questions.
+priv const TELL_SECONDS: u64 = 20
+
+/// Fails only when it cannot work at all. bbot tells the owner that once.
+pub fn tick(ctx: sdk.Context) needs { Host } fails { Wrong } {
+    // Most of the time there is nothing to do, and then it only reads one file.
+    let now = unix_now()
+    let first = current_book(ctx)?
+    if first.due(now).is_empty() && first.notices.is_empty() { return }
+    // The last one is still at it.
+    let .Some(lock) = try_tick_lock(ctx)? else { return }
+    defer lock.release()
+    let book = current_book(ctx)?
+    let settings = load_settings(ctx)?
+    let due: Vec<Project> = []
+    for p in book.due(now) { if settings.machine(p.machine).is_some() { due.push(p.clone()) } }
+    if !due.is_empty() { look_at(ctx, settings, book, due)? }
+
+    let notices = current_book(ctx)?.notices
+    if notices.is_empty() { return }
+    // The order of these steps is what keeps a notice from being lost: see `book_model_tests.blood`.
+    let done = run_all([Job { argv: [ctx.bbot_bin.clone(), "send"], input: notices_text(notices), seconds: TELL_SECONDS }])
+    if done[0].ended == Ended.Code(0) { change_book(ctx) { mut book => book.told(notices) }? }
+}
+
+/// A thread that has to be asked about by itself: the list left it out, there is news of it, or it waits
+/// and the list does not say with which question.
+priv struct Doubt { priv look: u64, priv thread: str }
+
+/// Asks T3 about these projects, and notes what is new in one step.
+priv fn look_at(ctx: sdk.Context, settings: Settings, book: Book, due: [Project]) needs { Host } fails { Wrong } {
+    let looks: Vec<Look> = []
+    let listed: Vec<Project> = []
+    let asks: Vec<Ask> = []
+    for p in due {
+        if p.id.is_empty() {
+            // T3 did not say in which project a thread is, so there is no list with it.
+            looks.push(Look { machine: p.machine.clone(), project: "", rev: book.rev, threads: [] })
+            continue
+        }
+        listed.push(p.clone())
+        asks.push(Ask { machine: settings.machine(p.machine) ?? Machine {}, args: list_args(p.id) })
+    }
+    let answers = ask_all(asks, LIST_SECONDS)
+    let faults: Vec<(str, Fault)> = []
+    for i in 0..listed.len() {
+        match answers[i] {
+            .Ok(text) => match read_threads(text) {
+                .Some(threads) => looks.push(Look { machine: listed[i].machine.clone(), project: listed[i].id.clone(), rev: book.rev, threads })
+                .None => faults.push((listed[i].machine.clone(), .Strange))
+            }
+            .Err(fault) => faults.push((listed[i].machine.clone(), fault.clone()))
+        }
+    }
+
+    let doubts: Vec<Doubt> = []
+    let trial = book.clone()
+    for i in 0..looks.len() {
+        for e in book.threads {
+            if e.machine == looks[i].machine && e.project == looks[i].project && !looks[i].threads.any({ t => t.id == e.id }) { doubts.push(Doubt { look: i, thread: e.id.clone() }) }
+        }
+        let news = trial.take_in(looks[i], unix_now())
+        for t in looks[i].threads {
+            let waits = t.phase is .Waiting && trial.entry(looks[i].machine, t.id).is_some()
+            if waits || news.any({ n => n.thread == t.id }) { doubts.push(Doubt { look: i, thread: t.id.clone() }) }
+        }
+    }
+    let questions: Vec<Ask> = []
+    for d in doubts { questions.push(Ask { machine: settings.machine(looks[d.look].machine) ?? Machine {}, args: show_args(d.thread, 6) }) }
+    let shown: Vec<(str, Shown)> = []
+    let answered = ask_all(questions, SHOW_SECONDS)
+    for k in 0..doubts.len() {
+        let i = doubts[k].look
+        match answered[k] {
+            .Ok(text) => if read_shown(text) is .Some(s) {
+                looks[i].correct(s.thread)
+                shown.push((looks[i].machine.clone(), s))
+            }
+            .Err(fault) => {
+                if fault is .NoThread { looks[i].gone.push(doubts[k].thread.clone()) }
+                if fault.is_of_machine() && looks[i].project.is_empty() { faults.push((looks[i].machine.clone(), fault.clone())) }
+            }
+        }
+    }
+
+    let now = unix_now()
+    change_book(ctx) { mut book =>
+        for l in looks {
+            if !faults.any({ f => f.0 == l.machine }) { book.answered(l.machine) }
+            for n in book.take_in(l, now) {
+                for (machine, s) in shown {
+                    if machine != n.machine || s.thread.id != n.thread { continue }
+                    // Before a question it can have said nothing, and what it said in the run before would mislead.
+                    let run = match n.news { .Ended { run, .. } | .WentOn { run } => run.clone(), .Asks => s.thread.run.clone() }
+                    book.add_said(n.n, one_line(s.answer(run), 1_000))
+                }
+            }
+        }
+        for i in 0..listed.len() {
+            if answers[i] is .Err(.NoProject) { book.forget_project(listed[i].machine, listed[i].id) }
+        }
+        let seen: Vec<str> = []
+        for (machine, fault) in faults {
+            if fault is .NoProject || seen.contains(machine) { continue }
+            seen.push(machine.clone())
+            book.failed(machine, fault.explain(machine), now)
+        }
+    }?
+}
+
+/// Adds what T3 says of one thread by itself.
+pub fn Look.correct(mut l: Look, t: Thread) {
+    let i = l.threads.find_index({ k => k.id == t.id }) ?? {
+        l.threads.push(t.clone())
+        return
+    }
+    l.threads[i] = l.threads[i].with(t)
+}

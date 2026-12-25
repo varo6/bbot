@@ -1,0 +1,134 @@
+/// Where T3 runs, and how to reach it there. Pure.
+namespace t3code
+
+/// A machine with T3.
+@derive(Eq, Show)
+pub struct Machine {
+    /// Empty for the one that bbot runs on.
+    pub name: str = ""
+    /// What ssh connects to.
+    pub host: str = ""
+}
+
+/// A project as the owner or T3 names it: a folder, or an id.
+@derive(Eq, Show)
+pub struct Place {
+    pub machine: str = ""
+    pub project: str
+}
+
+/// More would not be asked in the time a plugin has.
+priv const MAX_MACHINES: u64 = 8
+
+priv fn is_name(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 || bytes.len() > 32 { return false }
+    for c in bytes { if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false } }
+    true
+}
+
+/// `user@host`, a host, or a name of the ssh settings.
+priv fn is_host(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 || bytes.len() > 255 { return false }
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let fine = std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == ':' || (c == '@' && i > 0) || (c == '-' && i > 0 && bytes[i - 1] != '@')
+        if !fine { return false }
+    }
+    !text.ends_with("@")
+}
+
+priv fn pieces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in text.replace("\n", ",").split(",") { if !piece.trim().is_empty() { out.push(piece.trim()) } }
+    out
+}
+
+/// This machine, and those of the setting `machines`.
+pub fn parse_machines(text: str) -> Vec<Machine> fails { Wrong } {
+    let out: Vec<Machine> = [Machine {}]
+    for piece in pieces(text) {
+        let parts = piece.splitn("=", 2)
+        let name = (parts.get_cloned(0) ?? "").trim()
+        let host = (parts.get_cloned(1) ?? "").trim()
+        if !is_name(name) || !is_host(host) { fail wrong("the setting machines has \"${one_line(piece, 60)}\", which is not like pc=me@192.168.1.20. For a port or a key, use a name from ~/.ssh/config") }
+        if out.any({ m => m.name == name }) { fail wrong("the setting machines has $name twice") }
+        if out.len() > MAX_MACHINES { fail wrong("the setting machines has more than $MAX_MACHINES machines") }
+        out.push(Machine { name, host })
+    }
+    out
+}
+
+/// Whether `text` says where a folder is, whatever folder this program runs in.
+pub fn is_folder(text: str) -> bool { text.starts_with("/") || text.starts_with("~/") || text == "~" }
+
+/// A folder, without anything that would be read as something else on the way.
+priv fn clean_folder(text: str) -> str fails { Wrong } {
+    if text != one_line(text, 4_000) { fail wrong("the path of the project has characters that cannot be used") }
+    if text == "~" { return "~/" }
+    let path = std.path.normalize(text)
+    if path.starts_with("~/") || path.starts_with("/") { path } else { fail wrong("the path of the project leads nowhere") }
+}
+
+/// Reads `pc:~/code/app`, a folder, or an id of T3.
+pub fn parse_place(text: str, machines: [Machine]) -> Place fails { Wrong } {
+    let project = text.trim()
+    let machine: str = ""
+    for m in machines {
+        if m.name.is_empty() || !project.starts_with("${m.name}:") { continue }
+        machine = m.name.clone()
+        project = project[m.name.len() + 1..].trim()
+        break
+    }
+    if is_folder(project) { return Place { machine, project: clean_folder(project)? } }
+    if is_id(project) { return Place { machine, project } }
+    fail wrong("\"${one_line(text, 80)}\" is no project. Give its folder as an absolute path or one that begins with ~/")
+}
+
+/// The folders of the setting `projects`.
+pub fn parse_projects(text: str, machines: [Machine]) -> Vec<Place> fails { Wrong } {
+    let out: Vec<Place> = []
+    for piece in pieces(text) { out.push(parse_place(piece, machines) catch { e => fail wrong("the setting projects is wrong: ${e.message}") }) }
+    out
+}
+
+/// Runs T3 wherever its installer or its app left it, with the arguments after the first one. The
+/// folders of its versions are only listed, and nothing else of T3 is touched.
+priv const FIND_T3: str = r#"PATH=$PATH:$HOME/.local/bin; t=$(command -v t3) || t=$(ls -td "$HOME"/.t3/runtime/versions/*/t3 2>/dev/null | head -n 1); [ -x "$t" ] || exit 97; for a do shift; case "$a" in "~/"*) a="$HOME/${a#??}" ;; esac; set -- "$@" "$a"; done; exec "$t" "$@""#
+
+/// How that says that there is no T3.
+pub const NO_T3: u8 = 97
+
+/// One word for the shell of another machine, whichever it is. Between single quotes sh takes
+/// everything as it is, but fish does not with a backslash, so those go outside like the quotes.
+pub fn quote(word: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(word.len() + 2)
+    out.push_byte('\'')
+    let bytes: [u8] = word
+    for c in bytes {
+        match c {
+            '\'' => out.push_str("'\\''")
+            '\\' => out.push_str("'\\\\'")
+            _ => out.push_byte(c)
+        }
+    }
+    out.push_byte('\'')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The command line that runs T3 with these arguments on a machine. `ssh` is the program of that name.
+pub fn t3_command(m: Machine, args: [str], ssh: str) -> Vec<str> {
+    let words: Vec<str> = ["sh", "-c", FIND_T3, "t3"]
+    for a in args { words.push(a.clone()) }
+    if m.host.is_empty() { return words }
+    let line: Vec<str> = ["exec"]
+    for w in words { line.push(quote(w)) }
+    [
+        ssh.clone(),
+        // Nobody is there to type a password. A master connection would stay behind and hold the output open.
+        "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ControlMaster=no", "-o", "ClearAllForwardings=yes",
+        // After this nothing is an option.
+        "--", m.host.clone(), std.text.join(line, " "),
+    ]
+}

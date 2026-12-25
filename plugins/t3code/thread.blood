@@ -1,0 +1,215 @@
+/// What T3 says about threads and subscriptions, read from its JSON. Pure. Nothing here can trap, and
+/// what is missing or not understood is left empty.
+namespace t3code
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum End { Finished, Failed, Stopped }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Phase {
+    Working
+    /// For an answer of the owner.
+    Waiting
+    /// Its latest run is over.
+    Over { end: End }
+    /// T3 used a word that this plugin does not know.
+    Unclear
+}
+
+@derive(Eq, Show)
+pub struct Thread {
+    pub id: str
+    pub project: str = ""
+    pub title: str = ""
+    pub link: str = ""
+    /// The run that is going on, or else the latest one. A run is what follows one message.
+    pub run: str = ""
+    pub phase: Phase = .Unclear
+    /// The names of the questions it waits with, and nothing when T3 did not say: a list never does.
+    /// There can be none while it waits, for example for a permission.
+    pub questions: Option<Vec<str>> = .None
+    /// The status as T3 calls it.
+    pub word: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    /// Started by another thread, for a part of its work.
+    pub is_child: bool = false
+    /// The owner put it away.
+    pub is_away: bool = false
+    pub updated: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Message {
+    pub from_agent: bool
+    pub run: str = ""
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct Shown {
+    pub thread: Thread
+    /// The oldest one first.
+    pub messages: Vec<Message> = []
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(.Str { value }) => value.clone(), _ => "" }
+}
+
+priv fn is_true(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(.Bool { value: true }) }
+
+priv fn number_of(v: std.json.Value, key: str) -> Option<f64> {
+    let n = v.get_view(key) ?? return .None
+    n.as_f64()
+}
+
+priv fn id_of(v: std.json.Value, key: str) -> str {
+    let id = text_of(v, key)
+    if is_id(id) { id } else { "" }
+}
+
+priv fn read_word(word: str) -> Phase {
+    match std.text.ascii_lower_str(word).replace("-", "_").replace(" ", "_") {
+        "running" | "starting" | "queued" | "pending" | "preparing" | "working" | "in_progress" | "waiting" => .Working
+        "waiting_for_input" | "awaiting_input" | "needs_input" => .Waiting
+        // `idle` and `ready` say that nothing is going on, so its latest run is over.
+        "completed" | "finished" | "done" | "succeeded" | "idle" | "ready" => .Over(.Finished)
+        "failed" | "error" | "errored" | "timed_out" => .Over(.Failed)
+        "interrupted" | "cancelled" | "canceled" | "stopped" | "aborted" => .Over(.Stopped)
+        _ => .Unclear
+    }
+}
+
+priv fn read_phase(v: std.json.Value) -> Phase {
+    let requests = match v.get_view("pendingRequestCount") { .Some(n) => n.as_u64() ?? 0, .None => 0 }
+    if is_true(v, "waitingForInput") || requests > 0 { return .Waiting }
+    let phase = read_word(text_of(v, "status"))
+    // It goes on by itself once another thread or a program is done.
+    let has_more = is_true(v, "blockedOnThreadWait") || match v.get_view("pendingBackgroundTasks") { .Some(tasks) => tasks.is_array() && tasks.len() > 0, .None => false }
+    if phase == Phase.Over(.Finished) && has_more { .Working } else { phase }
+}
+
+priv fn read_thread(v: std.json.Value) -> Option<Thread> {
+    let id = id_of(v, "threadId")
+    if id.is_empty() { return .None }
+    let active = read_name(text_of(v, "activeRunId"))
+    .Some(Thread {
+        id
+        project: id_of(v, "projectId")
+        title: one_line(text_of(v, "title"), 200)
+        link: read_link(text_of(v, "link"))
+        // One that waits for its turn can be the latest already.
+        run: if active.is_empty() { read_name(text_of(v, "latestRunId")) } else { active }
+        phase: read_phase(v)
+        word: one_line(text_of(v, "status"), 40)
+        provider: one_line(text_of(v, "providerInstanceId"), 60)
+        model: one_line(text_of(v, "model"), 60)
+        is_child: !text_of(v, "parentThreadId").is_empty()
+        is_away: is_true(v, "settled") || is_true(v, "snoozed") || is_true(v, "archived")
+        updated: read_moment(text_of(v, "updatedAt"))
+    })
+}
+
+/// The answer of `t3 thread list`, or nothing when it is something else.
+pub fn read_threads(text: str) -> Option<Vec<Thread>> {
+    let root = (try std.json.Value.parse(text)).ok() ?? return .None
+    let .List { items } = root else { return .None }
+    let out: Vec<Thread> = []
+    for i in 0..items.len() { if read_thread(items.get(i)) is .Some(thread) { out.push(thread) } }
+    .Some(out)
+}
+
+priv fn read_questions(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view("pendingQuestionRequestIds") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let text = match items.get(i) { .Str { value } => value.clone(), _ => "" }
+            let name = read_name(text)
+            if !name.is_empty() { out.push(name) }
+        }
+    }
+    out
+}
+
+/// What the list and T3's answer about the thread itself say together. Only the list knows that a
+/// thread that looks finished waits for another one, and only the other knows which run is going on and
+/// what is asked.
+pub fn Thread.with(listed: Thread, shown: Thread) -> Thread {
+    Thread { phase: if listed.phase is .Working && shown.phase is .Over { listed.phase } else { shown.phase }, ..shown.clone() }
+}
+
+/// The answer of `t3 thread show`.
+pub fn read_shown(text: str) -> Option<Shown> {
+    let root = (try std.json.Value.parse(text)).ok() ?? return .None
+    let inner = root.get_view("thread") ?? return .None
+    let thread = read_thread(inner) ?? return .None
+    thread.questions = .Some(read_questions(inner))
+    let out = Shown { thread }
+    if root.get_view("messages") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let m = items.get(i)
+            if text_of(m, "text").trim().is_empty() { continue }
+            out.messages.push(Message { from_agent: text_of(m, "role") == "assistant", run: read_name(text_of(m, "runId")), text: text_of(m, "text") })
+        }
+    }
+    .Some(out)
+}
+
+/// The thread in the answer of `t3 thread start`, which can have less than those of the others.
+pub fn read_started(text: str) -> Option<Thread> {
+    let root = (try std.json.Value.parse(text)).ok() ?? return .None
+    match root.get_view("thread") { .Some(inner) => read_thread(inner), .None => read_thread(root) }
+}
+
+/// The last thing the agent said in a run, or in any run when it is not known in which.
+pub fn Shown.answer(s: Shown, run: str) -> str {
+    let last: str = ""
+    for m in s.messages { if m.from_agent && (m.run == run || m.run.is_empty() || run.is_empty()) { last = m.text.clone() } }
+    last
+}
+
+@derive(Eq, Show)
+pub struct Window {
+    pub label: str
+    /// In percent.
+    pub left: u64
+    /// In Unix seconds, or 0 when nothing of it is used.
+    pub resets: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Account {
+    pub name: str
+    pub windows: Vec<Window> = []
+}
+
+/// A word with an @ can be the address of the owner, wherever T3 puts it.
+priv fn without_address(text: str) -> str {
+    let words: Vec<str> = []
+    for w in one_line(text, 80).split_whitespace() { if !w.contains("@") && !w.contains("＠") { words.push(w.clone()) } }
+    std.text.join(words, " ")
+}
+
+/// The answer of `t3 usage limits`. The address of each account is not read.
+pub fn read_limits(text: str) -> Option<Vec<Account>> {
+    let root = (try std.json.Value.parse(text)).ok() ?? return .None
+    let .Some(.List { items }) = root.get_view("accounts") else { return .None }
+    let out: Vec<Account> = []
+    for i in 0..items.len() {
+        let a = items.get(i)
+        let name = without_address(text_of(a, "displayName"))
+        if name.is_empty() { name = without_address(text_of(a, "driver")) }
+        let plan = without_address(text_of(a, "plan"))
+        let account = Account { name: if plan.is_empty() { name } else { "$name, $plan" } }
+        if a.get_view("limits") is .Some(limits) && limits.get_view("windows") is .Some(.List { items: windows }) {
+            for k in 0..windows.len() {
+                let w = windows.get(k)
+                let share = number_of(w, "remainingPercent") ?? 100.0 - (number_of(w, "usedPercent") ?? continue)
+                account.windows.push(Window { label: without_address(text_of(w, "label")), left: std.num.clamp<f64>(share, 0.0, 100.0).to_u64(), resets: read_moment(text_of(w, "resetsAt")) })
+            }
+        }
+        out.push(account)
+    }
+    .Some(out)
+}
