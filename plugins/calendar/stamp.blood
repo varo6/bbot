@@ -1,0 +1,110 @@
+/// The dates, times and durations of an iCalendar file.
+namespace calendar
+
+/// Which clock a time is on.
+@derive(Copy, Eq, Show)
+pub enum Clock {
+    /// A whole day, wherever one is.
+    Whole
+    /// The time on the wall, wherever one is.
+    Floating
+    Utc
+    /// The number of a name in [[Calendar.zones]].
+    Named { zone: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stamp { pub wall: Wall, pub clock: Clock }
+
+/// Days are days on the calendar, and seconds are time that passes.
+@derive(Copy, Eq, Show)
+pub struct Length { pub days: i64, pub seconds: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    /// Nothing says when it ends.
+    Unsaid
+    At { stamp: Stamp }
+    After { length: Length }
+}
+
+/// `digits` digits from `at`, as a number.
+priv fn digits(b: [u8], at: u64, n: u64) -> Option<i64> {
+    if at + n > b.len() { return .None }
+    let out: i64 = 0
+    for i in at..at + n {
+        if !std.text.is_ascii_digit(b[i]) { return .None }
+        out = out * 10 + (b[i] - '0').to_i64()
+    }
+    .Some(out)
+}
+
+/// `20270131` as days since 1970.
+priv fn parse_date(b: [u8]) -> Option<i64> {
+    let year = digits(b, 0, 4)?
+    let month = digits(b, 4, 2)?
+    let day = digits(b, 6, 2)?
+    if year < 1 { return .None }
+    let date = (try std.time.date(year.to_i32(), std.time.Month.check(month.to_u8())?, std.time.Day.check(day.to_u8())?)).ok()?
+    .Some(std.time.days_from_civil(date))
+}
+
+/// `20270131`, `20270131T090000` or `20270131T080000Z`. `zone` is the clock of a time that does not
+/// end in `Z`.
+pub fn parse_stamp(text: str, zone: Clock) -> Option<Stamp> {
+    let b: [u8] = text.trim()
+    let day = parse_date(b)?
+    if b.len() == 8 { return .Some(Stamp { wall: Wall { day, second: 0 }, clock: .Whole }) }
+    if b[8] != 'T' && b[8] != 't' { return .None }
+    let hour = digits(b, 9, 2)?
+    let minute = digits(b, 11, 2)?
+    // Some programs leave the seconds out.
+    let second = digits(b, 13, 2) ?? 0
+    let last = b[b.len() - 1]
+    // 60 is a leap second.
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    .Some(Stamp {
+        wall: Wall { day, second: hour * HOUR + minute * MINUTE + std.num.min<i64>(second, 59) }
+        clock: if last == 'Z' || last == 'z' { .Utc } else { zone }
+    })
+}
+
+/// Longer than anything in a calendar, and far from where sums overflow.
+priv const MAX_DAYS: i64 = 36_500
+
+/// `P1D`, `PT1H30M`, `P2W`. Less than nothing counts as nothing.
+pub fn parse_duration(text: str) -> Option<Length> {
+    let b: [u8] = text.trim()
+    let at: u64 = 0
+    let negative = false
+    if at < b.len() && (b[at] == '+' || b[at] == '-') {
+        negative = b[at] == '-'
+        at += 1
+    }
+    if at >= b.len() || (b[at] != 'P' && b[at] != 'p') { return .None }
+    let out = Length { days: 0, seconds: 0 }
+    let number: Option<i64> = .None
+    let any = false
+    for i in at + 1..b.len() {
+        if std.text.is_ascii_digit(b[i]) {
+            number = .Some(std.num.min<i64>((number ?? 0) * 10 + (b[i] - '0').to_i64(), 1_000_000_000))
+            continue
+        }
+        if b[i] == 'T' || b[i] == 't' { continue }
+        let n = number?
+        number = .None
+        any = true
+        match b[i] {
+            'W' | 'w' => out.days += n * 7
+            'D' | 'd' => out.days += n
+            'H' | 'h' => out.seconds += n * HOUR
+            'M' | 'm' => out.seconds += n * MINUTE
+            'S' | 's' => out.seconds += n
+            _ => return .None
+        }
+        out.days = std.num.min<i64>(out.days, MAX_DAYS)
+        out.seconds = std.num.min<i64>(out.seconds, MAX_DAYS * DAY)
+    }
+    if !any || number is .Some(_) { return .None }
+    .Some(if negative { Length { days: 0, seconds: 0 } } else { out })
+}

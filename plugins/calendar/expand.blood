@@ -1,0 +1,222 @@
+/// When the events of a calendar happen: repetitions, exceptions and moved ones. Pure.
+namespace calendar
+
+/// One time of one event.
+@derive(Copy, Eq, Show)
+pub struct Happening {
+    /// Its number in [[Calendar.events]].
+    pub event: u64
+    /// Whole days are numbers of days, and the rest are seconds, both since 1970. The end is the first
+    /// one that is not part of it.
+    pub whole: bool
+    pub start: i64
+    pub end: i64
+}
+
+/// The days somebody asks about, as instants too.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub first: i64
+    /// Part of it.
+    pub last: i64
+    pub start: i64
+    pub end: i64
+}
+
+pub fn Window.of(zone: Zone, first: i64, last: i64) -> Window {
+    Window { first, last, start: zone.midnight(first), end: zone.midnight(last + 1) }
+}
+
+pub fn Window.has(w: Window, h: Happening) -> bool {
+    let (from, to) = if h.whole { (w.first, w.last + 1) } else { (w.start, w.end) }
+    // Something without a length happens where it begins.
+    h.start < to && (h.end > from || h.start >= from)
+}
+
+/// More than anybody reads, and few enough to sort.
+pub const MAX_HAPPENINGS: u64 = 50_000
+
+pub struct Found {
+    pub happenings: Vec<Happening> = []
+    /// There were more than fit, or they took too long to work out.
+    pub cut: bool = false
+}
+
+/// The times at which an event does not happen after all, in order.
+priv struct Gone { priv instants: Vec<i64>, priv days: Vec<i64> }
+
+priv fn has_sorted(all: [i64], x: i64) -> bool {
+    let lo: u64 = 0
+    let hi = all.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if all[mid] == x { return true }
+        if all[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+priv fn find_gone(c: Calendar, z: Zones, e: Event, home: u64, replaced: [u64]) -> Gone {
+    let out = Gone { instants: [], days: [] }
+    let whole = e.start.clock is .Whole
+    let stamps = e.except.clone()
+    for i in replaced { if c.events[i].instead_of is .Some(stamp) { stamps.push(stamp) } }
+    for stamp in stamps {
+        if stamp.clock is .Whole { out.days.push(stamp.wall.day) } else if whole {
+            // A time for something that takes whole days: the day it is on.
+            out.days.push(if stamp.clock is .Utc { wall_at(z.rules[home], z.unix(stamp, home)).day } else { stamp.wall.day })
+        } else { out.instants.push(z.unix(stamp, home)) }
+    }
+    out.instants.sort()
+    out.days.sort()
+    out
+}
+
+/// When something that begins at `start` ends. `unix` is the same moment.
+priv fn end_of(z: Zones, e: Event, ending: Ending, home: u64, start: Wall, unix: i64) -> i64 {
+    if e.start.clock is .Whole {
+        let days = match ending {
+            .Unsaid => 1
+            .At { stamp } => stamp.wall.day - e.start.wall.day
+            .After { length } => length.days + length.seconds / DAY
+        }
+        return start.day + std.num.max<i64>(days, 1)
+    }
+    match ending {
+        .Unsaid => unix
+        .At { stamp } => {
+            if z.number(stamp.clock, home) != home { return unix + std.num.max<i64>(z.unix(stamp, home) - z.unix(e.start, home), 0) }
+            // A night shift until 06:00 ends at 06:00 also in the night the clocks change. The RFC asks for
+            // the same time that passes, and no calendar people use does that.
+            let seconds = (stamp.wall.day - e.start.wall.day) * DAY + stamp.wall.second - e.start.wall.second
+            let end = start.day * DAY + start.second + seconds
+            std.num.max<i64>(unix_at(z.rules[home], Wall { day: std.i64.div_floor(end, DAY), second: std.i64.rem_floor(end, DAY) }), unix)
+        }
+        .After { length } => unix_at(z.rules[home], Wall { day: start.day + length.days, second: start.second }) + length.seconds
+    }
+}
+
+/// The last day on which a rule lets the event happen.
+priv fn last_day(z: Zones, e: Event, rule: Rule, home: u64) -> i64 {
+    let .Some(until) = rule.until else { return std.i64.MAX }
+    if until.clock is .Whole { return until.wall.day }
+    let wall = if until.clock is .Utc { wall_at(z.rules[home], z.unix(until, home)) } else { until.wall }
+    if e.start.clock is .Whole { return wall.day }
+    if unix_at(z.rules[home], Wall { day: wall.day, second: e.start.wall.second }) <= z.unix(until, home) { wall.day } else { wall.day - 1 }
+}
+
+/// The events that replace one time of another, by the `uid` they share and then by their order.
+priv fn find_moved(c: Calendar) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..c.events.len() { if c.events[i].instead_of is .Some(_) { out.push(i) } }
+    out.sort_by { a, b =>
+        let by_uid = c.events[a].uid.cmp(c.events[b].uid)
+        if by_uid is .Equal { a.cmp(b) } else { by_uid }
+    }
+    out
+}
+
+/// Those of `moved` with this `uid`.
+priv fn moved_of(c: Calendar, moved: [u64], uid: str) -> [u64] from { moved } {
+    let lo: u64 = 0
+    let hi = moved.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.events[moved[mid]].uid.cmp(uid) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    let end = lo
+    while end < moved.len() && c.events[moved[end]].uid == uid { end += 1 }
+    moved[lo..end]
+}
+
+/// Whether a later version of the same change is in `others`.
+priv fn is_outdated(c: Calendar, i: u64, others: [u64]) -> bool {
+    let mine = c.events[i]
+    for j in others {
+        let other = c.events[j]
+        if j != i && other.instead_of == mine.instead_of && (other.sequence > mine.sequence || (other.sequence == mine.sequence && j > i)) { return true }
+    }
+    false
+}
+
+/// What happens in `w`, in order. `wanted` leaves out the events it is false for, and an empty one
+/// wants them all.
+pub fn Calendar.expand(c: Calendar, z: Zones, w: Window, wanted: [bool]) -> Found {
+    let out = Found {}
+    let moved = find_moved(c)
+    let fuel = FUEL
+    for i in 0..c.events.len() {
+        if i < wanted.len() && !wanted[i] { continue }
+        let e = c.events[i]
+        if e.status is .Cancelled { continue }
+        let whole = e.start.clock is .Whole
+        let home = z.number(e.start.clock, 0)
+        let begin = z.unix(e.start, home)
+        let first = Happening { event: i, whole, start: if whole { e.start.wall.day } else { begin }, end: end_of(z, e, e.ending, home, e.start.wall, begin) }
+        if e.instead_of is .Some(_) {
+            if w.has(first) && !is_outdated(c, i, moved_of(c, moved, e.uid)) { out.add(first) }
+            continue
+        }
+        let seen: Vec<Happening> = []
+        if w.has(first) { seen.push(first) }
+        if e.rule is .Some(rule) {
+            let length = if whole { first.end - first.start } else { (first.end - first.start) / DAY + 1 }
+            // A day more on both sides, because the zone of the event need not be the owner's.
+            let days: Vec<i64> = []
+            let from = std.num.max<i64>(w.first - length - 1, e.start.wall.day + 1)
+            let last = std.num.min<i64>(w.last + 1, last_day(z, e, rule, home))
+            if !rule.walk(e.start.wall.day, from, last, mut fuel, mut days) { out.cut = true }
+            for day in days {
+                let wall = Wall { day, second: e.start.wall.second }
+                let unix = unix_at(z.rules[home], wall)
+                let h = Happening { event: i, whole, start: if whole { day } else { unix }, end: end_of(z, e, e.ending, home, wall, unix) }
+                if w.has(h) { seen.push(h) }
+            }
+        }
+        for extra in e.extras {
+            let at = z.number(extra.start.clock, home)
+            let unix = unix_at(z.rules[at], extra.start.wall)
+            let end = match extra.ending {
+                .Unsaid => end_of(z, e, e.ending, home, if at == home { extra.start.wall } else { wall_at(z.rules[home], unix) }, unix)
+                .At { stamp } => std.num.max<i64>(z.unix(stamp, home), unix)
+                .After { length } => unix_at(z.rules[at], Wall { day: extra.start.wall.day + length.days, second: extra.start.wall.second }) + length.seconds
+            }
+            let h = if whole { Happening { event: i, whole, start: extra.start.wall.day, end: extra.start.wall.day + first.end - first.start } } else { Happening { event: i, whole, start: unix, end } }
+            if w.has(h) { seen.push(h) }
+        }
+        if seen.is_empty() { continue }
+        let gone = find_gone(c, z, e, home, moved_of(c, moved, e.uid))
+        for h in seen {
+            let day = if whole { h.start } else { wall_at(z.rules[home], h.start).day }
+            if has_sorted(gone.days, day) || (!whole && has_sorted(gone.instants, h.start)) { continue }
+            out.add(h)
+        }
+        if out.cut && out.happenings.len() >= MAX_HAPPENINGS { break }
+    }
+    c.put_in_order(z, mut out.happenings)
+    out
+}
+
+priv fn Found.add(mut f: Found, h: Happening) { if f.happenings.len() < MAX_HAPPENINGS { f.happenings.push(h) } else { f.cut = true } }
+
+/// By time, whole days first, and the same event at the same time only once.
+priv fn Calendar.put_in_order(c: Calendar, z: Zones, mut all: Vec<Happening>) {
+    let keyed: Vec<(i64, Happening)> = []
+    for h in all { keyed.push((if h.whole { unix_at(z.rules[0], Wall { day: h.start, second: 0 }) } else { h.start }, h)) }
+    keyed.sort_by { a, b =>
+        if a.0 != b.0 { return a.0.cmp(b.0) }
+        if a.1.whole != b.1.whole { return if a.1.whole { .Less } else { .Greater } }
+        if a.1.end != b.1.end { return a.1.end.cmp(b.1.end) }
+        c.events[a.1.event].uid.cmp(c.events[b.1.event].uid)
+    }
+    all.clear()
+    for pair in keyed {
+        let h = pair.1
+        if all.len() > 0 {
+            let last = all[all.len() - 1]
+            let (one, other) = (last.event, h.event)
+            if last.whole == h.whole && last.start == h.start && last.end == h.end && c.events[one].uid == c.events[other].uid && c.events[one].title == c.events[other].title { continue }
+        }
+        all.push(h)
+    }
+}

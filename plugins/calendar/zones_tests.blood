@@ -1,0 +1,67 @@
+namespace calendar
+
+priv const MADRID: str = """
+BEGIN:VTIMEZONE
+TZID:Mi casa
+BEGIN:DAYLIGHT
+TZOFFSETFROM:+0100
+TZOFFSETTO:+0200
+DTSTART:19810329T020000
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU
+END:DAYLIGHT
+BEGIN:STANDARD
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0100
+DTSTART:19961027T030000
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU
+END:STANDARD
+END:VTIMEZONE
+"""
+
+test "names of zones" {
+    assert zone_names("Romance Standard Time") == ["Europe/Paris"]
+    assert zone_names("Europe/Madrid") == ["Europe/Madrid"]
+    assert zone_names("/citadel.org/20210210_1/Europe/Madrid") == ["/citadel.org/20210210_1/Europe/Madrid", "20210210_1/Europe/Madrid", "Europe/Madrid"]
+}
+
+test "every Windows name leads to a zone that exists" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists(time.DEFAULT_ZONEINFO_DIR) ?? false) { return }
+        for (windows, iana) in WINDOWS {
+            let rules: Option<time.TimeZone> = try time.load_system(iana)
+            if rules is .None { std.test.assert_eq(windows, iana, "a zone of this system") }
+        }
+    }
+}
+
+test "a zone the file describes is the one of the system, at both changes and in between" {
+    provide { std.sys.Host } {
+        let real = (try time.load_system("Europe/Madrid")).ok() ?? return
+        let .Some(mine) = parse_calendar(MADRID).blocks[0].rules() else { assert false; return }
+        for year in 2000i64..2060 {
+            for month in 1i64..=12 {
+                for hours in 0i64..=80 {
+                    // Around the last days of each month, where the changes are.
+                    let at = month_begin(year, month) * DAY - 8 * DAY + hours * 8_640
+                    assert mine.offset_at(at).offset_secs == real.offset_at(at).offset_secs
+                }
+            }
+        }
+        for (text, unix) in [
+            ("20270328T013000", 1_806_193_800i64), ("20270328T023000", 1_806_197_400), ("20270328T033000", 1_806_197_400), ("20271031T023000", 1_824_942_600), ("20271031T033000", 1_824_949_800),
+        ] {
+            let .Some(stamp) = parse_stamp(text, .Floating) else { assert false; return }
+            std.test.assert_eq(text, "${unix_at(mine, stamp.wall)} ${unix_at(real, stamp.wall)}", "$unix $unix")
+        }
+    }
+}
+
+test "a zone nobody knows is said, and read as the owner's" {
+    let c = parse_calendar("BEGIN:VEVENT\nDTSTART;TZID=Moon/Base:20270101T090000\nEND:VEVENT\nBEGIN:VEVENT\nDTSTART;TZID=Mi casa:20270101T090000\nEND:VEVENT\n$MADRID")
+    let z = find_zones(c, Zone { name: "UTC", rules: time.TimeZone.utc() }, { _ => .None })
+    assert z.unknown == ["Moon/Base"]
+    assert z.unix(c.events[0].start, 0) == 1_798_794_000 && z.unix(c.events[1].start, 0) == 1_798_790_400
+    // A half that cannot be read would move events by an hour in silence.
+    let broken = parse_calendar(MADRID.replace("TZOFFSETTO:+0100", "TZOFFSETTO:x"))
+    assert broken.blocks[0].rules() is .None
+}

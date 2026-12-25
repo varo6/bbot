@@ -1,0 +1,107 @@
+/// The owner's days and clock: reading the words for them and writing them. No clock and no files in here.
+namespace calendar
+
+pub const MINUTE: i64 = 60
+pub const HOUR: i64 = 3_600
+pub const DAY: i64 = 86_400
+
+/// The time zone the owner lives in.
+pub struct Zone {
+    pub name: str
+    pub rules: time.TimeZone
+    /// False when it is only the server's, which need not be where the owner lives.
+    pub chosen: bool = true
+}
+
+/// What a clock and a calendar on the wall show.
+@derive(Copy, Eq, Hash, Show)
+pub struct Wall {
+    /// Days since 1970-01-01.
+    pub day: i64
+    /// Seconds since midnight.
+    pub second: i64
+}
+
+pub fn wall_at(rules: time.TimeZone, unix: i64) -> Wall {
+    let local = unix + rules.offset_at(unix).offset_secs.to_i64()
+    Wall { day: std.i64.div_floor(local, DAY), second: std.i64.rem_floor(local, DAY) }
+}
+
+/// The instant a clock shows `w`. When it shows it twice, the first one. When it never does, because
+/// the clocks went forward, as much later as they were moved: 02:30 becomes 03:30. RFC 5545 asks for both.
+pub fn unix_at(rules: time.TimeZone, w: Wall) -> i64 {
+    let local = w.day * DAY + w.second
+    let info = match rules.resolve_local(local) {
+        .Unique(only) => only
+        .Ambiguous { earlier, .. } => earlier
+        .Gap { before, .. } => before
+    }
+    local - info.offset_secs.to_i64()
+}
+
+pub fn Zone.wall(z: Zone, unix: i64) -> Wall { wall_at(z.rules, unix) }
+
+pub fn Zone.unix(z: Zone, w: Wall) -> i64 { unix_at(z.rules, w) }
+
+/// When a day begins.
+pub fn Zone.midnight(z: Zone, day: i64) -> i64 { z.unix(Wall { day, second: 0 }) }
+
+/// 0 is Monday. 1970 began on a Thursday.
+pub fn weekday_of(day: i64) -> i64 { std.i64.rem_floor(day + 3, 7) }
+
+priv const DAY_NAMES: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+priv const DAY_SHORT: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+pub const DAY_HELP: str = "Write a day as 2027-01-31, today, tomorrow, yesterday or fri"
+
+/// A day as an agent writes it. The name of a weekday is the first one from `today` on.
+pub fn parse_day(text: str, today: i64) -> i64 fails { Wrong } {
+    let word = std.text.ascii_lower_str(text.trim())
+    match word {
+        "today" => return today
+        "tomorrow" => return today + 1
+        "yesterday" => return today - 1
+        _ => {}
+    }
+    for i in 0..DAY_NAMES.len() {
+        if word.len() >= 3 && DAY_NAMES[i].starts_with(word) { return today + std.i64.rem_floor(i.to_i64() - weekday_of(today), 7) }
+    }
+    if word.len() == 10 && (try std.time.parse_date(word)).ok() is .Some(date) && date.year >= 1900 { return std.time.days_from_civil(date) }
+    fail wrong("I cannot read the day \"${one_line(text, 40)}\". $DAY_HELP")
+}
+
+/// "09:00" as seconds since midnight. 24:00 is the end of the day.
+pub fn parse_clock(text: str) -> i64 fails { Wrong } {
+    let parts = text.trim().split(":")
+    if parts.len() == 2 && parts[0].len() <= 2 && parts[1].len() == 2
+        && (try std.num.parse_u64(parts[0])).ok() is .Some(hour) && (try std.num.parse_u64(parts[1])).ok() is .Some(minute)
+        && minute < 60 && (hour < 24 || (hour == 24 && minute == 0))
+    { return (hour * 3_600 + minute * 60).to_i64() }
+    fail wrong("I cannot read the time \"${one_line(text, 40)}\". Write it as 09:00")
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "09:00"
+pub fn say_clock(second: i64) -> str { "${two_digits(second / HOUR)}:${two_digits(second % HOUR / MINUTE)}" }
+
+/// "Fri 1 Jan 2027"
+pub fn say_day(day: i64) -> str {
+    let date = std.time.civil_from_days(day)
+    "${DAY_SHORT[weekday_of(day).to_u64()]} ${date.day.to_u64()} ${MONTHS[date.month.to_u64() - 1]} ${date.year}"
+}
+
+/// "Fri 1 Jan 2027, 09:00"
+pub fn say_time(zone: Zone, unix: i64) -> str {
+    let wall = zone.wall(unix)
+    "${say_day(wall.day)}, ${say_clock(wall.second)}"
+}
+
+/// "3 h", for how long ago or how long something is.
+pub fn say_length(seconds: i64) -> str {
+    if seconds < HOUR { return "${std.num.max<i64>(seconds, 0) / MINUTE} min" }
+    if seconds >= 2 * DAY { return "${seconds / DAY} days" }
+    let minutes = seconds % HOUR / MINUTE
+    if minutes == 0 { "${seconds / HOUR} h" } else { "${seconds / HOUR} h $minutes min" }
+}

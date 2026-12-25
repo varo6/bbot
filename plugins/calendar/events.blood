@@ -1,0 +1,309 @@
+/// A calendar file as events and time zones. What a file gets wrong is kept with the event, so that an
+/// answer can say what may be missing.
+namespace calendar
+
+@derive(Copy, Eq, Show)
+pub enum Status { Firm, Tentative, Cancelled }
+
+/// One time more, given by RDATE.
+@derive(Copy, Eq, Show)
+pub struct Extra { pub start: Stamp, pub ending: Ending }
+
+@derive(Eq, Show)
+pub struct Event {
+    pub uid: str = ""
+    pub title: str = ""
+    pub place: str = ""
+    pub notes: str = ""
+    pub start: Stamp
+    pub ending: Ending = .Unsaid
+    pub rule: Option<Rule> = .None
+    pub extras: Vec<Extra> = []
+    pub except: Vec<Stamp> = []
+    /// This event replaces the one that a repeating event with the same `uid` has at this time.
+    pub instead_of: Option<Stamp> = .None
+    pub sequence: u64 = 0
+    pub status: Status = .Firm
+    /// The owner marked the time as free.
+    pub free: bool = false
+    /// The owner said no.
+    pub declined: bool = false
+    /// What this program did not follow. Some of its times may be missing or wrong.
+    pub doubt: str = ""
+}
+
+/// One of the two halves of the year in a time zone.
+@derive(Eq, Show)
+pub struct Season {
+    pub start: Stamp
+    /// In seconds east of UTC.
+    pub before: i64
+    pub after: i64
+    pub rule: Option<Rule>
+    pub extras: Vec<Stamp>
+}
+
+/// A time zone as the file describes it.
+@derive(Eq, Show)
+pub struct Block {
+    pub name: str = ""
+    pub seasons: Vec<Season> = []
+    /// A part of it could not be read, so its times cannot be trusted.
+    pub broken: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Calendar {
+    pub events: Vec<Event> = []
+    /// The names of the time zones that the events use.
+    pub zones: Vec<str> = []
+    pub blocks: Vec<Block> = []
+    /// Events without a date that can be read.
+    pub unreadable: u64 = 0
+}
+
+/// Looks at both ends only: a file that was cut off has no end.
+pub fn is_calendar(b: [u8]) -> bool {
+    let from: u64 = if b.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let body = b[from..].trim_ascii()
+    let begin: str = "BEGIN:VCALENDAR"
+    let end: str = "END:VCALENDAR"
+    body.len() >= begin.len() + end.len()
+        && std.bytes.eq_ignore_ascii_case(body, 0, begin.len(), begin)
+        && std.bytes.eq_ignore_ascii_case(body, body.len() - end.len(), body.len(), end)
+}
+
+/// What the lines at hand belong to.
+@derive(Copy, Eq)
+priv enum Part { Event, Zone, Season, Other }
+
+priv const EVENT_LINES: [str; 15] = [
+    "UID", "SUMMARY", "LOCATION", "DESCRIPTION", "DTSTART", "DTEND", "DURATION", "RRULE", "RDATE", "EXDATE", "EXRULE",
+    "RECURRENCE-ID", "SEQUENCE", "STATUS", "TRANSP",
+]
+
+/// Enough for every zone there is.
+priv const MAX_ZONES: u64 = 200
+
+/// The number of a zone in `zones`, which grows. A calendar has a handful.
+priv fn zone_number(mut zones: Vec<str>, name: str) -> u64 {
+    for i in 0..zones.len() { if zones[i] == name { return i } }
+    // A file with more is hostile, and a search through all of them for every line would take long.
+    if zones.len() > MAX_ZONES { return MAX_ZONES }
+    zones.push(if zones.len() == MAX_ZONES { "one of too many" } else { name.clone() })
+    zones.len() - 1
+}
+
+priv fn clock_of(p: Property, mut zones: Vec<str>) -> Clock {
+    let zone = p.param("TZID").trim()
+    if zone.is_empty() { .Floating } else { .Named(zone_number(mut zones, zone)) }
+}
+
+/// What the lines of one event said before the event is whole.
+priv struct Draft {
+    pub event: Event
+    pub start: Option<Stamp> = .None
+    /// Read last, because it leans on the start.
+    pub rules: Vec<str> = []
+}
+
+priv fn new_draft() -> Draft { Draft { event: Event { start: Stamp { wall: Wall { day: 0, second: 0 }, clock: .Whole } } } }
+
+priv fn Event.doubts(mut e: Event, what: str) { if e.doubt.is_empty() { e.doubt = one_line(what, 80) } }
+
+priv fn Draft.take(mut d: Draft, move p: Property, mut zones: Vec<str>) {
+    match p.name {
+        "UID" => d.event.uid = p.value
+        "SUMMARY" => d.event.title = unescape(p.value)
+        "LOCATION" => d.event.place = unescape(p.value)
+        "DESCRIPTION" => d.event.notes = unescape(p.value)
+        "DTSTART" => if d.start is .None { d.start = parse_stamp(p.value, clock_of(p, mut zones)) }
+        "DTEND" => match parse_stamp(p.value, clock_of(p, mut zones)) {
+            .Some(stamp) => d.event.ending = .At(stamp)
+            .None => d.event.doubts("its end, ${p.value}")
+        }
+        "DURATION" => match parse_duration(p.value) {
+            .Some(length) => d.event.ending = .After(length)
+            .None => d.event.doubts("its end, ${p.value}")
+        }
+        "RRULE" => d.rules.push(p.value)
+        "EXRULE" => d.event.doubts("EXRULE:${p.value}")
+        "EXDATE" => {
+            let clock = clock_of(p, mut zones)
+            for item in p.value.split(",") {
+                match parse_stamp(item, clock) {
+                    .Some(stamp) => d.event.except.push(stamp)
+                    .None => if !item.trim().is_empty() { d.event.doubts("EXDATE:$item") }
+                }
+            }
+        }
+        "RDATE" => {
+            let clock = clock_of(p, mut zones)
+            for item in p.value.split(",") {
+                if item.trim().is_empty() { continue }
+                let halves = item.split("/")
+                let start = parse_stamp(halves[0], clock)
+                let ending: Option<Ending> = if halves.len() == 1 { .Some(.Unsaid) } else if parse_duration(halves[1]) is .Some(length) {
+                    .Some(.After(length))
+                } else if parse_stamp(halves[1], clock) is .Some(end) { .Some(.At(end)) } else { .None }
+                match (start, ending) {
+                    (.Some(from), .Some(to)) => d.event.extras.push(Extra { start: from, ending: to })
+                    _ => d.event.doubts("RDATE:$item")
+                }
+            }
+        }
+        "RECURRENCE-ID" => {
+            d.event.instead_of = parse_stamp(p.value, clock_of(p, mut zones))
+            if d.event.instead_of is .None { d.event.doubts("RECURRENCE-ID:${p.value}") }
+            if !p.param("RANGE").is_empty() { d.event.doubts("RECURRENCE-ID with RANGE=${p.param("RANGE")}") }
+        }
+        "SEQUENCE" => d.event.sequence = (try std.num.parse_u64(p.value.trim())).ok() ?? 0
+        "STATUS" => match std.text.ascii_upper_str(p.value.trim()) {
+            "CANCELLED" => d.event.status = .Cancelled
+            "TENTATIVE" => d.event.status = .Tentative
+            _ => {}
+        }
+        "TRANSP" => d.event.free = std.text.ascii_upper_str(p.value.trim()) == "TRANSPARENT"
+        _ => {}
+    }
+}
+
+/// The event, or nothing when it has no date.
+priv fn Draft.finish(move d: Draft) -> Option<Event> {
+    let start = d.start?
+    let event = d.event
+    event.start = start
+    for text in d.rules {
+        match parse_rule(text, start) {
+            .Some(rule) if d.rules.len() == 1 => event.rule = .Some(rule)
+            _ => event.doubts("RRULE:$text")
+        }
+    }
+    .Some(event)
+}
+
+/// "+0200" or "+020000" in seconds.
+priv fn parse_offset(text: str) -> Option<i64> {
+    let sign: i64 = if text.starts_with("-") { -1 } else { 1 }
+    let n = (try std.num.parse_u64(text.replace("+", "").replace("-", ""))).ok()?
+    let long = text.trim().len() > 5
+    let seconds = if long { n % 100 } else { 0 }
+    let hhmm = if long { n / 100 } else { n }
+    if hhmm > 2_400 { return .None }
+    .Some(sign * (hhmm / 100 * 3_600 + hhmm % 100 * 60 + seconds).to_i64())
+}
+
+priv struct SeasonDraft {
+    pub start: Option<Stamp> = .None
+    pub before: Option<i64> = .None
+    pub after: Option<i64> = .None
+    pub rule: str = ""
+    pub extras: Vec<Stamp> = []
+}
+
+priv fn SeasonDraft.take(mut d: SeasonDraft, p: Property) {
+    match p.name {
+        "DTSTART" => d.start = parse_stamp(p.value, .Floating)
+        "TZOFFSETFROM" => d.before = parse_offset(p.value.trim())
+        "TZOFFSETTO" => d.after = parse_offset(p.value.trim())
+        "RRULE" => d.rule = p.value.clone()
+        "RDATE" => for item in p.value.split(",") { if parse_stamp(item, .Floating) is .Some(stamp) { d.extras.push(stamp) } }
+        _ => {}
+    }
+}
+
+priv fn SeasonDraft.finish(move d: SeasonDraft) -> Option<Season> {
+    let start = d.start?
+    .Some(Season { start, before: d.before?, after: d.after?, rule: if d.rule.is_empty() { .None } else { .Some(parse_rule(d.rule, start)?) }, extras: d.extras })
+}
+
+/// Who the calendar belongs to, in the calendars of Google: the name is the address.
+priv fn attendee_is(p: Property, owner: str) -> bool {
+    let address = std.text.ascii_lower_str(p.value.trim())
+    owner.contains("@") && address == "mailto:$owner"
+}
+
+pub fn parse_calendar(b: [u8]) -> Calendar {
+    let out = Calendar {}
+    let parts: Vec<Part> = []
+    let draft = new_draft()
+    let block = Block {}
+    let season = SeasonDraft {}
+    let owner = ""
+    let whole = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while next_line(b, mut at) is .Some(span) {
+        let line: [u8] = if span.folded {
+            unfold(b, span, mut whole)
+            whole.view_of()
+        } else { b[span.from..span.to] }
+        let here: Part = if parts.is_empty() { .Other } else { parts[parts.len() - 1] }
+        if has_name(line, "BEGIN") {
+            let kind: Part = match std.text.ascii_upper_str(std.text.from_utf8_lossy(line[6..]).trim()) {
+                "VEVENT" => .Event
+                "VTIMEZONE" => .Zone
+                "STANDARD" | "DAYLIGHT" if here is .Zone => .Season
+                _ => .Other
+            }
+            match kind {
+                // One that begins inside another: the end of the first is missing.
+                .Event => {
+                    if parts.contains(.Event) { out.add(std.mem.replace(mut draft, new_draft())) }
+                    parts.clear()
+                    draft = new_draft()
+                }
+                .Zone => {
+                    parts.clear()
+                    block = Block {}
+                }
+                .Season => season = SeasonDraft {}
+                .Other => {}
+            }
+            parts.push(kind)
+            continue
+        }
+        if has_name(line, "END") {
+            match here {
+                .Event => out.add(std.mem.replace(mut draft, new_draft()))
+                .Season => match std.mem.replace(mut season, SeasonDraft {}).finish() {
+                    .Some(done) if block.seasons.len() < MAX_ZONES => block.seasons.push(done)
+                    _ => block.broken = true
+                }
+                .Zone => if out.blocks.len() < MAX_ZONES { out.blocks.push(std.mem.replace(mut block, Block {})) }
+                .Other => {}
+            }
+            let _ = (try parts.pop()).ok()
+            continue
+        }
+        match here {
+            .Event => {
+                if is_wanted(line) { if parse_line(line) is .Some(p) { draft.take(p, mut out.zones) } }
+                if has_name(line, "ATTENDEE") && parse_line(line) is .Some(p) && std.text.ascii_upper_str(p.param("PARTSTAT")) == "DECLINED" && attendee_is(p, owner) {
+                    draft.event.declined = true
+                }
+            }
+            .Zone => if has_name(line, "TZID") && parse_line(line) is .Some(p) { block.name = p.value.trim() }
+            .Season => if parse_line(line) is .Some(p) { season.take(p) }
+            .Other => if owner.is_empty() && has_name(line, "X-WR-CALNAME") && parse_line(line) is .Some(p) { owner = std.text.ascii_lower_str(p.value.trim()) }
+        }
+    }
+    if parts.contains(.Event) { out.add(move draft) }
+    out
+}
+
+priv fn Calendar.add(mut c: Calendar, move draft: Draft) {
+    match draft.finish() {
+        .Some(event) => c.events.push(event)
+        .None => c.unreadable += 1
+    }
+}
+
+/// Whether a line begins with this name.
+priv fn has_name(line: [u8], name: str) -> bool {
+    line.len() > name.len() && (line[name.len()] == ':' || line[name.len()] == ';') && std.bytes.eq_ignore_ascii_case(line, 0, name.len(), name)
+}
+
+priv fn is_wanted(line: [u8]) -> bool {
+    for name in EVENT_LINES { if has_name(line, name) { return true } }
+    false
+}

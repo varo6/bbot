@@ -1,0 +1,88 @@
+namespace calendar
+
+/// A calendar with these lines in it.
+priv fn file_of(lines: str) -> str { "BEGIN:VCALENDAR\nVERSION:2.0\n${lines.trim()}\nEND:VCALENDAR\n" }
+
+test "an event with everything" {
+    let c = parse_calendar(file_of("""
+X-WR-CALNAME:Me@Example.com
+BEGIN:VEVENT
+UID:1@x
+SUMMARY;LANGUAGE=es:Dentista\\, revisión
+LOCATION:Calle Mayor 3\\nMadrid
+DESCRIPTION:Bring the
+  card
+DTSTART;TZID=Europe/Madrid:20270104T093000
+DTEND;TZID=Europe/Madrid:20270104T100000
+RRULE:FREQ=WEEKLY
+EXDATE;TZID=Europe/Madrid:20270111T093000,20270118T093000
+RDATE;VALUE=PERIOD:20270112T080000Z/PT30M,20270113T080000Z/20270113T090000Z
+STATUS:TENTATIVE
+TRANSP:TRANSPARENT
+SEQUENCE:4
+ATTENDEE;PARTSTAT=DECLINED:mailto:other@example.com
+ATTENDEE;PARTSTAT=DECLINED:MAILTO:me@example.com
+BEGIN:VALARM
+DESCRIPTION:not this
+TRIGGER:-PT10M
+END:VALARM
+END:VEVENT
+"""))
+    assert c.events.len() == 1 && c.zones == ["Europe/Madrid"]
+    let e = c.events[0].clone()
+    assert e.title == "Dentista, revisión" && e.place == "Calle Mayor 3\nMadrid" && e.notes == "Bring the card"
+    assert e.start.clock == .Named(0) && e.rule is .Some(_) && e.except.len() == 2 && e.extras.len() == 2
+    assert e.status is .Tentative && e.free && e.declined && e.sequence == 4 && e.doubt == ""
+}
+
+test "what is not followed stays with its event" {
+    for (line, doubt) in [
+        ("RRULE:FREQ=HOURLY", "RRULE:FREQ=HOURLY")
+        ("RRULE:FREQ=DAILY\nRRULE:FREQ=WEEKLY", "RRULE:FREQ=DAILY")
+        ("EXRULE:FREQ=WEEKLY", "EXRULE:FREQ=WEEKLY")
+        ("EXDATE:tomorrow", "EXDATE:tomorrow")
+        ("RDATE:20270101T000000/x", "RDATE:20270101T000000/x")
+        ("RECURRENCE-ID;RANGE=THISANDFUTURE:20270101T090000Z", "RECURRENCE-ID with RANGE=THISANDFUTURE")
+        ("DTEND:late", "its end, late")
+    ] {
+        let c = parse_calendar(file_of("BEGIN:VEVENT\nDTSTART:20270101T090000Z\n$line\nEND:VEVENT"))
+        std.test.assert_eq(line, c.events[0].doubt, doubt)
+    }
+}
+
+test "broken files give what can be read" {
+    // The first event has no end, the second no date.
+    let c = parse_calendar("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20270101\r\nSUMMARY:a\r\nBEGIN:VEVENT\r\nSUMMARY:b\r\nEND:VEVENT\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART:20270102\r\nSUMMARY:c")
+    assert c.events.len() == 2 && c.events[0].title == "a" && c.events[1].title == "c" && c.unreadable == 1
+}
+
+test "a calendar, a web page and a file cut in two" {
+    let whole = file_of("X:1")
+    assert is_calendar(whole) && is_calendar("\u{feff}begin:vcalendar\r\nend:vcalendar\r\n\r\n")
+    for no in ["", "<!DOCTYPE html><html><body>Sign in</body></html>", "BEGIN:VCALENDAR", "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMM", "END:VCALENDAR"] { assert !is_calendar(no) }
+}
+
+priv const WORDS: [str; 21] = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "END:VEVENT", "BEGIN:VTIMEZONE", "END:VTIMEZONE", "BEGIN:STANDARD", "END:STANDARD",
+    "TZID:X", "TZOFFSETFROM:+0100", "TZOFFSETTO:-9999999", "TZOFFSETTO:+0200", "DTSTART;TZID=X:20270301T020000", "DTSTART:99991231T235959",
+    "RRULE:FREQ=YEARLY;BYDAY=-1SU", "RRULE:FREQ=DAILY;COUNT=9999999999", "DTEND:00010101", "DURATION:P99999999W", "RDATE:20270302,x",
+    "EXDATE;TZID=X:20270303T020000", "RECURRENCE-ID:20270304", "UID:1",
+]
+
+test "any file, and any mix of lines that mean something, is worked out to the end" {
+    verify.property(seed: 5, trials: 500) { mut t =>
+        let raw: Vec<u8> = []
+        if t.pick(4) == 0 { raw = t.bytes(400) } else {
+            for _ in 0..t.pick(40) {
+                let line = if t.pick(12) == 0 { t.ascii(20) } else { WORDS[t.pick(WORDS.len())].clone() }
+                for b in std.bytes.of_str("$line\n") { raw.push(b) }
+            }
+        }
+        let c = parse_calendar(raw)
+        let owner = Zone { name: "UTC", rules: time.TimeZone.utc() }
+        let z = find_zones(c, owner, { _ => .None })
+        let w = Window.of(owner, 20_800, 20_900)
+        let found = c.expand(z, w, [])
+        !found.happenings.any({ h => !w.has(h) || h.end < h.start })
+    }
+}
