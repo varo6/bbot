@@ -49,7 +49,7 @@ Validation rules:
 - `version`: required, non-empty string without control characters.
 - `run`: required, non-empty array of strings (`run[0]` is the executable).
 - `build`, `test`: optional string arrays, run in the staging folder during install.
-- `commands`: optional array of `{ "name", "description" }`. Names match `[a-z][a-z0-9_]{0,31}`, cannot collide with another plugin or with core commands (`new`, `stop`, `engine`, `model`, `effort`, `cd`, `plugins`, `update`, `status`, `help`).
+- `commands`: optional array of `{ "name", "description" }`. Names match `[a-z][a-z0-9_]{0,31}`, cannot collide with another plugin or with core commands (`start`, `new`, `stop`, `engine`, `model`, `effort`, `cd`, `plugins`, `update`, `status`, `help`).
 - `tools`: optional array of `{ "name", "description", "input" }`. Names match `[a-z][a-z0-9_]{0,31}`. `input` maps argument names to plain-text descriptions; agents call tools via `bbot call <plugin> <tool> '<json>'`.
 - `every`: optional integer seconds for periodic `tick` events. `0` disables ticks; any nonzero value must be `>= 15`.
 - `config`: optional array of `{ "key", "description", "secret", "required" }`. Keys match `[a-zA-Z_][a-zA-Z0-9_.-]{0,63}`.

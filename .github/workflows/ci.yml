@@ -87,3 +87,12 @@ jobs:
           blood check
           blood test
           blood lint
+
+      # Each plugin is a package of its own, which the commands above do not see.
+      - name: Check the plugins
+        run: |
+          set -euo pipefail
+          for manifest in plugins/*/plugin.json; do
+            echo "== $manifest"
+            (cd "$(dirname "$manifest")" && blood pkg fetch && blood check && blood test && blood lint)
+          done
