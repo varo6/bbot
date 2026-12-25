@@ -14,6 +14,6 @@ test "programs run at once, and one that hangs or floods does not touch the othe
         assert all[1] == Done { out: "half\n", fault: "sh did not answer in 1 s", late: true } && all[2].late && all[7].late
         assert all[4] == Done { out: "bad\n", fault: "sh failed" }
         assert all[5].fault == "sh wrote too much"
-        assert all[6].fault == "/no/such/program is not installed"
+        assert all[6].fault == "program is not installed"
     }
 }

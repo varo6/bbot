@@ -82,6 +82,7 @@ priv fn top(usage: [Usage], cpu: bool) -> str {
 }
 
 priv fn units_text(found: Found) -> str {
+    if found.system is .Absent && found.user is .Absent { return "systemd is not here, so no units are watched" }
     let failed: Vec<str> = []
     let notes: Vec<str> = []
     for (manager, whose) in [(found.system.clone(), "systemd"), (found.user.clone(), "systemd of this user")] {
@@ -94,8 +95,8 @@ priv fn units_text(found: Found) -> str {
     let all = failed.len()
     failed.truncate(8)
     if all > failed.len() { failed.push("and ${all - failed.len()} more") }
-    let text = if all > 0 { "Failed units: ${std.text.join(failed, ", ")}" } else if notes.len() == 2 { "" } else { "No failed units" }
-    for note in notes { text.push("${if text.is_empty() { "" } else { ". " }}$note") }
+    let text = if all > 0 { "Failed units: ${std.text.join(failed, ", ")}" } else { "No failed units" }
+    for note in notes { text.push(". $note") }
     text
 }
 
@@ -110,7 +111,7 @@ priv fn watching_text(state: State, book: Book, now: i64) -> str {
 }
 
 /// The answer to `list`.
-pub fn list_text(watches: [Watch], state: State, book: Book, now: i64) -> str {
+pub fn list_text(watches: [Watch], state: State, book: Book, has_systemd: bool, now: i64) -> str {
     let out: str = "Watched every minute. The names go before the colon."
     if watches.len() == 0 { out = "Nothing is being watched." }
     for w in watches {
@@ -121,7 +122,7 @@ pub fn list_text(watches: [Watch], state: State, book: Book, now: i64) -> str {
             let what = if t.key == w.name { "" } else { "${t.key} " }
             wrong.push("$what${t.fault}")
         }
-        out.push(if !wrong.is_empty() { "WRONG now: ${std.text.join(wrong, "; ")}" } else if w.added >= state.seen { "Not checked yet" } else { "Fine" })
+        out.push(if !wrong.is_empty() { "WRONG now: ${std.text.join(wrong, "; ")}" } else if !has_systemd && w.target is .Units | .Unit { "Not watched, because systemd is not here" } else if w.added >= state.seen { "Not checked yet" } else { "Fine" })
     }
     for m in book.mutes {
         if m.until > now { out.push("\nMuted: ${if m.what.is_empty() { "everything" } else { m.what }}, for ${show_time(m.until - now)} more") }

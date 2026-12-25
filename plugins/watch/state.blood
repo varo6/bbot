@@ -123,9 +123,9 @@ pub fn State.heard(mut s: State, now: i64, watches: [Watch], mutes: Book) {
     }
 }
 
-/// What is wrong now, whether the owner was told or not, for `/server` and `status`.
+/// What was wrong at the last look, whether the owner was told or not.
 pub fn State.open_troubles(s: State) -> Vec<Trouble> {
     let out: Vec<Trouble> = []
-    for t in s.troubles { if t.alarm.phase is .Ill { out.push(t.clone()) } }
+    for t in s.troubles { if t.alarm.bad { out.push(t.clone()) } }
     out
 }

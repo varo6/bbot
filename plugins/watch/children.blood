@@ -30,6 +30,7 @@ pub fn run_all(jobs: [Job]) -> Vec<Done> needs { std.sys.Process, std.sys.Clock 
     let started = std.sys.Clock.now()
     let children: Vec<Result<Child, str>> = Vec.new_linear<Result<Child, str>>()
     for job in jobs {
+        let name = std.path.file_name(job.argv[0]) ?? "it"
         let options = std.sys.SpawnOptions.piped()
         options.stderr = .Null
         // The daemon kills the group of a plugin, and these must not outlive it.
@@ -39,14 +40,15 @@ pub fn run_all(jobs: [Job]) -> Vec<Done> needs { std.sys.Process, std.sys.Clock 
                 // What is asked is far smaller than a pipe, so this does not wait.
                 let asked = try process.write_all(std.bytes.of_str(job.input).view_of())
                 process.close_stdin()
-                if asked is .Err(e) {
+                if asked is .Err(_) {
+                    // It ended before it listened.
                     process.abort()
-                    children.push_linear(.Err("${job.argv[0]} did not listen: ${e.kind}"))
+                    children.push_linear(.Err("$name failed"))
                 } else {
                     children.push_linear(.Ok(Child { process }))
                 }
             }
-            .Err(e) => children.push_linear(.Err(if e.kind is .NotFound { "${job.argv[0]} is not installed" } else { "${job.argv[0]} did not start: ${e.kind}" }))
+            .Err(e) => children.push_linear(.Err(if e.kind is .NotFound { "$name is not installed" } else { "$name did not start: ${e.kind}" }))
         }
     }
     let out: Vec<Done> = []
@@ -65,7 +67,7 @@ pub fn run_all(jobs: [Job]) -> Vec<Done> needs { std.sys.Process, std.sys.Clock 
 }
 
 priv fn finish(mut child: std.sys.IoChild, job: Job, started: u64) -> Done needs { std.sys.Clock } {
-    let name = job.argv[0].clone()
+    let name = std.path.file_name(job.argv[0]) ?? "it"
     let end = std.num.max<u64>(started + job.seconds * SECOND, std.sys.Clock.now() + LAST_LOOK)
     let out = std.bytes.Bytes.new()
     let late = false

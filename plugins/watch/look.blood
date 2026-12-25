@@ -6,10 +6,6 @@ bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
 /// The daemon kills a plugin after 60 seconds, and an alert has to be sent after this.
 priv const COMMAND_SECONDS: u64 = 10
 priv const PROPERTIES: str = "Id,Type,LoadState,ActiveState,SubState,Result"
-/// The machine's own disks. Asking about one on the network can hang. The `df` of BusyBox does not
-/// know `-l`.
-priv const DF: str = "export LC_ALL=C; o=$$(df -l -P -k -T); [ -n \"$$o\" ] || o=$$(df -P -k -T); echo \"$$o\""
-
 priv fn read_line(path: str) -> str needs { std.sys.Fs } {
     let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
     text.trim()
@@ -20,7 +16,7 @@ pub fn read_boot(now: i64) -> Boot needs { std.sys.Fs } {
 }
 
 /// Whether systemd runs the machine, or the services of this user.
-priv fn has_manager(user: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+pub fn has_manager(user: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
     let place = if user { std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", "systemd") } else { "/run/systemd/system" }
     place != "systemd" && ((try std.sys.Fs.exists(place)).ok() ?? false)
 }
@@ -50,7 +46,8 @@ pub fn look(watches: [Watch]) -> Found needs { Host } {
     let units: [Vec<str>; 2] = [[], []]
     for w in watches {
         match w.target {
-            .Disks | .Disk => if !parts.any({ p => p.0 is .Disks }) { parts.push((.Disks, Job { argv: ["sh", "-c", DF], seconds: COMMAND_SECONDS })) }
+            // Only the machine's own disks: asking about one on the network can hang.
+            .Disks | .Disk => if !parts.any({ p => p.0 is .Disks }) { parts.push((.Disks, Job { argv: ["df", "-l", "-P", "-k", "-T"], seconds: COMMAND_SECONDS })) }
             .Memory => found.memory = parse_memory(read_line("/proc/meminfo"))
             .Load => {
                 found.load = parse_load(read_line("/proc/loadavg"))

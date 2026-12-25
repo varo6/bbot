@@ -36,7 +36,7 @@ pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> str needs { Ho
         "list" => {
             check_names(input, [])?
             let book = load_book(ctx)?
-            list_text(book.open()?, load_state(ctx)?, book, unix_now())
+            list_text(book.open()?, load_state(ctx)?, book, has_manager(false) || has_manager(true), unix_now())
         }
         "add" => {
             check_names(input, ["what", "limit", "status", "text", "minutes"])?
@@ -101,8 +101,12 @@ priv fn add(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { Wr
     let out: str = "${if changed { "Changed" } else { "Added" }} ${watch.name} : ${describe(watch)}. "
     let wrong: Vec<str> = []
     for r in judge([watch.clone()], found, now) { if r.mark is .Bad { wrong.push("${r.title} ${r.fault}") } }
-    out.push(if !wrong.is_empty() { "WRONG now: ${std.text.join(wrong, "; ")}. The owner gets an alert if it stays so" } else if watch.target is .Reboot { "" } else { "It is fine now" })
-    if found.pages.get_view(watch.name) is .Some(page) && page.expires > now { out.push(". Its certificate ends in ${show_time(page.expires - now)}") }
+    if !wrong.is_empty() {
+        out.push("WRONG now: ${std.text.join(wrong, "; ")}. The owner gets an alert if it stays so")
+    } else if !(watch.target is .Reboot) {
+        out.push("It is fine now")
+        if found.pages.get_view(watch.name) is .Some(page) && page.expires > 0 { out.push(". Its certificate ends in ${show_time(page.expires - now)}") }
+    }
     out.trim()
 }
 
@@ -147,7 +151,7 @@ priv fn mute(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { W
         if !what.is_empty() && what != "everything" {
             let names = book.names()
             // One of many disks or units, which may be fine by now.
-            for t in state.open_troubles() { if !names.contains(t.key) { names.push(t.key.clone()) } }
+            for t in state.troubles { if !names.contains(t.key) { names.push(t.key.clone()) } }
             for m in book.mutes { if !m.what.is_empty() && !names.contains(m.what) { names.push(m.what.clone()) } }
             name = find_name(names, what)?
         }
