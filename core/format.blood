@@ -961,20 +961,6 @@ priv fn render_block(blk: MdBlock) -> str {
     }
 }
 
-/// Converts Markdown (including streaming prefixes with unfinished fences or markers)
-/// into Telegram's balanced HTML subset.
-pub fn markdown_to_html(markdown: str) -> str {
-    let blocks: Vec<MdBlock> = parse_blocks(split_lines_lf(markdown))
-    let out: str = ""
-    for i in 0u64..blocks.len() {
-        if i > 0u64 {
-            if blocks[i].blank_before { out.push("\n\n") } else { out.push("\n") }
-        }
-        out.push(render_block(blocks[i]))
-    }
-    out
-}
-
 priv fn match_entity(html: str, at: u64) -> Option<(u64, str)> {
     let tail: view str = html[at..html.len()]
     if tail.starts_with("&amp;") { return .Some((5u64, "&")) }

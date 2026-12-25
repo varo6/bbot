@@ -38,6 +38,8 @@ pub fn Reply.parts(mut r: Reply, streaming: bool) -> Vec<str> {
         text.push(r.partial)
     }
     let parts: Vec<str> = if text.trim().is_empty() { [] } else { splitter_parts(mut r.splitter, text) }
+    // Telegram refuses a message that shows nothing, such as an empty code block.
+    parts.retain { part => !telegram_html_to_plain(part).trim().is_empty() }
     let note = if streaming {
         if r.tool.is_empty() { if parts.is_empty() { "<i>Thinking…</i>" } else { "" } } else { "<i>⚙ ${escape_html(r.tool)}</i>" }
     } else if !r.failure.is_empty() {

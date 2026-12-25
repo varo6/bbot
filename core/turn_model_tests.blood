@@ -15,7 +15,7 @@ priv const VIOL_MULTI_RUNNING: u8 = 1
 priv const VIOL_MSG_TWICE_OR_BAD: u8 = 2
 priv const VIOL_DROPPED_ACCEPTED: u8 = 4
 priv const VIOL_STALE_SESSION: u8 = 8
-priv const VIOL_RESTART_NOT_IDLE: u8 = 16
+priv const VIOL_BAD_START: u8 = 16
 priv const VIOL_BAD_JOIN_ORDER: u8 = 32
 priv const VIOL_BAD_CONTROL: u8 = 64
 
@@ -54,7 +54,6 @@ pub enum TurnModelAct {
     StaleEnd { id: u8 }
     Stop
     New
-    Restarted
     IdleWait
 }
 
@@ -95,7 +94,6 @@ pub enum TurnMutant {
 @derive(Copy)
 pub struct TurnModel {
     pub queue_limit: u8
-    pub allow_restart: bool
     pub mutant: TurnMutant
 }
 
@@ -236,7 +234,6 @@ impl verify.Named<TurnModelAct> for TurnModel {
             .StaleEnd { id } => "stale_end_${id}"
             .Stop => "stop"
             .New => "new"
-            .Restarted => "restarted"
             .IdleWait => "idle_wait"
         }
     }
@@ -283,18 +280,12 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
         }
         out.push(.Stop)
         out.push(.New)
-        if m.allow_restart {
-            out.push(.Restarted)
-        }
         if s.running_id == 0 {
             out.push(.IdleWait)
         }
     }
 
     fn step(m: Self, s: TurnModelState, a: TurnModelAct) -> Option<TurnModelState> {
-        if a is .IdleWait {
-            return .Some(s)
-        }
         let chat = to_chat_state(m, s)
         let prev_running = s.running_id
         let prev_session = s.session
@@ -311,8 +302,7 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
             .StaleEnd { id } => .Ended { id: id.to_u64() }
             .Stop => .Stop
             .New => .New
-            .Restarted => .Restarted
-            .IdleWait => .Restarted
+            .IdleWait => return .Some(s)
         }
 
         let fx = run_real_or_mutant_step(m, mut chat, input)
@@ -330,8 +320,9 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
         let started_prompt: str = ""
         for e in fx {
             match e {
-                .StartTurn { prompt, .. } => {
+                .StartTurn { id, prompt, session } => {
                     starts += 1
+                    if chat.running_id() != .Some(id) || str_to_sess(session) != prev_session { viol = viol | VIOL_BAD_START }
                     started_prompt = prompt.clone()
                 }
                 .CancelTurn { id } => {
@@ -463,20 +454,6 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
                     bits = msg_set(bits, prev_q1, MSG_CLEARED)
                 }
             }
-            .Restarted => {
-                if prev_running >= 1 && prev_running <= MAX_MSGS {
-                    stale = stale | (1u8 << (prev_running - 1u8))
-                }
-                if prev_q_len >= 1 && prev_q0 != EMPTY_SLOT && msg_get(bits, prev_q0) == MSG_ACCEPTED {
-                    bits = msg_set(bits, prev_q0, MSG_CLEARED)
-                }
-                if prev_q_len >= 2 && prev_q1 != EMPTY_SLOT && msg_get(bits, prev_q1) == MSG_ACCEPTED {
-                    bits = msg_set(bits, prev_q1, MSG_CLEARED)
-                }
-                if !(chat.phase is .Idle) || !chat.queue.is_empty() || str_to_sess(chat.session) != prev_session {
-                    viol = viol | VIOL_RESTART_NOT_IDLE
-                }
-            }
             .IdleWait => {}
         }
 
@@ -536,8 +513,8 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
         if (s.violation & VIOL_STALE_SESSION) != 0 || s.session == SESS_STALE {
             broken.push(verify.FailureId.invariant("session", .Custom("stale-result-mutated-session")))
         }
-        if (s.violation & VIOL_RESTART_NOT_IDLE) != 0 {
-            broken.push(verify.FailureId.invariant("restart", .Custom("not-idle-after-restart")))
+        if (s.violation & VIOL_BAD_START) != 0 {
+            broken.push(verify.FailureId.invariant("turn", .Custom("started-with-the-wrong-id-or-session")))
         }
         if (s.violation & VIOL_BAD_JOIN_ORDER) != 0 {
             broken.push(verify.FailureId.invariant("queue", .Custom("bad-join-order")))
@@ -591,36 +568,11 @@ impl verify.Temporal<TurnModelState, TurnModelAct, TurnPred, TurnLaw> for TurnMo
     }
 }
 
-test "turn model exhaustive safety and liveness with restarts" {
-    let model = TurnModel { queue_limit: 2, allow_restart: true, mutant: .None }
+test "turn model exhaustive safety and liveness" {
+    // Every accepted message starts exactly once unless Stop or New cleared it.
+    let model = TurnModel { queue_limit: 2, mutant: .None }
     let sp = verify.spec<TurnModel, TurnModelState, TurnModelAct>(model)
-    let explored = sp.try_explore(.{ name: "turn_full", deadlock: true })
-    explored.verdict.assert_proved()
-    if explored.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
-        assert states == 115u64
-        assert edges == 1010u64
-        assert depth == 10u32
-    } else {
-        assert false
-    }
-
-    let live = sp.try_liveness(explored.space, .{ name: "turn_full" })
-    if live is .Proved { stats: .Graph { states, edges, sccs, fair, .. } } {
-        assert states == 115u64
-        assert edges == 1010u64
-        assert sccs == 22u64
-        assert fair == 0u64
-    } else {
-        assert false
-    }
-    live.assert_proved()
-}
-
-test "turn model exhaustive safety and liveness without restarts" {
-    // Strictly checks that without Restarted, every accepted message starts exactly once unless Stop or New cleared it.
-    let model = TurnModel { queue_limit: 2, allow_restart: false, mutant: .None }
-    let sp = verify.spec<TurnModel, TurnModelState, TurnModelAct>(model)
-    let explored = sp.try_explore(.{ name: "turn_no_restart", deadlock: true })
+    let explored = sp.try_explore(.{ name: "turn", deadlock: true })
     explored.verdict.assert_proved()
     if explored.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
         assert states == 115u64
@@ -630,7 +582,7 @@ test "turn model exhaustive safety and liveness without restarts" {
         assert false
     }
 
-    let live = sp.try_liveness(explored.space, .{ name: "turn_no_restart" })
+    let live = sp.try_liveness(explored.space, .{ name: "turn" })
     if live is .Proved { stats: .Graph { states, edges, sccs, fair, .. } } {
         assert states == 115u64
         assert edges == 895u64
@@ -644,22 +596,22 @@ test "turn model exhaustive safety and liveness without restarts" {
 
 test "turn model mutation gates catch every planted safety and liveness bug" {
     let p_multi = verify.spec<TurnModel, TurnModelState, TurnModelAct>(
-        TurnModel { queue_limit: 2, allow_restart: false, mutant: .AllowTwoRunning }
+        TurnModel { queue_limit: 2, mutant: .AllowTwoRunning }
     ).try_explore(.{ name: "mut_multi", deadlock: true }).verdict
 
     let p_drop = verify.spec<TurnModel, TurnModelState, TurnModelAct>(
-        TurnModel { queue_limit: 2, allow_restart: false, mutant: .DropOldestOnFull }
+        TurnModel { queue_limit: 2, mutant: .DropOldestOnFull }
     ).try_explore(.{ name: "mut_drop", deadlock: true }).verdict
 
     let p_stale = verify.spec<TurnModel, TurnModelState, TurnModelAct>(
-        TurnModel { queue_limit: 2, allow_restart: false, mutant: .StaleOverwritesSession }
+        TurnModel { queue_limit: 2, mutant: .StaleOverwritesSession }
     ).try_explore(.{ name: "mut_stale", deadlock: true }).verdict
 
     let p_double = verify.spec<TurnModel, TurnModelState, TurnModelAct>(
-        TurnModel { queue_limit: 2, allow_restart: false, mutant: .DoubleStartQueue }
+        TurnModel { queue_limit: 2, mutant: .DoubleStartQueue }
     ).try_explore(.{ name: "mut_double", deadlock: true }).verdict
 
-    let starve_model = TurnModel { queue_limit: 2, allow_restart: false, mutant: .StarveQueueOnEnd }
+    let starve_model = TurnModel { queue_limit: 2, mutant: .StarveQueueOnEnd }
     let starve_sp = verify.spec<TurnModel, TurnModelState, TurnModelAct>(starve_model)
     let starve_ex = starve_sp.try_explore(.{ name: "mut_starve", deadlock: true })
     // Safety passes on the starvation mutant; liveness must catch it.

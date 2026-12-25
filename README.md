@@ -31,7 +31,7 @@ systemctl --user enable --now bbot
 loginctl enable-linger   # keep it running after you log out
 ```
 
-The installer checks the download against its SHA-256, puts the program in `~/.bbot/bin`, links it from `~/.local/bin` and writes a systemd user service.
+The installer checks the download against its SHA-256, puts the program in `~/.bbot/bin`, links it from `~/.local/bin` and writes a systemd user service. The service looks for agents in the `PATH` you had at that moment, so run the installer again if you install one somewhere new.
 
 ## Use
 
@@ -67,7 +67,7 @@ The build, the tests and a check have to pass before a new version becomes activ
 
 ## Updates
 
-bbot looks for a new [release](https://github.com/varo6/bbot/releases) every six hours and offers you a button. It checks the download, keeps the old version and waits for running agents before it restarts. `bbot rollback` undoes it.
+bbot looks for a new [release](https://github.com/varo6/bbot/releases) every six hours and offers you a button. It checks the download, keeps the old version and waits for running agents and plugins before it restarts. `bbot rollback` undoes it.
 
 If you give `bbot setup --channel ID` a channel where the bot is an administrator, release notes are posted there too.
 

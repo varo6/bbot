@@ -102,6 +102,19 @@ test "stop reaches the worker, and unknown commands go to the agent" {
     }
 }
 
+test "a forwarded command is not obeyed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 1, kind: .Message, chat_id: 42, sender_id: .Some(42), text: "/model evil", forwarded: true }, file: "" })
+        assert r.d.state.chats[0].model == ""
+        let job = r.turns.try_recv()
+        assert job is .Ok(j) && j.request.prompt.contains("> /model evil")
+        r.close()
+    }
+}
+
 test "a stop that comes as the turn ends leaves nothing behind" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
@@ -165,6 +178,7 @@ test "a failing periodic plugin complains once" {
         defer dir.close() ?? ()
         let r = rig(dir.path())
         r.d.schedule = [Schedule { plugin: "mail", due: 0, busy: true, error: "" }]
+        r.d.calls = 3
         for _ in 0..3 { on_event(mut r.d, r.q, .Ticked { plugin: "mail", error: "no server" }) }
         assert r.d.outbox.len() == 1
         assert !r.d.schedule[0].busy
@@ -226,12 +240,32 @@ test "a slow Telegram does not hold up the agent" {
         let inv = sh_inv(r#"printf '{"type":"system","subtype":"init","session_id":"s"}\n'"#, "", "")
         provide { Slow } {
             scope {
-                let turn = fork { take_turn(Bot.new("1:T").quick(), job, inv, events, stopped) }
+                let turn = fork { take_turn(Bot.new("1:T").quick(), job, { _ => inv.clone() }, events, stopped) }
                 let first = events.recv_timeout(700_000_000)
                 turn.join_ok()
                 assert first is .Ok(.Began { session: "s", .. })
             }
         }
+        std.sync.Shared.release_mutex(move stopped)
+        std.sync.Channel.release(move events)
+    }
+}
+
+test "a turn whose conversation is gone goes on in a new one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+        let events = std.sync.Channel.unbounded<Event>()
+        let stopped = std.sync.Shared.new_mutex(no_turns())
+        let request = core.TurnRequest { engine: .Codex, prompt: "", system: "", cwd: "", session: "old" }
+        let job = TurnJob { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, request }
+        take_turn(Bot.new("1:T").quick(), job, { req => sh_inv(if req.session == "old" { "echo 'no rollout found for thread id old' >&2; exit 1" } else {
+            r#"printf '{"type":"thread.started","thread_id":"new"}\n{"type":"item.completed","item":{"type":"agent_message","text":"hello"}}\n{"type":"turn.completed"}\n'"#
+        }, "", "") }, events, stopped)
+        let first = events.try_recv()
+        assert first is .Ok(.Began { session: "new", .. })
+        let shown = ""
+        for req in http.ClientStubCtrl.requests() { shown = request_body_text(req) }
+        assert shown.contains("this is a new one") && shown.contains("hello")
         std.sync.Shared.release_mutex(move stopped)
         std.sync.Channel.release(move events)
     }
@@ -248,6 +282,51 @@ priv fn ready_to_update(home: str) needs { http.ClientStubCtrl, std.sys.Fs } fai
 """)
     http.ClientStubCtrl.on_get("/varo6/bbot/bin", 200, script)
     http.ClientStubCtrl.on_get("/varo6/bbot/sums", 200, "${core.sha256_hex(std.crypto.sha256(script))}  bbot-linux-x86_64\n")
+}
+
+test "an old update button does not install what is not newer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        http.ClientStubCtrl.on_get("/repos/varo6/bbot/releases/latest", 200, """
+{"tag_name":"v${core.VERSION}","body":"","assets":[{"name":"bbot-linux-x86_64","browser_download_url":"https://github.com/varo6/bbot/bin"},{"name":"SHA256SUMS","browser_download_url":"https://github.com/varo6/bbot/sums"}]}
+""")
+        let jobs = std.sync.Channel.unbounded<TaskJob>()
+        let events = std.sync.Channel.unbounded<Event>()
+        let _ = jobs.send(.Update { at: Place { chat: 42, thread: .None } })
+        jobs.close()
+        work_tasks(Bot.new("1:T").quick(), PluginStore { home: dir.path() }, std.path.join(dir.path(), "bbot"), jobs, events)
+        let got = events.try_recv()
+        assert got is .Ok(.Checked { asked: .Some(_), .. })
+        assert http.ClientStubCtrl.request_count() == 1
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move events)
+    }
+}
+
+test "a restart waits for the plugins at work and starts no more" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let src = std.path.join(dir.path(), "src")
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"echo","version":"1.0","every":15,"commands":[{"name":"echo"}],"run":["sh","-c","cat >/dev/null; echo '{}'"]}"#)?
+        let r = rig(dir.path())
+        let _ = r.d.store.install(src) catch { _ => { assert false; return r.close() } }
+        r.message(1, "/echo")
+        assert r.d.calls == 1
+        r.d.restart = true
+        r.d.schedule[0].due = 0
+        run_due(mut r.d, r.q)
+        assert r.d.calls == 1 && sleep_for(r.d) > 0
+        r.d.restart = false
+        run_due(mut r.d, r.q)
+        assert r.d.calls == 2
+        on_event(mut r.d, r.q, .Answered)
+        on_event(mut r.d, r.q, .Ticked { plugin: "echo", error: "" })
+        assert r.d.calls == 0
+        r.close()
+    }
 }
 
 /// Telegram with one button press to deliver and, after it, a poll that is told to come back in ten

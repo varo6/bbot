@@ -147,17 +147,15 @@ test "duplicate command checks catch core and cross-plugin collisions" {
     let m2 = parse_manifest(r#"{"api":1,"name":"beta","version":"1","run":["./b"],"commands":[{"name":"weather"}]}"#)?
     let m_core = parse_manifest(r#"{"api":1,"name":"hijack","version":"1","run":["./h"],"commands":[{"name":"help"}]}"#)?
 
-    let all_conflicts = check_command_conflicts([m1.clone(), m2.clone(), m_core.clone()])
-    assert all_conflicts.len() == 2
-    assert all_conflicts[0] == CommandConflict { command: "weather", plugin: "beta", existing: "plugin 'alpha'" }
-    assert all_conflicts[1] == CommandConflict { command: "help", plugin: "hijack", existing: "core" }
-
     // Reinstalling the same plugin with the same command is allowed.
     let m1_v2 = parse_manifest(r#"{"api":1,"name":"alpha","version":"2","run":["./a"],"commands":[{"name":"weather"}]}"#)?
     check_plugin_commands(m1_v2, [m1.clone()])?
 
     // Installing beta when alpha owns /weather is rejected.
-    assert (try check_plugin_commands(m2, [m1])).is_err()
+    let taken = try check_plugin_commands(m2, [m1])
+    assert taken is .Err(e) && e == CommandConflict { command: "weather", plugin: "beta", existing: "plugin 'alpha'" }
+    let reserved = try check_plugin_commands(m_core, [])
+    assert reserved is .Err(e) && e == CommandConflict { command: "help", plugin: "hijack", existing: "core" }
 
     // Every core command from docs/architecture.md is protected.
     for core_cmd in CORE_COMMANDS {
@@ -187,6 +185,16 @@ test "describe_tools emits one deterministic bbot call line per tool" {
     assert describe_tools([]) == ""
 }
 
+test "the tools always fit in one argument of a command line" {
+    let many = ""
+    for i in 0..300 { many.push("${if i == 0 { "" } else { "," }}{\"name\":\"t$i\",\"description\":\"a\\u0000b ${"\\\"".repeat(400)}\"}") }
+    let m = parse_manifest("{\"api\":1,\"name\":\"fat\",\"version\":\"1\",\"run\":[\"x\"],\"tools\":[$many]}")?
+    let block = describe_tools([m])
+    assert block.contains("bbot call fat t0 ") && block.contains("more tools do not fit here")
+    let inv = invocation(TurnRequest { engine: .Codex, prompt: "", system: system_prompt("/w", "/b", block), cwd: "" })
+    for a in inv.args { assert a.len() < 131_072 && !a.contains("\0") }
+}
+
 test "mask_config_entries masks secrets and undeclared keys" {
     let m = parse_manifest("""
 {"api":1,"name":"weather","version":"1","run":["./w"],"config":[
@@ -205,9 +213,6 @@ test "mask_config_entries masks secrets and undeclared keys" {
     assert views[1].key == "api_key" && views[1].value == SECRET_MASK && views[1].secret && views[1].is_set
     assert !views[1].value.contains("super-secret-value")
     assert views[2].key == "extra" && views[2].value == SECRET_MASK && views[2].secret
-
-    let empty_cfg: Map<str, str> = Map.new()
-    assert missing_required_config(m, empty_cfg) == ["api_key"]
 }
 
 test "tail_output handles multi-byte utf8 without trapping" {

@@ -88,7 +88,7 @@ priv fn map_client_error(err: http.ClientError, token: str) -> core.TelegramErro
             .Dns { host, detail } =>
                 .Transport { detail: core.redact_token("dns $host: $detail", token), retryable: true }
             .Tls { kind: tls_kind, detail } =>
-                .Transport { detail: core.redact_token("tls $tls_kind: $detail", token), retryable: false }
+                .Transport { detail: core.redact_token("tls $tls_kind: $detail", token), retryable: true }
             .Timeout { phase } =>
                 .Transport { detail: "timed out during $phase", retryable: true }
             .Cancelled =>

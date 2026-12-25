@@ -18,8 +18,8 @@ priv const LINGER_NS: u64 = 2_000_000_000
 /// Spawns `inv` in its own process group, writes `inv.stdin`, decodes stdout into `EngineEvent`s
 /// delivered to `on_event`, drains stderr without deadlocking, stops the whole process group when
 /// cancelled, and always reaps the child. Guarantees that every call ends with exactly one of
-/// `EngineEvent.Done` or `EngineEvent.Failed`. Whatever the agent is doing, as long as it runs and
-/// says nothing `on_event` gets `.None` about ten times a second: that is where a caller cancels.
+/// `EngineEvent.Done` or `EngineEvent.Failed`. Whatever the agent is doing or printing, as long as it
+/// runs `on_event` gets `.None` at least ten times a second: that is where a caller cancels.
 pub fn run_turn(
     engine: core.Engine,
     inv: core.Invocation,
@@ -57,7 +57,7 @@ priv fn run_turn_bounded(
     let child: std.sys.IoChild = match move spawned {
         .Ok(c) => move c
         .Err(e) => {
-            on_event(.Some(.Failed { message: format_spawn_error(inv.program, e) }))
+            on_event(.Some(.Failed { message: format_spawn_error(inv, e) }))
             return
         }
     }
@@ -80,6 +80,8 @@ priv fn run_turn_bounded(
     // One loop feeds the prompt, reads both outputs and watches for the exit, because an agent may
     // stall in any of them and must still be stoppable.
     loop {
+        // On every pass: an agent can print for minutes without any of it being an event.
+        on_event(.None)
         if is_cancelled(cancel) {
             stopped = true
             break
@@ -111,9 +113,8 @@ priv fn run_turn_bounded(
             let waited = child.wait_within(READ_POLL_SLICE_NS) catch { std.sys.IoError { .. } => .Some(.Unknown) }
             quiet = waited is .None
         }
-        if quiet {
-            on_event(.None)
-            if terminal_emitted { slices_after_end += 1 }
+        if quiet && terminal_emitted {
+            slices_after_end += 1
             if slices_after_end > MAX_SLICES_AFTER_END { break }
         }
     }
@@ -231,9 +232,11 @@ priv fn decode_tail(tail: std.bytes.Bytes) -> str {
     std.text.from_utf8_lossy(tail.view_of()).trim()
 }
 
-priv fn format_spawn_error(program: str, err: std.sys.IoError) -> str {
+priv fn format_spawn_error(inv: core.Invocation, err: std.sys.IoError) -> str {
+    let program = inv.program
     match err.kind {
-        .NotFound => "binary not found: $program"
+        // The system does not say which of the two it is.
+        .NotFound => "could not start $program: it is not installed, or the folder ${inv.cwd} is gone"
         .Denied => "permission denied running $program"
         _ => "failed to start $program: ${err.kind.message()}"
     }

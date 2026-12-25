@@ -99,7 +99,8 @@ lookup_checksum() {
     {
       sub(/\r$/, "", $0)
       if ($0 ~ /^[[:space:]]*$/) next
-      if ($0 !~ /^[0-9A-Fa-f]{64}[[:space:]][[:space:]\*]?.+$/) {
+      # Counted by hand: the awk of Debian 12 and Ubuntu 22.04 does not know {64}.
+      if (index($0, $1) != 1 || length($1) != 64 || $1 ~ /[^0-9A-Fa-f]/ || NF < 2) {
         exit 2
       }
       digest = tolower(substr($0, 1, 64))
@@ -193,6 +194,10 @@ else
   unit_home="$BBOT_HOME"
 fi
 
+# The service does not read the shell's startup files, so it gets the PATH of this moment: agents
+# may live wherever npm, nvm and others put them.
+unit_path=$(printf '%s' "${PATH:-}" | sed 's/[\\"]/\\&/g; s/%/%%/g')
+
 cat > "$stage_unit" <<EOF
 [Unit]
 Description=bbot Telegram coding agent daemon
@@ -205,7 +210,7 @@ ExecStart=${unit_home}/bin/bbot run
 Restart=always
 RestartSec=3
 Environment=BBOT_HOME=${unit_home}
-Environment=PATH=%h/.local/bin:%h/.bun/bin:%h/.blood/bin:/usr/local/bin:/usr/bin:/bin
+Environment="PATH=%h/.local/bin:%h/.bun/bin:%h/.blood/bin:/usr/local/bin:/usr/bin:/bin:${unit_path}"
 
 [Install]
 WantedBy=default.target

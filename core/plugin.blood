@@ -192,15 +192,10 @@ pub struct ConfigEntryView {
     pub description: str
 }
 
-/// Atomic filesystem step in the plugin install, rollback and prune lifecycle.
+/// Atomic filesystem step in the plugin install and rollback lifecycle.
 /// Shared by the real installer in `app` and the exhaustive `verify` model in `core`.
 @derive(Copy, Eq, Hash, Show)
 pub enum FsOp {
-    CleanStaging
-    StageCopy
-    StageBuild
-    StageTest
-    StageCheck
     PublishVersion { version: u64 }
     LinkPrevious { target: u64 }
     LinkCurrent { target: u64 }
@@ -829,43 +824,6 @@ pub fn decode_reply_bytes(bytes: [u8]) -> PluginReply fails { ProtocolError } {
     decode_reply(text)?
 }
 
-/// Checks all manifests for duplicate commands against core commands and each other.
-pub fn check_command_conflicts(manifests: [Manifest]) -> Vec<CommandConflict> {
-    let conflicts: Vec<CommandConflict> = []
-    // Track owners as (command, plugin) pairs to stay immune to unseeded Map HashDoS.
-    let owners: Vec<(str, str)> = []
-    for manifest in manifests {
-        for cmd in manifest.commands {
-            if is_core_command(cmd.name) {
-                conflicts.push(CommandConflict {
-                    command: cmd.name.clone(),
-                    plugin: manifest.name.clone(),
-                    existing: "core",
-                })
-                continue
-            }
-            let found: Option<str> = for pair in owners {
-                if pair.0 == cmd.name { break .Some(pair.1.clone()) }
-            } else {
-                .None
-            }
-            match found {
-                .Some(owner) => {
-                    conflicts.push(CommandConflict {
-                        command: cmd.name.clone(),
-                        plugin: manifest.name.clone(),
-                        existing: "plugin '${owner}'",
-                    })
-                }
-                .None => {
-                    owners.push((cmd.name.clone(), manifest.name.clone()))
-                }
-            }
-        }
-    }
-    conflicts
-}
-
 /// Checks `candidate`'s commands against core commands and other installed plugins.
 /// Commands already owned by an earlier version of the same plugin name are allowed.
 pub fn check_plugin_commands(candidate: Manifest, installed: [Manifest]) fails { CommandConflict } {
@@ -897,7 +855,8 @@ priv fn collapse_single_line(s: str) -> str {
     let prev_space = false
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b == '\n' || b == '\r' || b == '\t' {
+        // A NUL would keep the agent from starting.
+        if b < ' ' {
             if !prev_space && out.len() > 0 {
                 out.push_byte(' ')
                 prev_space = true
@@ -939,7 +898,7 @@ priv fn format_tool_input_placeholder(args: [ToolArg]) -> str {
         let arg = args[i]
         out.push_str(std.json.encode(arg.name))
         out.push_byte(':')
-        let desc = collapse_single_line(arg.description)
+        let desc = clip(collapse_single_line(arg.description), MAX_TOOL_TEXT)
         let placeholder = if desc.is_empty() { "<${arg.name}>" } else { "<${desc}>" }
         out.push_str(std.json.encode(placeholder))
     }
@@ -968,13 +927,20 @@ priv fn cmp_str(a: str, b: str) -> Ordering {
     else { .Equal }
 }
 
+/// Characters of one description that the system prompt repeats.
+priv const MAX_TOOL_TEXT: u64 = 300
+
+/// Linux takes no argument over 128 KiB, and the system prompt is one. Codex gets it escaped, which
+/// can double it.
+priv const MAX_TOOLS_LEN: u64 = 48_000
+
 /// Formats the short system-prompt tool block: one line per tool with its exact `bbot call` form.
 pub fn describe_tools(manifests: [Manifest]) -> str {
     let rows: Vec<PromptToolRow> = []
     for manifest in manifests {
         for tool in manifest.tools {
             let json_arg = shell_single_quote(format_tool_input_placeholder(tool.input.view_of()))
-            let desc = collapse_single_line(tool.description)
+            let desc = clip(collapse_single_line(tool.description), MAX_TOOL_TEXT)
             let line = if desc.is_empty() {
                 "bbot call ${manifest.name} ${tool.name} ${json_arg}"
             } else {
@@ -995,18 +961,16 @@ pub fn describe_tools(manifests: [Manifest]) -> str {
         }
     }
     let lines: Vec<str> = Vec.with_capacity(rows.len())
+    let size: u64 = 0
     for row in rows {
+        size += row.line.len() + 1
+        if size > MAX_TOOLS_LEN {
+            lines.push("(${rows.len() - lines.len()} more tools do not fit here: see `tools` in the plugin.json of each plugin)")
+            break
+        }
         lines.push(row.line.clone())
     }
     std.text.join(lines, "\n")
-}
-
-/// Returns true iff `key` is declared as a secret in `manifest`.
-pub fn is_secret_key(manifest: Manifest, key: str) -> bool {
-    for spec in manifest.config {
-        if spec.key == key { return spec.secret }
-    }
-    false
 }
 
 /// Builds a display-safe view of plugin configuration where secret values are always masked.
@@ -1059,19 +1023,6 @@ pub fn mask_config_entries(manifest: Manifest, values: Map<str, str>) -> Vec<Con
         })
     }
     out
-}
-
-/// Lists required manifest config keys that are missing or empty in `values`.
-pub fn missing_required_config(manifest: Manifest, values: Map<str, str>) -> Vec<str> {
-    let missing: Vec<str> = []
-    for spec in manifest.config {
-        if !spec.required { continue }
-        match values.get_view(spec.key) {
-            .Some(v) => if v.is_empty() { missing.push(spec.key.clone()) }
-            .None => missing.push(spec.key.clone())
-        }
-    }
-    missing
 }
 
 /// Whether a relative symlink that sits `depth` folders below the plugin's root stays inside the plugin
@@ -1194,20 +1145,6 @@ pub fn version_to_keep(current: Option<u64>, previous: Option<u64>, healthy: Vec
     if current is .Some(c) && healthy.contains(c) { return .Some(c) }
     if previous is .Some(p) && healthy.contains(p) { return .Some(p) }
     .None
-}
-
-/// Plans standalone version pruning without modifying symlinks.
-pub fn plan_prune(
-    existing: [u64],
-    current: Option<u64>,
-    previous: Option<u64>,
-    keep: u64,
-) -> Vec<FsOp> {
-    let ops: Vec<FsOp> = []
-    for v in versions_to_prune(existing, current, previous, keep) {
-        ops.push(.RemoveVersion { version: v })
-    }
-    ops
 }
 
 /// Returns the UTF-8-safe tail of combined command stdout and stderr, capped at `max_bytes`.

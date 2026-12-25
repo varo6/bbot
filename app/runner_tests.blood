@@ -228,7 +228,7 @@ test "runner reports clear Failed event for missing binary" {
             program: "/nonexistent/bbot-definitely-missing-binary",
             args: [],
             stdin: "hi",
-            cwd: "",
+            cwd: "/tmp",
         }
         let events: Vec<core.EngineEvent> = []
         run_events(.Claude, inv, .None) { move ev =>
@@ -238,7 +238,7 @@ test "runner reports clear Failed event for missing binary" {
         assert events.len() == 1
         match events.get_view(0) {
             .Some(.Failed { message }) => {
-                assert message.contains("not found")
+                assert message.contains("not installed") && message.contains("/tmp")
                 assert message.contains("bbot-definitely-missing-binary")
             }
             _ => assert false
@@ -387,7 +387,7 @@ test "an agent can be stopped whatever it is stuck on" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let long = "x"
         while long.len() < 300_000 { long.push(long.clone()) }
-        for script in ["exec sleep 60", "exec >&- 2>&-; exec sleep 60", "exec >&-; exec sleep 60"] {
+        for script in ["exec sleep 60", "exec >&- 2>&-; exec sleep 60", "exec >&-; exec sleep 60", "while echo '{}'; do sleep 0.02; done"] {
             for prompt in ["", long.clone()] {
                 let src = std.tasks.CancelSource.new()
                 let events: Vec<core.EngineEvent> = []

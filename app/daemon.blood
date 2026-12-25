@@ -29,6 +29,7 @@ priv enum Event {
     Began { chat: u64, turn: u64, session: str }
     Ended { chat: u64, turn: u64 }
     Ask { chat: u64, prompt: str }
+    Answered
     Ticked { plugin: str, error: str }
     Checked { result: Result<app.update.UpdateCheck, app.update.UpdateError>, asked: Option<Place> }
     Updated { result: Result<app.update.UpdateResult, app.update.UpdateError>, at: Place }
@@ -85,7 +86,9 @@ priv struct Daemon {
     plugins: Vec<InstalledPlugin> = []
     schedule: Vec<Schedule> = []
     next_check: u64 = 0
-    /// The new binary is in place; restart when no agent is working.
+    /// Plugin commands and ticks handed to the workers and not finished.
+    calls: u64 = 0
+    /// The new binary is in place; restart when no agent and no plugin is working.
     restart: bool = false
 }
 
@@ -130,11 +133,12 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
         // The poll has a scope of its own, because cancelling a task cancels all of its scope.
         scope {
             let polling = fork { poll(bot, owner, offset, inbox, events) }
-            // A message already read from Telegram would not come again after the restart.
-            while !(d.restart && d.active == 0 && events.len() == 0) {
-                let got = events.recv_timeout(d.sleep_for())
+            // A message already read from Telegram would not come again after the restart, and a plugin
+            // cut short would lose its answer. It has a minute at most.
+            while !(d.restart && d.active == 0 && d.calls == 0 && events.len() == 0) {
+                let got = events.recv_timeout(sleep_for(d))
                 if move got is .Ok(event) { on_event(mut d, q, move event) }
-                d.run_due(q)
+                run_due(mut d, q)
                 d.post(posts)
             }
             std.tasks.Task.cancel(move polling)
@@ -198,7 +202,8 @@ priv fn poll(bot: Bot, owner: i64, start: i64, inbox: str, events: std.sync.Chan
             .Ok(updates) => {
                 backoff = 1
                 for update in move updates {
-                    if update.update_id >= offset { offset = std.i64.saturating_add(update.update_id, 1) }
+                    // Also when it goes down: Telegram may count from another number after a quiet week.
+                    offset = std.i64.saturating_add(update.update_id, 1)
                     if update.sender_id != .Some(owner) { continue }
                     let file = fetch_attachment(bot, inbox, update)
                     let _ = events.send(.Incoming { update, file })
@@ -230,10 +235,10 @@ priv fn fetch_attachment(bot: Bot, inbox: str, update: core.Update) -> str
 priv fn work_turns(bot: Bot, jobs: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
     needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
-    while (try jobs.recv()).ok() is .Some(job) { take_turn(bot, job, core.invocation(job.request), events, stopped) }
+    while (try jobs.recv()).ok() is .Some(job) { take_turn(bot, job, core.invocation, events, stopped) }
 }
 
-priv fn take_turn(bot: Bot, job: TurnJob, inv: core.Invocation, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
+priv fn take_turn(bot: Bot, job: TurnJob, command: (core.TurnRequest) -> core.Invocation, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
     needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     let key = TurnKey { chat: job.chat, turn: job.turn }
@@ -243,14 +248,22 @@ priv fn take_turn(bot: Bot, job: TurnJob, inv: core.Invocation, events: std.sync
     let over = std.sync.WaitFlag.new()
     scope {
         let showing = fork { show_turn(bot, job.at, draft, over) }
-        run_turn(job.request.engine, inv, .Some(cancel.token())) { move tick =>
-            if tick is .Some(event) {
-                if event is .Session { id } {
-                    let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone() })
+        // Agents delete old conversations, and that must not leave the chat unable to go on.
+        for session in [job.request.session.clone(), ""] {
+            let lost = false
+            let inv = command(core.TurnRequest { session: session.clone(), ..job.request.clone() })
+            run_turn(job.request.engine, inv, .Some(cancel.token())) { move tick =>
+                if tick is .Some(event) {
+                    if event is .Session { id } {
+                        let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone() })
+                    }
+                    if event is .Failed { message } && !session.is_empty() && core.is_lost_session(message, session) { lost = true }
+                    let shown = if lost { core.EngineEvent.Message { text: "🆕 The agent no longer has the previous conversation, so this is a new one." } } else { event }
+                    draft.with { mut d => d.apply(shown) }
                 }
-                draft.with { mut d => d.apply(event) }
+                if is_stopped(stopped, key) { cancel.cancel() }
             }
-            if is_stopped(stopped, key) { cancel.cancel() }
+            if !lost { break }
         }
         over.notify_all()
         showing.join_ok()
@@ -281,6 +294,7 @@ priv fn work_tasks(bot: Bot, store: PluginStore, bbot: str, jobs: std.sync.Chann
             .Command { plugin, name, text, chat, at } => {
                 let error = answer(bot, store, plugin, core.PluginRequest { kind: .Command, name, text, chat: at.chat }, chat, at, events)
                 if !error.is_empty() { say(bot, at, "⚠️ ${plugin.name}: $error") }
+                let _ = events.send(.Answered)
             }
             .Tick { plugin, chat, at } => {
                 let error = answer(bot, store, plugin, core.PluginRequest { kind: .Tick }, chat, at, events)
@@ -291,9 +305,14 @@ priv fn work_tasks(bot: Bot, store: PluginStore, bbot: str, jobs: std.sync.Chann
                 let _ = events.send(.Checked { result, asked })
             }
             .Update { at } => {
+                let found = try app.update.check()
+                if found is .Ok(c) && !c.available {
+                    // The button of an old message, which must not bring an old version back.
+                    let _ = events.send(.Checked { result: found, asked: .Some(at) })
+                    continue
+                }
                 let result: Result<app.update.UpdateResult, app.update.UpdateError> = try {
-                    let found = app.update.check()?
-                    .Ok(app.update.apply(bbot, found.latest)?)
+                    .Ok(app.update.apply(bbot, found?.latest)?)
                 } catch { e => .Err(e) }
                 let _ = events.send(.Updated { result, at })
             }
@@ -379,16 +398,18 @@ priv fn Daemon.reschedule(mut d: Daemon) needs { std.sys.Clock } {
     }
 }
 
-priv fn Daemon.sleep_for(d: Daemon) -> u64 needs { std.sys.Clock } {
+priv fn sleep_for(d: Daemon) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     let wait = std.num.min<u64>(WAKE_NS, std.u64.saturating_sub(d.next_check, now))
+    // Nothing is started any more, so nothing is due either.
+    if d.restart { return wait }
     for s in d.schedule {
         if !s.busy { wait = std.num.min<u64>(wait, std.u64.saturating_sub(s.due, now)) }
     }
     wait
 }
 
-priv fn Daemon.run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.refresh_plugins(d.owner_place())
     let now = std.sys.Clock.now()
     if now >= d.next_check {
@@ -398,11 +419,12 @@ priv fn Daemon.run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.
     let at = d.owner_place()
     let chat = d.chat_at(at)
     for i in 0..d.schedule.len() {
-        if d.schedule[i].busy || now < d.schedule[i].due { continue }
+        if d.restart || d.schedule[i].busy || now < d.schedule[i].due { continue }
         for p in d.plugins {
             if p.name != d.schedule[i].plugin { continue }
             d.schedule[i].busy = true
             d.schedule[i].due = std.u64.saturating_add(now, std.u64.saturating_mul(p.manifest.every, SECOND_NS))
+            d.calls += 1
             let _ = q.tasks.send(.Tick { plugin: p.clone(), chat, at })
         }
     }
@@ -474,11 +496,15 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
             d.feed(q, chat, .Ended { id: turn })
         }
         .Ask { chat, prompt } => d.feed(q, chat, .Message { text: prompt })
-        .Ticked { plugin, error } => d.on_ticked(plugin, error)
+        .Answered => d.calls -= 1
+        .Ticked { plugin, error } => {
+            d.calls -= 1
+            d.on_ticked(plugin, error)
+        }
         .Checked { result, asked } => d.on_checked(result, asked)
         .Updated { result, at } => match result {
             .Ok(done) => {
-                d.say(at, "⬇️ ${done.tag} is installed. Restarting as soon as no agent is working.")
+                d.say(at, "⬇️ ${done.tag} is installed. Restarting as soon as no agent or plugin is working.")
                 d.restart = true
             }
             .Err(e) => d.say(at, "⚠️ The update failed and nothing changed: ${e.describe()}")
@@ -589,7 +615,8 @@ priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: s
 {
     let at = Place { chat: update.chat_id, thread: update.thread_id }
     let chat = d.chat_at(at)
-    if core.Command.parse(update.text) is .Some(command) && file.is_empty() {
+    // A command somebody else wrote is not the owner's.
+    if core.Command.parse(update.text) is .Some(command) && file.is_empty() && !update.forwarded {
         if d.on_command(q, chat, at, command) { return }
     }
     let prompt = core.owner_prompt(update, file)
@@ -630,6 +657,7 @@ priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, comman
             d.refresh_plugins(at)
             for p in d.plugins {
                 if !p.manifest.commands.any({ c => c.name == name }) { continue }
+                d.calls += 1
                 let _ = q.tasks.send(.Command { plugin: p.clone(), name: name.clone(), text: args.clone(), chat, at })
                 return true
             }
