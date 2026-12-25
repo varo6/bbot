@@ -490,3 +490,69 @@ test "a damaged plugin is reported as damaged, and a button brings its previous 
         r.close()
     }
 }
+
+test "/plugins offers the ready ones, and only the buttons that still make sense start something" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        r.message(1, "/plugins")
+        let shown = r.sent()
+        assert shown.contains("No plugins yet.") && shown.contains("[add:mail]") && !shown.contains("[plugins:update]")
+        r.press(2, "add:remind")
+        assert r.tasks.try_recv() is .Ok(.Add { name, .. }) && name == "remind"
+        r.press(3, "add:weather")
+        assert r.tasks.len() == 0
+
+        let placed = try place_old(r.d.store)
+        assert placed is .Ok(_)
+        r.press(4, "add:remind")
+        assert r.tasks.len() == 0 && r.sent().contains("already here")
+        r.message(5, "/plugins")
+        assert r.sent().contains("(${ready_version()} is ready)") && r.sent().contains("[plugins:update]")
+        r.press(6, "plugins:update")
+        assert r.tasks.try_recv() is .Ok(.UpdatePlugins { .. })
+        r.message(7, "hello")
+        let job = r.turns.try_recv()
+        assert job is .Ok(j) && j.request.system.contains("plugin install NAME` (calendar, mail, memory, video,") && !j.request.system.contains("remind,")
+        r.close()
+    }
+}
+
+test "after bbot was updated the owner gets one button for the plugins it has later versions of" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        let placed = try place_old(r.d.store)
+        assert placed is .Ok(_)
+        greet_version(mut r.d)
+        assert r.sent().contains("**remind** ${ready_version()}. [plugins:update]")
+        r.close()
+    }
+}
+
+test "an update that fails is named, and the plugin still works" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let store = ready_store(dir.path())
+        place_old(store)?
+        publish(pack(manifest_of("remind", ready_version()), r#"{"error":"needs a program"}"#)?)
+        let r = rig(dir.path())
+        let (jobs, events) = (std.sync.Channel.unbounded<TaskJob>(), std.sync.Channel.unbounded<Event>())
+        r.d.calls = 1
+        let _ = jobs.send(.UpdatePlugins { at: Place { chat: 42, thread: .None } })
+        jobs.close()
+        work_tasks(Bot.new("1:T", TELEGRAM_API_BASE), store, "/b/bbot", jobs, events)
+        while events.try_recv() is .Ok(event) { on_event(mut r.d, r.q, move event) }
+        assert r.d.calls == 0 && r.sent().contains("**remind** was not updated and works as before: plugin check failed: needs a program")
+        assert r.d.plugins.len() == 1 && r.d.plugins[0].active_version == 1
+
+        on_event(mut r.d, r.q, .Added { name: "remind", result: try store.get("remind"), at: Place { chat: 42, thread: .None } })
+        assert r.sent().contains("still needs its settings: email.")
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move events)
+        r.close()
+    }
+}

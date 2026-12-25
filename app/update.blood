@@ -164,6 +164,25 @@ pub fn check(
     UpdateCheck { current, latest, available }
 }
 
+pub struct Download { pub bytes: Vec<u8>, pub sha256: str }
+
+/// Downloads the file `name` of a release and compares it with the checksum that the release gives for it.
+pub fn download(sums_url: str, url: str, name: str, max_bytes: u64) -> Download needs { http.Client } fails { UpdateError } {
+    let sums = fetch_bytes(sums_url, MAX_METADATA_BYTES, "")?
+    let entries = try { core.parse_checksums(sums.view_of())? } catch {
+        e => fail .Parse { detail: describe_release_error(e) }
+    }
+    let .Some(expected) = core.lookup_checksum(entries, name) else {
+        fail .MissingAsset { name: name.clone() }
+    }
+    let bytes = fetch_bytes(url, max_bytes, "")?
+    let actual = core.sha256_hex(std.crypto.sha256(bytes.view_of()))
+    if actual != expected {
+        fail .ChecksumMismatch { expected, actual }
+    }
+    Download { bytes, sha256: actual }
+}
+
 /// Downloads, SHA-256 verifies, version-checks, and atomically installs `release` over `installed_path`.
 /// Keeps the prior binary at `<installed_path>.previous`. Any failure leaves `installed_path` untouched.
 pub fn apply(installed_path: str, release: core.Release) -> UpdateResult needs { http.Client, std.sys.Fs, std.sys.Process } fails { UpdateError } {
@@ -175,19 +194,7 @@ pub fn apply(installed_path: str, release: core.Release) -> UpdateResult needs {
         fail .MissingAsset { name: core.RELEASE_CHECKSUMS_ASSET }
     }
 
-    let sums_bytes = fetch_bytes(sums_url, MAX_METADATA_BYTES, "")?
-    let entries = try { core.parse_checksums(sums_bytes.view_of())? } catch {
-        e => fail .Parse { detail: describe_release_error(e) }
-    }
-    let .Some(expected_sha) = core.lookup_checksum(entries, asset) else {
-        fail .MissingAsset { name: asset }
-    }
-
-    let bin_bytes = fetch_bytes(bin_url, MAX_BINARY_BYTES, "")?
-    let actual_sha = core.sha256_hex(std.crypto.sha256(bin_bytes.view_of()))
-    if actual_sha != expected_sha {
-        fail .ChecksumMismatch { expected: expected_sha, actual: actual_sha }
-    }
+    let bin = download(sums_url, bin_url, asset, MAX_BINARY_BYTES)?
 
     let dir = try { std.path.parent(installed_path)? } catch { NotFound {} => "." }
     try { std.sys.Fs.make_dir_all(dir)? } catch {
@@ -208,9 +215,9 @@ pub fn apply(installed_path: str, release: core.Release) -> UpdateResult needs {
     let lk = lock_binary(installed_path)?
     defer std.sys.Fs.Lock.release(move lk)
     // Installing it twice would make it its own previous version, and there would be no way back.
-    if has_sha(installed_path, expected_sha) { return done }
+    if has_sha(installed_path, bin.sha256) { return done }
 
-    write_executable(stage_path, bin_bytes.view_of())?
+    write_executable(stage_path, bin.bytes.view_of())?
     errdefer {
         remove_best_effort(stage_path)
         remove_best_effort(backup_tmp)

@@ -1,0 +1,99 @@
+/// Plugins that a release of bbot carries already built. They always come from the release of the bbot
+/// that runs: its tests ran with that very bbot, and each new version of a plugin comes with one of bbot.
+namespace app
+
+/// An installed plugin that this version of bbot has a later version of.
+@derive(Eq, Show)
+pub struct PluginUpdate { pub name: str, pub active: u64, pub version: str }
+
+/// What the ready plugins have to offer to what is installed.
+@derive(Eq, Show)
+pub struct Offers {
+    pub updates: Vec<PluginUpdate> = []
+    /// Not installed in any form, not even off or damaged.
+    pub others: Vec<core.ReadyPlugin> = []
+}
+
+/// Compares what is installed with the ready plugins. One that the owner or an agent wrote or changed is
+/// theirs, whatever its name, and there is nothing to offer for it.
+pub fn find_offers(seen: PluginSurvey) -> Offers needs { std.sys.Fs } {
+    let out = Offers {}
+    for r in core.ready_plugins() {
+        if seen.off.contains(r.name) || seen.damaged.any({ p => p.name == r.name }) { continue }
+        let installed = false
+        for p in seen.plugins {
+            if p.name != r.name { continue }
+            installed = true
+            if core.is_later(r.version, p.manifest.version) && is_from_release(p.active_dir) {
+                out.updates.push(PluginUpdate { name: r.name.clone(), active: p.active_version, version: r.version.clone() })
+            }
+        }
+        if !installed { out.others.push(r.clone()) }
+    }
+    out
+}
+
+/// Whether the version in `dir` came from a release and is still as it was. Without a record, or when
+/// anything cannot be read, it counts as the owner's.
+priv fn is_from_release(dir: str) -> bool needs { std.sys.Fs } {
+    let read: Result<bool, std.sys.IoError> = try {
+        let record = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, core.RELEASE_RECORD), MAX_JSON_BYTES)?
+        let found = std.sys.Fs.list_lossless(dir)?
+        if !found.invalid.is_empty() { return false }
+        let files: Vec<core.PackedFile> = []
+        for entry in found.entries {
+            if entry.name == core.RELEASE_RECORD { continue }
+            if !(entry.kind is .File) { return false }
+            let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, entry.name), MAX_SOURCE_BYTES)?
+            files.push(core.PackedFile { name: entry.name.clone(), program: false, data: std.bytes.Bytes.into_vec(move data) })
+        }
+        record.view_of() == std.bytes.of_str(core.release_record(files.view_of())).view_of()
+    }
+    read is .Ok(same) && same
+}
+
+/// Installs the ready plugin `name`, or updates it, without building anything. `over` says what it may
+/// take the place of. Any failure leaves the active version untouched.
+pub fn PluginStore.install_ready(store: PluginStore, name: str, over: core.Over = .Any) -> InstalledPlugin
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { PluginError }
+{
+    let .Some(ready) = core.ready_plugin(name) else { fail .NotReady { name: name.clone() } }
+    // Installing it twice would make it its own previous version.
+    if (try store.get(name)) is .Ok(p) && p.manifest.version == ready.version && is_from_release(p.active_dir) { return p }
+
+    let .Some(asset) = core.plugin_asset(name, std.os.target(), std.os.host_arch_raw()) else {
+        fail .Download { name: name.clone(), detail: "it has no plugins for this kind of machine" }
+    }
+    let base = "${store.releases_url}/v${core.VERSION}"
+    let archive = app.update.download("$base/${core.RELEASE_CHECKSUMS_ASSET}", "$base/$asset", asset, core.MAX_PLUGIN_ARCHIVE) catch {
+        e => fail .Download { name: name.clone(), detail: e.describe() }
+    }
+    let files = core.unpack_plugin(archive.bytes.view_of()) catch { e => fail .Download { name: name.clone(), detail: e.message } }
+
+    // Not the folder of the builds, which can be taken for minutes.
+    let own_turn = lock_plugins(store, "fetch")?
+    defer std.sys.Fs.Lock.release(move own_turn)
+    let staging = std.path.join(plugins_root(store), ".fetched")
+    remove_tree_forced(staging)?
+    defer discard_tree(staging)
+    std.sys.Fs.make_dir_all(staging) catch { e => fail io_err(e) }
+    for f in files { write_new(std.path.join(staging, f.name), f.data.view_of(), if f.program { 0o755u32 } else { 0o644u32 })? }
+    write_new(std.path.join(staging, core.RELEASE_RECORD), std.bytes.of_str(core.release_record(files.view_of())).view_of(), 0o644u32)?
+
+    let manifest = read_manifest_file(staging)?
+    if manifest.name != ready.name || manifest.version != ready.version {
+        fail .Download { name: name.clone(), detail: "it holds ${manifest.name} ${manifest.version}" }
+    }
+    check_and_activate(store, manifest, staging, over)?
+}
+
+/// Writes a file that is not there yet, and waits for the disk to have it.
+priv fn write_new(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { PluginError } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch { e => fail io_err(e) }
+}

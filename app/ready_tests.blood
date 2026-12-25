@@ -1,0 +1,200 @@
+namespace app
+
+priv const BASE: str = "https://example.test/dl"
+
+priv fn ready_store(home: str) -> PluginStore needs { std.sys.Env } {
+    PluginStore { releases_url: BASE, ..test_store(home) }
+}
+
+priv fn shell(answer: str) -> str { "#!/bin/sh\ncat >/dev/null\necho '$answer'\n" }
+
+priv fn manifest_of(name: str, version: str) -> str {
+    r#"{"api":1,"name":"NAME","version":"VERSION","description":"d","run":["./run"],"config":[{"key":"email","required":true}]}"#.replace("NAME", name).replace("VERSION", version)
+}
+
+/// The version of remind that this bbot has ready.
+priv fn ready_version() -> str {
+    match core.ready_plugin("remind") { .Some(p) => p.version.clone(), .None => "" }
+}
+
+priv fn pack(manifest: str, answer: str) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    let program = shell(answer)
+    w.write_entry(tar.Header.file("plugin.json", manifest.len()), std.bytes.of_str(manifest).view_of(), mut out)?
+    w.write_entry(tar.Header { mode: 0o755u32, ..tar.Header.file("run", program.len()) }, std.bytes.of_str(program).view_of(), mut out)?
+    w.finish(mut out)?
+    std.compress.gzip.compress(out.view_of())
+}
+
+/// A release that has only remind.
+priv fn publish(archive: Vec<u8>, sum: str = "") needs { http.ClientStubCtrl } {
+    let asset = core.plugin_asset("remind", std.os.target(), std.os.host_arch_raw()) ?? ""
+    let digest = if sum.is_empty() { core.sha256_hex(std.crypto.sha256(archive.view_of())) } else { sum }
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on(.Get, .Url { url: "$BASE/v${core.VERSION}/SHA256SUMS" }, 200, "$digest  $asset\n")
+    http.ClientStubCtrl.on_bytes(.Get, .Url { url: "$BASE/v${core.VERSION}/$asset" }, 200, archive.clone())
+}
+
+/// Installs what an older release would have, as that bbot did it.
+priv fn place_old(store: PluginStore, answer: str = r#"{"text":"old"}"#) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(store.home, "plugins/remind")
+    let dir = std.path.join(root, "versions/1")
+    std.sys.Fs.make_dir_all(dir)?
+    let manifest = manifest_of("remind", "0.0.1")
+    std.sys.write_text(std.path.join(dir, "plugin.json"), manifest)?
+    write_executable(std.path.join(dir, "run"), shell(answer))?
+    let files: Vec<core.PackedFile> = [
+        core.PackedFile { name: "run", program: true, data: std.bytes.of_str(shell(answer)) }
+        core.PackedFile { name: "plugin.json", program: false, data: std.bytes.of_str(manifest) }
+    ]
+    std.sys.write_text(std.path.join(dir, core.RELEASE_RECORD), core.release_record(files.view_of()))?
+    std.sys.Fs.symlink("versions/1", std.path.join(root, "current"))?
+}
+
+test "the ready plugins are the ones in plugins/, with the versions they have there" {
+    provide { std.sys.Host } {
+        let found: Vec<core.ReadyPlugin> = []
+        for entry in std.sys.Fs.list("plugins")? {
+            let m = read_manifest_file("plugins/${entry.name}")?
+            assert m.name == entry.name && m.run == ["./${m.name}"]
+            found.push(core.ReadyPlugin { name: m.name, version: m.version, description: m.description })
+        }
+        assert found == core.ready_plugins()
+    }
+}
+
+test "a ready plugin is installed by name, answers, and is not installed twice" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-ready-")?
+        defer tmp.close() ?? ()
+        let store = ready_store(tmp.path())
+        publish(pack(manifest_of("remind", ready_version()), r#"{"text":"new"}"#)?)
+
+        assert find_offers(store.survey()?).others.any({ p => p.name == "remind" })
+        let p = store.install_ready("remind")?
+        assert p.manifest.version == ready_version() && p.active_version == 1
+        assert store.invoke(p, core.PluginRequest { kind: .Check })?.text == "new"
+        assert is_from_release(p.active_dir)
+        let offers = find_offers(store.survey()?)
+        assert offers.updates.is_empty() && !offers.others.any({ p => p.name == "remind" })
+        assert store.install_ready("remind")?.active_version == 1
+        assert !(std.sys.Fs.exists(tmp.join("plugins/.fetched")?)?)
+    }
+}
+
+test "what is not as the release says is not installed, and leaves the version there is" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-ready-")?
+        defer tmp.close() ?? ()
+        let store = ready_store(tmp.path())
+        place_old(store)?
+        let good = pack(manifest_of("remind", ready_version()), "{}")?
+
+        assert (try store.install_ready("weather")) is .Err(.NotReady { .. })
+        // Nothing published at all.
+        assert (try store.install_ready("remind")) is .Err(.Download { .. })
+        publish(good, "0".repeat(64))
+        assert (try store.install_ready("remind")) is .Err(.Download { detail, .. }) && detail.contains("checksum")
+        // The release has no archive of mail, neither for this system nor for others.
+        assert (try store.install_ready("mail")) is .Err(.Download { detail, .. }) && detail.contains("has no plugin-mail-")
+        for (name, version) in [("mail", ready_version()), ("remind", "9.9.9")] {
+            publish(pack(manifest_of(name, version), "{}")?)
+            assert (try store.install_ready("remind")) is .Err(.Download { detail, .. }) && detail.contains("it holds")
+        }
+        publish(std.bytes.of_str("not an archive"))
+        assert (try store.install_ready("remind")) is .Err(.Download { .. })
+        publish(pack(manifest_of("remind", ready_version()), r#"{"error":"needs a program"}"#)?)
+        assert (try store.install_ready("remind")) is .Err(.CheckFailed { .. })
+        let kept = store.get("remind")?
+        assert kept.active_version == 1 && kept.versions == [1]
+    }
+}
+
+test "an update keeps settings and data, and can be undone and offered again" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-ready-")?
+        defer tmp.close() ?? ()
+        let store = ready_store(tmp.path())
+        place_old(store)?
+        store.config_set("remind", "email", "a@b.c")?
+        std.sys.Fs.make_dir_all(tmp.join("plugins/remind/data")?)?
+        std.sys.write_text(tmp.join("plugins/remind/data/book")?, "mine")?
+        publish(pack(manifest_of("remind", ready_version()), "{}")?)
+
+        let offered = find_offers(store.survey()?).updates
+        assert offered == [PluginUpdate { name: "remind", active: 1, version: ready_version() }]
+        let p = store.install_ready("remind", .Only { active: .Some(1) })?
+        assert p.active_version == 2 && p.previous_version == .Some(1)
+        assert store.config_list("remind")?[0].value == "a@b.c"
+        assert std.sys.Fs.read_text(tmp.join("plugins/remind/data/book")?)? == "mine"
+        assert store.rollback("remind")?.active_version == 1
+        assert find_offers(store.survey()?).updates == offered
+    }
+}
+
+test "a plugin that the owner wrote, copied or changed is never offered an update" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-ready-")?
+        defer tmp.close() ?? ()
+        let store = ready_store(tmp.path())
+        place_old(store)?
+        let dir = store.get("remind")?.active_dir
+        assert find_offers(store.survey()?).updates.len() == 1
+
+        // Changed in place, added to, or with a record that is gone.
+        let extra = std.path.join(dir, "notes")
+        std.sys.write_text(extra, "x")?
+        assert find_offers(store.survey()?).updates.is_empty()
+        std.sys.Fs.remove(extra)?
+        assert find_offers(store.survey()?).updates.len() == 1
+        write_executable(std.path.join(dir, "run"), shell(r#"{"text":"mine"}"#))?
+        assert find_offers(store.survey()?).updates.is_empty()
+
+        // A copy brings the record along, and is still the owner's.
+        let copy = tmp.join("copy")?
+        place_old(ready_store(tmp.join("other")?))?
+        let made = std.sys.Process.run_status(std.sys.argv_command(["cp", "-R", tmp.join("other/plugins/remind/versions/1")?, copy.clone()]))?
+        assert made.status is .Code { code: 0u8 } && std.sys.Fs.exists(std.path.join(copy, core.RELEASE_RECORD))?
+        assert store.install(copy)?.active_version == 2
+        assert !is_from_release(store.get("remind")?.active_dir) && find_offers(store.survey()?).updates.is_empty()
+
+        // Off or damaged, it is still there.
+        store.switch_off("remind")?
+        let offers = find_offers(store.survey()?)
+        assert offers.updates.is_empty() && !offers.others.any({ p => p.name == "remind" })
+    }
+}
+
+test "an update that was overtaken by a version of the owner's leaves it alone" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-ready-")?
+        defer tmp.close() ?? ()
+        let store = ready_store(tmp.path())
+        place_old(store)?
+        publish(pack(manifest_of("remind", ready_version()), "{}")?)
+        let own = tmp.join("own")?
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.write_text(std.path.join(own, "plugin.json"), manifest_of("remind", "0.0.2"))?
+        write_executable(std.path.join(own, "run"), shell("{}"))?
+        let _ = store.install(own)?
+        for over in [core.Over.Only { active: .Some(1) }, .Only { active: .None }] {
+            assert (try store.install_ready("remind", over)) is .Err(.Overtaken { .. })
+        }
+        assert store.get("remind")?.active_version == 2
+        // Asked for by name it replaces it, and the owner's is one step back.
+        assert store.install_ready("remind")?.previous_version == .Some(2)
+    }
+}
+
+test "what a killed install left behind does not stop the next one" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-ready-")?
+        defer tmp.close() ?? ()
+        let store = ready_store(tmp.path())
+        std.sys.Fs.make_dir_all(tmp.join("plugins/.fetched/run")?)?
+        std.sys.write_text(tmp.join("plugins/.fetched/plugin.json")?, "{")?
+        publish(pack(manifest_of("remind", ready_version()), "{}")?)
+        assert store.install_ready("remind")?.active_version == 1
+    }
+}
