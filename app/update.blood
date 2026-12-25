@@ -113,25 +113,34 @@ priv fn write_executable(path: str, data: [u8]) needs { std.sys.Fs } fails { Upd
     }
 }
 
-priv fn verify_staged_version(stage_path: str, expected: core.SemVer) needs { std.sys.Process } fails { UpdateError } {
-    let cmd = std.sys.command(stage_path)
+/// Asks the binary at `path` which version it is. Proves that it starts on this machine.
+priv fn version_of(path: str) -> core.SemVer needs { std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.command(path)
     std.sys.arg(mut cmd, "version")
     std.sys.timeout(mut cmd, VERIFY_TIMEOUT_NS)
     let out = try { std.sys.Process.run_status(cmd)? } catch {
-        e => fail .VerifyExec { detail: "failed to run staged binary: ${e.kind.message()}" }
-    }
-    if out.timed_out {
-        fail .VerifyExec { detail: "staged binary version check timed out" }
+        e => fail .VerifyExec { detail: "${path} does not run: ${e.kind.message()}" }
     }
     if !(out.status is .Code { code: 0u8 }) {
-        fail .VerifyExec { detail: "staged binary exited abnormally during version check" }
+        fail .VerifyExec { detail: "${path} fails when asked for its version: ${out.status}" }
     }
-    let reported = try { core.parse_version_output(out.stdout)? } catch {
-        e => fail .VerifyExec { detail: "unparseable version output: ${describe_release_error(e)}" }
+    try { core.parse_version_output(out.stdout)? } catch {
+        e => fail .VerifyExec { detail: "${path} answers with something that is no version: ${describe_release_error(e)}" }
     }
-    if reported != expected {
-        fail .VersionMismatch { expected: expected.format(), actual: reported.format() }
+}
+
+/// One update or rollback at a time: the daemon and a terminal can both start one, and the names of
+/// the files on the way are fixed, so that a killed update leaves nothing the next one does not reuse.
+priv fn lock_binary(installed_path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { UpdateError } {
+    std.sys.Fs.lock_path(installed_path) catch {
+        e => fail .Io { detail: "lock ${installed_path}: ${e.kind.message()}" }
     }
+}
+
+/// Whether the file at `path` has this checksum. A file that cannot be read has not.
+priv fn has_sha(path: str, sha: str) -> bool needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_BINARY_BYTES)).ok() ?? return false
+    core.sha256_hex(std.crypto.sha256(bytes.view_of())) == sha
 }
 
 /// Checks GitHub for the latest `bbot` release and compares it with `current_version`.
@@ -179,10 +188,21 @@ pub fn apply(installed_path: str, release: core.Release) -> UpdateResult needs {
         e => fail .Io { detail: "create directory ${dir}: ${e.kind.message()}" }
     }
 
-    let pid = std.sys.Process.pid()
-    let stage_path = "${installed_path}.new.${pid}"
+    let stage_path = "${installed_path}.new"
     let previous_path = "${installed_path}.previous"
-    let backup_tmp = "${installed_path}.prev.${pid}"
+    let backup_tmp = "${installed_path}.previous.new"
+    let done = UpdateResult {
+        installed_path: installed_path.clone(),
+        previous_path: previous_path.clone(),
+        version: release.version.clone(),
+        tag: release.tag.clone(),
+        notes: release.notes.clone(),
+    }
+
+    let lk = lock_binary(installed_path)?
+    defer std.sys.Fs.Lock.release(move lk)
+    // Installing it twice would make it its own previous version, and there would be no way back.
+    if has_sha(installed_path, expected_sha) { return done }
 
     write_executable(stage_path, bin_bytes.view_of())?
     errdefer {
@@ -190,7 +210,10 @@ pub fn apply(installed_path: str, release: core.Release) -> UpdateResult needs {
         remove_best_effort(backup_tmp)
     }
 
-    verify_staged_version(stage_path, release.version)?
+    let reported = version_of(stage_path)?
+    if reported != release.version {
+        fail .VersionMismatch { expected: release.version.format(), actual: reported.format() }
+    }
 
     // Back up the running binary before renaming the new one in, so `installed_path` is never absent.
     let had_existing = try { std.sys.Fs.exists(installed_path)? } catch {
@@ -198,65 +221,53 @@ pub fn apply(installed_path: str, release: core.Release) -> UpdateResult needs {
     }
     if had_existing {
         remove_best_effort(backup_tmp)
-        let _ = try { std.sys.Fs.copy_file(installed_path, backup_tmp)? } catch {
+        // A second name for the same file: it needs no space and cannot end up half written.
+        try {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(installed_path), std.path.OsPath.from_str(backup_tmp))?
+        } catch {
             e => fail .Io { detail: "backup ${installed_path}: ${e.kind.message()}" }
         }
         try { std.sys.Fs.rename(backup_tmp, previous_path)? } catch {
             e => fail .Io { detail: "publish backup ${previous_path}: ${e.kind.message()}" }
         }
+        // Renaming one name of a file over another name of the same file does nothing. That is what they
+        // are when an earlier update was killed right after its backup.
+        remove_best_effort(backup_tmp)
     }
 
     try { std.sys.Fs.rename(stage_path, installed_path)? } catch {
         e => fail .Io { detail: "install ${installed_path}: ${e.kind.message()}" }
     }
 
-    UpdateResult {
-        installed_path: installed_path.clone(),
-        previous_path,
-        version: release.version.clone(),
-        tag: release.tag.clone(),
-        notes: release.notes.clone(),
-    }
+    done
 }
 
-/// Atomically swaps `<installed_path>.previous` back to `installed_path`.
-pub fn rollback(installed_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+/// Swaps the installed binary with the one before the last update, in one step. When the new one does
+/// not even start, the old one can do it: `bbot.previous rollback` puts itself back.
+pub fn rollback(bbot: str) -> str needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let installed_path = if bbot.ends_with(".previous") {
+        let path: view str = bbot[0..bbot.len() - 9]
+        path.to_owned()
+    } else {
+        bbot.clone()
+    }
     let previous_path = "${installed_path}.previous"
+    let lk = lock_binary(installed_path)?
+    defer std.sys.Fs.Lock.release(move lk)
     let has_prev = try { std.sys.Fs.exists(previous_path)? } catch {
         e => fail .Io { detail: "stat ${previous_path}: ${e.kind.message()}" }
     }
     if !has_prev {
         fail .NoPrevious { path: previous_path }
     }
+    let _ = version_of(previous_path)?
 
     let has_cur = try { std.sys.Fs.exists(installed_path)? } catch {
         e => fail .Io { detail: "stat ${installed_path}: ${e.kind.message()}" }
     }
-    if !has_cur {
-        try { std.sys.Fs.rename(previous_path, installed_path)? } catch {
-            e => fail .Io { detail: "restore ${installed_path}: ${e.kind.message()}" }
-        }
-        return installed_path.clone()
+    let swapped = if has_cur { try std.sys.Fs.exchange(installed_path, previous_path) } else {
+        try std.sys.Fs.rename(previous_path, installed_path)
     }
-
-    // Prefer kernel atomic exchange when supported; fall back to copy + rename so `installed_path` is never missing.
-    if (try std.sys.Fs.exchange(installed_path, previous_path)) is .Ok(_) {
-        return installed_path.clone()
-    }
-
-    let pid = std.sys.Process.pid()
-    let tmp_cur = "${installed_path}.rollback.${pid}"
-    remove_best_effort(tmp_cur)
-    errdefer { remove_best_effort(tmp_cur) }
-
-    let _ = try { std.sys.Fs.copy_file(installed_path, tmp_cur)? } catch {
-        e => fail .Io { detail: "save current ${installed_path}: ${e.kind.message()}" }
-    }
-    try { std.sys.Fs.rename(previous_path, installed_path)? } catch {
-        e => fail .Io { detail: "swap ${previous_path} -> ${installed_path}: ${e.kind.message()}" }
-    }
-    if (try std.sys.Fs.rename(tmp_cur, previous_path)) is .Err(_) {
-        remove_best_effort(tmp_cur)
-    }
-    installed_path.clone()
+    if swapped is .Err(e) { fail .Io { detail: "restore ${installed_path}: ${e.kind.message()}" } }
+    installed_path
 }
