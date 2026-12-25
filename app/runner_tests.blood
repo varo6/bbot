@@ -345,3 +345,18 @@ test "runner honors cwd and decodes on-disk core/testdata fixtures" {
         ]
     }
 }
+
+test "a process the agent left behind does not hold the turn open" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for redirect in ["", ">/dev/null"] {
+            let script = "sleep 60 $redirect & printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}\\n'"
+            let ends: u64 = 0
+            let started = std.sys.Clock.now()
+            run_turn(.Claude, sh_inv(script, "", ""), .None) { move ev =>
+                if ev is .Done { ends += 1 }
+            }
+            assert ends == 1
+            assert std.sys.Clock.now() - started < 20_000_000_000
+        }
+    }
+}

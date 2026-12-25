@@ -6,7 +6,11 @@ namespace app
 pub const STDERR_TAIL_BYTES: u64 = 4096
 
 /// Poll slice for checking external `CancelToken`s and flushing buffered stderr.
-priv const READ_POLL_SLICE_NS: u64 = 10_000_000
+priv const READ_POLL_SLICE_NS: u64 = 100_000_000
+
+/// Quiet slices allowed after the agent reported its result. A process it left behind can hold
+/// stdout open forever, and the chat must not wait for it.
+priv const MAX_SLICES_AFTER_END: u64 = 20
 
 /// Spawns `inv` in its own process group, writes `inv.stdin`, decodes stdout into `EngineEvent`s
 /// delivered to `on_event`, drains stderr without deadlocking, stops the whole process group when
@@ -57,6 +61,8 @@ priv fn run_turn_bounded(
     let dec = core.Decoder.with_max_line(engine, max_line_bytes)
     let terminal_emitted = false
     let cancelled = false
+    let lingering = false
+    let slices_after_end: u64 = 0
     let io_err: Option<std.sys.IoError> = .None
     let stderr_tail = std.bytes.Bytes.new()
     let out_chunk = std.bytes.Bytes.new()
@@ -109,6 +115,11 @@ priv fn run_turn_bounded(
                 }
                 .Err(e) => {
                     if e.kind is .TimedOut {
+                        if terminal_emitted { slices_after_end += 1 }
+                        if slices_after_end > MAX_SLICES_AFTER_END {
+                            lingering = true
+                            break
+                        }
                         continue
                     }
                     if e.is_interrupted() && is_cancelled(cancel) {
@@ -120,6 +131,11 @@ priv fn run_turn_bounded(
                 }
             }
         }
+    }
+
+    if lingering {
+        child.abort()
+        return
     }
 
     // Flush any final line without a trailing newline and finish draining stderr.
@@ -242,6 +258,7 @@ priv fn drain_stderr_until_eof(
     mut scratch: std.bytes.Bytes,
     mut tail: std.bytes.Bytes,
 ) needs { std.tasks.Tasks } {
+    let quiet: u64 = 0
     loop {
         if is_cancelled(cancel) {
             cancelled = true
@@ -258,6 +275,8 @@ priv fn drain_stderr_until_eof(
             .Ok(_) => append_tail(mut tail, scratch.view_of(), STDERR_TAIL_BYTES)
             .Err(e) => {
                 if e.kind is .TimedOut {
+                    quiet += 1
+                    if quiet > MAX_SLICES_AFTER_END { break }
                     continue
                 }
                 if e.is_interrupted() && is_cancelled(cancel) {
