@@ -58,6 +58,7 @@ These are in this repository, and each has a README. None is part of the core:
 |---|---|
 | [remind](plugins/remind/README.md) | Reminders, and work that the agent does at a time or every so often |
 | [memory](plugins/memory/README.md) | Remembers facts about you across conversations, and keeps documents such as your CV with their versions |
+| [watch](plugins/watch/README.md) | Says how the machine is, and warns you when a disk fills up, a service fails or a website goes down |
 | [mail](plugins/mail/README.md) | Reads and sends mail over IMAP and SMTP |
 
 From a copy of this repository, `bbot plugin install plugins/remind` installs one.
