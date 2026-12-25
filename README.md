@@ -19,7 +19,7 @@ You need:
 - Linux x86-64 with glibc 2.35 or later and a processor with AVX2.
 - At least one of `claude`, `codex` or `agy`, installed and signed in.
 - A bot token from [@BotFather](https://t.me/BotFather).
-- To let it write plugins in Blood: [Blood](https://github.com/anomalyco/blood) 0.0.23 and clang 16 or later. Plugins in other languages do not need them.
+- For the plugins below, and to let it write its own in Blood: [Blood](https://github.com/anomalyco/blood) 0.0.23 and clang 16 or later, both on your `PATH` when you run the installer. Plugins in other languages do not need them.
 
 ## Install
 
@@ -62,7 +62,15 @@ These are in this repository, and each has a README. None is part of the core:
 | [voice](plugins/voice/README.md) | Understands your voice notes, turned into text on your own machine |
 | [mail](plugins/mail/README.md) | Reads and sends mail over IMAP and SMTP |
 
-From a copy of this repository, `bbot plugin install plugins/remind` installs one.
+The installer does not bring them. Get a copy of this repository and install the ones you want:
+
+```sh
+git clone https://github.com/varo6/bbot.git && cd bbot
+bbot plugin install plugins/remind
+bbot plugin install plugins/memory
+```
+
+They work from the next message on, without a restart.
 
 Ask for one that is not there:
 
