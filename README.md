@@ -102,6 +102,13 @@ wsl --install -d Ubuntu-24.04
 
 Open Ubuntu and follow the four steps above in it. Install and sign in to your agents there too: `bbot doctor` must not show one under `/mnt/c`, because that is the Windows version.
 
+By default that Linux takes 700 MB to 1 GB of memory, though bbot uses only 6 MB of it. These lines leave out what it needs to show windows, and keep it from growing beyond 2 GB. They count for every Linux you have in WSL. If the file is already there, add them to it by hand:
+
+```powershell
+"[wsl2]", "guiApplications=false", "memory=2GB" | Out-File "$env:USERPROFILE\.wslconfig" -Encoding ascii -NoClobber
+wsl --shutdown
+```
+
 Windows stops Ubuntu seconds after you close its last window, and bbot with it. This task keeps it running without a window and starts it with Windows, before you sign in. Paste it into PowerShell as administrator:
 
 ```powershell
@@ -114,7 +121,7 @@ Start-ScheduledTask bbot
 
 After `wsl --shutdown`, run `Start-ScheduledTask bbot` again. bbot does not answer while the computer sleeps. To undo it: `Unregister-ScheduledTask bbot`.
 
-The agents can also reach your Windows files, under `/mnt/c`. The Linux machine takes about 800 MB of memory while it runs.
+The agents can also reach your Windows files, under `/mnt/c`. With the lines above, the Linux machine takes about 400 MB of memory at rest, and gives back what a busy agent used after a few minutes.
 
 </details>
 
