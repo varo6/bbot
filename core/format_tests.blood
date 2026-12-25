@@ -1,0 +1,261 @@
+namespace core
+
+/// Independent strict validator for Telegram's HTML subset:
+/// checks balanced tags, allowed tag names/attributes, and valid escaping of `<` / `>` / `&`.
+priv fn is_valid_telegram_html(html: str) -> bool {
+    let b: [u8] = html
+    let n: u64 = b.len()
+    let stack: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == '<' {
+            let j: u64 = i + 1u64
+            while j < n && b[j] != '>' {
+                if b[j] == '<' { return false }
+                j += 1u64
+            }
+            if j >= n { return false }
+            let inner_v: view str = html[(i + 1u64)..j]
+            let inner: str = inner_v.to_owned()
+            if inner.is_empty() { return false }
+            if inner.starts_with("/") {
+                let name_v: view str = inner[1u64..inner.len()]
+                let name: str = name_v.to_owned()
+                if stack.is_empty() { return false }
+                let top_idx: u64 = stack.len() - 1u64
+                if stack[top_idx] != name { return false }
+                stack.truncate(top_idx)
+            } else {
+                if inner == "b" || inner == "i" || inner == "s" || inner == "code"
+                    || inner == "pre" || inner == "blockquote"
+                {
+                    stack.push(inner)
+                } else if inner.starts_with("code class=\"language-") && inner.ends_with("\"") {
+                    stack.push("code")
+                } else if inner.starts_with("a href=\"") && inner.ends_with("\"") {
+                    // Make sure there are no unescaped quotes inside href.
+                    let href_v: view str = inner[8u64..(inner.len() - 1u64)]
+                    if href_v.contains("\"") { return false }
+                    stack.push("a")
+                } else {
+                    return false
+                }
+            }
+            i = j + 1u64
+        } else if b[i] == '>' {
+            // Unescaped `>` outside a tag.
+            return false
+        } else if b[i] == '&' {
+            let tail: view str = html[i..n]
+            if tail.starts_with("&amp;") { i += 5u64 }
+            else if tail.starts_with("&lt;") { i += 4u64 }
+            else if tail.starts_with("&gt;") { i += 4u64 }
+            else if tail.starts_with("&quot;") { i += 6u64 }
+            else { return false }
+        } else {
+            i += 1u64
+        }
+    }
+    stack.is_empty()
+}
+
+/// Extracts all non-newline characters from plain text to verify splitting loses no text.
+priv fn strip_newlines(s: str) -> str {
+    let out: str = ""
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] != '\n' && b[i] != '\r' {
+            let step: u64 = std.text.scalar_len(b[i])
+            let next: u64 = if i + step <= b.len() { i + step } else { b.len() }
+            if s.is_char_boundary(i) && s.is_char_boundary(next) {
+                let seg: view str = s[i..next]
+                out.push(seg)
+            }
+        }
+    }
+    out
+}
+
+test "markdown inline formatting: bold, italic, strike, code, links, escaping" {
+    assert markdown_to_html("**bold** and __also bold__") == "<b>bold</b> and <b>also bold</b>"
+    assert markdown_to_html("*italic* and _also italic_") == "<i>italic</i> and <i>also italic</i>"
+    assert markdown_to_html("foo_bar_baz stays literal") == "foo_bar_baz stays literal"
+    assert markdown_to_html("***bold italic***") == "<b><i>bold italic</i></b>"
+    assert markdown_to_html("~~strike~~") == "<s>strike</s>"
+    assert markdown_to_html("`a < b & c > d`") == "<code>a &lt; b &amp; c &gt; d</code>"
+    assert markdown_to_html("[docs](https://example.com/a?x=1&y=2)") == "<a href=\"https://example.com/a?x=1&amp;y=2\">docs</a>"
+    assert markdown_to_html("[bad](javascript:alert(1))") == "[bad](javascript:alert(1))"
+    assert markdown_to_html("<script>x & y</script>") == "&lt;script&gt;x &amp; y&lt;/script&gt;"
+    assert markdown_to_html("\\*not italic\\*") == "*not italic*"
+}
+
+test "markdown blocks: headings, lists, blockquotes, fenced code, tables" {
+    assert markdown_to_html("# Heading One") == "<b>Heading One</b>"
+    assert markdown_to_html("### Sub *heading* ###") == "<b>Sub <i>heading</i></b>"
+    assert markdown_to_html("- alpha\n- **beta**\n  * nested") == "• alpha\n• <b>beta</b>\n  • nested"
+    assert markdown_to_html("1. first\n2. second") == "1. first\n2. second"
+    assert markdown_to_html("> quoted *line*\n> second line") == "<blockquote>quoted <i>line</i>\nsecond line</blockquote>"
+    assert markdown_to_html("```rust\nfn main() { let x = 1 < 2; }\n```") == "<pre><code class=\"language-rust\">fn main() { let x = 1 &lt; 2; }</code></pre>"
+    assert markdown_to_html("```\nplain code\n```") == "<pre>plain code</pre>"
+
+    let tbl: str = "| Name | Value |\n| --- | ---: |\n| a | 1 |\n| long | 200 |"
+    let rendered_tbl: str = markdown_to_html(tbl)
+    assert rendered_tbl.starts_with("<pre>")
+    assert rendered_tbl.ends_with("</pre>")
+    assert is_valid_telegram_html(rendered_tbl)
+    assert rendered_tbl.contains("Name") && rendered_tbl.contains("long") && rendered_tbl.contains("200")
+}
+
+test "streaming unfinished fences and markers stay balanced" {
+    let s1: str = markdown_to_html("Here is code:\n```python\ndef f(x):\n    return x < 3")
+    assert is_valid_telegram_html(s1)
+    assert s1.contains("<pre><code class=\"language-python\">")
+    assert s1.ends_with("</code></pre>")
+
+    let s2: str = markdown_to_html("**unclosed bold and `unclosed code and [unclosed](https://a.b")
+    assert is_valid_telegram_html(s2)
+}
+
+test "telegram_html_len counts UTF-16 code units after entity parsing" {
+    // Tags cost 0; `&amp;` costs 1; ASCII costs 1; emoji U+1F680 costs 2 UTF-16 units.
+    assert telegram_html_len("<b>hi</b>") == 2u64
+    assert telegram_html_len("<code>a &lt; b &amp; c &gt; d</code>") == 13u64
+    assert telegram_html_len("🚀") == 2u64
+    assert telegram_html_len("<b>a🚀b</b>") == 4u64
+    assert telegram_html_len("<a href=\"https://example.com/very/long/url\">go</a>") == 2u64
+}
+
+test "split_message prefers paragraph boundaries and reopens code fences" {
+    let md: str = "First paragraph.\n\nSecond paragraph.\n\nThird paragraph."
+    let parts: Vec<str> = split_message(md, 25u64)
+    assert parts.len() == 3u64
+    assert parts[0] == "First paragraph."
+    assert parts[1] == "Second paragraph."
+    assert parts[2] == "Third paragraph."
+
+    let code_md: str = "```blood\nline one\nline two\nline three\nline four\n```"
+    let code_parts: Vec<str> = split_message(code_md, 20u64)
+    assert code_parts.len() >= 2u64
+    for p in code_parts {
+        assert is_valid_telegram_html(p)
+        assert telegram_html_len(p) <= 20u64
+        assert p.starts_with("<pre><code class=\"language-blood\">")
+        assert p.ends_with("</code></pre>")
+    }
+}
+
+test "split_message handles oversized single line and emoji surrogate pairs" {
+    let repeated: str = ""
+    for _ in 0u64..15u64 { repeated.push("word🚀 ") }
+    let md: str = "**${repeated.trim()}**"
+    let parts: Vec<str> = split_message(md, 20u64)
+    assert parts.len() >= 4u64
+    let joined: str = ""
+    for p in parts {
+        assert is_valid_telegram_html(p)
+        assert telegram_html_len(p) <= 20u64
+        joined.push(telegram_html_to_plain(p))
+    }
+    assert joined == telegram_html_to_plain(markdown_to_html(md))
+}
+
+test "every prefix of a realistic agent response renders balanced allowed HTML" {
+    let doc: str = """
+# Plan for `app/telegram.blood`
+
+Here is what we'll change in **bbot**:
+
+- Add `Bot.get_updates` with _long polling_ and ~~old~~ new retry logic
+- Support [Telegram Bot API](https://core.telegram.org/bots/api) & `<escaping>`
+- Handle `foo_bar_baz` identifiers safely
+
+> Note: never log tokens like `123:abc` in errors!
+
+| Method | Safe to retry | Notes |
+| --- | --- | --- |
+| getMe | yes | check 401 |
+| sendMessage | no | 429 only |
+
+```blood
+pub fn greet(name: str) -> str {
+    if name.len() > 0 && name != "<none>" {
+        "hello $$name 🚀"
+    } else {
+        "hello"
+    }
+}
+```
+
+Done! ***All checks pass.***
+"""
+
+    let b: [u8] = doc
+    let i: u64 = 0u64
+    while i <= b.len() {
+        if doc.is_char_boundary(i) {
+            let prefix: view str = doc[0u64..i]
+            let html: str = markdown_to_html(prefix.to_owned())
+            assert is_valid_telegram_html(html)
+        }
+        i += 1u64
+    }
+
+    // Also verify splitting the realistic document at several limits preserves all text.
+    let full_plain: str = strip_newlines(telegram_html_to_plain(markdown_to_html(doc)))
+    for limit in [25u64, 60u64, 150u64, 4096u64] {
+        let parts: Vec<str> = split_message(doc, limit)
+        let joined: str = ""
+        for p in parts {
+            assert is_valid_telegram_html(p)
+            assert telegram_html_len(p) <= limit
+            joined.push(strip_newlines(telegram_html_to_plain(p)))
+        }
+        assert joined == full_plain
+    }
+}
+
+test "property: arbitrary UTF-8 renders valid balanced HTML and splits within limit without losing text" {
+    verify.property(verify.TrialOptions { seed: 77u64, trials: 250u64, name: "format_arbitrary_utf8" }) { mut t =>
+        let raw: str = t.utf8(180u64)
+        let html: str = markdown_to_html(raw)
+        if !is_valid_telegram_html(html) { return false }
+
+        let limit: u64 = t.uint_span(4u64, 80u64)
+        let parts: Vec<str> = split_message(raw, limit)
+        let joined: str = ""
+        for p in parts {
+            if !is_valid_telegram_html(p) { return false }
+            if telegram_html_len(p) > limit { return false }
+            joined.push(strip_newlines(telegram_html_to_plain(p)))
+        }
+        joined == strip_newlines(telegram_html_to_plain(html))
+    }
+}
+
+test "property: synthetic markdown documents render valid HTML and split without losing text" {
+    verify.property(verify.TrialOptions { seed: 123u64, trials: 200u64, name: "format_synthetic_md" }) { mut t =>
+        let tokens: Vec<str> = [
+            "hello", "world", "foo_bar", "**", "*", "_", "__", "~~", "`", "```", "```py\n",
+            "\n```\n", "# ", "## ", "> ", "- ", "1. ", "| a | b |\n| - | - |\n| 1 | 2 |\n",
+            "[link](https://example.com)", "<tag>", "&", "🚀", " ", "\n", "\n\n", "\\*"
+        ]
+        let count: u64 = t.uint_span(1u64, 30u64)
+        let doc: str = ""
+        for _ in 0u64..count {
+            let idx: u64 = t.pick(tokens.len())
+            doc.push(tokens[idx])
+        }
+        let html: str = markdown_to_html(doc)
+        if !is_valid_telegram_html(html) { return false }
+
+        let limit: u64 = t.uint_span(6u64, 50u64)
+        let parts: Vec<str> = split_message(doc, limit)
+        let joined: str = ""
+        for p in parts {
+            if !is_valid_telegram_html(p) { return false }
+            if telegram_html_len(p) > limit { return false }
+            joined.push(strip_newlines(telegram_html_to_plain(p)))
+        }
+        joined == strip_newlines(telegram_html_to_plain(html))
+    }
+}
