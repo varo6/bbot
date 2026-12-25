@@ -1,0 +1,2 @@
+{"event":"init","init":{"conversation_id":"conv-agy-err"}}
+{"event":"result","result":{"status":"ERROR","finished_reason":"print_timeout","error":{"message":"Turn timed out"}}}

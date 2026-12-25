@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"sess-claude-err","model":"bad-model"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Model not found."}]},"parent_tool_use_id":null,"session_id":"sess-claude-err","error":"model_not_found","is_api_error_message":true}
+{"type":"result","subtype":"success","is_error":true,"session_id":"sess-claude-err","result":"Model not found."}

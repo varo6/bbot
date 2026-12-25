@@ -1,0 +1,895 @@
+/// Translates `TurnRequest` into a vendor CLI `Invocation` and decodes newline-delimited JSON
+/// output streams from Claude Code, Codex, and Antigravity into uniform `EngineEvent`s.
+namespace core
+
+pub const MAX_TOOL_DETAIL_CHARS: u64 = 120
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 4_194_304
+
+/// Bounds how many unique tool ids a single turn tracks for deduplication.
+priv const MAX_SEEN_TOOLS: u64 = 1024
+
+/// Builds the command line and stdin payload for one agent turn.
+/// The user prompt always goes on `stdin`, never in `args`, so it does not appear in `ps`.
+pub fn invocation(req: TurnRequest) -> Invocation {
+    match req.engine {
+        .Claude => claude_invocation(req)
+        .Codex => codex_invocation(req)
+        .Antigravity => agy_invocation(req)
+    }
+}
+
+priv fn claude_invocation(req: TurnRequest) -> Invocation {
+    let args: Vec<str> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--dangerously-skip-permissions",
+    ]
+    if !req.system.is_empty() {
+        args.push("--append-system-prompt")
+        args.push(req.system.clone())
+    }
+    if !req.session.is_empty() {
+        args.push("--resume")
+        args.push(req.session.clone())
+    }
+    if !req.model.is_empty() {
+        args.push("--model")
+        args.push(req.model.clone())
+    }
+    if !req.effort.is_empty() {
+        args.push("--effort")
+        args.push(req.effort.clone())
+    }
+    Invocation {
+        program: "claude",
+        args,
+        stdin: req.prompt.clone(),
+        cwd: req.cwd.clone(),
+    }
+}
+
+priv fn codex_invocation(req: TurnRequest) -> Invocation {
+    let args: Vec<str> = ["exec"]
+    if !req.session.is_empty() {
+        args.push("resume")
+    }
+    args.push("--json")
+    args.push("--skip-git-repo-check")
+    args.push("--dangerously-bypass-approvals-and-sandbox")
+    if !req.model.is_empty() {
+        args.push("-m")
+        args.push(req.model.clone())
+    }
+    if !req.effort.is_empty() {
+        args.push("-c")
+        args.push("model_reasoning_effort=${toml_string(req.effort)}")
+    }
+    if !req.system.is_empty() {
+        // Codex has no dedicated system-prompt flag; `-c developer_instructions=<toml-string>`
+        // injects developer-level instructions parsed as TOML.
+        args.push("-c")
+        args.push("developer_instructions=${toml_string(req.system)}")
+    }
+    if !req.session.is_empty() {
+        args.push(req.session.clone())
+    }
+    args.push("-")
+    Invocation {
+        program: "codex",
+        args,
+        stdin: req.prompt.clone(),
+        cwd: req.cwd.clone(),
+    }
+}
+
+priv fn agy_invocation(req: TurnRequest) -> Invocation {
+    let args: Vec<str> = [
+        "--print",
+        "--output-format",
+        "stream-json",
+        "--dangerously-skip-permissions",
+    ]
+    if !req.session.is_empty() {
+        args.push("--conversation")
+        args.push(req.session.clone())
+    }
+    if !req.model.is_empty() {
+        args.push("--model")
+        args.push(req.model.clone())
+    }
+    if !req.effort.is_empty() {
+        args.push("--effort")
+        args.push(req.effort.clone())
+    }
+    // Antigravity has no system-prompt flag; prepend system text on the first turn only.
+    let stdin = if req.session.is_empty() && !req.system.is_empty() {
+        if req.prompt.is_empty() {
+            req.system.clone()
+        } else {
+            "${req.system}\n\n${req.prompt}"
+        }
+    } else {
+        req.prompt.clone()
+    }
+    Invocation {
+        program: "agy",
+        args,
+        stdin,
+        cwd: req.cwd.clone(),
+    }
+}
+
+/// Encodes `s` as a TOML 1.0 basic string. RFC 8259 JSON strings with DEL (0x7f) escaped are
+/// valid TOML basic strings for every UTF-8 input.
+priv fn toml_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(
+        mut out,
+        s,
+        std.json.PutStrOptions { escape_del: true, escape_non_ascii: false },
+    )
+    out.to_str() ?? "\"\""
+}
+
+/// Per-turn stateful decoder converting an engine's JSONL output stream into `EngineEvent`s.
+pub struct Decoder {
+    priv engine: Engine
+    priv max_line_bytes: u64
+    priv line_buf: std.bytes.Bytes
+    priv dropping_line: bool
+    priv session_id: str
+    priv saw_text: bool
+    priv finished: bool
+    priv last_error: str
+    priv seen_tools: Vec<str>
+}
+
+pub fn Decoder.new(engine: Engine) -> Decoder {
+    Decoder.with_max_line(engine, DEFAULT_MAX_LINE_BYTES)
+}
+
+pub fn Decoder.with_max_line(engine: Engine, max_line_bytes: u64) -> Decoder {
+    Decoder {
+        engine,
+        max_line_bytes,
+        line_buf: std.bytes.Bytes.new(),
+        dropping_line: false,
+        session_id: "",
+        saw_text: false,
+        finished: false,
+        last_error: "",
+        seen_tools: [],
+    }
+}
+
+pub fn Decoder.is_finished(d: Decoder) -> bool { d.finished }
+
+pub fn Decoder.last_error(d: Decoder) -> str { d.last_error.clone() }
+
+/// Decodes a single output line into zero or more `EngineEvent`s.
+/// Unknown event types, invalid JSON, and oversized lines are ignored without trapping.
+pub fn Decoder.decode_line(mut d: Decoder, line: str) -> Vec<EngineEvent> {
+    let out: Vec<EngineEvent> = []
+    let owned = std.bytes.of_str(line)
+    let raw: [u8] = owned.view_of()
+    let end = strip_line_end(raw)
+    if end == 0 || end > d.max_line_bytes {
+        return out
+    }
+    decode_line_bytes(mut d, raw[0..end], mut out)
+    out
+}
+
+/// Feeds an arbitrary chunk of stdout bytes, splitting lines across chunk boundaries and bounding
+/// line length to `max_line_bytes`. Lines exceeding the bound are discarded until the next `\n`.
+pub fn Decoder.decode_bytes(mut d: Decoder, chunk: [u8]) -> Vec<EngineEvent> {
+    let out: Vec<EngineEvent> = []
+    let n = chunk.len
+    let start: u64 = 0
+    for i in 0..n {
+        if chunk[i] == '\n' {
+            let seg = chunk[start..i]
+            if d.dropping_line {
+                d.dropping_line = false
+                d.line_buf.clear()
+            } else if d.line_buf.is_empty() {
+                if seg.len <= d.max_line_bytes {
+                    let end = strip_line_end(seg)
+                    if end > 0 {
+                        decode_line_bytes(mut d, seg[0..end], mut out)
+                    }
+                }
+            } else {
+                let room = if d.line_buf.len() <= d.max_line_bytes {
+                    d.max_line_bytes - d.line_buf.len()
+                } else {
+                    0
+                }
+                if seg.len <= room {
+                    if seg.len > 0 {
+                        d.line_buf.push_bytes(seg)
+                    }
+                    let view = d.line_buf.view_of()
+                    let end = strip_line_end(view)
+                    if end > 0 {
+                        decode_line_bytes(mut d, view[0..end], mut out)
+                    }
+                }
+                d.line_buf.clear()
+            }
+            start = i + 1
+        }
+    }
+    if start < n {
+        let tail = chunk[start..n]
+        if !d.dropping_line {
+            let room = if d.line_buf.len() <= d.max_line_bytes {
+                d.max_line_bytes - d.line_buf.len()
+            } else {
+                0
+            }
+            if tail.len > room {
+                d.line_buf.clear()
+                d.dropping_line = true
+            } else {
+                d.line_buf.push_bytes(tail)
+            }
+        }
+    }
+    out
+}
+
+/// Flushes any final line buffered without a trailing newline at EOF.
+pub fn Decoder.finish_bytes(mut d: Decoder) -> Vec<EngineEvent> {
+    let out: Vec<EngineEvent> = []
+    if d.dropping_line {
+        d.dropping_line = false
+        d.line_buf.clear()
+        return out
+    }
+    if !d.line_buf.is_empty() {
+        let view = d.line_buf.view_of()
+        let end = strip_line_end(view)
+        if end > 0 {
+            decode_line_bytes(mut d, view[0..end], mut out)
+        }
+        d.line_buf.clear()
+    }
+    out
+}
+
+priv fn strip_line_end(bytes: [u8]) -> u64 {
+    let end = bytes.len
+    while end > 0 {
+        let b = bytes[end - 1]
+        if b == '\n' || b == '\r' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    end
+}
+
+priv fn decode_line_bytes(mut d: Decoder, raw: [u8], mut out: Vec<EngineEvent>) {
+    // Trim leading/trailing ASCII whitespace before parsing.
+    let lo: u64 = 0
+    let hi: u64 = raw.len
+    while lo < hi && is_ascii_ws(raw[lo]) {
+        lo += 1
+    }
+    while hi > lo && is_ascii_ws(raw[hi - 1]) {
+        hi -= 1
+    }
+    if lo >= hi || raw[lo] != '{' {
+        return
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse_bytes(raw[lo..hi])?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(root) = parsed else { return }
+    if !root.is_object() {
+        return
+    }
+    match d.engine {
+        .Claude => decode_claude(mut d, root, mut out)
+        .Codex => decode_codex(mut d, root, mut out)
+        .Antigravity => decode_agy(mut d, root, mut out)
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn record_session(mut d: Decoder, id: str, mut out: Vec<EngineEvent>) {
+    if id.is_empty() || id == d.session_id {
+        return
+    }
+    d.session_id = id.clone()
+    out.push(.Session { id: id.clone() })
+}
+
+priv fn record_tool_once(mut d: Decoder, key: str, name: str, detail: str, mut out: Vec<EngineEvent>) {
+    if name.is_empty() {
+        return
+    }
+    if !key.is_empty() {
+        if d.seen_tools.contains(key) {
+            return
+        }
+        if d.seen_tools.len() < MAX_SEEN_TOOLS {
+            d.seen_tools.push(key.clone())
+        }
+    }
+    out.push(.Tool { name: name.clone(), detail: detail.clone() })
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(f) {
+        if f.as_str_view() is .Some(s) {
+            return s.to_owned()
+        }
+    }
+    ""
+}
+
+priv fn field_bool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(f) {
+        if f.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    false
+}
+
+priv fn has_non_null_field(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(f) {
+        !f.is_null()
+    } else {
+        false
+    }
+}
+
+priv fn extract_error_field(v: std.json.Value) -> str {
+    if v.get_view("error") is .Some(err) {
+        if err.as_str_view() is .Some(s) {
+            return s.to_owned()
+        }
+        if err.is_object() {
+            let msg = field_str(err, "message")
+            if !msg.is_empty() {
+                return msg
+            }
+        }
+    }
+    ""
+}
+
+priv fn extract_errors_array(v: std.json.Value) -> str {
+    let .Some(errs) = v.get_view("errors") else { return "" }
+    if !errs.is_array() {
+        return ""
+    }
+    let parts: Vec<str> = []
+    for i in 0..errs.len() {
+        if errs.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(s) && !s.is_empty() {
+                parts.push(s.to_owned())
+            } else if item.is_object() {
+                let m = field_str(item, "message")
+                if !m.is_empty() {
+                    parts.push(m)
+                }
+            }
+        }
+    }
+    if parts.is_empty() { "" } else { std.text.join(parts, "; ") }
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code decoder
+// ---------------------------------------------------------------------------
+
+priv fn decode_claude(mut d: Decoder, root: std.json.Value, mut out: Vec<EngineEvent>) {
+    // Subagent messages carry a non-null parent_tool_use_id and must not leak into the reply.
+    if has_non_null_field(root, "parent_tool_use_id") {
+        return
+    }
+    let sid = field_str(root, "session_id")
+    record_session(mut d, sid, mut out)
+
+    let kind = field_str(root, "type")
+    if kind == "stream_event" {
+        decode_claude_stream_event(mut d, root, mut out)
+    } else if kind == "assistant" {
+        decode_claude_assistant(mut d, root, mut out)
+    } else if kind == "result" {
+        decode_claude_result(mut d, root, mut out)
+    }
+}
+
+priv fn decode_claude_stream_event(mut d: Decoder, root: std.json.Value, mut out: Vec<EngineEvent>) {
+    let .Some(ev) = root.get_view("event") else { return }
+    if field_str(ev, "type") != "content_block_delta" {
+        return
+    }
+    let .Some(delta) = ev.get_view("delta") else { return }
+    if field_str(delta, "type") != "text_delta" {
+        return
+    }
+    let text = field_str(delta, "text")
+    if !text.is_empty() {
+        d.saw_text = true
+        out.push(.Delta { text })
+    }
+}
+
+priv fn decode_claude_assistant(mut d: Decoder, root: std.json.Value, mut out: Vec<EngineEvent>) {
+    let is_api_err = field_bool(root, "is_api_error_message")
+    let .Some(msg) = root.get_view("message") else { return }
+    let .Some(content) = msg.get_view("content") else { return }
+    if !content.is_array() {
+        return
+    }
+    let combined = std.bytes.Bytes.new()
+    for i in 0..content.len() {
+        let .Some(block) = content.at_view(i) else { continue }
+        let btype = field_str(block, "type")
+        if btype == "text" {
+            let text = field_str(block, "text")
+            if !text.is_empty() {
+                combined.push_str(text)
+            }
+        } else if btype == "tool_use" && !is_api_err {
+            let name = field_str(block, "name")
+            let id = field_str(block, "id")
+            let detail = if block.get_view("input") is .Some(inp) {
+                summarize_tool_value(inp)
+            } else {
+                ""
+            }
+            record_tool_once(mut d, id, name, detail, mut out)
+        }
+    }
+    let text = combined.to_str() ?? ""
+    if !text.is_empty() {
+        if is_api_err {
+            d.last_error = text
+        } else {
+            d.saw_text = true
+            out.push(.Message { text })
+        }
+    }
+}
+
+priv fn decode_claude_result(mut d: Decoder, root: std.json.Value, mut out: Vec<EngineEvent>) {
+    if d.finished {
+        return
+    }
+    let is_err = field_bool(root, "is_error")
+    let subtype = field_str(root, "subtype")
+    let failed = is_err || (!subtype.is_empty() && subtype != "success")
+    if failed {
+        let msg = first_non_empty([
+            field_str(root, "result"),
+            extract_errors_array(root),
+            extract_error_field(root),
+            d.last_error.clone(),
+            subtype,
+            "claude turn failed",
+        ])
+        d.finished = true
+        out.push(.Failed { message: msg })
+        return
+    }
+    if !d.saw_text {
+        let res = field_str(root, "result")
+        if !res.is_empty() {
+            d.saw_text = true
+            out.push(.Message { text: res })
+        }
+    }
+    d.finished = true
+    out.push(.Done)
+}
+
+// ---------------------------------------------------------------------------
+// Codex decoder
+// ---------------------------------------------------------------------------
+
+priv fn decode_codex(mut d: Decoder, root: std.json.Value, mut out: Vec<EngineEvent>) {
+    let kind = field_str(root, "type")
+    if kind == "thread.started" {
+        record_session(mut d, field_str(root, "thread_id"), mut out)
+    } else if kind == "item.started" {
+        decode_codex_item(mut d, root, false, mut out)
+    } else if kind == "item.completed" {
+        decode_codex_item(mut d, root, true, mut out)
+    } else if kind == "error" {
+        // Codex emits a top-level `error` right before `turn.failed`. Save the message so we
+        // emit a single `Failed` on `turn.failed` (or when the runner sees EOF without it).
+        let msg = first_non_empty([field_str(root, "message"), extract_error_field(root)])
+        if !msg.is_empty() {
+            d.last_error = msg
+        }
+    } else if kind == "turn.completed" {
+        if !d.finished {
+            d.finished = true
+            out.push(.Done)
+        }
+    } else if kind == "turn.failed" {
+        if !d.finished {
+            let msg = first_non_empty([
+                extract_error_field(root),
+                field_str(root, "message"),
+                d.last_error.clone(),
+                "codex turn failed",
+            ])
+            d.finished = true
+            out.push(.Failed { message: msg })
+        }
+    }
+}
+
+priv fn decode_codex_item(mut d: Decoder, root: std.json.Value, completed: bool, mut out: Vec<EngineEvent>) {
+    let .Some(item) = root.get_view("item") else { return }
+    let itype = field_str(item, "type")
+    let id = field_str(item, "id")
+    if itype == "agent_message" && completed {
+        let text = field_str(item, "text")
+        if !text.is_empty() {
+            d.saw_text = true
+            out.push(.Message { text })
+        }
+    } else if itype == "command_execution" {
+        let detail = summarize_detail(field_str(item, "command"))
+        record_tool_once(mut d, id, "shell", detail, mut out)
+    } else if itype == "file_change" {
+        let detail = summarize_codex_file_change(item)
+        record_tool_once(mut d, id, "file_change", detail, mut out)
+    } else if itype == "mcp_tool_call" {
+        let name = first_non_empty([field_str(item, "tool"), "mcp"])
+        let detail = if item.get_view("arguments") is .Some(args) {
+            summarize_tool_value(args)
+        } else {
+            ""
+        }
+        record_tool_once(mut d, id, name, detail, mut out)
+    } else if itype == "web_search" {
+        let detail = summarize_detail(field_str(item, "query"))
+        record_tool_once(mut d, id, "web_search", detail, mut out)
+    }
+}
+
+priv fn summarize_codex_file_change(item: std.json.Value) -> str {
+    if item.get_view("changes") is .Some(changes) && changes.is_array() {
+        let paths: Vec<str> = []
+        let limit = if changes.len() < 3 { changes.len() } else { 3 }
+        for i in 0..limit {
+            if changes.at_view(i) is .Some(ch) {
+                let p = field_str(ch, "path")
+                if !p.is_empty() {
+                    paths.push(p)
+                }
+            }
+        }
+        if !paths.is_empty() {
+            let joined = std.text.join(paths, ", ")
+            if changes.len() > 3 {
+                return summarize_detail("$joined (+${changes.len() - 3} more)")
+            }
+            return summarize_detail(joined)
+        }
+    }
+    summarize_detail(field_str(item, "path"))
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity (`agy`) decoder
+// ---------------------------------------------------------------------------
+
+priv fn decode_agy(mut d: Decoder, root: std.json.Value, mut out: Vec<EngineEvent>) {
+    // Public docs show `"event": "init" | "step_update" | "result"`, while some JSONL tools use
+    // `"type"`. Accept either so minor schema shifts keep working.
+    let kind = first_non_empty([field_str(root, "event"), field_str(root, "type")])
+
+    let top_sid = first_non_empty([field_str(root, "conversation_id"), field_str(root, "session_id")])
+    record_session(mut d, top_sid, mut out)
+
+    if kind == "init" {
+        if root.get_view("init") is .Some(init_obj) && init_obj.is_object() {
+            let sid = first_non_empty([
+                field_str(init_obj, "conversation_id"),
+                field_str(init_obj, "session_id"),
+            ])
+            record_session(mut d, sid, mut out)
+        }
+    } else if kind == "step_update" {
+        if root.get_view("step_update") is .Some(step) && step.is_object() {
+            decode_agy_step(mut d, step, mut out)
+        } else {
+            decode_agy_step(mut d, root, mut out)
+        }
+    } else if kind == "result" {
+        if root.get_view("result") is .Some(res) && res.is_object() {
+            decode_agy_result(mut d, res, root, mut out)
+        } else {
+            decode_agy_result(mut d, root, root, mut out)
+        }
+    } else if kind == "message" {
+        let role = field_str(root, "role")
+        if role.is_empty() || role == "assistant" {
+            let text = first_non_empty([field_str(root, "content"), field_str(root, "text")])
+            if !text.is_empty() {
+                d.saw_text = true
+                if field_bool(root, "delta") {
+                    out.push(.Delta { text })
+                } else {
+                    out.push(.Message { text })
+                }
+            }
+        }
+    } else if kind == "tool_use" {
+        let name = first_non_empty([field_str(root, "tool_name"), field_str(root, "name")])
+        let id = first_non_empty([field_str(root, "tool_id"), field_str(root, "id")])
+        let detail = agy_tool_detail(root)
+        record_tool_once(mut d, id, name, detail, mut out)
+    } else if kind == "error" {
+        let msg = first_non_empty([extract_error_field(root), field_str(root, "message")])
+        if !msg.is_empty() {
+            d.last_error = msg
+        }
+    }
+}
+
+priv fn decode_agy_step(mut d: Decoder, step: std.json.Value, mut out: Vec<EngineEvent>) {
+    let sid = first_non_empty([field_str(step, "conversation_id"), field_str(step, "session_id")])
+    record_session(mut d, sid, mut out)
+
+    let stype = field_str(step, "step_type")
+    if is_agy_non_reply_step(stype) {
+        return
+    }
+
+    let delta = field_str(step, "text_delta")
+    if !delta.is_empty() {
+        d.saw_text = true
+        out.push(.Delta { text: delta })
+        return
+    }
+
+    if step.get_view("tool_info") is .Some(ti) && ti.is_object() {
+        let name = first_non_empty([field_str(ti, "name"), field_str(ti, "tool_name")])
+        let key = first_non_empty([
+            field_str(ti, "id"),
+            field_str(ti, "tool_id"),
+            field_str(ti, "call_id"),
+            agy_step_key(step, name),
+        ])
+        let detail = agy_tool_detail(ti)
+        record_tool_once(mut d, key, name, detail, mut out)
+        return
+    }
+
+    let state = field_str(step, "state")
+    let ready = state.is_empty() || state == "DONE" || state == "done" || state == "COMPLETED" || state == "completed"
+    if ready {
+        let text = first_non_empty([
+            field_str(step, "text"),
+            field_str(step, "response"),
+            field_str(step, "content"),
+        ])
+        if !text.is_empty() {
+            d.saw_text = true
+            out.push(.Message { text })
+        }
+    }
+}
+
+priv fn is_agy_non_reply_step(stype: str) -> bool {
+    stype == "USER_INPUT"
+        || stype == "user_input"
+        || stype == "THINKING"
+        || stype == "thinking"
+        || stype == "THOUGHT"
+        || stype == "thought"
+}
+
+priv fn agy_step_key(step: std.json.Value, name: str) -> str {
+    let sid = first_non_empty([field_str(step, "step_id"), field_str(step, "id")])
+    if !sid.is_empty() {
+        return "$sid:$name"
+    }
+    if step.get_view("step_index") is .Some(idx) {
+        if idx.as_u64() is .Some(n) {
+            return "step-$n:$name"
+        }
+    }
+    if step.get_view("index") is .Some(idx) {
+        if idx.as_u64() is .Some(n) {
+            return "step-$n:$name"
+        }
+    }
+    ""
+}
+
+priv fn agy_tool_detail(v: std.json.Value) -> str {
+    if v.get_view("parameters") is .Some(p) {
+        return summarize_tool_value(p)
+    }
+    if v.get_view("input") is .Some(p) {
+        return summarize_tool_value(p)
+    }
+    if v.get_view("args") is .Some(p) {
+        return summarize_tool_value(p)
+    }
+    if v.get_view("arguments") is .Some(p) {
+        return summarize_tool_value(p)
+    }
+    ""
+}
+
+priv fn decode_agy_result(mut d: Decoder, res: std.json.Value, root: std.json.Value, mut out: Vec<EngineEvent>) {
+    if d.finished {
+        return
+    }
+    let sid = first_non_empty([field_str(res, "conversation_id"), field_str(res, "session_id")])
+    record_session(mut d, sid, mut out)
+
+    let status = field_str(res, "status")
+    let finished_reason = first_non_empty([
+        field_str(res, "finished_reason"),
+        field_str(root, "finished_reason"),
+    ])
+    let err_text = first_non_empty([
+        extract_error_field(res),
+        extract_error_field(root),
+        field_str(res, "error_message"),
+    ])
+    let bad_status = status == "ERROR" || status == "error" || status == "FAILED" || status == "failed"
+    let bad_reason = !finished_reason.is_empty()
+        && finished_reason != "stop"
+        && finished_reason != "completed"
+        && finished_reason != "success"
+        && finished_reason != "end_turn"
+    let failed = field_bool(res, "is_error") || field_bool(root, "is_error") || bad_status || bad_reason || !err_text.is_empty()
+
+    if failed {
+        let msg = first_non_empty([
+            err_text,
+            finished_reason,
+            d.last_error.clone(),
+            "antigravity turn failed",
+        ])
+        d.finished = true
+        out.push(.Failed { message: msg })
+        return
+    }
+
+    if !d.saw_text {
+        let text = first_non_empty([
+            field_str(res, "response"),
+            field_str(res, "text"),
+            field_str(res, "output"),
+            field_str(res, "result"),
+        ])
+        if !text.is_empty() {
+            d.saw_text = true
+            out.push(.Message { text })
+        }
+    }
+    d.finished = true
+    out.push(.Done)
+}
+
+// ---------------------------------------------------------------------------
+// Tool detail summarization (<= 120 chars, UTF-8 char-boundary safe)
+// ---------------------------------------------------------------------------
+
+priv fn summarize_tool_value(v: std.json.Value) -> str {
+    if v.as_str_view() is .Some(s) {
+        return summarize_detail(s.to_owned())
+    }
+    if !v.is_object() {
+        return ""
+    }
+    let preferred: [str; 14] = [
+        "command",
+        "cmd",
+        "CommandLine",
+        "file_path",
+        "path",
+        "Path",
+        "TargetFile",
+        "target_file",
+        "notebook_path",
+        "pattern",
+        "query",
+        "Query",
+        "url",
+        "description",
+    ]
+    for key in preferred {
+        let val = field_str(v, key)
+        if !val.is_empty() {
+            return summarize_detail(val)
+        }
+    }
+    match v {
+        .Object { keys: _, values } => {
+            for i in 0..values.len() {
+                if values.get(i).as_str_view() is .Some(s) && !s.is_empty() {
+                    return summarize_detail(s.to_owned())
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+/// Normalizes whitespace to single spaces and caps the summary at `MAX_TOOL_DETAIL_CHARS` Unicode
+/// scalar values, always cutting on a UTF-8 character boundary.
+priv fn summarize_detail(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let chars: u64 = 0
+    let cut_byte: u64 = 0
+    let pending_space = false
+    let emitted_any = false
+    let truncated = false
+    let prefix_limit = MAX_TOOL_DETAIL_CHARS - 3
+
+    for c in text.chars() {
+        let is_ws = c == 32 || c == 9 || c == 10 || c == 13
+        if is_ws {
+            if emitted_any {
+                pending_space = true
+            }
+            continue
+        }
+        if pending_space {
+            pending_space = false
+            if chars == MAX_TOOL_DETAIL_CHARS {
+                truncated = true
+                break
+            }
+            out.push_byte(' ')
+            chars += 1
+            if chars == prefix_limit {
+                cut_byte = out.len()
+            }
+        }
+        if chars == MAX_TOOL_DETAIL_CHARS {
+            truncated = true
+            break
+        }
+        let ch_str = std.text.from_scalar(c)
+        out.push_str(ch_str)
+        emitted_any = true
+        chars += 1
+        if chars == prefix_limit {
+            cut_byte = out.len()
+        }
+    }
+
+    if truncated {
+        out.truncate(cut_byte)
+        out.push_str("...")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn first_non_empty(candidates: [str]) -> str {
+    for s in candidates {
+        if !s.is_empty() {
+            return s.clone()
+        }
+    }
+    ""
+}
