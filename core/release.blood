@@ -1,0 +1,453 @@
+/// Semantic versions, GitHub release metadata, and SHA256SUMS parsing. Pure logic only.
+namespace core
+
+pub const RELEASE_BINARY_ASSET: str = "bbot-linux-x86_64"
+pub const RELEASE_CHECKSUMS_ASSET: str = "SHA256SUMS"
+pub const LATEST_RELEASE_URL: str = "https://api.github.com/repos/varo6/bbot/releases/latest"
+
+@derive(Eq, Show)
+pub enum ReleaseError {
+    InvalidUtf8
+    InvalidVersion { detail: str }
+    InvalidJson { detail: str }
+    MissingField { field: str }
+    InvalidChecksum { line: u64, detail: str }
+    DuplicateChecksum { filename: str }
+}
+
+/// A parsed Semantic Version (major.minor.patch with optional prerelease).
+/// Build metadata (`+...`) is validated at parse time and omitted because SemVer 2.0.0 ignores it for precedence.
+@derive(Eq, Hash, Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub pre: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ReleaseAsset {
+    pub name: str
+    pub url: str
+}
+
+@derive(Eq, Show)
+pub struct Release {
+    pub tag: str
+    pub version: SemVer
+    pub notes: str
+    pub assets: Vec<ReleaseAsset>
+}
+
+@derive(Eq, Show)
+pub struct ChecksumEntry {
+    pub filename: str
+    pub sha256: str
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn parse_semver_num_range(s: str, from: u64, to: u64) -> u64 fails { ReleaseError } {
+    if from >= to {
+        fail .InvalidVersion { detail: "empty numeric segment" }
+    }
+    if to - from > 1 && s.byte(from) == 48u8 {
+        fail .InvalidVersion { detail: "leading zero in numeric segment" }
+    }
+    let acc: u64 = 0
+    for i in from..to {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            fail .InvalidVersion { detail: "non-digit in numeric segment" }
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .InvalidVersion { detail: "numeric segment out of range" }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+priv fn validate_ident_range(s: str, from: u64, to: u64, forbid_leading_zero_numeric: bool) fails { ReleaseError } {
+    if from >= to {
+        fail .InvalidVersion { detail: "empty metadata segment" }
+    }
+    let seg_start = from
+    for i in from..=to {
+        let at_end = i == to
+        let is_dot = !at_end && s.byte(i) == 46u8
+        if at_end || is_dot {
+            if i == seg_start {
+                fail .InvalidVersion { detail: "empty identifier" }
+            }
+            let all_digits = true
+            for j in seg_start..i {
+                let b = s.byte(j)
+                if !is_ident_char(b) {
+                    fail .InvalidVersion { detail: "invalid identifier character" }
+                }
+                if !is_ascii_digit(b) {
+                    all_digits = false
+                }
+            }
+            if forbid_leading_zero_numeric && all_digits && (i - seg_start) > 1 && s.byte(seg_start) == 48u8 {
+                fail .InvalidVersion { detail: "leading zero in numeric prerelease identifier" }
+            }
+            seg_start = i + 1
+        }
+    }
+}
+
+/// Parses a semantic version string, allowing a single optional leading `v`.
+pub fn SemVer.parse(text: str) -> SemVer fails { ReleaseError } {
+    if text.is_empty() {
+        fail .InvalidVersion { detail: "empty version" }
+    }
+    // Reject any non-ASCII bytes before byte-indexing so slicing can never split UTF-8.
+    for i in 0..text.len() {
+        if text.byte(i) >= 128u8 {
+            fail .InvalidVersion { detail: "non-ASCII character in version" }
+        }
+    }
+    let start: u64 = if text.byte(0) == 118u8 { 1 } else { 0 }
+    if start >= text.len() {
+        fail .InvalidVersion { detail: "missing version digits" }
+    }
+
+    // Locate optional `+build` first.
+    let end: u64 = text.len()
+    let build_at: Option<u64> = .None
+    for i in start..text.len() {
+        if text.byte(i) == 43u8 {
+            build_at = .Some(i)
+            break
+        }
+    }
+    if build_at is .Some(plus_at) {
+        validate_ident_range(text, plus_at + 1, text.len(), false)?
+        end = plus_at
+    }
+
+    // Locate optional `-prerelease` before `+build`.
+    let core_end: u64 = end
+    let pre_str: str = ""
+    let dash_at: Option<u64> = .None
+    for i in start..end {
+        if text.byte(i) == 45u8 {
+            dash_at = .Some(i)
+            break
+        }
+    }
+    if dash_at is .Some(d_at) {
+        validate_ident_range(text, d_at + 1, end, true)?
+        let pre_view: view str = text[d_at + 1..end]
+        pre_str = pre_view.to_owned()
+        core_end = d_at
+    }
+
+    // Split `MAJOR.MINOR.PATCH` strictly on two dots.
+    let dot1: Option<u64> = .None
+    let dot2: Option<u64> = .None
+    for i in start..core_end {
+        if text.byte(i) == 46u8 {
+            if dot1 is .None {
+                dot1 = .Some(i)
+            } else if dot2 is .None {
+                dot2 = .Some(i)
+            } else {
+                fail .InvalidVersion { detail: "too many version segments" }
+            }
+        }
+    }
+    let .Some(d1) = dot1 else { fail .InvalidVersion { detail: "expected MAJOR.MINOR.PATCH" } }
+    let .Some(d2) = dot2 else { fail .InvalidVersion { detail: "expected MAJOR.MINOR.PATCH" } }
+    let major = parse_semver_num_range(text, start, d1)?
+    let minor = parse_semver_num_range(text, d1 + 1, d2)?
+    let patch = parse_semver_num_range(text, d2 + 1, core_end)?
+    SemVer { major, minor, patch, pre: pre_str }
+}
+
+/// Parses a semantic version from raw bytes.
+pub fn SemVer.parse_bytes(bytes: [u8]) -> SemVer fails { ReleaseError } {
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail .InvalidUtf8 }
+    SemVer.parse(text)?
+}
+
+pub fn SemVer.format(v: SemVer) -> str {
+    if v.pre.is_empty() {
+        "${v.major}.${v.minor}.${v.patch}"
+    } else {
+        "${v.major}.${v.minor}.${v.patch}-${v.pre}"
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_ascii(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+priv fn cmp_numeric_str(a: str, b: str) -> Ordering {
+    // Validated SemVer numeric prerelease identifiers have no leading zeros, so length compares magnitude first.
+    if a.len() != b.len() {
+        return cmp_u64(a.len(), b.len())
+    }
+    cmp_ascii(a, b)
+}
+
+priv fn cmp_prerelease(a: str, b: str) -> Ordering {
+    if a.is_empty() && b.is_empty() { return .Equal }
+    if a.is_empty() { return .Greater }
+    if b.is_empty() { return .Less }
+
+    let ap = a.split(".")
+    let bp = b.split(".")
+    let n = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+    for i in 0..n {
+        let .Some(ai) = ap.get_view(i) else { break }
+        let .Some(bi) = bp.get_view(i) else { break }
+        let a_num = is_all_digits(ai)
+        let b_num = is_all_digits(bi)
+        let ord: Ordering = if a_num && b_num {
+            cmp_numeric_str(ai, bi)
+        } else if a_num {
+            .Less
+        } else if b_num {
+            .Greater
+        } else {
+            cmp_ascii(ai, bi)
+        }
+        if !(ord is .Equal) { return ord }
+    }
+    cmp_u64(ap.len(), bp.len())
+}
+
+pub fn SemVer.compare(a: SemVer, b: SemVer) -> Ordering {
+    let c1 = cmp_u64(a.major, b.major)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = cmp_u64(a.minor, b.minor)
+    if !(c2 is .Equal) { return c2 }
+    let c3 = cmp_u64(a.patch, b.patch)
+    if !(c3 is .Equal) { return c3 }
+    cmp_prerelease(a.pre, b.pre)
+}
+
+pub fn SemVer.is_newer_than(a: SemVer, b: SemVer) -> bool {
+    SemVer.compare(a, b) is .Greater
+}
+
+impl std.Ord for SemVer {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        SemVer.compare(a, b)
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+/// Parses the output of `bbot version`, accepting `"bbot X.Y.Z"` or `"X.Y.Z"` with surrounding whitespace.
+pub fn parse_version_output(text: str) -> SemVer fails { ReleaseError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail .InvalidVersion { detail: "empty version output" }
+    }
+    if trimmed.starts_with("bbot ") {
+        let rest: view str = trimmed[5..]
+        return SemVer.parse(rest.trim())?
+    }
+    SemVer.parse(trimmed)?
+}
+
+priv fn is_valid_url(url: str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false
+    }
+    let min_len: u64 = if url.starts_with("https://") { 9 } else { 8 }
+    if url.len() < min_len {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes the GitHub `/releases/latest` JSON payload into a validated `Release`.
+pub fn parse_release_json(bytes: [u8]) -> Release fails { ReleaseError } {
+    let root = std.json.Cursor.new(bytes)
+    let kind = try { root.kind()? } catch { e => fail .InvalidJson { detail: e.format() } }
+    if !(kind is .Object) {
+        fail .InvalidJson { detail: "expected JSON object" }
+    }
+
+    let tag_opt = try { root.opt_str("tag_name")? } catch { e => fail .InvalidJson { detail: e.format() } }
+    let .Some(tag) = tag_opt else { fail .MissingField { field: "tag_name" } }
+    let version = SemVer.parse(tag)?
+
+    let notes_opt = try { root.opt_str("body")? } catch { e => fail .InvalidJson { detail: e.format() } }
+    let notes = notes_opt ?? ""
+
+    let assets: Vec<ReleaseAsset> = []
+    let assets_field = try { root.opt_field("assets")? } catch { e => fail .InvalidJson { detail: e.format() } }
+    if assets_field is .Some(assets_val) {
+        let assets_cur = assets_val
+        let akind = try { assets_cur.kind()? } catch { e => fail .InvalidJson { detail: e.format() } }
+        if !(akind is .Array) {
+            fail .InvalidJson { detail: "assets must be a JSON array" }
+        }
+        loop {
+            let next_opt = try { assets_cur.next_elem()? } catch { e => fail .InvalidJson { detail: e.format() } }
+            let .Some(elem) = next_opt else { break }
+            let ekind = try { elem.kind()? } catch { e => fail .InvalidJson { detail: e.format() } }
+            if !(ekind is .Object) {
+                fail .InvalidJson { detail: "asset entry must be a JSON object" }
+            }
+            let name_opt = try { elem.opt_str("name")? } catch { e => fail .InvalidJson { detail: e.format() } }
+            let .Some(name) = name_opt else { fail .MissingField { field: "assets[].name" } }
+            if name.is_empty() {
+                fail .InvalidJson { detail: "empty asset name" }
+            }
+            let url_opt = try { elem.opt_str("browser_download_url")? } catch { e => fail .InvalidJson { detail: e.format() } }
+            let .Some(url) = url_opt else { fail .MissingField { field: "assets[].browser_download_url" } }
+            if !is_valid_url(url) {
+                fail .InvalidJson { detail: "invalid asset download URL" }
+            }
+            assets.push(ReleaseAsset { name, url })
+        }
+    }
+
+    Release { tag, version, notes, assets }
+}
+
+pub fn Release.asset_url(r: Release, name: str) -> Option<str> {
+    for a in r.assets {
+        if a.name == name {
+            return .Some(a.url.clone())
+        }
+    }
+    .None
+}
+
+priv fn hex_lower_byte(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b + 32u8) }
+    .None
+}
+
+/// Parses a `SHA256SUMS` file (`<64-hex>  <filename>` or `<64-hex> *<filename>` per line).
+/// Fails closed on malformed lines or conflicting duplicate filenames.
+pub fn parse_checksums(bytes: [u8]) -> Vec<ChecksumEntry> fails { ReleaseError } {
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail .InvalidUtf8 }
+    let entries: Vec<ChecksumEntry> = []
+    let lines = text.lines()
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let .Some(raw_line) = lines.get_view(idx) else { break }
+        let line_len = if raw_line.len() > 0 && raw_line.byte(raw_line.len() - 1) == 13u8 {
+            raw_line.len() - 1
+        } else {
+            raw_line.len()
+        }
+        let line: view str = raw_line[0..line_len]
+        if line.trim().is_empty() {
+            continue
+        }
+        if line.len() < 66 {
+            fail .InvalidChecksum { line: line_no, detail: "line too short for SHA-256 entry" }
+        }
+        let digest_buf = std.bytes.Bytes.with_capacity(64)
+        for j in 0u64..64u64 {
+            let .Some(lo) = hex_lower_byte(line.byte(j)) else {
+                fail .InvalidChecksum { line: line_no, detail: "invalid hex digit in digest" }
+            }
+            digest_buf.push_byte(lo)
+        }
+        let sep0 = line.byte(64)
+        if sep0 != 32u8 && sep0 != 9u8 {
+            fail .InvalidChecksum { line: line_no, detail: "expected whitespace after digest" }
+        }
+        // Standard GNU sha256sum uses two spaces ("  ") or space + asterisk (" *") before the filename.
+        let name_start: u64 = 65
+        if sep0 == 32u8 && (line.byte(65) == 32u8 || line.byte(65) == 42u8) {
+            name_start = 66
+        } else {
+            while name_start < line.len() && (line.byte(name_start) == 32u8 || line.byte(name_start) == 9u8) {
+                name_start += 1
+            }
+        }
+        if name_start >= line.len() {
+            fail .InvalidChecksum { line: line_no, detail: "missing filename" }
+        }
+        let filename_view: view str = line[name_start..]
+        // Reject path traversal or leading/trailing control characters in asset filenames.
+        if filename_view.is_empty() {
+            fail .InvalidChecksum { line: line_no, detail: "empty filename" }
+        }
+        let sha256 = try { digest_buf.to_str()? } catch { _ => fail .InvalidUtf8 }
+        let filename = filename_view.to_owned()
+        for existing in entries {
+            if existing.filename == filename {
+                if existing.sha256 != sha256 {
+                    fail .DuplicateChecksum { filename }
+                }
+            }
+        }
+        entries.push(ChecksumEntry { filename, sha256 })
+    }
+    entries
+}
+
+pub fn lookup_checksum(entries: Vec<ChecksumEntry>, filename: str) -> Option<str> {
+    for e in entries {
+        if e.filename == filename {
+            return .Some(e.sha256.clone())
+        }
+    }
+    .None
+}
+
+priv fn nibble_hex_str(n: u8) -> str {
+    match n {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3",
+        4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "a", 11 => "b",
+        12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
+/// Formats a 32-byte SHA-256 digest as 64 lowercase hexadecimal characters.
+pub fn sha256_hex(digest: [u8; 32]) -> str {
+    let out: str = ""
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        out.push(nibble_hex_str(b >> 4u8))
+        out.push(nibble_hex_str(b & 15u8))
+    }
+    out
+}

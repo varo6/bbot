@@ -1,0 +1,206 @@
+namespace core
+
+test "semver parses valid versions with optional v, prerelease, and build metadata" {
+    let v1 = try { SemVer.parse("0.1.0")? } catch { _ => { assert false; return } }
+    assert v1 == SemVer { major: 0, minor: 1, patch: 0, pre: "" }
+    assert v1.format() == "0.1.0"
+
+    let v2 = try { SemVer.parse("v1.2.3-rc.1+build.42")? } catch { _ => { assert false; return } }
+    assert v2 == SemVer { major: 1, minor: 2, patch: 3, pre: "rc.1" }
+    assert v2.format() == "1.2.3-rc.1"
+
+    let v3 = try { parse_version_output("bbot 0.2.0\n")? } catch { _ => { assert false; return } }
+    assert v3 == SemVer { major: 0, minor: 2, patch: 0, pre: "" }
+}
+
+test "semver rejects malformed versions" {
+    let bad = [
+        "",
+        "v",
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "vv1.2.3",
+        "1.2.3-",
+        "1.2.3+",
+        "1.2.3-01",
+        "1.2.3-alpha..1",
+        "1.2.3+bad$$char",
+        " 1.2.3",
+        "1.2.3 ",
+        "99999999999999999999999999.0.0",
+    ]
+    for s in bad {
+        assert (try SemVer.parse(s)).is_err()
+    }
+}
+
+test "semver comparison follows SemVer 2.0.0 precedence" {
+    let ordered: Vec<str> = [
+        "0.1.0",
+        "0.2.0",
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+        "2.0.0",
+    ]
+    for i in 0..ordered.len() {
+        let .Some(si) = ordered.get_view(i) else { assert false; return }
+        let vi = try { SemVer.parse(si)? } catch { _ => { assert false; return } }
+        assert SemVer.compare(vi, vi) is .Equal
+        for j in (i + 1)..ordered.len() {
+            let .Some(sj) = ordered.get_view(j) else { assert false; return }
+            let vj = try { SemVer.parse(sj)? } catch { _ => { assert false; return } }
+            assert SemVer.compare(vi, vj) is .Less
+            assert SemVer.compare(vj, vi) is .Greater
+            assert vj.is_newer_than(vi)
+            assert !vi.is_newer_than(vj)
+        }
+    }
+}
+
+test "github latest release JSON decodes tag, notes, and assets" {
+    let payload = """
+    {
+      "tag_name": "v0.2.0",
+      "body": "## 0.2.0\\n- Added self-update",
+      "assets": [
+        {
+          "name": "bbot-linux-x86_64",
+          "browser_download_url": "https://github.com/varo6/bbot/releases/download/v0.2.0/bbot-linux-x86_64"
+        },
+        {
+          "name": "SHA256SUMS",
+          "browser_download_url": "https://github.com/varo6/bbot/releases/download/v0.2.0/SHA256SUMS"
+        }
+      ]
+    }
+    """
+    let raw = std.bytes.of_str(payload)
+    let rel = try { parse_release_json(raw.view_of())? } catch { _ => { assert false; return } }
+    assert rel.tag == "v0.2.0"
+    assert rel.version == SemVer { major: 0, minor: 2, patch: 0, pre: "" }
+    assert rel.notes == "## 0.2.0\n- Added self-update"
+    assert rel.asset_url(RELEASE_BINARY_ASSET) == .Some("https://github.com/varo6/bbot/releases/download/v0.2.0/bbot-linux-x86_64")
+    assert rel.asset_url(RELEASE_CHECKSUMS_ASSET) == .Some("https://github.com/varo6/bbot/releases/download/v0.2.0/SHA256SUMS")
+    assert rel.asset_url("missing") == .None
+
+    // Null or missing body decodes as empty notes.
+    let minimal = std.bytes.of_str("{\"tag_name\":\"v0.1.0\",\"body\":null,\"assets\":[]}")
+    let rel2 = try { parse_release_json(minimal.view_of())? } catch { _ => { assert false; return } }
+    assert rel2.notes == ""
+    assert rel2.assets.is_empty()
+}
+
+test "github release JSON rejects missing or invalid fields" {
+    let bad = [
+        "{}",
+        "[]",
+        "{\"tag_name\":\"not-a-semver\"}",
+        "{\"tag_name\":\"v0.1.0\",\"assets\":\"nope\"}",
+        "{\"tag_name\":\"v0.1.0\",\"assets\":[{\"name\":\"a\",\"browser_download_url\":\"ftp://bad\"}]}",
+        "{\"tag_name\":\"v0.1.0\",\"assets\":[{\"name\":\"\",\"browser_download_url\":\"https://ok/a\"}]}",
+    ]
+    for s in bad {
+        let raw = std.bytes.of_str(s)
+        assert (try parse_release_json(raw.view_of())).is_err()
+    }
+}
+
+test "checksums parser handles standard formats and rejects malformed or conflicting lines" {
+    let h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let h2_up = "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
+    let h2_lo = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let raw = std.bytes.of_str("${h1}  bbot-linux-x86_64\r\n\n${h2_up} *other-file\n")
+    let entries = try { parse_checksums(raw.view_of())? } catch { _ => { assert false; return } }
+    assert entries.len() == 2
+    assert lookup_checksum(entries, "bbot-linux-x86_64") == .Some(h1.clone())
+    assert lookup_checksum(entries, "other-file") == .Some(h2_lo.clone())
+    assert lookup_checksum(entries, "unknown") == .None
+
+    // Conflicting duplicate filename is rejected.
+    let conflict = std.bytes.of_str("${h1}  bbot-linux-x86_64\n${h2_lo}  bbot-linux-x86_64\n")
+    assert (try parse_checksums(conflict.view_of())).is_err()
+
+    // Non-hex or short lines are rejected.
+    let bad_hex = std.bytes.of_str("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  bbot\n")
+    assert (try parse_checksums(bad_hex.view_of())).is_err()
+    let short_line = std.bytes.of_str("deadbeef  bbot\n")
+    assert (try parse_checksums(short_line.view_of())).is_err()
+}
+
+test "sha256_hex formats known digest bytes" {
+    let zero: [u8; 32] = [0u8; 32]
+    assert sha256_hex(zero) == "0000000000000000000000000000000000000000000000000000000000000000"
+    let mut_d: [u8; 32] = [255u8; 32]
+    assert sha256_hex(mut_d) == "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+}
+
+test "property: semver format and parse round-trip with total ordering" {
+    verify.property(seed: 101, trials: 300) { mut t =>
+        let a = SemVer { major: t.pick(20), minor: t.pick(20), patch: t.pick(20), pre: if t.bool() { "" } else { "rc.${t.pick(12)}" } }
+        let b = SemVer { major: t.pick(20), minor: t.pick(20), patch: t.pick(20), pre: if t.bool() { "" } else { "rc.${t.pick(12)}" } }
+        let c = SemVer { major: t.pick(20), minor: t.pick(20), patch: t.pick(20), pre: if t.bool() { "" } else { "rc.${t.pick(12)}" } }
+
+        let .Ok(a_rt) = try SemVer.parse(a.format()) else { return false }
+        let .Ok(a_v) = try SemVer.parse("v${a.format()}") else { return false }
+        if a_rt != a || a_v != a { return false }
+
+        // Reflexive
+        if !(SemVer.compare(a, a) is .Equal) { return false }
+        // Antisymmetric
+        let ab = SemVer.compare(a, b)
+        let ba = SemVer.compare(b, a)
+        let anti_ok = match ab {
+            .Less => ba is .Greater
+            .Greater => ba is .Less
+            .Equal => ba is .Equal && a == b
+        }
+        if !anti_ok { return false }
+        // Transitive
+        let bc = SemVer.compare(b, c)
+        let ac = SemVer.compare(a, c)
+        if (ab is .Less || ab is .Equal) && (bc is .Less || bc is .Equal) {
+            if ac is .Greater { return false }
+        }
+        true
+    }
+}
+
+test "property: arbitrary bytes never trap any release parser" {
+    verify.property(seed: 777, trials: 500) { mut t =>
+        let raw = t.bytes(256)
+        let view = raw.view_of()
+        let _ = try SemVer.parse_bytes(view)
+        let _ = try parse_release_json(view)
+        let _ = try parse_checksums(view)
+        if (try std.text.from_utf8_slice(view)) is .Ok(txt) {
+            let _ = try parse_version_output(txt)
+        }
+        true
+    }
+}
+
+test "property: sha256_hex and parse_checksums round-trip" {
+    verify.property(seed: 202, trials: 200) { mut t =>
+        let digest: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            digest[i] = t.draw<u8>()
+        }
+        let hex = sha256_hex(digest)
+        if hex.len() != 64 { return false }
+        let file = "bbot-linux-x86_64"
+        let text = "${hex}  ${file}\n"
+        let raw = std.bytes.of_str(text)
+        let .Ok(entries) = try parse_checksums(raw.view_of()) else { return false }
+        lookup_checksum(entries, file) == .Some(hex)
+    }
+}
