@@ -5,6 +5,9 @@ namespace core
 pub const MAX_TOOL_DETAIL_CHARS: u64 = 120
 pub const DEFAULT_MAX_LINE_BYTES: u64 = 4_194_304
 
+/// How Claude Code starts a line that holds a tool result.
+priv const CLAUDE_TOOL_RESULT: str = "{\"type\":\"user\","
+
 /// Bounds how many unique tool ids a single turn tracks for deduplication.
 priv const MAX_SEEN_TOOLS: u64 = 1024
 
@@ -285,6 +288,11 @@ priv fn decode_line_bytes(mut d: Decoder, raw: [u8], mut out: Vec<EngineEvent>) 
         hi -= 1
     }
     if lo >= hi || raw[lo] != '{' {
+        return
+    }
+    // Tool results can be megabytes and say nothing the reply needs once the session is known.
+    // Parsing one into a tree takes over fifteen times its size in memory.
+    if d.engine is .Claude && !d.session_id.is_empty() && std.bytes.starts_with(raw[lo..hi], CLAUDE_TOOL_RESULT) {
         return
     }
     let parsed: Option<std.json.Value> = try {

@@ -23,6 +23,8 @@ priv enum MdBlockKind {
 }
 
 priv struct MdBlock {
+    /// Index of its first line.
+    line: u64
     blank_before: bool
     kind: MdBlockKind
 }
@@ -381,8 +383,7 @@ priv fn format_table_lines(header: str, body_rows: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn parse_blocks(markdown: str) -> Vec<MdBlock> {
-    let lines: Vec<str> = split_lines_lf(markdown)
+priv fn parse_blocks(lines: Vec<str>) -> Vec<MdBlock> {
     let n: u64 = lines.len()
     let blocks: Vec<MdBlock> = []
     let i: u64 = 0u64
@@ -396,6 +397,7 @@ priv fn parse_blocks(markdown: str) -> Vec<MdBlock> {
         }
         let blank_before: bool = saw_blank && !blocks.is_empty()
         saw_blank = false
+        let line: u64 = i
 
         // 1. Fenced code block
         if parse_fence_open(lines[i]) is .Some((fc, flen, lang)) {
@@ -409,13 +411,13 @@ priv fn parse_blocks(markdown: str) -> Vec<MdBlock> {
                 code_lines.push(lines[i].clone())
                 i += 1u64
             }
-            blocks.push(MdBlock { blank_before, kind: .CodeFence { lang, lines: move code_lines } })
+            blocks.push(MdBlock { line, blank_before, kind: .CodeFence { lang, lines: move code_lines } })
             continue
         }
 
         // 2. Heading
         if parse_heading(lines[i]) is .Some(text) {
-            blocks.push(MdBlock { blank_before, kind: .Heading { text } })
+            blocks.push(MdBlock { line, blank_before, kind: .Heading { text } })
             i += 1u64
             continue
         }
@@ -432,7 +434,7 @@ priv fn parse_blocks(markdown: str) -> Vec<MdBlock> {
                     break
                 }
             }
-            blocks.push(MdBlock { blank_before, kind: .BlockQuote { lines: move q_lines } })
+            blocks.push(MdBlock { line, blank_before, kind: .BlockQuote { lines: move q_lines } })
             continue
         }
 
@@ -451,7 +453,7 @@ priv fn parse_blocks(markdown: str) -> Vec<MdBlock> {
                 i += 1u64
             }
             let formatted: Vec<str> = format_table_lines(header, body_rows)
-            blocks.push(MdBlock { blank_before, kind: .Table { lines: move formatted } })
+            blocks.push(MdBlock { line, blank_before, kind: .Table { lines: move formatted } })
             continue
         }
 
@@ -468,7 +470,7 @@ priv fn parse_blocks(markdown: str) -> Vec<MdBlock> {
             p_lines.push(lines[i].clone())
             i += 1u64
         }
-        blocks.push(MdBlock { blank_before, kind: .Paragraph { lines: move p_lines } })
+        blocks.push(MdBlock { line, blank_before, kind: .Paragraph { lines: move p_lines } })
     }
     blocks
 }
@@ -962,7 +964,7 @@ priv fn render_block(blk: MdBlock) -> str {
 /// Converts Markdown (including streaming prefixes with unfinished fences or markers)
 /// into Telegram's balanced HTML subset.
 pub fn markdown_to_html(markdown: str) -> str {
-    let blocks: Vec<MdBlock> = parse_blocks(markdown)
+    let blocks: Vec<MdBlock> = parse_blocks(split_lines_lf(markdown))
     let out: str = ""
     for i in 0u64..blocks.len() {
         if i > 0u64 {
@@ -1318,58 +1320,93 @@ priv fn split_oversized_block(blk: MdBlock, limit: u64) -> Vec<str> {
     }
 }
 
+/// Messages being filled with rendered blocks, in order.
+priv struct Pack {
+    full: Vec<str> = []
+    cur: str = ""
+    cur_len: u64 = 0u64
+}
+
+priv fn pack_block(mut p: Pack, blk: MdBlock, limit: u64) {
+    let blk_html: str = render_block(blk)
+    let blk_len: u64 = telegram_html_len(blk_html)
+    let sep: str = if blk.blank_before { "\n\n" } else { "\n" }
+    if !p.cur.is_empty() && p.cur_len + sep.len() + blk_len <= limit {
+        p.cur.push(sep)
+        p.cur.push(blk_html)
+        p.cur_len += sep.len() + blk_len
+        return
+    }
+    if !p.cur.is_empty() { p.full.push(std.mem.take(mut p.cur)) }
+    if blk_len <= limit {
+        p.cur = blk_html
+        p.cur_len = blk_len
+        return
+    }
+    for part in split_oversized_block(blk, limit) {
+        if !p.cur.is_empty() { p.full.push(std.mem.take(mut p.cur)) }
+        p.cur = part.clone()
+    }
+    p.cur_len = telegram_html_len(p.cur)
+}
+
+/// Splits a text that grows, without rendering again what later text cannot change.
+priv struct Splitter {
+    limit: u64
+    /// The start of the text, already in `pack`.
+    settled: str = ""
+    pack: Pack = Pack {}
+    /// Whether a blank line follows `settled`.
+    blank_before: bool = false
+}
+
+/// The same parts as `split_message(text, s.limit)`. Any text is fine, but only one that starts like
+/// the last one is cheap.
+priv fn splitter_parts(mut s: Splitter, text: str) -> Vec<str> {
+    if !text.starts_with(s.settled) { s = Splitter { limit: s.limit } }
+    let tail: view str = text[s.settled.len()..text.len()]
+    let lines: Vec<str> = split_lines_lf(tail)
+    let blocks: Vec<MdBlock> = parse_blocks(lines)
+    if blocks.is_empty() { return pack_parts(s.pack.clone()) }
+    blocks[0].blank_before = s.blank_before
+
+    // Where a block starts depends on that line and the next one. The last line may still grow.
+    let settled: u64 = blocks.len() - 1u64
+    while settled > 0u64 && blocks[settled].line + 2u64 >= lines.len() { settled -= 1u64 }
+    for i in 0u64..settled { pack_block(mut s.pack, blocks[i], s.limit) }
+    if settled > 0u64 {
+        s.settled.push(tail[0u64..line_start(tail, blocks[settled].line)])
+        s.blank_before = blocks[settled].blank_before
+    }
+
+    let pack: Pack = s.pack.clone()
+    for i in settled..blocks.len() { pack_block(mut pack, blocks[i], s.limit) }
+    pack_parts(move pack)
+}
+
+priv fn pack_parts(move p: Pack) -> Vec<str> {
+    if !p.cur.is_empty() { p.full.push(p.cur) }
+    p.full
+}
+
+/// Byte offset of line `line` of `s`, counted like `split_lines_lf`.
+priv fn line_start(s: str, line: u64) -> u64 {
+    let b: [u8] = s
+    let left: u64 = line
+    let i: u64 = 0u64
+    while left > 0u64 && i < b.len() {
+        if b[i] == '\n' || (b[i] == '\r' && (i + 1u64 >= b.len() || b[i + 1u64] != '\n')) { left -= 1u64 }
+        i += 1u64
+    }
+    i
+}
+
 /// Converts `markdown` to Telegram HTML and splits it into parts within `limit`
 /// (counted in UTF-16 code units after HTML entity parsing).
 /// Prefers paragraph and line boundaries and reopens code fences in subsequent parts.
 pub fn split_message(markdown: str, limit: u64 = TELEGRAM_MAX_MESSAGE_LEN) -> Vec<str> {
-    if limit == 0u64 || markdown.is_empty() { return [] }
-    let full: str = markdown_to_html(markdown)
-    if full.is_empty() { return [] }
-    if telegram_html_len(full) <= limit {
-        return [full]
-    }
-
-    let blocks: Vec<MdBlock> = parse_blocks(markdown)
-    let parts: Vec<str> = []
-    let cur: str = ""
-    let cur_len: u64 = 0u64
-
-    for i in 0u64..blocks.len() {
-        let blk_html: str = render_block(blocks[i])
-        let blk_len: u64 = telegram_html_len(blk_html)
-        let sep: str = if blocks[i].blank_before { "\n\n" } else { "\n" }
-        let sep_len: u64 = sep.len()
-
-        if !cur.is_empty() && cur_len + sep_len + blk_len <= limit {
-            cur.push(sep)
-            cur.push(blk_html)
-            cur_len += sep_len + blk_len
-        } else if blk_len <= limit {
-            if !cur.is_empty() {
-                parts.push(cur)
-            }
-            cur = blk_html
-            cur_len = blk_len
-        } else {
-            if !cur.is_empty() {
-                parts.push(cur)
-                cur = ""
-                cur_len = 0u64
-            }
-            let sub: Vec<str> = split_oversized_block(blocks[i], limit)
-            let sn: u64 = sub.len()
-            for j in 0u64..sn {
-                if j + 1u64 < sn {
-                    parts.push(sub[j].clone())
-                } else {
-                    cur = sub[j].clone()
-                    cur_len = telegram_html_len(cur)
-                }
-            }
-        }
-    }
-    if !cur.is_empty() {
-        parts.push(cur)
-    }
-    parts
+    if limit == 0u64 { return [] }
+    let pack: Pack = Pack {}
+    for blk in parse_blocks(split_lines_lf(markdown)) { pack_block(mut pack, blk, limit) }
+    pack_parts(move pack)
 }
