@@ -165,6 +165,8 @@ fi
 say "Verified SHA-256: $actual_sha"
 
 mkdir -p "$BBOT_HOME/bin" "$LOCAL_BIN" "$UNIT_DIR"
+# Conversations and settings are the owner's alone.
+chmod 700 "$BBOT_HOME"
 
 if [ -d "$LOCAL_BIN/bbot" ] && [ ! -L "$LOCAL_BIN/bbot" ]; then
   die "$LOCAL_BIN/bbot is a directory; refusing to overwrite"

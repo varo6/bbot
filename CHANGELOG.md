@@ -2,6 +2,11 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## 0.1.1
+
+- A plugin can no longer declare `/start`, which bbot always answers itself.
+- The installer keeps other users of the machine out of `~/.bbot`. Existing installs: `chmod 700 ~/.bbot`.
+
 ## 0.1.0
 
 The first release.
