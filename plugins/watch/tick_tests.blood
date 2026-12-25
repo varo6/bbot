@@ -1,12 +1,13 @@
 namespace watch
 
-/// The memory has been full since the last tick, a minute ago.
-priv fn prepare(now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// The memory has been over its limit since the last tick, a minute ago. On macOS it is that of the
+/// real machine, which always uses more than 1%.
+priv fn prepare(now: i64) needs { Host } fails { std.sys.IoError } {
     for dir in ["/data", "/proc/sys/kernel/random"] { std.sys.Fs.make_dir_all(dir)? }
     std.sys.Fs.write_atomic("/proc/meminfo", "MemTotal: 1000000 kB\nMemAvailable: 10000 kB\n")?
     std.sys.Fs.write_atomic("/proc/sys/kernel/random/boot_id", "one\n")?
-    std.sys.Fs.write_atomic("/data/watches.json", r#"{"watches":[{"what":"memory"}]}"#)?
-    let state = State { seen: now - 60, boot: "one", troubles: [Trouble { watch: "memory", key: "memory", title: "Memory", alarm: Alarm { bad: true, run: now - 60 } }] }
+    std.sys.Fs.write_atomic("/data/watches.json", r#"{"watches":[{"what":"memory","limit":1}]}"#)?
+    let state = State { seen: now - 60, boot: read_boot(now).id, troubles: [Trouble { watch: "memory", key: "memory", title: "Memory", alarm: Alarm { bad: true, run: now - 60 } }] }
     std.sys.Fs.write_atomic("/data/state.json", std.json.encode(state))?
 }
 
@@ -20,7 +21,7 @@ test "an alert stays due until bbot has sent it" {
             tick(ctx)?
             let state = load_state(ctx)?
             assert state.unsent == "false failed" && state.troubles[0].alarm.tried
-            assert state.message(now, load_book(ctx)?.open()?, load_book(ctx)?).starts_with("🔴 **Memory** is 99% used")
+            assert state.message(now, load_book(ctx)?.open()?, load_book(ctx)?).starts_with("🔴 **Memory** is ")
         }
         ctx.bbot_bin = "true"
         tick(ctx)?

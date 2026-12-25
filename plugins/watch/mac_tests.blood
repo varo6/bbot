@@ -1,0 +1,75 @@
+namespace watch
+
+/// Of a Mac with 7 GB, 3 CPUs and pages of 16 KiB.
+priv const VITALS: str = """
+kern.boottime: { sec = 1798214385, usec = 0 } Fri Dec 25 15:59:45 2026
+kern.bootsessionuuid: CB7813E3-0615-40B4-BB5E-5C2E5B91A7A0
+kern.hostname: mini.local
+hw.memsize: 7516192768
+hw.logicalcpu: 3
+vm.loadavg: { 79.20 29.20 11.33 }
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                7167.
+Pages active:                            198485.
+Pages inactive:                          197896.
+Pages wired down:                         47276.
+Pages purgeable:                           1926.
+"Translation faults":                   1367976.
+File-backed pages:                       205924.
+Anonymous pages:                         194140.
+Pages stored in compressor:               11916.
+Pages occupied by compressor:              3096.
+"""
+
+test "the vitals of a Mac" {
+    let v = parse_mac(VITALS, 1_798_214_445)
+    assert v.name == "mini.local" && v.boot == "CB7813E3-0615-40B4-BB5E-5C2E5B91A7A0" && v.uptime == .Some(60)
+    assert v.load == .Some([7_920, 2_920, 1_133]) && v.cpus == 3
+    let .Some(memory) = v.memory else { assert false; return }
+    assert memory.total == 7_340_032 && percent(memory.used(), memory.total) == 53
+    // Nothing is made up when the commands did not run.
+    let nothing = parse_mac("", 5)
+    assert nothing == Vitals { name: "", boot: "", uptime: .None, memory: .None, load: .None, cpus: 1 }
+}
+
+priv const DISKS: str = """
+/dev/disk2s1s1 on / (apfs, sealed, local, read-only, journaled)
+devfs on /dev (devfs, local, nobrowse)
+/dev/disk2s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, root data)
+map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
+/dev/disk5s1 on /Volumes/An app (hfs, local, nodev, nosuid, read-only, noowners)
+/dev/disk6s1 on /Volumes/My backup (apfs, local, journaled)
+Filesystem     1024-blocks      Used Available Capacity  Mounted on
+/dev/disk2s1s1   335032320  11002048  46559316    20%    /
+/dev/disk2s6     335032320        20  46559316     1%    /System/Volumes/VM
+/dev/disk1s3        512000       216    506772     1%    /System/Volumes/Hardware
+/dev/disk2s5     335032320 270018252  46559316    86%    /System/Volumes/Data
+/dev/disk5s1         10000     10000         0   100%    /Volumes/An app
+/dev/disk6s1          1000       250       750    25%    /Volumes/My backup
+"""
+
+test "the disk of a Mac is the volume with the data, and images are none" {
+    let shown: Vec<str> = []
+    for d in parse_mac_disks(DISKS) { shown.push("${d.path} ${d.percent()}") }
+    assert shown == ["/ 86", "/Volumes/My backup 25"]
+}
+
+test "the processes of a Mac" {
+    let all = parse_mac_processes("    1   0:03.96  23104 /sbin/launchd\n  501 102:05.07    900 /Applications/Some App.app/Contents/MacOS/Some App\nx\n    7   0:0x   1 y\n")
+    assert all.len() == 2
+    assert all.lookup("1") == .Some(Process { name: "launchd", cpu: 396, memory: 23_104 })
+    assert all.lookup("501") == .Some(Process { name: "Some_App", cpu: 612_507, memory: 900 })
+}
+
+test "property: no text from macOS can trap" {
+    verify.property(seed: 32, trials: 500) { mut t =>
+        let raw = std.text.from_utf8_lossy(t.bytes(200))
+        let big = "${t.draw<u64>()}"
+        for text in [raw.clone(), "/x on /y (read-only)\n/d 1 $big $big 5% /Volumes/$raw", "$big $big:$big.$big $big $raw", "kern.boottime: $big\nhw.memsize: $big\nMach Virtual Memory Statistics: $big\nAnonymous pages: $big\nPages wired down: $big\nPages occupied by compressor: $raw 1"] {
+            if parse_mac(text, t.draw<i64>()).memory is .Some(m) { let _ = percent(m.used(), m.total) }
+            for d in parse_mac_disks(text) { let _ = d.percent() }
+            let _ = usage(Map.new(), parse_mac_processes(text), 1)
+        }
+        true
+    }
+}

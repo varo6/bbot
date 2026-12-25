@@ -1,0 +1,97 @@
+/// What macOS says about the machine, read from the text of its commands. Pure. Nothing here can
+/// trap, and what is not understood is left out.
+namespace watch
+
+/// Prints what [parse_mac] reads. Without the language of the user, which changes how numbers look.
+pub const MAC_VITALS: str = "export LC_ALL=C; sysctl kern.boottime kern.bootsessionuuid kern.hostname hw.memsize hw.logicalcpu vm.loadavg; vm_stat"
+
+/// `-T`, which names the kind of each disk on Linux, is something else here.
+pub const MAC_DISKS: str = "export LC_ALL=C; mount && df -l -P -k"
+
+/// What `ps` prints for [parse_mac_processes].
+pub const MAC_PROCESSES: str = "LC_ALL=C ps -A -o pid=,time=,rss=,comm="
+
+/// The text after `key`, on the line that starts with it.
+priv fn after_key(text: str, key: str) -> str {
+    for line in text.lines() { if line.starts_with(key) { return line[key.len()..].trim() } }
+    ""
+}
+
+/// The first number there, as in `kern.boottime: { sec = 1798214385, usec = 0 }`.
+priv fn number_after(text: str, key: str) -> Option<u64> {
+    for word in words(after_key(text, key).replace(",", " ").replace(".", " ")) { if number(word) is .Some(n) { return .Some(n) } }
+    .None
+}
+
+pub fn parse_mac(text: str, now: i64) -> Vitals {
+    let load = parse_load(after_key(text, "vm.loadavg:").replace("{", " "))
+    let uptime: Option<i64> = match number_after(text, "kern.boottime:") {
+        .Some(at) if at < 100_000_000_000 => .Some(now.saturating_sub(at.to_i64()))
+        _ => .None
+    }
+    Vitals {
+        name: one_line(after_key(text, "kern.hostname:"), 80)
+        boot: one_line(after_key(text, "kern.bootsessionuuid:"), 80)
+        uptime
+        load
+        cpus: std.num.max<u64>(number_after(text, "hw.logicalcpu:") ?? 1, 1)
+        memory: parse_mac_memory(text)
+    }
+}
+
+/// Used is what Activity Monitor calls used: what programs hold, what the kernel holds, and what was
+/// compressed. The rest is free, or a copy of files. Swap is a file that grows, so it has no percentage.
+priv fn parse_mac_memory(text: str) -> Option<Memory> {
+    let total = number_after(text, "hw.memsize:") ?? return .None
+    let size = number_after(text, "Mach Virtual Memory Statistics:") ?? return .None
+    let programs = number_after(text, "Anonymous pages:") ?? return .None
+    let kernel = number_after(text, "Pages wired down:") ?? return .None
+    let compressed = number_after(text, "Pages occupied by compressor:") ?? return .None
+    let given_back = number_after(text, "Pages purgeable:") ?? 0
+    if total < 1_024 { return .None }
+    let used = programs.saturating_sub(given_back).saturating_add(kernel).saturating_add(compressed).saturating_mul(size)
+    .Some(Memory { total: total / 1_024, available: total.saturating_sub(used) / 1_024 })
+}
+
+/// The disks in the output of [MAC_DISKS]. macOS splits its own disk into volumes that share one
+/// space, and only the one with the data fills up: it counts as `/`. What cannot be written to, such
+/// as the image an app came in, is full by design.
+pub fn parse_mac_disks(text: str) -> Vec<Disk> {
+    let fixed: Vec<str> = []
+    let disks: Vec<Disk> = []
+    for line in text.lines() {
+        // `/dev/disk4s1 on /Volumes/An app (hfs, local, nodev, read-only)`
+        if line.ends_with(")") && (try std.text.split_once(line, " on ")).ok() is .Some(parts) {
+            if (try std.text.rsplit_once(parts.after, " (")).ok() is .Some(mount) && mount.after.contains("read-only") { fixed.push(mount.before.clone()) }
+            continue
+        }
+        let all = words(line)
+        let (.Some(used), .Some(free)) = (number(word(all, 2)), number(word(all, 3))) else { continue }
+        if used.saturating_add(free) == 0 || !word(all, 4).ends_with("%") { continue }
+        let path = std.text.join(std.slice.to_vec(all.view_of()[std.num.min<u64>(5, all.len())..]), " ")
+        if path == "/System/Volumes/Data" { path = "/" } else if !path.starts_with("/Volumes/") || fixed.contains(path) { continue }
+        disks.push(Disk { path, device: word(all, 0), used, free })
+    }
+    disks
+}
+
+/// Hundredths of a second in a time such as `12:34.56`.
+priv fn parse_cpu_time(text: str) -> Option<u64> {
+    let time = (try std.text.rsplit_once(text, ".")).ok() ?? return .None
+    let seconds: u64 = 0
+    for part in time.before.split(":") { seconds = seconds.saturating_mul(60).saturating_add(number(part) ?? return .None) }
+    .Some(seconds.saturating_mul(100).saturating_add(number(time.after) ?? return .None))
+}
+
+/// The processes in the output of [MAC_PROCESSES], by their number.
+pub fn parse_mac_processes(text: str) -> Map<str, Process> {
+    let out: Map<str, Process> = Map.new()
+    for line in text.lines() {
+        let all = words(line)
+        let (.Some(cpu), .Some(memory)) = (parse_cpu_time(word(all, 1)), number(word(all, 2))) else { continue }
+        let path = std.text.join(std.slice.to_vec(all.view_of()[std.num.min<u64>(3, all.len())..]), " ")
+        let name = match (try std.text.rsplit_once(path, "/")).ok() { .Some(parts) => parts.after, .None => path }
+        let _ = out.insert(word(all, 0), Process { name: process_name(name), cpu, memory })
+    }
+    out
+}
