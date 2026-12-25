@@ -1,0 +1,39 @@
+---
+title: Updates
+description: One button for bbot and one for its plugins, and a way back from both.
+---
+
+bbot looks for a new [release](https://github.com/varo6/bbot/releases) every six hours and offers you a button. You can also say "update yourself" or send `/update`.
+
+It checks the download, keeps the old version, waits until no agent or plugin is working, and restarts. In a terminal:
+
+```sh
+bbot update --check   # only look
+bbot update
+bbot rollback         # go back, then restart the service
+```
+
+## Plugins
+
+When a version of bbot brings later versions of your plugins, one button updates them. Settings and data stay, and **Undo** goes back.
+
+It leaves alone any plugin that you or the agent wrote or changed.
+
+## A channel for the notes
+
+If you want the notes of each version in a channel, make the bot an administrator there and run:
+
+```sh
+bbot setup --channel -1001234567890
+```
+
+The [changelog](/docs/changelog) has them all.
+
+## If a version does not start
+
+The old one can put itself back:
+
+```sh
+~/.bbot/bin/bbot.previous rollback
+systemctl --user restart bbot
+```

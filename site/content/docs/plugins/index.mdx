@@ -1,0 +1,39 @@
+---
+title: Plugins
+description: Everything beyond the chat is a plugin. Seven come ready, and the agent writes the rest.
+---
+
+Send `/plugins` and press the ones you want, ask for one ("install the reminders plugin"), or use a terminal:
+
+```sh
+bbot plugin list             # yours, and the ready ones
+bbot plugin install remind
+```
+
+They come already built, in under 1 MB each, and work from the next message on.
+
+<Cards>
+  <Card title="⏰ remind" href="/docs/plugins/remind" description="Reminders, and work that the agent does at a time or every so often." />
+  <Card title="🧠 memory" href="/docs/plugins/memory" description="Remembers facts about you, and keeps documents such as your CV with their versions." />
+  <Card title="📅 calendar" href="/docs/plugins/calendar" description="Answers “what do I have tomorrow?”, and tells you before an event starts." />
+  <Card title="🖥️ watch" href="/docs/plugins/watch" description="Warns you when a disk fills up, a service fails or a website goes down." />
+  <Card title="🎤 voice" href="/docs/plugins/voice" description="Understands your voice notes, turned into text on your own machine." />
+  <Card title="🎬 video" href="/docs/plugins/video" description="Downloads the video of a link and sends it to you." />
+  <Card title="✉️ mail" href="/docs/plugins/mail" description="Reads and sends mail over IMAP and SMTP." />
+</Cards>
+
+## Ask for one that is not there
+
+> Add a /disk command that tells me how full the disks are, and warn me when one goes over 90 %.
+
+The agent writes the plugin and its tests, and installs it. It becomes active only if it builds, the tests pass and it answers a check. bbot then tells you what is new, with an **Undo** button.
+
+You can write one yourself too, in any language: see [Write a plugin](/docs/write-a-plugin).
+
+## Go back
+
+**Undo** returns to the version before. If there is none, it turns the plugin off, and `/plugins` turns it on again. Neither deletes data. Only this does:
+
+```sh
+bbot plugin remove NAME
+```

@@ -1,0 +1,21 @@
+{
+  "title": "bbot",
+  "pages": [
+    "---Start---",
+    "index",
+    "quick-start",
+    "mac",
+    "windows",
+    "---Use it---",
+    "chat",
+    "agents",
+    "updates",
+    "security",
+    "plugins",
+    "---Build---",
+    "write-a-plugin",
+    "architecture",
+    "releasing",
+    "changelog"
+  ]
+}

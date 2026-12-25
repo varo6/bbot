@@ -1,0 +1,21 @@
+---
+title: macOS
+description: Run bbot on a Mac with Apple silicon, such as a Mac mini.
+---
+
+bbot needs a Mac with Apple silicon and macOS 15 or later. Follow the [quick start](/docs/quick-start), with one change: the service belongs to launchd. Instead of the `systemctl` lines, run the command that the installer and `bbot setup` print:
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/bbot.plist
+```
+
+It starts now, and each time you log in.
+
+## What is different on a Mac
+
+- bbot runs only while you are logged in and the Mac is awake. On a Mac mini that works as a server, turn on automatic login and turn off sleep.
+- The log is the file `~/.bbot/bbot.log`.
+- To restart it: `launchctl kickstart -k gui/$(id -u)/bbot`.
+- To stop it: `launchctl bootout gui/$(id -u)/bbot`.
+- [watch](/docs/plugins/watch) cannot look at services on a Mac. The rest of it works.
+- [voice](/docs/plugins/voice) needs the whisper.cpp of Homebrew.

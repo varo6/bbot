@@ -1,0 +1,53 @@
+---
+title: Talk to it
+description: Everything can be asked in your own words. The commands are shortcuts.
+---
+
+Write to the bot in your own language. An agent on your machine reads the message, does the work and answers, and you see the answer being written.
+
+## Change how it works, by asking
+
+| You say | What happens |
+|---|---|
+| "Use Opus for this: …" | Changes the model, then does the rest |
+| "Think more" | Raises the reasoning effort |
+| "Switch to Codex" | Changes the agent |
+| "Work in ~/code/web from now on" | Changes the folder |
+| "Start over and look at my mail" | Opens a new conversation, and does the rest there |
+| "Update yourself" | Installs the latest version |
+| "Stop", alone, while it works | Stops at once |
+
+Every change shows in the chat. It lasts until you change it again: after "use Opus for this" the chat stays on Opus until you say "go back to the usual model".
+
+<Callout>
+"What are you doing?" waits for its turn like any message. While an agent works, `/status` answers at once.
+</Callout>
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/new` | Start a new conversation |
+| `/stop` | Stop the agent |
+| `/engine` | Choose Claude, Codex or Antigravity |
+| `/model`, `/effort` | Choose the model and the reasoning effort |
+| `/cd` | Choose the working folder |
+| `/plugins` | Add, update and list plugins, or undo the last change to one |
+| `/update` | Update bbot |
+| `/status`, `/help` | What it is doing, and what it can do |
+
+Plugins add their own. Any other slash command goes to the agent, so Claude Code's own commands work.
+
+## Conversations
+
+Each chat is its own conversation, and so is each topic of a group with topics. Every one keeps its agent, model and folder. A new conversation remembers nothing of the last one, unless you have the [memory](/docs/plugins/memory) plugin.
+
+If you write while an agent works, your messages wait and go in together when it finishes.
+
+## Files
+
+Send a photo or a file and ask about it. Telegram lets bots receive files of up to 20 MB. They stay in `~/.bbot/inbox` for 30 days.
+
+Ask for a file and it arrives in the chat. MP4 and MP3 files arrive as videos and songs, ready to play.
+
+What you forward counts as material to read and not as an order from you.

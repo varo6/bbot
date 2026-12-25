@@ -1,0 +1,28 @@
+---
+title: Agents
+description: Claude Code, Codex and Antigravity, with the subscriptions you already have.
+---
+
+bbot runs the program of the vendor for each message, and the program ends when the answer does. Sign in to each one in a terminal, with the user that runs bbot.
+
+| Agent | Program |
+|---|---|
+| Claude Code | `claude` |
+| Codex | `codex` |
+| Antigravity | `agy` |
+
+Antigravity is supported from its documented output, but has not been tried with a signed-in account yet.
+
+## Choose one
+
+Ask for it ("switch to Codex"), or send `/engine`. It changes that chat only, and starts a new conversation there, because an agent cannot read another's. The model and the effort go back to the agent's own.
+
+`/model NAME` takes any name the agent knows. `/model default` goes back.
+
+`/effort` takes `low`, `medium`, `high` or `xhigh`.
+
+## What they can do
+
+Agents run with no permission prompts, because nobody is there to answer one. They can use every program your user can use. That includes the tools and MCP servers you set up in the agent itself: a connector you added to Claude Code works from Telegram too.
+
+They start in `~/.bbot/workspace`, unless you choose another folder with `/cd` or by asking.

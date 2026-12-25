@@ -6,7 +6,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/varo6/bbot/ci.yml?style=flat-square&label=ci&labelColor=1d0a12)](https://github.com/varo6/bbot/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/varo6/bbot?style=flat-square&color=dc1f3a&labelColor=1d0a12)](https://github.com/varo6/bbot/releases) [![Written in Blood](https://img.shields.io/badge/written%20in-Blood-dc1f3a?style=flat-square&labelColor=1d0a12)](https://github.com/anomalyco/blood) [![License](https://img.shields.io/badge/license-MIT-dc1f3a?style=flat-square&labelColor=1d0a12)](LICENSE)
 
-**[Quick start](#quick-start)** · **[Plugins](#plugins)** · **[Write a plugin](docs/plugins.md)** · **[How it works](#how-it-works)** · **[Changelog](CHANGELOG.md)**
+**[Documentation](https://bbot.ptylabs.dev)** · **[Quick start](#quick-start)** · **[Plugins](#plugins)** · **[Write a plugin](docs/plugins.md)** · **[How it works](#how-it-works)** · **[Changelog](CHANGELOG.md)**
 
 </div>
 
@@ -94,34 +94,7 @@ loginctl enable-linger "$USER"
 <summary><b>On Windows</b></summary>
 <br>
 
-bbot runs inside [WSL 2](https://learn.microsoft.com/windows/wsl/install), the Linux that comes with Windows 10 and 11. Open PowerShell **as administrator**, install Ubuntu, and restart Windows if it asks for that:
-
-```powershell
-wsl --install -d Ubuntu-24.04
-```
-
-Open Ubuntu and follow the four steps above in it. Install and sign in to your agents there too: `bbot doctor` must not show one under `/mnt/c`, because that is the Windows version.
-
-By default that Linux takes 700 MB to 1 GB of memory, though bbot uses only 6 MB of it. These lines leave out what it needs to show windows, and keep it from growing beyond 2 GB. They count for every Linux you have in WSL. If the file is already there, add them to it by hand:
-
-```powershell
-"[wsl2]", "guiApplications=false", "memory=2GB" | Out-File "$env:USERPROFILE\.wslconfig" -Encoding ascii -NoClobber
-wsl --shutdown
-```
-
-Windows stops Ubuntu seconds after you close its last window, and bbot with it. This task keeps it running without a window and starts it with Windows, before you sign in. Paste it into PowerShell as administrator:
-
-```powershell
-$run = New-ScheduledTaskAction -Execute wsl.exe -Argument "-d Ubuntu-24.04 --exec sleep infinity"
-$as = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U
-$set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask bbot -Action $run -Principal $as -Settings $set -Trigger (New-ScheduledTaskTrigger -AtStartup)
-Start-ScheduledTask bbot
-```
-
-After `wsl --shutdown`, run `Start-ScheduledTask bbot` again. bbot does not answer while the computer sleeps. To undo it: `Unregister-ScheduledTask bbot`.
-
-The agents can also reach your Windows files, under `/mnt/c`. With the lines above, the Linux machine takes about 400 MB of memory at rest, and gives back what a busy agent used after a few minutes.
+bbot runs inside [WSL 2](https://learn.microsoft.com/windows/wsl/install), the Linux that comes with Windows 10 and 11. [The Windows guide](https://bbot.ptylabs.dev/docs/windows) has the commands to install it, to keep it running without a window and to halve the memory it takes.
 
 </details>
 
@@ -228,6 +201,8 @@ blood build app.main --release --opt z -o bbot
 ```
 
 [docs/releasing.md](docs/releasing.md) covers releases.
+
+The website is in `site/`: `bun install && bun run dev` there. It takes the guides in `docs/`, the README of each plugin and the changelog from where they are, so change them there. `bun run deploy` publishes it.
 
 ---
 

@@ -1,0 +1,42 @@
+---
+title: Security
+description: What you are trusting, and how to keep the damage small.
+---
+
+bbot gives its agents full control of your user account, without asking for permission. That is what makes it useful, and also the risk.
+
+## Who can control the machine
+
+- **Whoever controls the Telegram account you paired.** Turn on two-step verification in Telegram, and look at its list of active sessions from time to time.
+- **Whoever has the bot token.** If it leaks, revoke it in @BotFather and run `bbot setup` with the new one.
+
+Messages from any other account are ignored, also in groups.
+
+## What an agent reads can mislead it
+
+A web page, a file or a mail can carry text written to give the agent orders. bbot tells agents that only you give orders, and forwarded messages do not count as yours. No such rule is certain, so do not ask an agent to read things you do not trust on a machine that matters.
+
+What bbot does make sure of is that changes show: a new plugin, another model, another folder or a new conversation always appears in the chat, and plugins have **Undo**.
+
+## Keep the damage small
+
+- Give bbot a user of its own, or a virtual machine.
+- Keep backups that this user cannot delete.
+- Give plugins passwords made for them, such as the app passwords of your mail provider.
+
+## Where secrets are
+
+The token is in `~/.bbot/config.json`, and the settings of each plugin in its own `config.json`. Only your user can read them. bbot never shows them, but the agents run as your user and could.
+
+To give a plugin a secret without passing it through the chat, use a terminal:
+
+```sh
+bbot plugin config mail set password < password.txt
+```
+
+What you write in the chat goes to Telegram, and to the company that runs the model.
+
+## Limits you should know
+
+- HTTPS uses Blood's own TLS, which has not had an independent audit.
+- There is one owner for each bot.

@@ -1,0 +1,84 @@
+---
+title: Quick start
+description: Install bbot on Linux, pair it with your Telegram account and get a first answer.
+---
+
+import { Step, Steps } from 'fumadocs-ui/components/steps';
+
+<Callout type="warn" title="It gets full control of your user account">
+bbot's agents work without asking for permission. Anyone who controls the Telegram account you pair, or the bot token, controls the machine. Read [Security](/docs/security) first.
+</Callout>
+
+On a Mac, step 4 is different: see [macOS](/docs/mac). On Windows, start with [Windows](/docs/windows).
+
+<Steps>
+<Step>
+
+### Create a bot in Telegram
+
+Write to [@BotFather](https://t.me/BotFather), send `/newbot`, choose a name, and copy the token it gives you. Treat the token like a password.
+
+</Step>
+<Step>
+
+### Install bbot
+
+As your own user, not as root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/varo6/bbot/main/install.sh | sh
+```
+
+It checks the download against its SHA-256, puts the program in `~/.bbot/bin`, links it from `~/.local/bin` and writes a systemd user service.
+
+</Step>
+<Step>
+
+### Pair it with your account
+
+```sh
+bbot setup      # asks for the token, then gives you a link to open in Telegram
+bbot doctor     # checks agents, plugins and network
+```
+
+From then on the bot only obeys that account. It ignores everybody else.
+
+</Step>
+<Step>
+
+### Keep it running
+
+Also after a restart, and when you log out:
+
+```sh
+systemctl --user enable --now bbot
+loginctl enable-linger "$USER"
+```
+
+</Step>
+<Step>
+
+### Write to your bot
+
+Ask it anything, for example "what is this machine doing?". Then send `/plugins` and press the ones you want.
+
+</Step>
+</Steps>
+
+## Requirements
+
+- Linux on x86-64 or arm64, with glibc 2.35 or later. That is Ubuntu 22.04, Debian 12, and newer. On x86-64, a processor with AVX2.
+- At least one of `claude`, `codex` or `agy`, installed and signed in with the same user.
+- To let it write plugins of its own in Blood: [Blood](https://github.com/anomalyco/blood) 0.0.23 and clang 16 or later, both on your `PATH` when you run the installer. The [ready plugins](/docs/plugins) and plugins in other languages do not need them.
+
+## If something is wrong
+
+`bbot doctor` says what is missing. The log is in the journal:
+
+```sh
+journalctl --user -u bbot -n 50
+```
+
+- **An agent is not found.** The service looks for agents in the `PATH` you had when you ran the installer. Run it again if you install one somewhere new.
+- **`bbot: command not found`.** Add `~/.local/bin` to your `PATH`.
+- **It stops when you log out.** Run the `loginctl` line of step 4.
