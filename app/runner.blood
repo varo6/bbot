@@ -57,7 +57,7 @@ priv fn run_turn_bounded(
     let child: std.sys.IoChild = match move spawned {
         .Ok(c) => move c
         .Err(e) => {
-            on_event(.Some(.Failed { message: format_spawn_error(inv.program, e) }))
+            on_event(.Some(.Failed { message: format_spawn_error(inv, e) }))
             return
         }
     }
@@ -232,9 +232,11 @@ priv fn decode_tail(tail: std.bytes.Bytes) -> str {
     std.text.from_utf8_lossy(tail.view_of()).trim()
 }
 
-priv fn format_spawn_error(program: str, err: std.sys.IoError) -> str {
+priv fn format_spawn_error(inv: core.Invocation, err: std.sys.IoError) -> str {
+    let program = inv.program
     match err.kind {
-        .NotFound => "binary not found: $program"
+        // The system does not say which of the two it is.
+        .NotFound => "could not start $program: it is not installed, or the folder ${inv.cwd} is gone"
         .Denied => "permission denied running $program"
         _ => "failed to start $program: ${err.kind.message()}"
     }
