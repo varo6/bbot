@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" font-family="-apple-system,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif">
+  <title>bbot: a tiny Telegram assistant that writes its own plugins</title>
+  <style>
+    @media (prefers-reduced-motion: no-preference) {
+      .blink { transform-box: fill-box; transform-origin: center; }
+      @keyframes blink {
+        0%, 41%, 45%, 88%, 92%, 100% { transform: scaleY(1); }
+        43%, 90% { transform: scaleY(.1); }
+      }
+      @keyframes glance {
+        0%, 14%, 39%, 63%, 100% { transform: translate(0, 0); }
+        20%, 31% { transform: translate(-7px, 2px); }
+        70%, 82% { transform: translate(1px, -4px); }
+      }
+      .blink { animation: blink 8s ease-in-out infinite; }
+      .gaze { animation: glance 8s ease-in-out infinite; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="night" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d0a12"/><stop offset="1" stop-color="#0b0709"/></linearGradient>
+    <radialGradient id="glow"><stop offset="0" stop-color="#dc1f3a" stop-opacity=".45"/><stop offset="1" stop-color="#dc1f3a" stop-opacity="0"/></radialGradient>
+    <clipPath id="card"><rect width="1280" height="420" rx="28"/></clipPath>
+  </defs>
+  <g clip-path="url(#card)">
+    <rect width="1280" height="420" fill="url(#night)"/>
+    <g transform="translate(0 0)">
+      <circle cx="270" cy="220" r="360" fill="url(#glow)"/>
+      <g transform="translate(270 212) scale(.8) translate(-196 -251)">
+        <path fill="#dc1f3a" d="M205 73c-13 42-51 73-86 115-38 44-58 83-58 128 0 72 56 121 132 121 88 0 146-53 146-121 0-56-30-92-64-135-30-38-48-74-53-106-2-12-13-13-17-2Z"/>
+        <g class="blink" fill="#fff5ec"><ellipse cx="148" cy="300" rx="42" ry="51"/><ellipse cx="245" cy="290" rx="47" ry="58"/><g class="gaze" fill="#321021"><ellipse cx="154" cy="299" rx="25" ry="33"/><ellipse cx="252" cy="289" rx="29" ry="37"/><circle cx="162" cy="284" r="8" fill="#fff5ec"/><circle cx="261" cy="273" r="9" fill="#fff5ec"/></g></g>
+      </g>
+      <text x="500" y="178" font-size="120" font-weight="800" letter-spacing="-5" fill="#fff">bbot</text>
+      <text x="506" y="232" font-size="30" fill="#f3e4e6">Your server, in a Telegram chat.</text>
+      <text x="506" y="268" font-size="22" fill="#b79ba1">It drives your coding agents and writes its own plugins.</text>
+      <rect x="506" y="292" width="150" height="40" rx="20" fill="#fff" fill-opacity=".06" stroke="#fff" stroke-opacity=".14"/><text x="581.0" y="318" text-anchor="middle" font-size="18" fill="#e6d3d6">2.3 MB binary</text>
+      <rect x="668" y="292" width="150" height="40" rx="20" fill="#fff" fill-opacity=".06" stroke="#fff" stroke-opacity=".14"/><text x="743.0" y="318" text-anchor="middle" font-size="18" fill="#e6d3d6">6 MB of RAM</text>
+      <rect x="830" y="292" width="130" height="40" rx="20" fill="#fff" fill-opacity=".06" stroke="#fff" stroke-opacity=".14"/><text x="895.0" y="318" text-anchor="middle" font-size="18" fill="#e6d3d6">No API keys</text>
+      <rect x="972" y="292" width="160" height="40" rx="20" fill="#fff" fill-opacity=".06" stroke="#fff" stroke-opacity=".14"/><text x="1052.0" y="318" text-anchor="middle" font-size="18" fill="#e6d3d6">Written in Blood</text>
+    </g>
+  </g>
+</svg>
