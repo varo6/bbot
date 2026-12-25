@@ -232,7 +232,16 @@ pub fn read_progress(ctx: sdk.Context) -> Progress needs { std.sys.Fs } {
 }
 
 pub fn save_progress(ctx: sdk.Context, progress: Progress) needs { std.sys.Fs } fails { std.sys.IoError, sdk.Error } {
-    std.sys.Fs.write(ctx.data_path(PROGRESS_FILE)?, std.bytes.of_str(sdk.encode_data(progress)))?
+    let path = ctx.data_path(PROGRESS_FILE)?
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    let wrote: Result<(), std.sys.IoError> = try { file.write_all(std.bytes.of_str(sdk.encode_data(progress)))? }
+    match wrote {
+        .Ok(_) => file.commit_durable(.Ordered)?
+        .Err(e) => {
+            file.abort()
+            fail e
+        }
+    }
 }
 
 pub fn look_for_news(config: Config, known: Progress) -> News needs { Network } {
