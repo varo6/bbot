@@ -8,7 +8,7 @@ priv const LATE_SECONDS: i64 = 120
 /// How much of a text fits in a list on a phone.
 priv const PHONE_TEXT: u64 = 160
 
-priv fn kind_of(e: Entry) -> str { if e.task { "Task" } else { "Reminder" } }
+priv fn kind_of(task: bool) -> str { if task { "Task" } else { "Reminder" } }
 
 pub fn reminder_message(e: Entry, job: Job, zone: Zone, now: i64) -> str {
     if now - job.due < LATE_SECONDS { return "⏰ ${e.text}" }
@@ -37,12 +37,12 @@ priv fn say_when(e: Entry, zone: Zone, now: i64) -> str {
 
 /// For the agent, which has to tell the owner the exact time.
 pub fn added(e: Entry, zone: Zone, now: i64) -> str {
-    "${kind_of(e)} ${e.id} is set for ${say_when(e, zone, now)}.\nNow it is ${say_time(zone, now)}. ${say_zone(zone)}"
+    "${kind_of(e.task)} ${e.id} is set for ${say_when(e, zone, now)}.\nNow it is ${say_time(zone, now)}. ${say_zone(zone)}"
 }
 
 /// Complete, so that it can be set again.
 pub fn removed(e: Entry, zone: Zone, now: i64) -> str {
-    "Removed ${std.text.ascii_lower_str(kind_of(e))} ${e.id} (${say_when(e, zone, now)}): ${e.text}"
+    "Removed ${std.text.ascii_lower_str(kind_of(e.task))} ${e.id} (${say_when(e, zone, now)}): ${e.text}"
 }
 
 priv fn by_time(book: Book, zone: Zone) -> Vec<Entry> {
@@ -54,7 +54,9 @@ priv fn by_time(book: Book, zone: Zone) -> Vec<Entry> {
 pub fn list_for_agent(book: Book, zone: Zone, now: i64) -> str {
     let out = "Now it is ${say_time(zone, now)}. ${say_zone(zone)}\n"
     if book.entries.is_empty() { out.push("Nothing is pending.") }
-    for e in by_time(book, zone) { out.push("\n${e.id}. ${kind_of(e)}, ${say_when(e, zone, now)}: ${e.text}") }
+    for e in by_time(book, zone) { out.push("\n${e.id}. ${kind_of(e.task)}, ${say_when(e, zone, now)}: ${e.text}") }
+    if !book.sent.is_empty() { out.push("\n\nAlready sent, the latest one last. To postpone one, add it again:") }
+    for s in book.sent { out.push("\n- ${kind_of(s.task)}, ${say_time(zone, s.due)}: ${s.text}") }
     out
 }
 

@@ -30,7 +30,7 @@
     },
     {
       "name": "list",
-      "description": "Pending reminders and tasks with their numbers, and the owner's current local time",
+      "description": "Pending reminders and tasks with their numbers, the last ones sent, and the owner's current local time",
       "input": {}
     },
     {

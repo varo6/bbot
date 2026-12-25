@@ -8,6 +8,7 @@ Reminders and scheduled work for bbot. Say it in your own words, in any language
 - "Every weekday at 8, summarise my unread mail."
 - "Laura's birthday is on 15 March, remind me every year."
 - "What do I have pending?" and "Move the call to ten."
+- "In half an hour again", after a reminder came.
 
 There are two kinds. A **reminder** sends you a text. A **task** starts the agent with your instruction, and you get the result. The agent answers with the exact time it set, such as "Fri 1 Jan 2027, 09:00 CET, in 7 days".
 

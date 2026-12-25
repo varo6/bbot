@@ -13,6 +13,7 @@ test "a book reads back as it was" {
             entry.text = std.text.from_utf8_lossy(t.bytes(30))
             book.entries.push(entry)
         }
+        for _ in 0..t.pick(3) { book.sent.push(Sent { id: t.draw<u64>(), task: t.pick(2) == 1, due: t.pick(4_000_000_000).to_i64(), text: std.text.from_utf8_lossy(t.bytes(30)) }) }
         (try read_book(write_book(book))).ok() == .Some(book)
     }
 }
@@ -20,7 +21,24 @@ test "a book reads back as it was" {
 test "what is saved can be read by a person" {
     let book = Book {}
     let _ = book.add(false, "Call mum", .OnWall(Wall { day: 20_819, minute: 540 }), .Weekdays(1))?
-    assert write_book(book) == r#"{"next_id":2,"entries":[{"id":1,"task":false,"text":"Call mum","at":"2027-01-01 09:00","repeat":"Mon"}]}"#
+    assert write_book(book) == r#"{"next_id":2,"entries":[{"id":1,"task":false,"text":"Call mum","at":"2027-01-01 09:00","repeat":"Mon"}],"sent":[]}"#
+}
+
+test "a book from before there was a list of what was sent" {
+    assert read_book(r#"{"next_id":2,"entries":[{"id":1,"task":false,"text":"a","at":"@1","repeat":""}]}"#)?.entries.len() == 1
+}
+
+test "the last ones that came can still be found, each once" {
+    let utc = Zone { name: "UTC", rules: time.TimeZone.utc() }
+    let book = Book {}
+    for i in 1..=7 { let _ = book.add(false, "r$i", .Instant(i.to_i64() * 60), if i == 7 { .Minutes(1) } else { .Once })? }
+    for i in 1..=7 { book.settle(Job { id: i, due: i.to_i64() * 60 }, utc, i.to_i64() * 60) }
+    book.settle(Job { id: 7, due: 480 }, utc, 480)
+    assert std.text.join(book.sent.map { s => s.text.clone() }, " ") == "r3 r4 r5 r6 r7"
+    assert book.sent[4].due == 480
+    let shown = list_for_agent(book, utc, 500)
+    assert shown.contains("Already sent") && shown.ends_with("- Reminder, Thu 1 Jan 1970, 00:08 UTC: r7")
+    assert !list_for_agent(Book {}, utc, 500).contains("Already sent")
 }
 
 test "a damaged book is refused, not emptied" {
