@@ -13,7 +13,7 @@ pub struct Task {
 @derive(Copy, Eq, Show)
 pub enum Ended { Well, Badly, Late, TooBig, Missing }
 
-priv const LOOK_EVERY: u64 = 200_000_000
+priv const LOOK_EVERY: std.time.Duration = std.time.millis(100)
 
 /// A program gets the few variables it needs. Among the others can be proxies that lead around
 /// [[gate]], and secrets of the owner.
@@ -35,13 +35,15 @@ pub fn run(task: Task) -> Ended needs { Host } {
     let .Ok(child) = move try std.sys.spawn_io(cmd, options) else { return .Missing }
     let end = std.sys.Clock.now() + task.seconds * 1_000_000_000
     let ended: Ended = loop {
-        match try child.wait_within(LOOK_EVERY) {
+        match try child.try_wait() {
             .Ok(.Some(exit)) => break if exit == (.Code { code: 0 }) { .Well } else { .Badly }
             .Ok(.None) => {}
             .Err(_) => break .Badly
         }
         if std.sys.Clock.now() >= end { break .Late }
         if folder_size(task.folder) > task.most { break .TooBig }
+        // Waiting in the kernel for the child would stop the tasks of the gate as well.
+        std.time.sleep(LOOK_EVERY)
     }
     // Also ends what it left running.
     child.abort()
