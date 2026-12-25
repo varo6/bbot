@@ -1,0 +1,576 @@
+/// Telegram Bot API client over `http.Client`.
+/// Handles long polling, bounded retries, HTML fallback, 20 MiB bounded downloads,
+/// multipart uploads, and strict bot-token redaction across all errors.
+namespace app
+
+/// Default Telegram Bot API origin.
+pub const TELEGRAM_API_BASE: str = "https://api.telegram.org"
+
+/// Telegram Bot API client. Holds the bot token privately and never implements `Show`
+/// so the token cannot be logged accidentally.
+pub struct Bot {
+    priv token: str
+    priv api_base: str = TELEGRAM_API_BASE
+    priv max_retry_after_s: u64 = 30u64
+    priv transient_backoff_ms: u64 = 250u64
+}
+
+/// Creates a `Bot` targeting `https://api.telegram.org`.
+pub fn Bot.new(token: str) -> Bot {
+    Bot { token: token.clone() }
+}
+
+priv fn bot_with_retry_limits(move b: Bot, max_retry_after_s: u64, transient_backoff_ms: u64) -> Bot {
+    Bot {
+        token: b.token
+        api_base: b.api_base
+        max_retry_after_s
+        transient_backoff_ms
+    }
+}
+
+priv fn bot_method_url(b: Bot, method: str) -> str {
+    "${b.api_base}/bot${b.token}/${method}"
+}
+
+priv fn bot_file_url(b: Bot, file_path: str) -> str {
+    if file_path.starts_with("/") {
+        "${b.api_base}/file/bot${b.token}${file_path}"
+    } else {
+        "${b.api_base}/file/bot${b.token}/${file_path}"
+    }
+}
+
+priv fn redact_error(move err: core.TelegramError, token: str) -> core.TelegramError {
+    match move err {
+        .RateLimited { retry_after, description } =>
+            .RateLimited { retry_after, description: core.redact_token(description, token) }
+        .NotModified => .NotModified
+        .BadHtml { description } =>
+            .BadHtml { description: core.redact_token(description, token) }
+        .Unauthorized { description } =>
+            .Unauthorized { description: core.redact_token(description, token) }
+        .Api { code, description } =>
+            .Api { code, description: core.redact_token(description, token) }
+        .Decode { detail } =>
+            .Decode { detail: core.redact_token(detail, token) }
+        .Transport { detail, retryable } =>
+            .Transport { detail: core.redact_token(detail, token), retryable }
+        .FileTooLarge { size, limit } =>
+            .FileTooLarge { size, limit }
+        .Io { detail } =>
+            .Io { detail: core.redact_token(detail, token) }
+    }
+}
+
+priv fn map_client_error(err: http.ClientError, token: str) -> core.TelegramError {
+    // Never read `err.url`, which embeds the bot token.
+    match err {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { .. } =>
+                .Transport { detail: "invalid request URL", retryable: false }
+            .InvalidHeader { .. } =>
+                .Transport { detail: "invalid request header", retryable: false }
+            .Insecure =>
+                .Transport { detail: "insecure http URL refused", retryable: false }
+            .Downgrade { .. } =>
+                .Transport { detail: "https redirect downgrade refused", retryable: false }
+            .BadRedirect { detail } =>
+                .Transport { detail: core.redact_token("bad redirect: $detail", token), retryable: false }
+            .TooManyRedirects { max } =>
+                .Transport { detail: "too many redirects ($max)", retryable: false }
+            .Connect { detail } =>
+                .Transport { detail: core.redact_token("connect: $detail", token), retryable: true }
+            .Dns { host, detail } =>
+                .Transport { detail: core.redact_token("dns $host: $detail", token), retryable: true }
+            .Tls { kind: tls_kind, detail } =>
+                .Transport { detail: core.redact_token("tls $tls_kind: $detail", token), retryable: false }
+            .Timeout { phase } =>
+                .Transport { detail: "timed out during $phase", retryable: true }
+            .Cancelled =>
+                .Transport { detail: "request cancelled", retryable: false }
+            .Transport { detail } =>
+                .Transport { detail: core.redact_token("transport: $detail", token), retryable: true }
+            .BodyRead { detail } =>
+                .Transport { detail: core.redact_token("body read: $detail", token), retryable: true }
+        }
+        .Response { status, body, kind, .. } => match kind {
+            .BodyTooLarge { seen, max } =>
+                .FileTooLarge { size: seen, limit: max }
+            .Status =>
+                redact_error(core.decode_api_error(status, body.view_of()), token)
+            .Decode { detail } =>
+                .Decode { detail: core.redact_token(detail, token) }
+            .Malformed { detail } =>
+                .Transport { detail: core.redact_token("malformed response: $detail", token), retryable: true }
+        }
+    }
+}
+
+priv fn is_transient_retryable(err: core.TelegramError) -> bool {
+    match err {
+        .Transport { retryable, .. } => retryable
+        .Api { code, .. } => code == 500u16 || code == 502u16 || code == 503u16 || code == 504u16
+        _ => false
+    }
+}
+
+priv fn execute_once(b: Bot, req: http.ClientRequest) -> http.ClientResponse
+    needs { http.Client }
+    fails { core.TelegramError }
+{
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail map_client_error(err, b.token)
+    }
+    if !resp.is_ok() {
+        fail redact_error(core.decode_api_error(resp.status, resp.body.view_of()), b.token)
+    }
+    resp
+}
+
+/// Executes `req` with at most one bounded retry:
+/// - Always retries once on 429 after sleeping `min(retry_after, max_retry_after_s)`.
+/// - When `safe_to_repeat` is true, also retries once on transient network or 5xx errors.
+priv fn execute_with_retry(b: Bot, req: http.ClientRequest, safe_to_repeat: bool) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let first: Result<http.ClientResponse, core.TelegramError> = try execute_once(b, req)
+    match move first {
+        .Ok(resp) => move resp
+        .Err(err) => {
+            if err is .RateLimited { retry_after, .. } {
+                let wait_s: u64 = if retry_after > b.max_retry_after_s {
+                    b.max_retry_after_s
+                } else {
+                    retry_after
+                }
+                if wait_s > 0u64 {
+                    std.time.sleep(std.time.seconds(wait_s.to_i64()))
+                }
+                return execute_once(b, req)?
+            }
+            if safe_to_repeat && is_transient_retryable(err) {
+                if b.transient_backoff_ms > 0u64 {
+                    std.time.sleep(std.time.millis(b.transient_backoff_ms.to_i64()))
+                }
+                return execute_once(b, req)?
+            }
+            fail move err
+        }
+    }
+}
+
+priv fn post_json(
+    b: Bot,
+    method: str,
+    body: str,
+    timeout: http.ClientTimeout,
+    safe_to_repeat: bool,
+) -> Vec<u8>
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let req: http.ClientRequest = http.ClientRequest.post(bot_method_url(b, method))
+        .with_json_body(body)
+        .with_timeout(timeout)
+    let resp: http.ClientResponse = execute_with_retry(b, req, safe_to_repeat)?
+    resp.body
+}
+
+priv fn default_api_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 10_000u64
+        headers_ms: 20_000u64
+        total_ms: 30_000u64
+        idle_ms: 15_000u64
+    }
+}
+
+/// Calls `getMe` to verify the bot token and inspect bot identity.
+pub fn Bot.get_me(b: Bot) -> core.BotUser
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let req: http.ClientRequest = http.ClientRequest.get(bot_method_url(b, "getMe"))
+        .with_timeout(default_api_timeout())
+    let resp: http.ClientResponse = execute_with_retry(b, req, true)?
+    try {
+        core.decode_bot_user(resp.body.view_of())?
+    } catch {
+        err => fail redact_error(move err, b.token)
+    }
+}
+
+/// Long-polls `getUpdates` for `message` and `callback_query` updates.
+/// Sets HTTP headers and total timeouts strictly longer than `timeout_s`.
+pub fn Bot.get_updates(b: Bot, offset: i64, timeout_s: u64) -> Vec<core.Update>
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let poll_ms: u64 = std.u64.saturating_mul(timeout_s, 1000u64)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: 10_000u64
+        headers_ms: std.u64.saturating_add(poll_ms, 15_000u64)
+        total_ms: std.u64.saturating_add(poll_ms, 30_000u64)
+        idle_ms: 30_000u64
+    }
+    let body: str = core.build_get_updates(offset, timeout_s)
+    let raw: Vec<u8> = post_json(b, "getUpdates", body, timeout, true)?
+    try {
+        core.decode_updates(raw.view_of())?
+    } catch {
+        err => fail redact_error(move err, b.token)
+    }
+}
+
+/// Sends a message and returns its `message_id`.
+/// If Telegram rejects the HTML (`BadHtml`), resends once as plain text.
+pub fn Bot.send(
+    b: Bot,
+    chat_id: i64,
+    text: str,
+    parse_mode: Option<str> = .Some("HTML"),
+    thread_id: Option<i64> = .None,
+    keyboard: Vec<Vec<core.InlineButton>> = [],
+) -> i64
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let body: str = core.build_send_message(chat_id, text, parse_mode, thread_id, keyboard)
+    let attempt: Result<Vec<u8>, core.TelegramError> = try post_json(b, "sendMessage", body, default_api_timeout(), false)
+    let raw: Vec<u8> = match move attempt {
+        .Ok(bytes) => move bytes
+        .Err(err) => {
+            if err.is_bad_html() && parse_mode.is_some() {
+                let plain_body: str = core.build_send_message(chat_id, text, .None, thread_id, keyboard)
+                post_json(b, "sendMessage", plain_body, default_api_timeout(), false)?
+            } else {
+                fail move err
+            }
+        }
+    }
+    try {
+        core.decode_message_id(raw.view_of())?
+    } catch {
+        err => fail redact_error(move err, b.token)
+    }
+}
+
+/// Edits an existing message. "message is not modified" counts as success.
+/// If Telegram rejects the HTML (`BadHtml`), resends once as plain text.
+pub fn Bot.edit(
+    b: Bot,
+    chat_id: i64,
+    message_id: i64,
+    text: str,
+    parse_mode: Option<str> = .Some("HTML"),
+    keyboard: Vec<Vec<core.InlineButton>> = [],
+)
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let body: str = core.build_edit_message_text(chat_id, message_id, text, parse_mode, keyboard)
+    let attempt: Result<Vec<u8>, core.TelegramError> = try post_json(b, "editMessageText", body, default_api_timeout(), true)
+    let raw: Vec<u8> = match move attempt {
+        .Ok(bytes) => move bytes
+        .Err(err) => {
+            if err.is_not_modified() { return () }
+            if err.is_bad_html() && parse_mode.is_some() {
+                let plain_body: str = core.build_edit_message_text(chat_id, message_id, text, .None, keyboard)
+                let fallback: Result<Vec<u8>, core.TelegramError> =
+                    try post_json(b, "editMessageText", plain_body, default_api_timeout(), true)
+                match move fallback {
+                    .Ok(bytes) => move bytes
+                    .Err(err2) => {
+                        if err2.is_not_modified() { return () }
+                        fail move err2
+                    }
+                }
+            } else {
+                fail move err
+            }
+        }
+    }
+    try {
+        core.decode_ok(raw.view_of())?
+    } catch {
+        err => {
+            if err.is_not_modified() { return () }
+            fail redact_error(move err, b.token)
+        }
+    }
+}
+
+/// Answers a callback query (dismissing the button spinner).
+pub fn Bot.answer_callback(b: Bot, callback_id: str, text: str = "")
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let body: str = core.build_answer_callback_query(callback_id, text)
+    let raw: Vec<u8> = post_json(b, "answerCallbackQuery", body, default_api_timeout(), true)?
+    try {
+        core.decode_ok(raw.view_of())?
+    } catch {
+        err => fail redact_error(move err, b.token)
+    }
+}
+
+/// Registers the bot's slash command list with Telegram.
+pub fn Bot.set_commands(b: Bot, commands: Vec<core.BotCommand>)
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let body: str = core.build_set_my_commands(commands)
+    let raw: Vec<u8> = post_json(b, "setMyCommands", body, default_api_timeout(), true)?
+    try {
+        core.decode_ok(raw.view_of())?
+    } catch {
+        err => fail redact_error(move err, b.token)
+    }
+}
+
+/// Sends a `typing` chat action indicator.
+pub fn Bot.typing(b: Bot, chat_id: i64, thread_id: Option<i64> = .None)
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let body: str = core.build_send_chat_action(chat_id, "typing", thread_id)
+    let raw: Vec<u8> = post_json(b, "sendChatAction", body, default_api_timeout(), true)?
+    try {
+        core.decode_ok(raw.view_of())?
+    } catch {
+        err => fail redact_error(move err, b.token)
+    }
+}
+
+/// Deletes a message in `chat_id`.
+pub fn Bot.delete_message(b: Bot, chat_id: i64, message_id: i64)
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let body: str = core.build_delete_message(chat_id, message_id)
+    let raw: Vec<u8> = post_json(b, "deleteMessage", body, default_api_timeout(), true)?
+    try {
+        core.decode_ok(raw.view_of())?
+    } catch {
+        err => fail redact_error(move err, b.token)
+    }
+}
+
+/// Downloads a Telegram file by `file_id` to `dest_path`, bounded at Telegram's 20 MiB limit.
+/// Returns the number of bytes written.
+pub fn Bot.download(b: Bot, file_id: str, dest_path: str) -> u64
+    needs { http.Client, std.sys.Clock, std.sys.Fs }
+    fails { core.TelegramError }
+{
+    let gf_body: str = core.build_get_file(file_id)
+    let gf_raw: Vec<u8> = post_json(b, "getFile", gf_body, default_api_timeout(), true)?
+    let info: core.FileInfo = try {
+        core.decode_file_info(gf_raw.view_of())?
+    } catch {
+        err => fail redact_error(move err, b.token)
+    }
+    if info.file_size > core.TELEGRAM_MAX_FILE_BYTES {
+        fail .FileTooLarge { size: info.file_size, limit: core.TELEGRAM_MAX_FILE_BYTES }
+    }
+    if info.file_path.is_empty() {
+        fail .Decode { detail: "getFile returned empty file_path" }
+    }
+    let dl_timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: 10_000u64
+        headers_ms: 30_000u64
+        total_ms: 120_000u64
+        idle_ms: 30_000u64
+    }
+    let req: http.ClientRequest = http.ClientRequest.get(bot_file_url(b, info.file_path))
+        .with_timeout(dl_timeout)
+        .with_max_response_bytes(core.TELEGRAM_MAX_FILE_BYTES)
+    let resp: http.ClientResponse = execute_with_retry(b, req, true)?
+    let written: u64 = resp.body.len()
+    if written > core.TELEGRAM_MAX_FILE_BYTES {
+        fail .FileTooLarge { size: written, limit: core.TELEGRAM_MAX_FILE_BYTES }
+    }
+    try {
+        std.sys.Fs.write(dest_path, resp.body)?
+    } catch {
+        io_err => fail .Io { detail: core.redact_token("write $dest_path failed: $io_err", b.token) }
+    }
+    written
+}
+
+priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > haystack.len() { return false }
+    let last: u64 = haystack.len() - needle.len()
+    for i in 0u64..=last {
+        let matched: bool = for j in 0u64..needle.len() {
+            if haystack[i + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn choose_boundary(file_bytes: [u8], caption: str, filename: str) -> str {
+    let n: u64 = 0u64
+    loop {
+        let cand: str = "----bbot-multipart-$n"
+        let cb: [u8] = cand
+        if !bytes_contains(file_bytes, cb) && !caption.contains(cand) && !filename.contains(cand) {
+            return cand
+        }
+        n += 1u64
+    }
+}
+
+priv fn sanitize_filename(path: str) -> str {
+    let base: str = try {
+        std.path.file_name(path)?
+    } catch {
+        std.NotFound {} => "file"
+    }
+    if base.is_empty() { return "file" }
+    let out: str = ""
+    let b: [u8] = base
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '"' || c == '\\' || c == '\r' || c == '\n' || c < 32u8 {
+            out.push("_")
+            i += 1u64
+        } else {
+            let step: u64 = std.text.scalar_len(c)
+            let next: u64 = if i + step <= b.len() { i + step } else { b.len() }
+            let seg: view str = base[i..next]
+            out.push(seg)
+            i = next
+        }
+    }
+    out
+}
+
+priv fn push_multipart_field(mut out: std.bytes.Bytes, boundary: str, name: str, value: str) {
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("\r\nContent-Disposition: form-data; name=\"")
+    out.push_str(name)
+    out.push_str("\"\r\n\r\n")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+priv fn build_send_file_multipart(
+    boundary: str,
+    chat_id: i64,
+    filename: str,
+    file_bytes: [u8],
+    caption: str,
+    parse_mode: Option<str>,
+    thread_id: Option<i64>,
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file_bytes.len() + 512u64)
+    push_multipart_field(mut out, boundary, "chat_id", "$chat_id")
+    if thread_id is .Some(tid) {
+        push_multipart_field(mut out, boundary, "message_thread_id", "$tid")
+    }
+    if !caption.is_empty() {
+        push_multipart_field(mut out, boundary, "caption", caption)
+        if parse_mode is .Some(mode) {
+            if !mode.is_empty() {
+                push_multipart_field(mut out, boundary, "parse_mode", mode)
+            }
+        }
+    }
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("\r\nContent-Disposition: form-data; name=\"document\"; filename=\"")
+    out.push_str(filename)
+    out.push_str("\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    out.push_bytes(file_bytes)
+    out.push_str("\r\n--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn send_file_once(
+    b: Bot,
+    chat_id: i64,
+    filename: str,
+    file_bytes: [u8],
+    caption: str,
+    parse_mode: Option<str>,
+    thread_id: Option<i64>,
+) -> Vec<u8>
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let boundary: str = choose_boundary(file_bytes, caption, filename)
+    let body: Vec<u8> = build_send_file_multipart(boundary, chat_id, filename, file_bytes, caption, parse_mode, thread_id)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: 10_000u64
+        headers_ms: 60_000u64
+        total_ms: 120_000u64
+        idle_ms: 30_000u64
+    }
+    let req: http.ClientRequest = try {
+        http.ClientRequest.post(bot_method_url(b, "sendDocument"))
+            .with_header("Content-Type", "multipart/form-data; boundary=$boundary")?
+            .with_bytes_body(move body)
+            .with_timeout(timeout)
+    } catch {
+        _ => fail .Transport { detail: "invalid multipart Content-Type header", retryable: false }
+    }
+    let resp: http.ClientResponse = execute_with_retry(b, req, false)?
+    resp.body
+}
+
+/// Uploads a local file at `path` via `sendDocument` multipart form-data and returns `message_id`.
+/// If Telegram refuses an HTML caption (`BadHtml`), resends once with a plain-text caption.
+pub fn Bot.send_file(
+    b: Bot,
+    chat_id: i64,
+    path: str,
+    caption: str = "",
+    parse_mode: Option<str> = .Some("HTML"),
+    thread_id: Option<i64> = .None,
+) -> i64
+    needs { http.Client, std.sys.Clock, std.sys.Fs }
+    fails { core.TelegramError }
+{
+    let file_bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        io_err => fail .Io { detail: core.redact_token("read $path failed: $io_err", b.token) }
+    }
+    let filename: str = sanitize_filename(path)
+    let attempt: Result<Vec<u8>, core.TelegramError> = try send_file_once(
+        b,
+        chat_id,
+        filename,
+        file_bytes.view_of(),
+        caption,
+        parse_mode,
+        thread_id,
+    )
+    let raw: Vec<u8> = match move attempt {
+        .Ok(bytes) => move bytes
+        .Err(err) => {
+            if err.is_bad_html() && !caption.is_empty() && parse_mode.is_some() {
+                send_file_once(b, chat_id, filename, file_bytes.view_of(), caption, .None, thread_id)?
+            } else {
+                fail move err
+            }
+        }
+    }
+    try {
+        core.decode_message_id(raw.view_of())?
+    } catch {
+        err => fail redact_error(move err, b.token)
+    }
+}

@@ -1,0 +1,1375 @@
+/// Markdown to Telegram HTML subset converter, UTF-16 length counter, and message splitter.
+/// Pure logic only: never traps on arbitrary UTF-8 and always emits balanced Telegram HTML.
+namespace core
+
+/// Telegram's per-message length limit in UTF-16 code units after HTML entity parsing.
+pub const TELEGRAM_MAX_MESSAGE_LEN: u64 = 4096u64
+
+@derive(Copy, Eq)
+priv struct InlineCtx {
+    bold: bool = false
+    italic: bool = false
+    strike: bool = false
+    link: bool = false
+    depth: u8 = 0u8
+}
+
+priv enum MdBlockKind {
+    CodeFence { lang: str, lines: Vec<str> }
+    Table { lines: Vec<str> }
+    BlockQuote { lines: Vec<str> }
+    Heading { text: str }
+    Paragraph { lines: Vec<str> }
+}
+
+priv struct MdBlock {
+    blank_before: bool
+    kind: MdBlockKind
+}
+
+priv enum HtmlTok {
+    OpenTag { raw: str, close_raw: str }
+    CloseTag { raw: str }
+    Entity { raw: str }
+    TextChar { raw: str, u16_len: u64, is_space: bool }
+}
+
+/// Escapes `&`, `<`, and `>` for Telegram HTML text content.
+pub fn escape_html(text: str) -> str {
+    let out: str = std.text.with_capacity(text.len())
+    push_escaped_html(mut out, text)
+    out
+}
+
+priv fn push_escaped_html(mut out: str, text: str) {
+    let b: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == '&' || ch == '<' || ch == '>' {
+            if i > start {
+                let seg: view str = text[start..i]
+                out.push(seg)
+            }
+            if ch == '&' { out.push("&amp;") }
+            else if ch == '<' { out.push("&lt;") }
+            else { out.push("&gt;") }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < b.len() {
+        let tail: view str = text[start..b.len()]
+        out.push(tail)
+    }
+}
+
+priv fn push_escaped_attr(mut out: str, text: str) {
+    let b: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == '&' || ch == '<' || ch == '>' || ch == '"' {
+            if i > start {
+                let seg: view str = text[start..i]
+                out.push(seg)
+            }
+            if ch == '&' { out.push("&amp;") }
+            else if ch == '<' { out.push("&lt;") }
+            else if ch == '>' { out.push("&gt;") }
+            else { out.push("&quot;") }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < b.len() {
+        let tail: view str = text[start..b.len()]
+        out.push(tail)
+    }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_blank_line(line: str) -> bool {
+    let b: [u8] = line
+    for i in 0u64..b.len() {
+        if !is_ws_byte(b[i]) { return false }
+    }
+    true
+}
+
+priv fn split_lines_lf(s: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == '\n' {
+            let end: u64 = if i > start && b[i - 1u64] == '\r' { i - 1u64 } else { i }
+            let seg: view str = s[start..end]
+            out.push(seg.to_owned())
+            start = i + 1u64
+        } else if b[i] == '\r' && (i + 1u64 >= n || b[i + 1u64] != '\n') {
+            let seg: view str = s[start..i]
+            out.push(seg.to_owned())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start <= n {
+        let seg: view str = s[start..n]
+        out.push(seg.to_owned())
+    }
+    out
+}
+
+priv fn leading_spaces_up_to_3(line: str) -> u64 {
+    let b: [u8] = line
+    let n: u64 = 0u64
+    while n < b.len() && n < 3u64 && b[n] == ' ' {
+        n += 1u64
+    }
+    n
+}
+
+priv fn sanitize_lang(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    let b: [u8] = trimmed
+    let end: u64 = 0u64
+    while end < b.len() {
+        let c: u8 = b[end]
+        if is_ascii_alnum(c) || c == '_' || c == '-' || c == '+' || c == '#' || c == '.' {
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 { return "" }
+    let seg: view str = trimmed[0u64..end]
+    seg.to_owned()
+}
+
+/// Returns `(fence_char, fence_len, lang)` if `line` opens a fenced code block.
+priv fn parse_fence_open(line: str) -> Option<(u8, u64, str)> {
+    let b: [u8] = line
+    let pos: u64 = leading_spaces_up_to_3(line)
+    if pos >= b.len() { return .None }
+    let fc: u8 = b[pos]
+    if fc != '`' && fc != '~' { return .None }
+    let run: u64 = 0u64
+    while pos + run < b.len() && b[pos + run] == fc {
+        run += 1u64
+    }
+    if run < 3u64 { return .None }
+    let rest: view str = line[(pos + run)..b.len()]
+    if fc == '`' {
+        // CommonMark: backtick fence info strings cannot contain backticks (else it is inline code).
+        if rest.contains("`") { return .None }
+    }
+    let lang: str = sanitize_lang(rest.to_owned())
+    .Some((fc, run, lang))
+}
+
+priv fn is_fence_close(line: str, fc: u8, min_len: u64) -> bool {
+    let b: [u8] = line
+    let pos: u64 = leading_spaces_up_to_3(line)
+    let run: u64 = 0u64
+    while pos + run < b.len() && b[pos + run] == fc {
+        run += 1u64
+    }
+    if run < min_len { return false }
+    let i: u64 = pos + run
+    while i < b.len() {
+        if !is_ws_byte(b[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_heading(line: str) -> Option<str> {
+    let b: [u8] = line
+    let pos: u64 = leading_spaces_up_to_3(line)
+    let hashes: u64 = 0u64
+    while pos + hashes < b.len() && hashes < 6u64 && b[pos + hashes] == '#' {
+        hashes += 1u64
+    }
+    if hashes == 0u64 { return .None }
+    let after: u64 = pos + hashes
+    if after < b.len() && !is_ws_byte(b[after]) { return .None }
+    let raw: view str = if after < b.len() { line[after..b.len()] } else { "" }
+    let trimmed: str = raw.trim()
+    // Strip optional ATX closing hashes preceded by whitespace.
+    let tb: [u8] = trimmed
+    let end: u64 = tb.len()
+    while end > 0u64 && tb[end - 1u64] == '#' {
+        end -= 1u64
+    }
+    if end < tb.len() && (end == 0u64 || is_ws_byte(tb[end - 1u64])) {
+        let kept: view str = trimmed[0u64..end]
+        return .Some(kept.trim())
+    }
+    .Some(trimmed)
+}
+
+priv fn parse_blockquote_line(line: str) -> Option<str> {
+    let b: [u8] = line
+    let pos: u64 = leading_spaces_up_to_3(line)
+    if pos >= b.len() || b[pos] != '>' { return .None }
+    let after: u64 = pos + 1u64
+    if after < b.len() && b[after] == ' ' {
+        after += 1u64
+    }
+    let rest: view str = line[after..b.len()]
+    .Some(rest.to_owned())
+}
+
+priv fn is_thematic_break(line: str) -> bool {
+    let b: [u8] = line
+    let pos: u64 = leading_spaces_up_to_3(line)
+    if pos >= b.len() { return false }
+    let ch: u8 = b[pos]
+    if ch != '-' && ch != '*' && ch != '_' { return false }
+    let count: u64 = 0u64
+    for i in pos..b.len() {
+        let c: u8 = b[i]
+        if c == ch {
+            count += 1u64
+        } else if !is_ws_byte(c) {
+            return false
+        }
+    }
+    count >= 3u64
+}
+
+priv fn is_table_delimiter_line(line: str) -> bool {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() { return false }
+    let b: [u8] = trimmed
+    let has_dash: bool = false
+    let has_pipe: bool = false
+    for i in 0u64..b.len() {
+        let c: u8 = b[i]
+        if c == '-' { has_dash = true }
+        else if c == '|' { has_pipe = true }
+        else if c != ':' && !is_ws_byte(c) { return false }
+    }
+    if !has_dash { return false }
+    // Require at least one cell with dashes (and pipe unless single-column with pipe).
+    if !has_pipe { return false }
+    let cells: Vec<str> = split_table_cells(trimmed)
+    if cells.is_empty() { return false }
+    for cell in cells {
+        let cb: [u8] = cell
+        if cb.len() == 0u64 { return false }
+        let dashes: u64 = 0u64
+        for j in 0u64..cb.len() {
+            let cc: u8 = cb[j]
+            if cc == '-' { dashes += 1u64 }
+            else if cc == ':' {
+                if j != 0u64 && j + 1u64 != cb.len() { return false }
+            } else {
+                return false
+            }
+        }
+        if dashes == 0u64 { return false }
+    }
+    true
+}
+
+priv fn split_table_cells(line: str) -> Vec<str> {
+    let trimmed: str = line.trim()
+    let b: [u8] = trimmed
+    let start: u64 = if b.len() > 0u64 && b[0u64] == '|' { 1u64 } else { 0u64 }
+    let end: u64 = b.len()
+    if end > start && b[end - 1u64] == '|' {
+        // Only strip trailing pipe when not escaped.
+        if end < 2u64 || b[end - 2u64] != '\\' {
+            end -= 1u64
+        }
+    }
+    let cells: Vec<str> = []
+    let cur: str = ""
+    let i: u64 = start
+    while i < end {
+        if b[i] == '\\' && i + 1u64 < end && b[i + 1u64] == '|' {
+            cur.push("|")
+            i += 2u64
+        } else if b[i] == '|' {
+            cells.push(cur.trim())
+            cur = ""
+            i += 1u64
+        } else {
+            let clen: u64 = std.text.scalar_len(b[i])
+            let next: u64 = if i + clen <= end { i + clen } else { end }
+            let seg: view str = trimmed[i..next]
+            cur.push(seg)
+            i = next
+        }
+    }
+    cells.push(cur.trim())
+    cells
+}
+
+priv fn scalar_count(s: str) -> u64 {
+    let b: [u8] = s
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let step: u64 = std.text.scalar_len(b[i])
+        i = if i + step <= b.len() { i + step } else { b.len() }
+        count += 1u64
+    }
+    count
+}
+
+priv fn format_table_lines(header: str, body_rows: Vec<str>) -> Vec<str> {
+    let rows: Vec<Vec<str>> = []
+    let h_cells: Vec<str> = split_table_cells(header)
+    let ncols: u64 = h_cells.len()
+    rows.push(move h_cells)
+    for row in body_rows {
+        let cells: Vec<str> = split_table_cells(row)
+        if cells.len() > ncols { ncols = cells.len() }
+        rows.push(move cells)
+    }
+    let widths: Vec<u64> = Vec.filled<u64>(ncols, 1u64)
+    for r in 0u64..rows.len() {
+        for c in 0u64..rows[r].len() {
+            let w: u64 = scalar_count(rows[r][c])
+            if w > widths[c] {
+                widths[c] = w
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for r in 0u64..rows.len() {
+        let line: str = ""
+        for c in 0u64..ncols {
+            if c > 0u64 { line.push(" | ") }
+            let cell: str = if c < rows[r].len() { rows[r][c].clone() } else { "" }
+            let cw: u64 = scalar_count(cell)
+            line.push(cell)
+            if c + 1u64 < ncols {
+                let pad: u64 = std.u64.saturating_sub(widths[c], cw)
+                for _ in 0u64..pad { line.push(" ") }
+            }
+        }
+        out.push(line)
+        if r == 0u64 {
+            let sep: str = ""
+            for c in 0u64..ncols {
+                if c > 0u64 { sep.push("-+-") }
+                for _ in 0u64..widths[c] { sep.push("-") }
+            }
+            out.push(sep)
+        }
+    }
+    out
+}
+
+priv fn parse_blocks(markdown: str) -> Vec<MdBlock> {
+    let lines: Vec<str> = split_lines_lf(markdown)
+    let n: u64 = lines.len()
+    let blocks: Vec<MdBlock> = []
+    let i: u64 = 0u64
+    let saw_blank: bool = false
+
+    while i < n {
+        if is_blank_line(lines[i]) {
+            saw_blank = true
+            i += 1u64
+            continue
+        }
+        let blank_before: bool = saw_blank && !blocks.is_empty()
+        saw_blank = false
+
+        // 1. Fenced code block
+        if parse_fence_open(lines[i]) is .Some((fc, flen, lang)) {
+            i += 1u64
+            let code_lines: Vec<str> = []
+            while i < n {
+                if is_fence_close(lines[i], fc, flen) {
+                    i += 1u64
+                    break
+                }
+                code_lines.push(lines[i].clone())
+                i += 1u64
+            }
+            blocks.push(MdBlock { blank_before, kind: .CodeFence { lang, lines: move code_lines } })
+            continue
+        }
+
+        // 2. Heading
+        if parse_heading(lines[i]) is .Some(text) {
+            blocks.push(MdBlock { blank_before, kind: .Heading { text } })
+            i += 1u64
+            continue
+        }
+
+        // 3. Block quote
+        if parse_blockquote_line(lines[i]) is .Some(first) {
+            let q_lines: Vec<str> = [first]
+            i += 1u64
+            while i < n {
+                if parse_blockquote_line(lines[i]) is .Some(ql) {
+                    q_lines.push(ql)
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            blocks.push(MdBlock { blank_before, kind: .BlockQuote { lines: move q_lines } })
+            continue
+        }
+
+        // 4. GFM table (header with '|' followed by delimiter row)
+        if i + 1u64 < n && lines[i].contains("|") && is_table_delimiter_line(lines[i + 1u64]) {
+            let header: str = lines[i].clone()
+            i += 2u64
+            let body_rows: Vec<str> = []
+            while i < n {
+                if is_blank_line(lines[i]) { break }
+                if !lines[i].contains("|") { break }
+                if parse_fence_open(lines[i]).is_some() { break }
+                if parse_heading(lines[i]).is_some() { break }
+                if parse_blockquote_line(lines[i]).is_some() { break }
+                body_rows.push(lines[i].clone())
+                i += 1u64
+            }
+            let formatted: Vec<str> = format_table_lines(header, body_rows)
+            blocks.push(MdBlock { blank_before, kind: .Table { lines: move formatted } })
+            continue
+        }
+
+        // 5. Paragraph / list lines
+        let p_lines: Vec<str> = []
+        while i < n {
+            if is_blank_line(lines[i]) { break }
+            if !p_lines.is_empty() {
+                if parse_fence_open(lines[i]).is_some() { break }
+                if parse_heading(lines[i]).is_some() { break }
+                if parse_blockquote_line(lines[i]).is_some() { break }
+                if i + 1u64 < n && lines[i].contains("|") && is_table_delimiter_line(lines[i + 1u64]) { break }
+            }
+            p_lines.push(lines[i].clone())
+            i += 1u64
+        }
+        blocks.push(MdBlock { blank_before, kind: .Paragraph { lines: move p_lines } })
+    }
+    blocks
+}
+
+priv fn is_escapable_punct(b: u8) -> bool {
+    b == '\\' || b == '`' || b == '*' || b == '_' || b == '~'
+        || b == '[' || b == ']' || b == '(' || b == ')' || b == '<' || b == '>'
+        || b == '#' || b == '+' || b == '-' || b == '.' || b == '!' || b == '|'
+}
+
+/// Finds a matching closing run of exactly `tick_len` backticks starting at `from`.
+priv fn find_closing_backticks(s: str, from: u64, tick_len: u64) -> Option<u64> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = from
+    while i < n {
+        if b[i] == '`' {
+            let run: u64 = 0u64
+            while i + run < n && b[i + run] == '`' {
+                run += 1u64
+            }
+            if run == tick_len {
+                return .Some(i)
+            }
+            i += run
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Advances past a backtick code span if closed, else advances past the backtick run.
+priv fn skip_inline_code(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let run: u64 = 0u64
+    while at + run < n && b[at + run] == '`' {
+        run += 1u64
+    }
+    match find_closing_backticks(s, at + run, run) {
+        .Some(close) => close + run
+        .None => at + run
+    }
+}
+
+/// Finds a matching double delimiter (`**`, `__`, `~~`) starting search at `from`.
+priv fn find_closing_double(s: str, from: u64, ch: u8, check_word_boundary: bool) -> Option<u64> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if from >= n || is_ws_byte(b[from]) { return .None }
+    let i: u64 = from
+    while i + 1u64 < n {
+        if b[i] == '\\' && i + 1u64 < n && is_escapable_punct(b[i + 1u64]) {
+            i += 2u64
+            continue
+        }
+        if b[i] == '`' {
+            i = skip_inline_code(s, i)
+            continue
+        }
+        if b[i] == ch && b[i + 1u64] == ch {
+            if i > from && !is_ws_byte(b[i - 1u64]) {
+                let ok_after: bool = !check_word_boundary || i + 2u64 >= n || !is_ascii_alnum(b[i + 2u64])
+                if ok_after {
+                    return .Some(i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a matching triple delimiter (`***`) starting search at `from`.
+priv fn find_closing_triple(s: str, from: u64, ch: u8) -> Option<u64> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if from >= n || is_ws_byte(b[from]) { return .None }
+    let i: u64 = from
+    while i + 2u64 < n {
+        if b[i] == '\\' && i + 1u64 < n && is_escapable_punct(b[i + 1u64]) {
+            i += 2u64
+            continue
+        }
+        if b[i] == '`' {
+            i = skip_inline_code(s, i)
+            continue
+        }
+        if b[i] == ch && b[i + 1u64] == ch && b[i + 2u64] == ch {
+            if i > from && !is_ws_byte(b[i - 1u64]) {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a matching single delimiter (`*` or `_`) starting search at `from`, skipping `**`/`__`.
+priv fn find_closing_single(s: str, from: u64, ch: u8, check_word_boundary: bool) -> Option<u64> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if from >= n || is_ws_byte(b[from]) { return .None }
+    let i: u64 = from
+    while i < n {
+        if b[i] == '\\' && i + 1u64 < n && is_escapable_punct(b[i + 1u64]) {
+            i += 2u64
+            continue
+        }
+        if b[i] == '`' {
+            i = skip_inline_code(s, i)
+            continue
+        }
+        if b[i] == ch {
+            // Skip double markers so `*a **b** c*` does not close on `**`.
+            if i + 1u64 < n && b[i + 1u64] == ch {
+                i += 2u64
+                continue
+            }
+            if i > from && !is_ws_byte(b[i - 1u64]) {
+                let ok_after: bool = !check_word_boundary || i + 1u64 >= n || !is_ascii_alnum(b[i + 1u64])
+                if ok_after {
+                    return .Some(i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_safe_url(url: str) -> bool {
+    let b: [u8] = url
+    if b.len() == 0u64 { return false }
+    let has_scheme: bool = url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("mailto:")
+        || url.starts_with("tg://")
+    if !has_scheme { return false }
+    if url == "https://" || url == "http://" || url == "mailto:" || url == "tg://" {
+        return false
+    }
+    for i in 0u64..b.len() {
+        let c: u8 = b[i]
+        if c <= ' ' || c == 127u8 || c == '<' || c == '>' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `[label](url)` starting at `at` (where `s.byte(at) == '['`).
+/// Returns `(label_end, url_start, url_end, next_pos)`.
+priv fn parse_link(s: str, at: u64) -> Option<(u64, u64, u64, u64)> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = at + 1u64
+    let close_bracket: Option<u64> = .None
+    while i < n {
+        if b[i] == '\\' && i + 1u64 < n && is_escapable_punct(b[i + 1u64]) {
+            i += 2u64
+            continue
+        }
+        if b[i] == '`' {
+            i = skip_inline_code(s, i)
+            continue
+        }
+        if b[i] == '[' {
+            // Do not allow nested link openers inside label.
+            return .None
+        }
+        if b[i] == ']' {
+            close_bracket = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(rb) = close_bracket else { return .None }
+    if rb == at + 1u64 { return .None }
+    if rb + 1u64 >= n || b[rb + 1u64] != '(' { return .None }
+    let url_start: u64 = rb + 2u64
+    let j: u64 = url_start
+    let paren_depth: u64 = 0u64
+    let close_paren: Option<u64> = .None
+    while j < n {
+        let c: u8 = b[j]
+        if c == '(' {
+            paren_depth += 1u64
+        } else if c == ')' {
+            if paren_depth == 0u64 {
+                close_paren = .Some(j)
+                break
+            }
+            paren_depth -= 1u64
+        } else if c <= ' ' {
+            return .None
+        }
+        j += 1u64
+    }
+    let .Some(rp) = close_paren else { return .None }
+    let url_view: view str = s[url_start..rp]
+    if !is_safe_url(url_view.to_owned()) { return .None }
+    .Some((rb, url_start, rp, rp + 1u64))
+}
+
+priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+
+        // 1. Backslash escape
+        if c == '\\' && i + 1u64 < n && is_escapable_punct(b[i + 1u64]) {
+            let esc: view str = s[(i + 1u64)..(i + 2u64)]
+            push_escaped_html(mut out, esc.to_owned())
+            i += 2u64
+            continue
+        }
+
+        // 2. Inline code span
+        if c == '`' {
+            let run: u64 = 0u64
+            while i + run < n && b[i + run] == '`' {
+                run += 1u64
+            }
+            if find_closing_backticks(s, i + run, run) is .Some(close) {
+                let raw_start: u64 = i + run
+                let raw_end: u64 = close
+                let stripped_start: u64 = raw_start
+                let stripped_end: u64 = raw_end
+                if raw_end >= raw_start + 2u64 && b[raw_start] == ' ' && b[raw_end - 1u64] == ' ' {
+                    let all_spaces: bool = for k in raw_start..raw_end {
+                        if b[k] != ' ' { break false }
+                    } else {
+                        true
+                    }
+                    if !all_spaces {
+                        stripped_start = raw_start + 1u64
+                        stripped_end = raw_end - 1u64
+                    }
+                }
+                let inner: view str = s[stripped_start..stripped_end]
+                out.push("<code>")
+                push_escaped_html(mut out, inner.to_owned())
+                out.push("</code>")
+                i = close + run
+                continue
+            }
+            for _ in 0u64..run { out.push("`") }
+            i += run
+            continue
+        }
+
+        // 3. Link [label](url)
+        if c == '[' && !ctx.link && ctx.depth < 8u8 {
+            if parse_link(s, i) is .Some((rb, ustart, uend, next_pos)) {
+                let label: view str = s[(i + 1u64)..rb]
+                let url: view str = s[ustart..uend]
+                out.push("<a href=\"")
+                push_escaped_attr(mut out, url.to_owned())
+                out.push("\">")
+                let inner_ctx: InlineCtx = InlineCtx {
+                    bold: ctx.bold
+                    italic: ctx.italic
+                    strike: ctx.strike
+                    link: true
+                    depth: ctx.depth + 1u8
+                }
+                render_inline_into(mut out, label.to_owned(), inner_ctx)
+                out.push("</a>")
+                i = next_pos
+                continue
+            }
+        }
+
+        // 4. Triple *** -> bold + italic
+        if c == '*' && i + 2u64 < n && b[i + 1u64] == '*' && b[i + 2u64] == '*'
+            && !ctx.bold && !ctx.italic && ctx.depth <= 6u8
+        {
+            if find_closing_triple(s, i + 3u64, '*') is .Some(close) {
+                let inner: view str = s[(i + 3u64)..close]
+                out.push("<b><i>")
+                let inner_ctx: InlineCtx = InlineCtx {
+                    bold: true
+                    italic: true
+                    strike: ctx.strike
+                    link: ctx.link
+                    depth: ctx.depth + 2u8
+                }
+                render_inline_into(mut out, inner.to_owned(), inner_ctx)
+                out.push("</i></b>")
+                i = close + 3u64
+                continue
+            }
+        }
+
+        // 5. Double ** or __ -> bold
+        if (c == '*' || c == '_') && i + 1u64 < n && b[i + 1u64] == c && !ctx.bold && ctx.depth < 8u8 {
+            let check_word: bool = c == '_'
+            let ok_before: bool = !check_word || i == 0u64 || !is_ascii_alnum(b[i - 1u64])
+            if ok_before {
+                if find_closing_double(s, i + 2u64, c, check_word) is .Some(close) {
+                    let inner: view str = s[(i + 2u64)..close]
+                    out.push("<b>")
+                    let inner_ctx: InlineCtx = InlineCtx {
+                        bold: true
+                        italic: ctx.italic
+                        strike: ctx.strike
+                        link: ctx.link
+                        depth: ctx.depth + 1u8
+                    }
+                    render_inline_into(mut out, inner.to_owned(), inner_ctx)
+                    out.push("</b>")
+                    i = close + 2u64
+                    continue
+                }
+            }
+        }
+
+        // 6. Strikethrough ~~
+        if c == '~' && i + 1u64 < n && b[i + 1u64] == '~' && !ctx.strike && ctx.depth < 8u8 {
+            if find_closing_double(s, i + 2u64, '~', false) is .Some(close) {
+                let inner: view str = s[(i + 2u64)..close]
+                out.push("<s>")
+                let inner_ctx: InlineCtx = InlineCtx {
+                    bold: ctx.bold
+                    italic: ctx.italic
+                    strike: true
+                    link: ctx.link
+                    depth: ctx.depth + 1u8
+                }
+                render_inline_into(mut out, inner.to_owned(), inner_ctx)
+                out.push("</s>")
+                i = close + 2u64
+                continue
+            }
+        }
+
+        // 7. Single * or _ -> italic
+        if (c == '*' || c == '_') && !(i + 1u64 < n && b[i + 1u64] == c) && !ctx.italic && ctx.depth < 8u8 {
+            let check_word: bool = c == '_'
+            let ok_before: bool = !check_word || i == 0u64 || !is_ascii_alnum(b[i - 1u64])
+            if ok_before {
+                if find_closing_single(s, i + 1u64, c, check_word) is .Some(close) {
+                    let inner: view str = s[(i + 1u64)..close]
+                    out.push("<i>")
+                    let inner_ctx: InlineCtx = InlineCtx {
+                        bold: ctx.bold
+                        italic: true
+                        strike: ctx.strike
+                        link: ctx.link
+                        depth: ctx.depth + 1u8
+                    }
+                    render_inline_into(mut out, inner.to_owned(), inner_ctx)
+                    out.push("</i>")
+                    i = close + 1u64
+                    continue
+                }
+            }
+        }
+
+        // 8. Plain scalar
+        if c == '&' {
+            out.push("&amp;")
+            i += 1u64
+        } else if c == '<' {
+            out.push("&lt;")
+            i += 1u64
+        } else if c == '>' {
+            out.push("&gt;")
+            i += 1u64
+        } else {
+            let step: u64 = std.text.scalar_len(c)
+            let next: u64 = if i + step <= n { i + step } else { n }
+            let seg: view str = s[i..next]
+            out.push(seg)
+            i = next
+        }
+    }
+}
+
+priv fn render_paragraph_line(line: str) -> str {
+    if is_thematic_break(line) {
+        return "———"
+    }
+    let b: [u8] = line
+    let indent: u64 = 0u64
+    while indent < b.len() && b[indent] == ' ' {
+        indent += 1u64
+    }
+    let out: str = ""
+    // Unordered list: `- `, `* `, `+ `
+    if indent + 1u64 < b.len()
+        && (b[indent] == '-' || b[indent] == '*' || b[indent] == '+')
+        && b[indent + 1u64] == ' '
+    {
+        if indent > 0u64 {
+            let spaces: view str = line[0u64..indent]
+            out.push(spaces)
+        }
+        out.push("• ")
+        let rest: view str = line[(indent + 2u64)..b.len()]
+        render_inline_into(mut out, rest.to_owned(), InlineCtx {})
+        return out
+    }
+    // Ordered list: `1. `
+    let d: u64 = indent
+    while d < b.len() && is_ascii_digit(b[d]) && d - indent < 9u64 {
+        d += 1u64
+    }
+    if d > indent && d + 1u64 < b.len() && b[d] == '.' && b[d + 1u64] == ' ' {
+        let prefix: view str = line[0u64..(d + 2u64)]
+        out.push(prefix)
+        let rest: view str = line[(d + 2u64)..b.len()]
+        render_inline_into(mut out, rest.to_owned(), InlineCtx {})
+        return out
+    }
+    render_inline_into(mut out, line, InlineCtx {})
+    out
+}
+
+priv fn code_fence_open_tag(lang: str) -> str {
+    if lang.is_empty() {
+        "<pre>"
+    } else {
+        let out: str = "<pre><code class=\"language-"
+        push_escaped_attr(mut out, lang)
+        out.push("\">")
+        out
+    }
+}
+
+priv fn code_fence_close_tag(lang: str) -> str {
+    if lang.is_empty() { "</pre>" } else { "</code></pre>" }
+}
+
+priv fn render_code_lines(lang: str, lines: [str]) -> str {
+    let out: str = code_fence_open_tag(lang)
+    for i in 0u64..lines.len() {
+        if i > 0u64 { out.push("\n") }
+        push_escaped_html(mut out, lines[i])
+    }
+    out.push(code_fence_close_tag(lang))
+    out
+}
+
+priv fn render_table_chunk(lines: [str]) -> str {
+    let out: str = "<pre>"
+    for i in 0u64..lines.len() {
+        if i > 0u64 { out.push("\n") }
+        push_escaped_html(mut out, lines[i])
+    }
+    out.push("</pre>")
+    out
+}
+
+priv fn render_blockquote_chunk(lines: [str]) -> str {
+    let out: str = "<blockquote>"
+    for i in 0u64..lines.len() {
+        if i > 0u64 { out.push("\n") }
+        render_inline_into(mut out, lines[i], InlineCtx {})
+    }
+    out.push("</blockquote>")
+    out
+}
+
+priv fn render_block(blk: MdBlock) -> str {
+    match blk.kind {
+        .CodeFence { lang, lines } => render_code_lines(lang, lines.view_of())
+        .Table { lines } => render_table_chunk(lines.view_of())
+        .BlockQuote { lines } => render_blockquote_chunk(lines.view_of())
+        .Heading { text } => {
+            let out: str = "<b>"
+            render_inline_into(mut out, text, InlineCtx { bold: true })
+            out.push("</b>")
+            out
+        }
+        .Paragraph { lines } => {
+            let out: str = ""
+            for i in 0u64..lines.len() {
+                if i > 0u64 { out.push("\n") }
+                out.push(render_paragraph_line(lines[i]))
+            }
+            out
+        }
+    }
+}
+
+/// Converts Markdown (including streaming prefixes with unfinished fences or markers)
+/// into Telegram's balanced HTML subset.
+pub fn markdown_to_html(markdown: str) -> str {
+    let blocks: Vec<MdBlock> = parse_blocks(markdown)
+    let out: str = ""
+    for i in 0u64..blocks.len() {
+        if i > 0u64 {
+            if blocks[i].blank_before { out.push("\n\n") } else { out.push("\n") }
+        }
+        out.push(render_block(blocks[i]))
+    }
+    out
+}
+
+priv fn match_entity(html: str, at: u64) -> Option<(u64, str)> {
+    let tail: view str = html[at..html.len()]
+    if tail.starts_with("&amp;") { return .Some((5u64, "&")) }
+    if tail.starts_with("&lt;") { return .Some((4u64, "<")) }
+    if tail.starts_with("&gt;") { return .Some((4u64, ">")) }
+    if tail.starts_with("&quot;") { return .Some((6u64, "\"")) }
+    .None
+}
+
+/// Counts Telegram's message length in UTF-16 code units after HTML tags are stripped
+/// and HTML entities are decoded.
+pub fn telegram_html_len(html: str) -> u64 {
+    let b: [u8] = html
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < n {
+        if b[i] == '<' {
+            let j: u64 = i + 1u64
+            while j < n && b[j] != '>' { j += 1u64 }
+            if j < n {
+                i = j + 1u64
+                continue
+            }
+        }
+        if b[i] == '&' {
+            if match_entity(html, i) is .Some((elen, _)) {
+                count += 1u64
+                i += elen
+                continue
+            }
+        }
+        let dec: std.text.Decoded = std.text.decode_char(html, i)
+        let step: u64 = if dec.len > 0u64 { dec.len } else { 1u64 }
+        count += if dec.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        i = if i + step <= n { i + step } else { n }
+    }
+    count
+}
+
+/// Strips Telegram HTML tags and decodes HTML entities into plain text.
+pub fn telegram_html_to_plain(html: str) -> str {
+    let b: [u8] = html
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let out: str = std.text.with_capacity(n)
+    while i < n {
+        if b[i] == '<' {
+            let j: u64 = i + 1u64
+            while j < n && b[j] != '>' { j += 1u64 }
+            if j < n {
+                i = j + 1u64
+                continue
+            }
+        }
+        if b[i] == '&' {
+            if match_entity(html, i) is .Some((elen, decoded)) {
+                out.push(decoded)
+                i += elen
+                continue
+            }
+        }
+        let step: u64 = std.text.scalar_len(b[i])
+        let next: u64 = if i + step <= n { i + step } else { n }
+        let seg: view str = html[i..next]
+        out.push(seg)
+        i = next
+    }
+    out
+}
+
+priv fn tag_close_for_open(open_raw: str) -> str {
+    let b: [u8] = open_raw
+    let i: u64 = 1u64
+    while i < b.len() && b[i] != ' ' && b[i] != '>' {
+        i += 1u64
+    }
+    let name: view str = open_raw[1u64..i]
+    "</${name}>"
+}
+
+priv fn tokenize_html(html: str) -> Vec<HtmlTok> {
+    let toks: Vec<HtmlTok> = []
+    let b: [u8] = html
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == '<' {
+            let j: u64 = i + 1u64
+            while j < n && b[j] != '>' { j += 1u64 }
+            if j < n {
+                let raw_v: view str = html[i..(j + 1u64)]
+                let raw: str = raw_v.to_owned()
+                if i + 1u64 < j && b[i + 1u64] == '/' {
+                    toks.push(.CloseTag { raw })
+                } else {
+                    let close_raw: str = tag_close_for_open(raw)
+                    toks.push(.OpenTag { raw, close_raw })
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        if b[i] == '&' {
+            if match_entity(html, i) is .Some((elen, _)) {
+                let raw_v: view str = html[i..(i + elen)]
+                toks.push(.Entity { raw: raw_v.to_owned() })
+                i += elen
+                continue
+            }
+        }
+        let dec: std.text.Decoded = std.text.decode_char(html, i)
+        let step: u64 = if dec.len > 0u64 { dec.len } else { 1u64 }
+        let next: u64 = if i + step <= n { i + step } else { n }
+        let raw_v: view str = html[i..next]
+        let u16_len: u64 = if dec.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        let is_space: bool = dec.c == 32u32 || dec.c == 9u32
+        toks.push(.TextChar { raw: raw_v.to_owned(), u16_len, is_space })
+        i = next
+    }
+    toks
+}
+
+priv fn tok_u16_len(tok: HtmlTok) -> u64 {
+    match tok {
+        .OpenTag { .. } | .CloseTag { .. } => 0u64
+        .Entity { .. } => 1u64
+        .TextChar { u16_len, .. } => u16_len
+    }
+}
+
+priv fn tok_is_content(tok: HtmlTok) -> bool {
+    match tok {
+        .Entity { .. } | .TextChar { .. } => true
+        .OpenTag { .. } | .CloseTag { .. } => false
+    }
+}
+
+priv fn tok_is_space(tok: HtmlTok) -> bool {
+    match tok {
+        .TextChar { is_space, .. } => is_space
+        _ => false
+    }
+}
+
+priv fn has_remaining_content(toks: [HtmlTok], from: u64) -> bool {
+    for i in from..toks.len() {
+        if tok_is_content(toks[i]) { return true }
+    }
+    false
+}
+
+/// Splits valid Telegram HTML into balanced parts within `limit` UTF-16 code units,
+/// closing open tags before each cut and reopening them in the next part.
+priv fn split_html_preserving_tags(html: str, limit: u64) -> Vec<str> {
+    if limit == 0u64 || html.is_empty() { return [] }
+    if telegram_html_len(html) <= limit { return [html.clone()] }
+
+    let toks: Vec<HtmlTok> = tokenize_html(html)
+    let n: u64 = toks.len()
+    let parts: Vec<str> = []
+    let open_stack: Vec<(str, str)> = []
+    let idx: u64 = 0u64
+
+    while idx < n {
+        if !has_remaining_content(toks.view_of(), idx) {
+            break
+        }
+        // Scan forward to choose cut position within `limit`.
+        let u16_used: u64 = 0u64
+        let scan: u64 = idx
+        let end_idx: u64 = idx
+        let last_space_end: Option<u64> = .None
+        let took_content: bool = false
+
+        while scan < n {
+            let tlen: u64 = tok_u16_len(toks[scan])
+            if tlen > 0u64 && u16_used + tlen > limit {
+                if !took_content {
+                    // Single astral char when limit == 1: still make forward progress.
+                    u16_used += tlen
+                    took_content = true
+                    scan += 1u64
+                    end_idx = scan
+                }
+                break
+            }
+            u16_used += tlen
+            let is_c: bool = tok_is_content(toks[scan])
+            let is_sp: bool = tok_is_space(toks[scan])
+            let is_close: bool = toks[scan] is .CloseTag { .. }
+            if is_c { took_content = true }
+            scan += 1u64
+            if is_c || is_close {
+                end_idx = scan
+            }
+            if is_sp && took_content {
+                last_space_end = .Some(scan)
+            }
+        }
+        // Include any immediately following CloseTags (zero UTF-16 width) so we don't reopen an empty tag.
+        while end_idx < n && toks[end_idx] is .CloseTag { .. } {
+            end_idx += 1u64
+        }
+
+        let cut: u64 = if scan >= n {
+            n
+        } else {
+            match last_space_end {
+                .Some(sp) if sp > idx => {
+                    let c: u64 = sp
+                    while c < n && toks[c] is .CloseTag { .. } {
+                        c += 1u64
+                    }
+                    c
+                }
+                _ => if end_idx > idx { end_idx } else { scan }
+            }
+        }
+
+        // Emit this chunk: reopen carried tags, emit idx..cut, close still-open tags.
+        let buf: str = ""
+        for k in 0u64..open_stack.len() {
+            buf.push(open_stack[k].0)
+        }
+        for k in idx..cut {
+            match toks[k] {
+                .OpenTag { raw, close_raw } => {
+                    buf.push(raw)
+                    open_stack.push((raw.clone(), close_raw.clone()))
+                }
+                .CloseTag { raw } => {
+                    buf.push(raw)
+                    if open_stack.len() > 0u64 {
+                        open_stack.truncate(open_stack.len() - 1u64)
+                    }
+                }
+                .Entity { raw } => buf.push(raw)
+                .TextChar { raw, .. } => buf.push(raw)
+            }
+        }
+        let stack_len: u64 = open_stack.len()
+        let rev: u64 = stack_len
+        while rev > 0u64 {
+            rev -= 1u64
+            buf.push(open_stack[rev].1)
+        }
+        parts.push(buf)
+        idx = cut
+    }
+    parts
+}
+
+priv fn split_wrapped_lines(
+    open_tag: str,
+    close_tag: str,
+    rendered_lines: Vec<str>,
+    limit: u64,
+) -> Vec<str> {
+    let parts: Vec<str> = []
+    let cur: str = ""
+    let cur_len: u64 = 0u64
+    let has_cur: bool = false
+
+    for i in 0u64..rendered_lines.len() {
+        let line_html: str = rendered_lines[i]
+        let line_len: u64 = telegram_html_len(line_html)
+        if has_cur && cur_len + 1u64 + line_len <= limit {
+            cur.push("\n")
+            cur.push(line_html)
+            cur_len += 1u64 + line_len
+        } else if line_len <= limit {
+            if has_cur {
+                cur.push(close_tag)
+                parts.push(cur)
+            }
+            cur = open_tag.clone()
+            cur.push(line_html)
+            cur_len = line_len
+            has_cur = true
+        } else {
+            if has_cur {
+                cur.push(close_tag)
+                parts.push(cur)
+                cur = ""
+                cur_len = 0u64
+                has_cur = false
+            }
+            let wrapped: str = open_tag.clone()
+            wrapped.push(line_html)
+            wrapped.push(close_tag)
+            let sub: Vec<str> = split_html_preserving_tags(wrapped, limit)
+            for s in sub {
+                parts.push(s.clone())
+            }
+        }
+    }
+    if has_cur {
+        cur.push(close_tag)
+        parts.push(cur)
+    }
+    parts
+}
+
+priv fn split_oversized_block(blk: MdBlock, limit: u64) -> Vec<str> {
+    match blk.kind {
+        .CodeFence { lang, lines } => {
+            let escaped: Vec<str> = []
+            for line in lines {
+                escaped.push(escape_html(line))
+            }
+            split_wrapped_lines(code_fence_open_tag(lang), code_fence_close_tag(lang), escaped, limit)
+        }
+        .Table { lines } => {
+            let escaped: Vec<str> = []
+            for line in lines {
+                escaped.push(escape_html(line))
+            }
+            split_wrapped_lines("<pre>", "</pre>", escaped, limit)
+        }
+        .BlockQuote { lines } => {
+            let rendered: Vec<str> = []
+            for line in lines {
+                let r: str = ""
+                render_inline_into(mut r, line, InlineCtx {})
+                rendered.push(r)
+            }
+            split_wrapped_lines("<blockquote>", "</blockquote>", rendered, limit)
+        }
+        .Heading { text } => {
+            let html: str = "<b>"
+            render_inline_into(mut html, text, InlineCtx { bold: true })
+            html.push("</b>")
+            split_html_preserving_tags(html, limit)
+        }
+        .Paragraph { lines } => {
+            let rendered: Vec<str> = []
+            for line in lines {
+                rendered.push(render_paragraph_line(line))
+            }
+            split_wrapped_lines("", "", rendered, limit)
+        }
+    }
+}
+
+/// Converts `markdown` to Telegram HTML and splits it into parts within `limit`
+/// (counted in UTF-16 code units after HTML entity parsing).
+/// Prefers paragraph and line boundaries and reopens code fences in subsequent parts.
+pub fn split_message(markdown: str, limit: u64 = TELEGRAM_MAX_MESSAGE_LEN) -> Vec<str> {
+    if limit == 0u64 || markdown.is_empty() { return [] }
+    let full: str = markdown_to_html(markdown)
+    if full.is_empty() { return [] }
+    if telegram_html_len(full) <= limit {
+        return [full]
+    }
+
+    let blocks: Vec<MdBlock> = parse_blocks(markdown)
+    let parts: Vec<str> = []
+    let cur: str = ""
+    let cur_len: u64 = 0u64
+
+    for i in 0u64..blocks.len() {
+        let blk_html: str = render_block(blocks[i])
+        let blk_len: u64 = telegram_html_len(blk_html)
+        let sep: str = if blocks[i].blank_before { "\n\n" } else { "\n" }
+        let sep_len: u64 = sep.len()
+
+        if !cur.is_empty() && cur_len + sep_len + blk_len <= limit {
+            cur.push(sep)
+            cur.push(blk_html)
+            cur_len += sep_len + blk_len
+        } else if blk_len <= limit {
+            if !cur.is_empty() {
+                parts.push(cur)
+            }
+            cur = blk_html
+            cur_len = blk_len
+        } else {
+            if !cur.is_empty() {
+                parts.push(cur)
+                cur = ""
+                cur_len = 0u64
+            }
+            let sub: Vec<str> = split_oversized_block(blocks[i], limit)
+            let sn: u64 = sub.len()
+            for j in 0u64..sn {
+                if j + 1u64 < sn {
+                    parts.push(sub[j].clone())
+                } else {
+                    cur = sub[j].clone()
+                    cur_len = telegram_html_len(cur)
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur)
+    }
+    parts
+}
