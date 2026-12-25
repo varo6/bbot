@@ -2,7 +2,7 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
-## Next
+## 0.1.4
 
 - Undo on a new plugin turns it off and no longer deletes its data. A button turns it on again.
 - A document that somebody named `voice.ogg` no longer passes for a voice note of yours.
