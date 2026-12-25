@@ -1,0 +1,94 @@
+/// How Telegram should show a file that is sent. Pure logic only.
+///
+/// Telegram shows a video that plays in place, and a song in its player, only when they are sent as
+/// what they are. It does not look for the size and the length of a big video itself: without them
+/// it is a square of 0:00. So they are read from the file here.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Media {
+    Document
+    Video { width: u64, height: u64, seconds: u64 }
+    Audio { seconds: u64 }
+}
+
+/// A file with more tracks is not a video for a phone.
+priv const MAX_TRACKS: u64 = 16
+
+/// The content of the box number `nth` with that name. An MP4 file is a list of boxes, and so are
+/// many of the boxes.
+priv fn find_box(bytes: [u8], name: str, nth: u64 = 0) -> Option<[u8]> {
+    let r = std.bytes.Reader.new(bytes)
+    let left = nth
+    loop {
+        let size = r.u32_be()?.to_u64()
+        let kind = r.pos()
+        r.skip(4)?
+        let content = match size {
+            // To the end of the file.
+            0 => r.remaining()
+            // The real size is too big for 32 bits, and follows.
+            1 => {
+                let long = r.u64_be()?
+                if long < 16 { return .None }
+                long - 16
+            }
+            _ => {
+                if size < 8 { return .None }
+                size - 8
+            }
+        }
+        let from = r.pos()
+        r.skip(content)?
+        if bytes[kind..kind + 4] != std.bytes.of_str(name) { continue }
+        if left == 0 { return .Some(bytes[from..from + content]) }
+        left -= 1
+    }
+}
+
+priv fn read_seconds(header: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(header)
+    let long = r.u8()? == 1
+    r.skip(if long { 19 } else { 11 })?
+    let scale = r.u32_be()?.to_u64()
+    let length = if long { r.u64_be()? } else { r.u32_be()?.to_u64() }
+    if scale == 0 { .None } else { .Some(length / scale) }
+}
+
+/// Width and height as they are seen: a phone held upright records a lying picture and says how to
+/// turn it.
+priv fn read_size(header: [u8]) -> Option<(u64, u64)> {
+    let r = std.bytes.Reader.new(header)
+    // The end is the same in every version: nine numbers that turn the picture, and its size.
+    r.skip(if header.len() < 44 { return .None } else { header.len() - 44 })?
+    let turned = r.u32_be()? == 0
+    r.skip(32)?
+    let width = r.u32_be()?.to_u64() >> 16
+    let height = r.u32_be()?.to_u64() >> 16
+    if width == 0 || height == 0 { return .None }
+    .Some(if turned { (height, width) } else { (width, height) })
+}
+
+priv fn read_mp4(bytes: [u8]) -> Media {
+    let movie = find_box(bytes, "moov") ?? return .Document
+    let seconds = match find_box(movie, "mvhd") { .Some(header) => read_seconds(header) ?? 0, .None => 0 }
+    let sound = false
+    for i in 0..MAX_TRACKS {
+        let track = find_box(movie, "trak", i) ?? break
+        let handler = find_box(find_box(track, "mdia") ?? continue, "hdlr") ?? continue
+        if handler.len() < 12 { continue }
+        if handler[8..12] == std.bytes.of_str("soun") { sound = true }
+        if handler[8..12] != std.bytes.of_str("vide") { continue }
+        if read_size(find_box(track, "tkhd") ?? continue) is .Some(size) { return .Video { width: size.0, height: size.1, seconds } }
+    }
+    if sound { .Audio { seconds } } else { .Document }
+}
+
+/// What a file is, by its name and what is in it. Telegram plays MP4 and MP3, and shows the rest as
+/// documents.
+pub fn read_media(filename: str, bytes: [u8]) -> Media {
+    let name = std.text.ascii_lower_str(filename)
+    if name.ends_with(".mp3") { return .Audio { seconds: 0 } }
+    if name.ends_with(".mp4") || name.ends_with(".m4a") { return read_mp4(bytes) }
+    .Document
+}
