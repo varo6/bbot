@@ -1,12 +1,13 @@
 # Changelog
 
-All notable changes to bbot are documented in this file.
+Each section is published as the notes of its GitHub release and in the updates channel.
 
 ## 0.1.0
 
-Initial release of bbot.
+The first release.
 
-- Pure per-chat turn state machine with exhaustive `verify` safety and liveness proofs.
-- Semantic version parsing, GitHub release metadata decoding, and `SHA256SUMS` verification.
-- Self-update (`bbot update`) and rollback (`bbot rollback`) with checksum, version verification, and atomic binary swap.
-- POSIX installer (`install.sh`) and systemd user unit (`bbot.service`).
+- Talk to Claude Code, Codex or Antigravity from Telegram, with the subscriptions you already have. Answers appear while they are written.
+- Every chat and topic keeps its own conversation, agent, model and folder, also after a restart.
+- Ask for a feature and bbot writes a plugin, tests it and installs it. An Undo button takes it back.
+- Plugins can add commands, tools for the agents and periodic jobs, in any language.
+- bbot updates itself from GitHub releases when you press the button, and `bbot rollback` goes back.
