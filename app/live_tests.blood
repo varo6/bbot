@@ -18,11 +18,12 @@ priv fn calls() -> (str, str) needs { http.ClientStubCtrl } {
 
 test "a message is sent again until Telegram takes it" {
     let down: http.StubReply = .Err { kind: .Connect { detail: "refused" } }
-    let replies: Vec<http.StubReply> = [down, stub_ok_json(502, "bad gateway"), stub_ok_json(429, LATER), stub_ok_json(200, SENT)]
+    let cut: http.StubReply = .Err { kind: .Tls { kind: .Closed, detail: "truncated" } }
+    let replies: Vec<http.StubReply> = [down, cut, stub_ok_json(502, "bad gateway"), stub_ok_json(429, LATER), stub_ok_json(200, SENT)]
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         provide { ScriptedReplies(replies) } {
             say(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, "hello")
-            assert http.ClientStubCtrl.request_count() == 4
+            assert http.ClientStubCtrl.request_count() == 5
         }
     }
 }
