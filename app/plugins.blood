@@ -5,28 +5,32 @@ namespace app
 /// Default Git repository URL referenced by `new(name)` starters.
 pub const DEFAULT_SDK_GIT_URL: str = "https://github.com/varo6/bbot.git"
 
-/// Default Git tag referenced by `new(name)` starters.
-/// Releases must publish this tag on the repository containing `sdk/package.blood` and `sdk/sdk.blood`.
-pub const DEFAULT_SDK_GIT_TAG: str = "v0.1.0"
-
 /// Maximum tail bytes of build/test/stderr output attached to errors.
 priv const ERROR_TAIL_BYTES: u64 = 4096
 
-/// Maximum stderr bytes captured during a plugin invocation (64 KiB).
-priv const MAX_STDERR_BYTES: u64 = 65_536
+/// How much of a program's stderr, or of a build's output, is worth keeping. Only its tail is shown.
+priv const MAX_KEPT_OUTPUT_BYTES: u64 = 65_536
+
+/// `plugin.json` and `config.json` are small. Anything bigger is damage, and must not fill memory.
+priv const MAX_JSON_BYTES: u64 = 1_048_576
+
+/// What a plugin's source folder may hold, so that a stray disk image cannot fill the disk.
+priv const MAX_SOURCE_BYTES: u64 = 536_870_912
+priv const MAX_SOURCE_ENTRIES: u64 = 50_000
+
+/// Longest pause between two looks at a running program that says nothing.
+priv const MAX_POLL_NS: u64 = 20_000_000
+priv const MIN_POLL_NS: u64 = 2_000_000
+
+/// Installs before the build folder is replaced. Blood's store for it grows a little with each build
+/// and starts again from nothing with a new folder.
+priv const BUILDS_PER_FOLDER: u64 = 25
 
 /// Default build command timeout (5 minutes).
 pub const DEFAULT_BUILD_TIMEOUT_NS: u64 = 300_000_000_000
 
 /// Default test command timeout (2 minutes).
 pub const DEFAULT_TEST_TIMEOUT_NS: u64 = 120_000_000_000
-
-/// How generated Blood starter plugins locate the `sdk` package.
-@derive(Eq, Show)
-pub enum SdkSource {
-    Git { url: str, tag: str, path: str }
-    Path { path: str }
-}
 
 /// Configuration for the plugin store rooted at `BBOT_HOME`.
 /// Capturing `base_env` up front keeps `install`, `rollback`, `remove` and `invoke` free of
@@ -40,11 +44,8 @@ pub struct PluginStore {
     pub test_timeout_ns: u64 = DEFAULT_TEST_TIMEOUT_NS
     pub invoke_timeout_ns: u64 = core.PLUGIN_INVOKE_TIMEOUT_NS
     pub max_reply_bytes: u64 = core.PLUGIN_MAX_REPLY_BYTES
-    pub sdk_source: SdkSource = .Git {
-        url: DEFAULT_SDK_GIT_URL,
-        tag: DEFAULT_SDK_GIT_TAG,
-        path: "sdk",
-    }
+    /// Git repository the starters take the `sdk` package from, at the tag of this version of bbot.
+    pub sdk_url: str = DEFAULT_SDK_GIT_URL
 }
 
 priv fn capture_host_env() -> Vec<str> needs { std.sys.Env } {
@@ -56,6 +57,9 @@ priv fn capture_host_env() -> Vec<str> needs { std.sys.Env } {
         if k == "BBOT_PLUGIN_CONFIG" || k == "BBOT_PLUGIN_DATA" || k == "BBOT_BIN" {
             continue
         }
+        // A Blood store belongs to one folder. With this set, `blood build` in any other folder
+        // compiles the sources of the first one, so a plugin would get another program's code.
+        if k == "BLOOD_DB" { continue }
         let v_opt = (try std.text.from_utf8_slice(entry.value.view_of())).ok()
         let .Some(v) = v_opt else { continue }
         out.push("${k}=${v}")
@@ -63,12 +67,7 @@ priv fn capture_host_env() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-/// Creates a `PluginStore` rooted at `home`, capturing the current host environment.
-pub fn PluginStore.at(home: str) -> PluginStore needs { std.sys.Env } {
-    PluginStore { home: home.clone(), base_env: capture_host_env() }
-}
-
-/// Creates a `PluginStore` from `BBOT_HOME` (default `~/.bbot`), `BBOT_BIN`, and optional `BBOT_SDK_PATH`.
+/// Creates a `PluginStore` from `BBOT_HOME` (default `~/.bbot`), `BBOT_BIN` and `BBOT_SDK_GIT_URL`.
 pub fn PluginStore.from_env() -> PluginStore needs { std.sys.Env, std.sys.Process } {
     let home = match std.sys.Env.var("BBOT_HOME") {
         .Some(v) if !v.is_empty() => v
@@ -81,24 +80,11 @@ pub fn PluginStore.from_env() -> PluginStore needs { std.sys.Env, std.sys.Proces
         .Some(v) if !v.is_empty() => v
         _ => (try std.sys.Process.self_path()).ok() ?? "bbot"
     }
-    let sdk_source: SdkSource = match std.sys.Env.var("BBOT_SDK_GIT_URL") {
-        .Some(url) if !url.is_empty() => {
-            let tag = match std.sys.Env.var("BBOT_SDK_GIT_TAG") {
-                .Some(t) if !t.is_empty() => t
-                _ => DEFAULT_SDK_GIT_TAG
-            }
-            .Git { url, tag, path: "sdk" }
-        }
-        _ => match std.sys.Env.var("BBOT_SDK_PATH") {
-            .Some(p) if !p.is_empty() => .Path { path: p }
-            _ => .Git {
-                url: DEFAULT_SDK_GIT_URL,
-                tag: DEFAULT_SDK_GIT_TAG,
-                path: "sdk",
-            }
-        }
+    let sdk_url = match std.sys.Env.var("BBOT_SDK_GIT_URL") {
+        .Some(v) if !v.is_empty() => v
+        _ => DEFAULT_SDK_GIT_URL
     }
-    PluginStore { home, bbot_bin, base_env: capture_host_env(), sdk_source }
+    PluginStore { home, bbot_bin, base_env: capture_host_env(), sdk_url }
 }
 
 /// Metadata for one installed and active plugin discovered under `<home>/plugins/`.
@@ -115,6 +101,20 @@ pub struct InstalledPlugin {
     pub data_dir: str
 }
 
+/// An installed plugin that cannot run, and why.
+@derive(Eq, Show)
+pub struct DamagedPlugin {
+    pub name: str
+    pub reason: str
+}
+
+/// Everything under `<home>/plugins/`, sorted by name.
+@derive(Eq, Show)
+pub struct PluginSurvey {
+    pub plugins: Vec<InstalledPlugin> = []
+    pub damaged: Vec<DamagedPlugin> = []
+}
+
 /// Typed errors for every plugin management and invocation failure mode.
 @derive(Eq)
 pub enum PluginError {
@@ -127,6 +127,7 @@ pub enum PluginError {
     TestFailed { output: str }
     CheckFailed { detail: str }
     NoPrevious { name: str }
+    Damaged { name: str, reason: str }
     AlreadyExists { path: str }
     TimedOut { plugin: str, timeout_ms: u64 }
     Crashed { plugin: str, exit: str, stderr: str }
@@ -154,6 +155,7 @@ impl std.Show for PluginError {
             }
             .CheckFailed { detail } => out.push("plugin check failed: ${detail}")
             .NoPrevious { name } => out.push("plugin '${name}' has no previous version to roll back to")
+            .Damaged { name, reason } => out.push("plugin '${name}' is damaged: ${reason}. Install it again, roll it back or remove it")
             .AlreadyExists { path } => out.push("path already exists: ${path}")
             .TimedOut { plugin, timeout_ms } => out.push("plugin '${plugin}' timed out after ${timeout_ms}ms")
             .Crashed { plugin, exit, stderr } => {
@@ -184,10 +186,6 @@ priv fn plugin_versions_dir(p_root: str) -> str {
     std.path.join(p_root, "versions")
 }
 
-priv fn plugin_staging_root(p_root: str) -> str {
-    std.path.join(p_root, "staging")
-}
-
 priv fn plugin_config_path(p_root: str) -> str {
     std.path.join(p_root, "config.json")
 }
@@ -196,11 +194,29 @@ priv fn plugin_data_dir(p_root: str) -> str {
     std.path.join(p_root, "data")
 }
 
-priv fn lock_plugins(store: PluginStore) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { PluginError } {
+/// Where every plugin is built, one at a time. It is always the same folder, not only the same path:
+/// Blood keeps its store for as long as the folder lives, which makes a second build several times
+/// faster. The names below start with a dot, so none of them can be a plugin.
+priv fn build_dir(store: PluginStore) -> str {
+    std.path.join(plugins_root(store), ".build")
+}
+
+/// Where a built plugin waits to be checked and published.
+priv fn staging_dir(store: PluginStore) -> str {
+    std.path.join(plugins_root(store), ".staging")
+}
+
+/// Where a removed plugin goes first, so that it disappears in one step.
+priv fn trash_dir(store: PluginStore) -> str {
+    std.path.join(plugins_root(store), ".trash")
+}
+
+/// Takes the lock `name`. A build holds `build` for minutes, so `install`, which guards the installed
+/// plugins, is a lock of its own: undo, remove and settings never wait for a compiler.
+priv fn lock_plugins(store: PluginStore, name: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { PluginError } {
     let root = plugins_root(store)
     std.sys.Fs.make_dir_all(root) catch { e => fail io_err(e) }
-    let target = std.path.join(root, "install")
-    std.sys.Fs.lock_path(target, .Exclusive) catch { e => fail io_err(e) }
+    std.sys.Fs.lock_path(std.path.join(root, name), .Exclusive) catch { e => fail io_err(e) }
 }
 
 priv fn read_link_version(link_path: str) -> Option<u64> needs { std.sys.Fs } {
@@ -225,7 +241,7 @@ priv fn list_version_numbers(p_root: str) -> Vec<u64> needs { std.sys.Fs } {
 
 priv fn read_manifest_file(dir: str) -> core.Manifest needs { std.sys.Fs } fails { PluginError } {
     let path = std.path.join(dir, "plugin.json")
-    let raw = std.sys.Fs.read(path) catch {
+    let raw = std.sys.Fs.read_regular_bounded(path, MAX_JSON_BYTES) catch {
         std.sys.IoError { kind, path: p } => {
             if kind is .NotFound {
                 fail .Manifest { detail: "missing plugin.json in ${dir}" }
@@ -238,45 +254,63 @@ priv fn read_manifest_file(dir: str) -> core.Manifest needs { std.sys.Fs } fails
     }
 }
 
+/// Reads the manifest of version `v` of a plugin. Fails if that version cannot run.
+priv fn read_version(p_root: str, name: str, v: u64) -> core.Manifest needs { std.sys.Fs } fails { PluginError } {
+    let manifest = read_manifest_file(std.path.join(plugin_versions_dir(p_root), "${v}"))?
+    if manifest.name != name {
+        fail .Manifest { detail: "it belongs to a plugin named '${manifest.name}'" }
+    }
+    manifest
+}
+
+/// Looks at one plugin folder. `.None` means that nothing is installed there: an install that never
+/// finished leaves a folder without versions.
 priv fn inspect_plugin(store: PluginStore, name: str) -> Option<InstalledPlugin> needs { std.sys.Fs } fails { PluginError } {
-    if !core.is_valid_plugin_name(name) { return .None }
     let p_root = plugin_root(store, name)
-    let cur_link = std.path.join(p_root, "current")
-    let .Some(active_version) = read_link_version(cur_link) else { return .None }
-    let active_dir = std.path.join(plugin_versions_dir(p_root), "${active_version}")
-    let exists = std.sys.Fs.exists(active_dir) catch { e => fail io_err(e) }
-    if !exists { return .None }
-    let manifest = read_manifest_file(active_dir)?
-    let prev = read_link_version(std.path.join(p_root, "previous"))
     let versions = list_version_numbers(p_root)
+    let .Some(active_version) = read_link_version(std.path.join(p_root, "current")) else {
+        if versions.is_empty() { return .None }
+        fail .Damaged { name: name.clone(), reason: "it has no active version" }
+    }
+    let manifest = read_version(p_root, name, active_version) catch {
+        e => fail .Damaged { name: name.clone(), reason: "${e}" }
+    }
     .Some(InstalledPlugin {
         name: name.clone(),
         manifest,
         active_version,
-        previous_version: prev,
+        previous_version: read_link_version(std.path.join(p_root, "previous")),
         versions,
         root_dir: p_root.clone(),
-        active_dir,
+        active_dir: std.path.join(plugin_versions_dir(p_root), "${active_version}"),
         config_path: plugin_config_path(p_root),
         data_dir: plugin_data_dir(p_root),
     })
 }
 
-/// Discovers all active installed plugins sorted by name.
-pub fn PluginStore.list(store: PluginStore) -> Vec<InstalledPlugin> needs { std.sys.Fs } fails { PluginError } {
+/// Finds the installed plugins, the ones that work and the ones that do not. A damaged plugin never
+/// hides the others.
+pub fn PluginStore.survey(store: PluginStore) -> PluginSurvey needs { std.sys.Fs } fails { PluginError } {
     let root = plugins_root(store)
     let has_root = std.sys.Fs.exists(root) catch { e => fail io_err(e) }
-    if !has_root { return [] }
+    if !has_root { return PluginSurvey {} }
     let entries = std.sys.Fs.list(root) catch { e => fail io_err(e) }
-    let out: Vec<InstalledPlugin> = []
+    let out = PluginSurvey {}
     for entry in entries {
-        if !(entry.kind is .Dir) { continue }
-        if !core.is_valid_plugin_name(entry.name) { continue }
-        if inspect_plugin(store, entry.name)? is .Some(installed) {
-            out.push(installed)
+        if !(entry.kind is .Dir) || !core.is_valid_plugin_name(entry.name) { continue }
+        match try inspect_plugin(store, entry.name) {
+            .Ok(.Some(installed)) => out.plugins.push(installed)
+            .Ok(.None) => {}
+            .Err(.Damaged { name, reason }) => out.damaged.push(DamagedPlugin { name, reason })
+            .Err(e) => out.damaged.push(DamagedPlugin { name: entry.name.clone(), reason: "${e}" })
         }
     }
     out
+}
+
+/// The installed plugins that work, sorted by name.
+pub fn PluginStore.list(store: PluginStore) -> Vec<InstalledPlugin> needs { std.sys.Fs } fails { PluginError } {
+    store.survey()?.plugins
 }
 
 /// Looks up one active installed plugin by name.
@@ -288,16 +322,6 @@ pub fn PluginStore.get(store: PluginStore, name: str) -> InstalledPlugin needs {
         fail .NotFound { name: name.clone() }
     }
     found
-}
-
-/// Formats the system-prompt tool block for all active installed plugins.
-pub fn PluginStore.describe_tools(store: PluginStore) -> str needs { std.sys.Fs } fails { PluginError } {
-    let installed = store.list()?
-    let manifests: Vec<core.Manifest> = Vec.with_capacity(installed.len())
-    for item in move installed {
-        manifests.push(item.manifest)
-    }
-    core.describe_tools(manifests.view_of())
 }
 
 priv fn trim_trailing_slash(p: str) -> str {
@@ -316,22 +340,34 @@ priv fn is_inside_root(candidate: str, root: str) -> bool {
     candidate.starts_with(prefix)
 }
 
-/// Recursively copies `src_dir` into `dst_dir`, skipping `.git` and `.blood` and refusing
-/// any symlink whose target escapes `src_root` (or is absolute/dangling) as well as special files.
-priv fn copy_tree_safe(src_root: str, src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { PluginError } {
+/// What is left of a source folder's allowance while it is copied.
+@derive(Copy)
+priv struct SourceBudget { bytes: u64, entries: u64 }
+
+/// Recursively copies `src_dir`, which lies `depth` folders below `src_root`, into `dst_dir`. Skips
+/// `.git` and `.blood`, and refuses special files, links that leave the plugin and oversized sources.
+priv fn copy_source(src_root: str, src_dir: str, depth: u64, dst_dir: str, mut left: SourceBudget) needs { std.sys.Fs } fails { PluginError } {
     std.sys.Fs.make_dir_all(dst_dir) catch { e => fail io_err(e) }
-    let entries = std.sys.Fs.list(src_dir) catch { e => fail io_err(e) }
-    for entry in entries {
-        if entry.name == ".git" || entry.name == ".blood" {
-            continue
-        }
+    let found = std.sys.Fs.list_lossless(src_dir) catch { e => fail io_err(e) }
+    if !found.invalid.is_empty() {
+        fail .UnsafeSource { path: src_dir.clone(), reason: "a file name in it is not UTF-8" }
+    }
+    for entry in found.entries {
+        if entry.name == ".git" || entry.name == ".blood" { continue }
         let src_path = std.path.join(src_dir, entry.name)
         let dst_path = std.path.join(dst_dir, entry.name)
+        if left.entries == 0 {
+            fail .UnsafeSource { path: src_root.clone(), reason: "it holds more than ${MAX_SOURCE_ENTRIES} files" }
+        }
+        left.entries -= 1
         match entry.kind {
-            .Dir => {
-                copy_tree_safe(src_root, src_path, dst_path)?
-            }
+            .Dir => copy_source(src_root, src_path, depth + 1, dst_path, mut left)?
             .File => {
+                let size = (std.sys.Fs.stat(src_path) catch { e => fail io_err(e) }).len
+                if size > left.bytes {
+                    fail .UnsafeSource { path: src_path, reason: "the plugin is larger than ${MAX_SOURCE_BYTES / 1_048_576} MiB" }
+                }
+                left.bytes -= size
                 let _ = std.sys.Fs.copy_file_with(
                     src_path,
                     dst_path,
@@ -340,14 +376,13 @@ priv fn copy_tree_safe(src_root: str, src_dir: str, dst_dir: str) needs { std.sy
             }
             .Symlink => {
                 let target = std.sys.Fs.read_link(src_path) catch { e => fail io_err(e) }
-                if target.starts_with("/") {
-                    fail .UnsafeSource { path: src_path, reason: "absolute symlink '${target}' leaves plugin directory" }
+                if !core.link_stays_inside(depth, target) {
+                    fail .UnsafeSource { path: src_path, reason: "symlink '${target}' leaves the plugin directory" }
                 }
                 let resolved = std.sys.Fs.resolve(src_path) catch {
-                    _ => fail .UnsafeSource { path: src_path, reason: "symlink '${target}' could not be resolved safely" }
+                    _ => fail .UnsafeSource { path: src_path, reason: "symlink '${target}' could not be resolved" }
                 }
-                let clean = trim_trailing_slash(resolved)
-                if !is_inside_root(clean, src_root) {
+                if !is_inside_root(trim_trailing_slash(resolved), src_root) {
                     fail .UnsafeSource { path: src_path, reason: "symlink '${target}' resolves outside plugin directory" }
                 }
                 std.sys.Fs.symlink(target, dst_path) catch { e => fail io_err(e) }
@@ -359,82 +394,127 @@ priv fn copy_tree_safe(src_root: str, src_dir: str, dst_dir: str) needs { std.sy
     }
 }
 
-priv fn unique_temp_suffix() -> str needs { std.sys.Process, std.sys.Clock } {
-    let pid = std.sys.Process.pid()
-    let now = std.sys.Clock.now()
-    "${pid}-${now}"
+/// Gives the owner every permission on the folder `dir`. A folder that cannot be opened stays as it is
+/// and whatever needed the permission reports it.
+priv fn make_writable(dir: str) needs { std.sys.Fs } {
+    let changed: Result<(), std.sys.IoError> = try {
+        let mode = std.sys.Fs.stat(dir)?.mode
+        if (mode & 0o700u16) == 0o700u16 { return }
+        let fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, (mode | 0o700u16).to_u32())?
+    }
+    if changed is .Err(_) { return }
 }
 
-/// Removes a temporary file during error/cleanup paths without masking the primary error.
-priv fn cleanup_temp_file(path: str) needs { std.sys.Fs } {
-    let removed = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
-    if !removed { return }
+priv fn make_tree_writable(dir: str) needs { std.sys.Fs } {
+    make_writable(dir)
+    for entry in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if entry.kind is .Dir { make_tree_writable(std.path.join(dir, entry.name)) }
+    }
 }
 
-/// Removes a temporary directory tree during cleanup without masking the primary error.
-priv fn cleanup_temp_tree(path: str) needs { std.sys.Fs } {
-    let removed = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
-    if !removed { return }
+/// Removes a whole tree, also one with read-only folders in it, as some build tools leave behind.
+priv fn remove_tree_forced(path: str) needs { std.sys.Fs } fails { PluginError } {
+    if (try std.sys.Fs.remove_tree(path)) is .Ok(_) { return }
+    make_tree_writable(path)
+    std.sys.Fs.remove_tree(path) catch { e => fail io_err(e) }
+}
+
+/// Removes what is no longer needed. If that fails, the next install or remove tries again.
+priv fn discard_tree(path: str) needs { std.sys.Fs } {
+    if (try remove_tree_forced(path)) is .Err(_) { return }
+}
+
+/// Removes what `dir` holds and keeps the folder itself.
+priv fn empty_dir(dir: str) needs { std.sys.Fs } fails { PluginError } {
+    make_writable(dir)
+    let found = std.sys.Fs.list_lossless(dir) catch { e => fail io_err(e) }
+    if !found.invalid.is_empty() { fail .Io { detail: "${dir}: a file name in it is not UTF-8" } }
+    for entry in found.entries { remove_tree_forced(std.path.join(dir, entry.name))? }
+}
+
+/// Kills every process that works in `dir`. An installer that was killed leaves its build running, and
+/// a build can leave a daemon behind. Both would keep writing into the next plugin.
+priv fn kill_strays(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let root = (try std.sys.Fs.resolve(dir)).ok() ?? return
+    let own = std.sys.Process.pid().to_u64()
+    // A process can start another one while they are being listed, so look again until none is left.
+    for _ in 0u64..5u64 {
+        let found = false
+        for entry in (try std.sys.Fs.list("/proc")).ok() ?? [] {
+            let pid = (try std.num.parse_u64(entry.name)).ok() ?? continue
+            let cwd = (try std.sys.Fs.read_link("/proc/${pid}/cwd")).ok() ?? continue
+            if pid == own || !is_inside_root(cwd, root) { continue }
+            if (try std.sys.Process.kill(pid, std.sys.SIGKILL)) is .Ok(_) { found = true }
+        }
+        if !found { return }
+    }
+}
+
+/// Empties the build folder for the next build, or replaces it when it is worn out or damaged.
+priv fn prepare_build_dir(store: PluginStore) -> str needs { std.sys.Fs, std.sys.Process } fails { PluginError } {
+    let dir = build_dir(store)
+    kill_strays(dir)
+    let uses_path = "${dir}.uses"
+    let counted = (try std.sys.Fs.read_regular_bounded(uses_path, 32)).ok() ?? std.bytes.Bytes.new()
+    let uses = (try std.num.parse_u64(counted.into_str_lossy())).ok() ?? BUILDS_PER_FOLDER
+    if uses >= BUILDS_PER_FOLDER || (try empty_dir(dir)) is .Err(_) {
+        remove_tree_forced(dir)?
+        uses = 0
+    }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail io_err(e) }
+    std.sys.write_text(uses_path, "${uses + 1}") catch { e => fail io_err(e) }
+    dir
+}
+
+/// Moves everything a build made into `to`. The build folder itself stays where it is.
+priv fn move_contents(from: str, to: str) needs { std.sys.Fs } fails { PluginError } {
+    remove_tree_forced(to)?
+    std.sys.Fs.make_dir_all(to) catch { e => fail io_err(e) }
+    for entry in std.sys.Fs.list(from) catch { e => fail io_err(e) } {
+        let path = std.path.join(from, entry.name)
+        // Moving a folder to another parent needs write permission on the folder.
+        if entry.kind is .Dir { make_writable(path) }
+        std.sys.Fs.rename(path, std.path.join(to, entry.name)) catch { e => fail io_err(e) }
+    }
+}
+
+/// The name a file or link is prepared under before it replaces `path`. The lock makes it safe to
+/// share, and a fixed name means that what a killed bbot leaves is replaced, not kept forever.
+priv fn temp_path(path: str) -> str {
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    let leaf = std.path.file_name(path) catch { NotFound => "file" }
+    std.path.join(parent, ".${leaf}.tmp")
 }
 
 /// Atomically switches `link_path` to point to `target` via a sibling temporary symlink + rename.
-priv fn switch_symlink_atomic(link_path: str, target: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
-    let parent = std.path.parent(link_path) catch { NotFound => "." }
-    let leaf = std.path.file_name(link_path) catch { NotFound => "link" }
-    let suffix = unique_temp_suffix()
-    let tmp = std.path.join(parent, ".${leaf}.tmp-${suffix}")
-    cleanup_temp_file(tmp)
+priv fn switch_symlink_atomic(link_path: str, target: str) needs { std.sys.Fs } fails { PluginError } {
+    let tmp = temp_path(link_path)
+    discard_tree(tmp)
     std.sys.Fs.symlink(target, tmp) catch { e => fail io_err(e) }
     std.sys.Fs.rename(tmp, link_path) catch {
         e => {
-            cleanup_temp_file(tmp)
+            discard_tree(tmp)
             fail io_err(e)
         }
     }
 }
 
-/// Atomically writes `bytes` to `path` with POSIX mode `0600` from creation (never world-readable).
-priv fn write_file_0600(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
-    let parent = std.path.parent(path) catch { NotFound => "." }
-    let leaf = std.path.file_name(path) catch { NotFound => "config" }
-    std.sys.Fs.make_dir_all(parent) catch { e => fail io_err(e) }
-    let suffix = unique_temp_suffix()
-    let tmp = std.path.join(parent, ".${leaf}.tmp-${suffix}")
-    let tmp_os = std.path.OsPath.from_str(tmp)
-    let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 384u32) catch { e => fail io_err(e) }
-    let write_err: Option<PluginError> = try {
-        // Explicitly enforce 0600 regardless of umask; ignore ENOTSUP on virtual filesystems.
-        std.sys.set_file_mode(fd, 384u32) catch {
-            std.sys.IoError { kind, path: p } => {
-                let is_notsup = match kind {
-                    .Other { code } => code == std.os.ENOTSUP || code == std.os.ENOSYS
-                    _ => false
-                }
-                if !is_notsup { fail .Io { detail: "${p}: ${kind}" } }
-            }
-        }
-        std.sys.Fs.write_all(fd, bytes) catch { e => fail io_err(e) }
-        std.sys.Fs.sync(fd, .Stable) catch { e => fail io_err(e) }
-        .None
-    } catch {
-        e => .Some(e)
+/// Atomically writes `text` to `path`, readable only by the owner from the start.
+priv fn write_private_file(path: str, text: str) needs { std.sys.Fs } fails { PluginError } {
+    let tmp = temp_path(path)
+    discard_tree(tmp)
+    let written: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
     }
-    std.sys.Fs.close(move fd) catch {
-        e => {
-            cleanup_temp_file(tmp)
-            if write_err is .Some(prev) { fail prev }
-            fail io_err(e)
-        }
-    }
-    if write_err is .Some(e) {
-        cleanup_temp_file(tmp)
-        fail e
-    }
-    std.sys.Fs.rename(tmp, path) catch {
-        e => {
-            cleanup_temp_file(tmp)
-            fail io_err(e)
-        }
+    if written is .Ok(_) { written = try std.sys.Fs.rename(tmp, path) }
+    if written is .Err(e) {
+        discard_tree(tmp)
+        fail io_err(e)
     }
 }
 
@@ -449,7 +529,7 @@ priv fn build_plugin_env(base_env: [str], config_path: str, data_dir: str, bbot_
     out
 }
 
-priv fn make_command(argv: [str], cwd: str, move env: Vec<str>, timeout_ns: u64) -> std.sys.Command fails { PluginError } {
+priv fn make_command(argv: [str], cwd: str, move env: Vec<str>) -> std.sys.Command fails { PluginError } {
     if argv.len() == 0 || argv[0].is_empty() {
         fail .Manifest { detail: "command argv must not be empty" }
     }
@@ -459,68 +539,127 @@ priv fn make_command(argv: [str], cwd: str, move env: Vec<str>, timeout_ns: u64)
     }
     std.sys.in_dir(mut cmd, cwd)
     cmd.env = .Some(env)
-    std.sys.timeout(mut cmd, timeout_ns)
     cmd
 }
 
-/// Runs a `build` or `test` command in the staging directory with a timeout and bounded output.
-priv fn run_stage_command(
-    argv: [str],
-    cwd: str,
-    move env: Vec<str>,
-    timeout_ns: u64,
-    is_build: bool,
-) needs { std.sys.Process } fails { PluginError } {
-    let cmd = make_command(argv, cwd, move env, timeout_ns)?
-    let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { kind, path } => {
-            if kind is .TimedOut {
-                let ms = timeout_ns / 1_000_000
-                let msg = "command '${argv[0]}' timed out after ${ms}ms"
-                if is_build { fail .BuildFailed { output: msg } }
-                fail .TestFailed { output: msg }
-            }
-            let msg = "failed to run '${path}': ${kind}"
-            if is_build { fail .BuildFailed { output: msg } }
-            fail .TestFailed { output: msg }
-        }
-    }
-    if out.timed_out {
-        let ms = timeout_ns / 1_000_000
-        let tail = core.tail_output(out.stdout, out.stderr, ERROR_TAIL_BYTES)
-        let msg = if tail.is_empty() {
-            "command '${argv[0]}' timed out after ${ms}ms"
-        } else {
-            "command '${argv[0]}' timed out after ${ms}ms\n${tail}"
-        }
-        if is_build { fail .BuildFailed { output: msg } }
-        fail .TestFailed { output: msg }
-    }
-    let ok = match out.status {
-        .Code { code } => code == 0
-        .Signal { .. } | .Unknown => false
-    }
-    if !ok {
-        let tail = core.tail_output(out.stdout, out.stderr, ERROR_TAIL_BYTES)
-        let msg = if tail.is_empty() {
-            "exited with ${out.status}"
-        } else {
-            "exited with ${out.status}\n${tail}"
-        }
-        if is_build { fail .BuildFailed { output: msg } }
-        fail .TestFailed { output: msg }
-    }
+/// How a program ended.
+priv enum Ending {
+    Exited { exit: std.sys.Exit }
+    TimedOut
+    /// It wrote more than it may.
+    TooLong
+    Failed { detail: str }
 }
 
-priv fn drain_stderr_bounded(mut child: std.sys.IoChild, mut err_buf: std.bytes.Bytes) {
+priv struct Finished {
+    ending: Ending
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+}
+
+/// Drops the start of `b` once it is far over `max` bytes.
+priv fn keep_tail(mut b: std.bytes.Bytes, max: u64) {
+    if b.len() <= max * 2 { return }
+    let tail = std.bytes.Bytes.with_capacity(max * 2)
+    tail.push_bytes(b.view_of()[b.len() - max..])
+    b = tail
+}
+
+/// Moves what the child has already written to stderr into `err`. Returns whether there was any.
+priv fn take_stderr(mut child: std.sys.IoChild, mut err: std.bytes.Bytes) -> bool {
+    let got = (try child.read_stderr_within(mut err, 0)).ok() ?? 0
+    keep_tail(mut err, MAX_KEPT_OUTPUT_BYTES)
+    got > 0
+}
+
+/// Feeds and reads a child until it exits, breaks a limit or runs out of time. Memory stays bounded
+/// whatever the child writes. It is the exit that ends the wait, not the end of the output: a
+/// background process the child leaves behind can hold the pipes open for hours.
+priv fn watch_child(mut child: std.sys.IoChild, input: str, timeout_ns: u64, max_out: Option<u64>, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) -> Ending
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let bytes = std.bytes.of_str(input)
+    let started = std.sys.Clock.now()
+    let sent: u64 = 0
+    let out_open = true
+    let pause = MIN_POLL_NS
+    if bytes.is_empty() { child.close_stdin() }
     loop {
-        if err_buf.len() >= MAX_STDERR_BYTES { break }
-        let got = child.read_stderr_within(mut err_buf, 0) catch { std.sys.IoError { .. } => break }
-        if got == 0 { break }
+        let busy = false
+        if sent < bytes.len() {
+            match try child.write_some(bytes.view_of()[sent..]) {
+                .Ok(n) => {
+                    sent += n
+                    busy = n > 0
+                }
+                // It does not have to read its input.
+                .Err(e) => if e.kind is .BrokenPipe { sent = bytes.len() } else if !(e.kind is .WouldBlock) { fail e }
+            }
+            if sent >= bytes.len() { child.close_stdin() }
+        }
+        // Asked before reading, so that everything an exited child wrote is still picked up below.
+        let exited = if out_open { child.try_wait()? } else { child.wait_within(pause)? }
+        if out_open {
+            match try child.read_stdout_within(mut out, if exited is .Some(_) { 0 } else { pause }) {
+                .Ok(n) => if n == 0 { out_open = false } else { busy = true }
+                .Err(e) => if !(e.kind is .TimedOut) { fail e }
+            }
+        }
+        if take_stderr(mut child, mut err) { busy = true }
+        match max_out {
+            .Some(max) => if out.len() > max { return .TooLong }
+            .None => keep_tail(mut out, MAX_KEPT_OUTPUT_BYTES)
+        }
+        if exited is .Some(exit) && !busy { return .Exited { exit } }
+        let spent = std.sys.Clock.now().saturating_sub(started)
+        if spent >= timeout_ns {
+            // A child that is done but left a noisy process behind has still answered.
+            return if exited is .Some(exit) { .Exited { exit } } else { .TimedOut }
+        }
+        pause = if busy { MIN_POLL_NS } else { std.num.min<u64>(std.num.min<u64>(pause * 2, MAX_POLL_NS), timeout_ns - spent) }
     }
 }
 
-/// Executes a plugin binary for one event with timeout, 1 MiB reply cap, and process-group kill.
+/// Runs a program to its end and kills what is left of its process group. `max_out` makes stdout the
+/// answer, whole or not at all. Without it, stdout and stderr are one log and only its tail is kept.
+priv fn run_program(cmd: std.sys.Command, input: str, timeout_ns: u64, max_out: Option<u64>) -> Finished
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let options = std.sys.SpawnOptions.piped()
+    if max_out is .None { options.stderr = .MergeStdout }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let child = std.sys.spawn_io(cmd, options)?
+    let ending = watch_child(mut child, input, timeout_ns, max_out, mut out, mut err) catch {
+        std.sys.IoError { kind, path } => .Failed { detail: "${path}: ${kind}" }
+    }
+    child.abort()
+    Finished { ending, out, err }
+}
+
+/// Runs a `build` or `test` command in the build folder. Returns what went wrong, or nothing.
+priv fn run_stage_command(argv: [str], cwd: str, move env: Vec<str>, timeout_ns: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PluginError }
+{
+    let cmd = make_command(argv, cwd, move env)?
+    let run = run_program(cmd, "", timeout_ns, .None) catch {
+        std.sys.IoError { kind, path } => return .Some("failed to run '${path}': ${kind}")
+    }
+    kill_strays(cwd)
+    let what = match run.ending {
+        .Exited { exit } => if (exit == .Code { code: 0 }) { return .None } else { "exited with ${exit}" }
+        .TimedOut => "command '${argv[0]}' timed out after ${timeout_ns / 1_000_000}ms"
+        .TooLong => "command '${argv[0]}' wrote too much"
+        .Failed { detail } => detail.clone()
+    }
+    let tail = core.tail_output(std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move run.out)), "", ERROR_TAIL_BYTES)
+    .Some(if tail.is_empty() { what } else { "${what}\n${tail}" })
+}
+
+/// Runs a plugin for one event.
 priv fn invoke_in_dir(
     plugin_name: str,
     run_argv: [str],
@@ -533,96 +672,18 @@ priv fn invoke_in_dir(
     timeout_ns: u64,
     max_reply_bytes: u64,
 ) -> core.PluginReply needs { std.sys.Process, std.sys.Clock } fails { PluginError } {
-    let env = build_plugin_env(base_env, config_path, data_dir, bbot_bin)
-    let cmd = make_command(run_argv, work_dir, move env, timeout_ns)?
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
-        e => fail io_err(e)
-    }
-
-    let started = std.sys.Clock.now()
-    let timeout_ms = timeout_ns / 1_000_000
-    let payload = "${core.encode_request(request)}\n"
-    let out_buf = std.bytes.Bytes.with_capacity(256)
-    let err_buf = std.bytes.Bytes.with_capacity(256)
-
-    // Write request on stdin; tolerate BrokenPipe in case the plugin exited immediately.
-    let write_fail: Option<PluginError> = try {
-        child.write_all(payload)?
-        .None
-    } catch {
-        std.sys.IoError { kind, path } => {
-            if kind is .BrokenPipe {
-                .None
-            } else if kind is .TimedOut {
-                .Some(.TimedOut { plugin: plugin_name.clone(), timeout_ms })
-            } else {
-                .Some(.Io { detail: "${path}: ${kind}" })
-            }
+    let cmd = make_command(run_argv, work_dir, build_plugin_env(base_env, config_path, data_dir, bbot_bin))?
+    let run = run_program(cmd, "${core.encode_request(request)}\n", timeout_ns, .Some(max_reply_bytes)) catch { e => fail io_err(e) }
+    match run.ending {
+        .Exited { exit } => if (exit != .Code { code: 0 }) {
+            let stderr = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move run.err))
+            fail .Crashed { plugin: plugin_name.clone(), exit: "${exit}", stderr: core.tail_output("", stderr, ERROR_TAIL_BYTES) }
         }
+        .TimedOut => fail .TimedOut { plugin: plugin_name.clone(), timeout_ms: timeout_ns / 1_000_000 }
+        .TooLong => fail .OversizedReply { plugin: plugin_name.clone(), limit: max_reply_bytes }
+        .Failed { detail } => fail .Io { detail: detail.clone() }
     }
-    if write_fail is .Some(err) {
-        child.abort()
-        fail err
-    }
-    child.close_stdin()
-
-    // Stream stdout while enforcing the reply size cap (default 1 MiB) and timeout.
-    let read_fail: Option<PluginError> = loop {
-        let step: Result<u64, std.sys.IoError> = try child.read_stdout_some(mut out_buf)
-        match step {
-            .Ok(n) => {
-                if out_buf.len() > max_reply_bytes {
-                    break .Some(.OversizedReply { plugin: plugin_name.clone(), limit: max_reply_bytes })
-                }
-                if n == 0 { break .None }
-            }
-            .Err(std.sys.IoError { kind, path }) => {
-                if kind is .TimedOut {
-                    break .Some(.TimedOut { plugin: plugin_name.clone(), timeout_ms })
-                }
-                break .Some(.Io { detail: "${path}: ${kind}" })
-            }
-        }
-    }
-    if read_fail is .Some(err) {
-        child.abort()
-        fail err
-    }
-
-    // Wait for process exit within the remaining budget, then kill any stray process-group members.
-    let elapsed = std.sys.Clock.now().saturating_sub(started)
-    let remaining = if timeout_ns > elapsed { timeout_ns - elapsed } else { 0 }
-    let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(remaining)
-    drain_stderr_bounded(mut child, mut err_buf)
-    // Calling abort after reap still signals `-pgid` if any descendant survived in the group.
-    child.abort()
-
-    let exit_status: std.sys.Exit = match wait_res {
-        .Ok(.Some(st)) => st
-        .Ok(.None) => fail .TimedOut { plugin: plugin_name.clone(), timeout_ms }
-        .Err(std.sys.IoError { kind, path }) => {
-            if kind is .TimedOut {
-                fail .TimedOut { plugin: plugin_name.clone(), timeout_ms }
-            }
-            fail .Io { detail: "${path}: ${kind}" }
-        }
-    }
-
-    let stderr_text = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move err_buf))
-    let exit_ok = match exit_status {
-        .Code { code } => code == 0
-        .Signal { .. } | .Unknown => false
-    }
-    if !exit_ok {
-        let tail = core.tail_output("", stderr_text, ERROR_TAIL_BYTES)
-        fail .Crashed {
-            plugin: plugin_name.clone(),
-            exit: "${exit_status}",
-            stderr: tail,
-        }
-    }
-
-    core.decode_reply_bytes(out_buf.view_of()) catch {
+    core.decode_reply_bytes(run.out.view_of()) catch {
         e => fail .InvalidReply { plugin: plugin_name.clone(), detail: e.message }
     }
 }
@@ -650,112 +711,94 @@ pub fn PluginStore.invoke(
 
 /// Executes a sequence of pure `core.FsOp` activation/rollback/prune operations on `p_root`.
 /// Keeps the real installer in lockstep with the exhaustive `verify` lifecycle model.
-priv fn execute_fs_ops(p_root: str, staging_dir: str, ops: [core.FsOp]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+priv fn execute_fs_ops(p_root: str, staging_dir: str, ops: [core.FsOp]) needs { std.sys.Fs } fails { PluginError } {
     let vdir = plugin_versions_dir(p_root)
-    let cur_link = std.path.join(p_root, "current")
-    let prev_link = std.path.join(p_root, "previous")
     for op in ops {
         match op {
             .PublishVersion { version } => {
                 std.sys.Fs.make_dir_all(vdir) catch { e => fail io_err(e) }
-                let dest = std.path.join(vdir, "${version}")
-                std.sys.Fs.rename(staging_dir, dest) catch { e => fail io_err(e) }
+                std.sys.Fs.rename(staging_dir, std.path.join(vdir, "${version}")) catch { e => fail io_err(e) }
             }
-            .LinkPrevious { target } => {
-                switch_symlink_atomic(prev_link, "versions/${target}")?
-            }
-            .LinkCurrent { target } => {
-                switch_symlink_atomic(cur_link, "versions/${target}")?
-            }
-            .RemoveVersion { version } => {
-                let target_dir = std.path.join(vdir, "${version}")
-                std.sys.Fs.remove_tree(target_dir) catch { e => fail io_err(e) }
-            }
+            .LinkPrevious { target } => switch_symlink_atomic(std.path.join(p_root, "previous"), "versions/${target}")?
+            .LinkCurrent { target } => switch_symlink_atomic(std.path.join(p_root, "current"), "versions/${target}")?
+            // The new version is active by now. An old one that stays is no reason to call that a failure.
+            .RemoveVersion { version } => discard_tree(std.path.join(vdir, "${version}"))
             .CleanStaging | .StageCopy | .StageBuild | .StageTest | .StageCheck => {}
         }
     }
 }
 
-/// Installs (or upgrades) a plugin from `src_dir` atomically.
-/// Copy -> build -> test -> check all run in staging before publishing to `versions/<n>` and
-/// switching `current`. Any failure leaves the active version untouched.
+/// Fails if a command of `manifest` belongs to the core or to another installed plugin.
+priv fn check_commands(store: PluginStore, manifest: core.Manifest) needs { std.sys.Fs } fails { PluginError } {
+    let others: Vec<core.Manifest> = []
+    for p in store.list()? { others.push(p.manifest.clone()) }
+    core.check_plugin_commands(manifest, others.view_of()) catch {
+        conflict => fail .CommandConflict { detail: "${conflict}" }
+    }
+}
+
+/// Finds the folder to install from and refuses the ones that would copy bbot's own files.
+priv fn resolve_source(store: PluginStore, src_dir: str) -> str needs { std.sys.Fs } fails { PluginError } {
+    let src_root = trim_trailing_slash(std.sys.Fs.resolve(src_dir) catch { e => fail io_err(e) })
+    let st = std.sys.Fs.stat(src_root) catch { e => fail io_err(e) }
+    if !(st.kind is .Dir) {
+        fail .UnsafeSource { path: src_dir.clone(), reason: "plugin source must be a directory" }
+    }
+    let root = plugins_root(store)
+    std.sys.Fs.make_dir_all(root) catch { e => fail io_err(e) }
+    let own = trim_trailing_slash(std.sys.Fs.resolve(root) catch { e => fail io_err(e) })
+    if is_inside_root(own, src_root) || is_inside_root(src_root, std.path.join(own, ".build")) {
+        fail .UnsafeSource { path: src_dir.clone(), reason: "bbot keeps its own files there" }
+    }
+    src_root
+}
+
+/// Installs (or upgrades) a plugin from `src_dir`. The copy, the build, the tests and a `check` event
+/// all happen away from the installed plugins, and only a version that passed them is switched to. Any
+/// failure leaves the active version untouched.
 pub fn PluginStore.install(
     store: PluginStore,
     src_dir: str,
 ) -> InstalledPlugin needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
-    let lk = lock_plugins(store)?
-    defer std.sys.Fs.Lock.release(move lk)
+    let src_root = resolve_source(store, src_dir)?
+    let source = read_manifest_file(src_root)?
+    // Asked again before activation. This one saves a long build that would be refused.
+    check_commands(store, source)?
 
-    let resolved_src = std.sys.Fs.resolve(src_dir) catch { e => fail io_err(e) }
-    let src_root = trim_trailing_slash(resolved_src)
-    let src_stat = std.sys.Fs.stat(src_root) catch { e => fail io_err(e) }
-    if !(src_stat.kind is .Dir) {
-        fail .UnsafeSource { path: src_dir.clone(), reason: "plugin source must be a directory" }
+    let build_lock = lock_plugins(store, "build")?
+    defer std.sys.Fs.Lock.release(move build_lock)
+    let build = prepare_build_dir(store)?
+    let staging = staging_dir(store)
+    defer {
+        discard_tree(staging)
+        // Big build products must not sit there until the next install.
+        if (try empty_dir(build)) is .Err(_) { discard_tree(build) }
     }
+    let left = SourceBudget { bytes: MAX_SOURCE_BYTES, entries: MAX_SOURCE_ENTRIES }
+    copy_source(src_root, src_root, 0, build, mut left)?
 
-    let manifest = read_manifest_file(src_root)?
-
-    // Check command collisions against core and other installed plugins under the lock.
-    let installed_all = store.list()?
-    let installed_manifests: Vec<core.Manifest> = Vec.with_capacity(installed_all.len())
-    for item in move installed_all {
-        installed_manifests.push(item.manifest)
-    }
-    core.check_plugin_commands(manifest, installed_manifests.view_of()) catch {
-        conflict => fail .CommandConflict { detail: "${conflict}" }
-    }
-
-    let p_root = plugin_root(store, manifest.name)
-    let vdir = plugin_versions_dir(p_root)
-    let sroot = plugin_staging_root(p_root)
+    let p_root = plugin_root(store, source.name)
     let cfg_path = plugin_config_path(p_root)
     let data_dir = plugin_data_dir(p_root)
-
-    std.sys.Fs.make_dir_all(vdir) catch { e => fail io_err(e) }
     std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
-
-    // Clean any staging folders left behind by an earlier crash before starting a new stage.
-    std.sys.Fs.remove_tree(sroot) catch { e => fail io_err(e) }
-    std.sys.Fs.make_dir_all(sroot) catch { e => fail io_err(e) }
-    let stage_dir = std.path.join(sroot, "stage-${unique_temp_suffix()}")
-    errdefer {
-        cleanup_temp_tree(stage_dir)
-    }
-
-    // 1. Safe copy into staging (skips .git and .blood, refuses escaping symlinks).
-    copy_tree_safe(src_root, src_root, stage_dir)?
-
-    // Re-read staged manifest to guarantee the copied tree matches.
-    let staged_manifest = read_manifest_file(stage_dir)?
     let env = build_plugin_env(store.base_env.view_of(), cfg_path, data_dir, store.bbot_bin)
-
-    // 2. Build in staging (if configured).
-    if !staged_manifest.build.is_empty() {
-        run_stage_command(
-            staged_manifest.build.view_of(),
-            stage_dir,
-            env.clone(),
-            store.build_timeout_ns,
-            true,
-        )?
+    if !source.build.is_empty() && run_stage_command(source.build.view_of(), build, env.clone(), store.build_timeout_ns)? is .Some(output) {
+        fail .BuildFailed { output }
+    }
+    if !source.test_cmd.is_empty() && run_stage_command(source.test_cmd.view_of(), build, move env, store.test_timeout_ns)? is .Some(output) {
+        fail .TestFailed { output }
     }
 
-    // 3. Test in staging (if configured).
-    if !staged_manifest.test_cmd.is_empty() {
-        run_stage_command(
-            staged_manifest.test_cmd.view_of(),
-            stage_dir,
-            move env,
-            store.test_timeout_ns,
-            false,
-        )?
+    move_contents(build, staging)?
+    // Read again: the build could have changed it, and this is the one that will be used from now on.
+    let manifest = read_manifest_file(staging)?
+    if manifest.name != source.name {
+        fail .Manifest { detail: "the build renamed the plugin from '${source.name}' to '${manifest.name}'" }
     }
-
-    // 4. Send a `check` event to the staged plugin and require a reply without an error.
-    let check_reply = invoke_in_dir(
-        staged_manifest.name,
-        staged_manifest.run.view_of(),
-        stage_dir,
+    let reply = invoke_in_dir(
+        manifest.name,
+        manifest.run.view_of(),
+        staging,
         store.base_env.view_of(),
         cfg_path,
         data_dir,
@@ -766,54 +809,50 @@ pub fn PluginStore.install(
     ) catch {
         e => fail .CheckFailed { detail: "${e}" }
     }
-    if !check_reply.error.is_empty() {
-        fail .CheckFailed { detail: check_reply.error }
-    }
+    if !reply.error.is_empty() { fail .CheckFailed { detail: reply.error } }
 
-    // 5. Publish, update `previous`/`current`, and prune using the shared pure lifecycle plan.
+    let lk = lock_plugins(store, "install")?
+    defer std.sys.Fs.Lock.release(move lk)
+    discard_tree(trash_dir(store))
+    check_commands(store, manifest)?
     let existing = list_version_numbers(p_root)
-    let next_ver = core.next_version_number(existing.view_of())
-    let cur_ver = read_link_version(std.path.join(p_root, "current"))
+    let healthy: Vec<u64> = []
+    for v in existing { if (try read_version(p_root, manifest.name, v)) is .Ok(_) { healthy.push(v) } }
+    let current = read_link_version(std.path.join(p_root, "current"))
+    let previous = read_link_version(std.path.join(p_root, "previous"))
     let ops = core.plan_install_activation(
-        next_ver,
-        cur_ver,
+        core.next_version_number(existing.view_of()),
+        core.version_to_keep(current, previous, healthy),
         existing.view_of(),
         core.PLUGIN_KEEP_VERSIONS,
     )
-    execute_fs_ops(p_root, stage_dir, ops.view_of())?
-    cleanup_temp_tree(sroot)
-
-    store.get(staged_manifest.name)?
+    execute_fs_ops(p_root, staging, ops.view_of())?
+    store.get(manifest.name)?
 }
 
-/// Switches a plugin back to its `previous` version using the shared pure rollback plan.
+/// Switches a plugin back to its `previous` version, also when the active one is damaged.
 pub fn PluginStore.rollback(
     store: PluginStore,
     name: str,
-) -> InstalledPlugin needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+) -> InstalledPlugin needs { std.sys.Fs } fails { PluginError } {
     if !core.is_valid_plugin_name(name) {
         fail .InvalidName { name: name.clone() }
     }
-    let lk = lock_plugins(store)?
+    let lk = lock_plugins(store, "install")?
     defer std.sys.Fs.Lock.release(move lk)
 
     let p_root = plugin_root(store, name)
-    let cur = read_link_version(std.path.join(p_root, "current"))
-    if cur is .None {
-        fail .NotFound { name: name.clone() }
-    }
-    let prev = read_link_version(std.path.join(p_root, "previous"))
-    let ops = core.plan_rollback(cur, prev)
-    if ops.is_empty() {
-        fail .NoPrevious { name: name.clone() }
-    }
-    // Verify the target version directory exists before switching symlinks.
-    if prev is .Some(target_ver) {
-        let target_dir = std.path.join(plugin_versions_dir(p_root), "${target_ver}")
-        let exists = std.sys.Fs.exists(target_dir) catch { e => fail io_err(e) }
-        if !exists {
-            fail .NoPrevious { name: name.clone() }
-        }
+    let versions = list_version_numbers(p_root)
+    if versions.is_empty() { fail .NotFound { name: name.clone() } }
+    let current = read_link_version(std.path.join(p_root, "current"))
+    // A version that is gone is nothing to come back to.
+    if current is .Some(v) && !versions.contains(v) { current = .None }
+    let previous = read_link_version(std.path.join(p_root, "previous"))
+    let ops = core.plan_rollback(current, previous)
+    let .Some(target) = previous else { fail .NoPrevious { name: name.clone() } }
+    if ops.is_empty() { fail .NoPrevious { name: name.clone() } }
+    let _ = read_version(p_root, name, target) catch {
+        e => fail .Damaged { name: name.clone(), reason: "version ${target}, the one to go back to, cannot run: ${e}" }
     }
     execute_fs_ops(p_root, "", ops.view_of())?
     store.get(name)?
@@ -824,7 +863,7 @@ pub fn PluginStore.remove(store: PluginStore, name: str) needs { std.sys.Fs } fa
     if !core.is_valid_plugin_name(name) {
         fail .InvalidName { name: name.clone() }
     }
-    let lk = lock_plugins(store)?
+    let lk = lock_plugins(store, "install")?
     defer std.sys.Fs.Lock.release(move lk)
 
     let p_root = plugin_root(store, name)
@@ -832,13 +871,17 @@ pub fn PluginStore.remove(store: PluginStore, name: str) needs { std.sys.Fs } fa
     if !exists {
         fail .NotFound { name: name.clone() }
     }
-    std.sys.Fs.remove_tree(p_root) catch { e => fail io_err(e) }
+    let trash = trash_dir(store)
+    discard_tree(trash)
+    std.sys.Fs.make_dir_all(trash) catch { e => fail io_err(e) }
+    std.sys.Fs.rename(p_root, std.path.join(trash, name)) catch { e => fail io_err(e) }
+    discard_tree(trash)
 }
 
 priv fn read_config_map(path: str) -> Map<str, str> needs { std.sys.Fs } fails { PluginError } {
     let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
     if !exists { return Map.new() }
-    let text = std.sys.Fs.read_text(path) catch {
+    let text = try { std.sys.Fs.read_regular_bounded(path, MAX_JSON_BYTES)?.to_str()? } catch {
         std.sys.IoError { kind, path: p } => fail .Io { detail: "${p}: ${kind}" }
         std.Malformed { at } => fail .InvalidConfig { detail: "invalid UTF-8 at byte ${at}" }
     }
@@ -888,43 +931,6 @@ priv fn encode_config_map(cfg: Map<str, str>) -> str {
     }
 }
 
-/// Reads a single raw config value for `plugin_name`. Do not display secret keys unmasked.
-pub fn PluginStore.config_get(
-    store: PluginStore,
-    plugin_name: str,
-    key: str,
-) -> Option<str> needs { std.sys.Fs } fails { PluginError } {
-    let plugin = store.get(plugin_name)?
-    if !core.is_valid_config_key(key) {
-        fail .InvalidConfig { detail: "invalid config key '${key}'" }
-    }
-    let cfg = read_config_map(plugin.config_path)?
-    cfg.lookup(key)
-}
-
-/// Reads a single config value for display, masking secret keys with `core.SECRET_MASK`.
-pub fn PluginStore.config_get_masked(
-    store: PluginStore,
-    plugin_name: str,
-    key: str,
-) -> Option<str> needs { std.sys.Fs } fails { PluginError } {
-    let plugin = store.get(plugin_name)?
-    if !core.is_valid_config_key(key) {
-        fail .InvalidConfig { detail: "invalid config key '${key}'" }
-    }
-    let cfg = read_config_map(plugin.config_path)?
-    match cfg.get_view(key) {
-        .Some(v) => {
-            if core.is_secret_key(plugin.manifest, key) {
-                .Some(core.SECRET_MASK)
-            } else {
-                .Some(v.to_owned())
-            }
-        }
-        .None => .None
-    }
-}
-
 /// Lists all config entries for `plugin_name` with secret values masked.
 pub fn PluginStore.config_list(
     store: PluginStore,
@@ -941,18 +947,18 @@ pub fn PluginStore.config_set(
     plugin_name: str,
     key: str,
     value: str,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+) needs { std.sys.Fs } fails { PluginError } {
     if !core.is_valid_config_key(key) {
         fail .InvalidConfig { detail: "invalid config key '${key}'" }
     }
-    let lk = lock_plugins(store)?
+    let lk = lock_plugins(store, "install")?
     defer std.sys.Fs.Lock.release(move lk)
 
     let plugin = store.get(plugin_name)?
     let cfg = read_config_map(plugin.config_path)?
     cfg.insert(key.clone(), value.clone())
     let encoded = encode_config_map(cfg)
-    write_file_0600(plugin.config_path, encoded)?
+    write_private_file(plugin.config_path, encoded)?
 }
 
 /// Removes a config key for `plugin_name`, preserving mode 0600 on `config.json`.
@@ -960,27 +966,18 @@ pub fn PluginStore.config_unset(
     store: PluginStore,
     plugin_name: str,
     key: str,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+) needs { std.sys.Fs } fails { PluginError } {
     if !core.is_valid_config_key(key) {
         fail .InvalidConfig { detail: "invalid config key '${key}'" }
     }
-    let lk = lock_plugins(store)?
+    let lk = lock_plugins(store, "install")?
     defer std.sys.Fs.Lock.release(move lk)
 
     let plugin = store.get(plugin_name)?
     let cfg = read_config_map(plugin.config_path)?
     let _ = cfg.remove(key)
     let encoded = encode_config_map(cfg)
-    write_file_0600(plugin.config_path, encoded)?
-}
-
-priv fn sdk_dep_line(source: SdkSource) -> str {
-    match source {
-        .Git { url, tag, path } =>
-            "Dep { name: \"sdk\", source: .Git { url: \"${url}\", tag: \"${tag}\", path: \"${path}\" } }"
-        .Path { path } =>
-            "Dep { name: \"sdk\", source: .Path { path: \"${path}\" } }"
-    }
+    write_private_file(plugin.config_path, encoded)?
 }
 
 /// Scaffolds a working Blood starter plugin under `<home>/workspace/src/<name>` and returns its path.
@@ -996,8 +993,8 @@ pub fn PluginStore.new_plugin(
     dest
 }
 
-/// Scaffolds a working Blood starter plugin at `dest_dir`, using `store.sdk_source`.
-/// Running `install(dest_dir)` succeeds unchanged once the configured `sdk` source is reachable.
+/// Scaffolds a working Blood starter plugin at `dest_dir`, on the `sdk` of this version of bbot.
+/// Running `install(dest_dir)` succeeds unchanged once that release is published.
 pub fn PluginStore.new_plugin_in(
     store: PluginStore,
     name: str,
@@ -1018,7 +1015,7 @@ Package {
     name: "${ident}"
     entry: "${ident}.main"
     deps: [
-        ${sdk_dep_line(store.sdk_source)}
+        Dep { name: "sdk", source: .Git { url: "${store.sdk_url}", tag: "v${core.VERSION}", path: "sdk" } }
     ]
     caps: [.Env, .Fs, .Stdio]
 }

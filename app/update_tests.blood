@@ -212,8 +212,9 @@ test "apply failure on version mismatch or crashing binary leaves installed bina
 
         let still_v1 = try { run_version_cmd(installed)? } catch { _ => { assert false; return } }
         assert still_v1 == "bbot 0.1.0"
+        // The binary and its lock.
         let entries = try { std.sys.Fs.list(tmp.path())? } catch { _ => { assert false; return } }
-        assert entries.len() == 1
+        assert entries.len() == 2
     }
 }
 
@@ -258,5 +259,75 @@ test "apply failure on HTTP error leaves installed binary working" {
 
         let still_v1 = try { run_version_cmd(installed)? } catch { _ => { assert false; return } }
         assert still_v1 == "bbot 0.1.0"
+    }
+}
+
+priv fn stub_release(tag: str, move script: Vec<u8>) -> (core.Release, http.ClientStubConfig) {
+    let bin_url = "https://example.test/bbot-linux-x86_64"
+    let sums_url = "https://example.test/SHA256SUMS"
+    let sums = std.bytes.of_str("${core.sha256_hex(std.crypto.sha256(script.view_of()))}  bbot-linux-x86_64\n")
+    let release = core.Release {
+        tag: tag.clone(),
+        version: core.SemVer.parse(tag) ?? core.SemVer { major: 0, minor: 0, patch: 0 },
+        notes: "",
+        assets: [
+            core.ReleaseAsset { name: core.RELEASE_BINARY_ASSET, url: bin_url.clone() },
+            core.ReleaseAsset { name: core.RELEASE_CHECKSUMS_ASSET, url: sums_url.clone() },
+        ],
+    }
+    let config = http.ClientStubConfig {
+        routes: [
+            http.StubRoute { method: .Some(.Get), matcher: .Url { url: sums_url }, reply: .Ok { status: 200u16, body: sums } },
+            http.StubRoute { method: .Some(.Get), matcher: .Url { url: bin_url }, reply: .Ok { status: 200u16, body: script } },
+        ],
+    }
+    (release, config)
+}
+
+test "installing a release twice keeps the version before it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-upd-twice-")?
+        defer { tmp.close_quiet() }
+        let installed = std.path.join(tmp.path(), "bbot")
+        install_fake_bin(installed, fake_bin_script("bbot 0.1.0"))?
+        // What an update that was killed half way leaves behind.
+        std.sys.write_text("${installed}.new", "half a download")?
+        std.sys.write_text("${installed}.previous.new", "")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(installed), std.path.OsPath.from_str("${installed}.previous"))?
+
+        let (release, cfg) = stub_release("v0.2.0", fake_bin_script("bbot 0.2.0"))
+        provide { http.Client.Stub(move cfg) } {
+            let _ = apply(installed, release)?
+            let _ = apply(installed, release)?
+        }
+        assert run_version_cmd(installed)? == "bbot 0.2.0"
+        assert run_version_cmd("${installed}.previous")? == "bbot 0.1.0"
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(tmp.path())? { names.push(e.name.clone()) }
+        assert names == [".bbot.lock", "bbot", "bbot.previous"]
+    }
+}
+
+test "rollback refuses a previous binary that does not start" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-upd-badprev-")?
+        defer { tmp.close_quiet() }
+        let installed = std.path.join(tmp.path(), "bbot")
+        install_fake_bin(installed, fake_bin_script("bbot 0.2.0"))?
+        install_fake_bin("${installed}.previous", failing_bin_script())?
+        assert (try rollback(installed)) is .Err(.VerifyExec { .. })
+        assert run_version_cmd(installed)? == "bbot 0.2.0"
+    }
+}
+
+test "the previous binary can put itself back when the new one does not start" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-upd-rescue-")?
+        defer { tmp.close_quiet() }
+        let installed = std.path.join(tmp.path(), "bbot")
+        install_fake_bin(installed, failing_bin_script())?
+        install_fake_bin("${installed}.previous", fake_bin_script("bbot 0.1.0"))?
+        assert rollback("${installed}.previous")? == installed
+        assert run_version_cmd(installed)? == "bbot 0.1.0"
     }
 }

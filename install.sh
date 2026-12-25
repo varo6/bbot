@@ -37,10 +37,15 @@ UNIT_DIR="$HOME/.config/systemd/user"
 ASSET_NAME="bbot-linux-x86_64"
 SUMS_NAME="SHA256SUMS"
 
+stage_bin="$BBOT_HOME/bin/bbot.new"
+stage_link="$LOCAL_BIN/bbot.new.$$"
+stage_unit="$UNIT_DIR/bbot.service.new.$$"
+
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bbot-install.XXXXXX") || die "failed to create temp directory"
 cleanup() {
   rc=$?
   rm -rf "$tmp" || :
+  rm -f "$stage_bin" "$stage_link" "$stage_unit" || :
   exit "$rc"
 }
 trap cleanup EXIT INT TERM
@@ -165,13 +170,18 @@ if [ -d "$LOCAL_BIN/bbot" ] && [ ! -L "$LOCAL_BIN/bbot" ]; then
 fi
 
 # Atomic install into $BBOT_HOME/bin/bbot.
-stage_bin="$BBOT_HOME/bin/bbot.new.$$"
+rm -f "$stage_bin"
 cp "$tmp/$ASSET_NAME" "$stage_bin"
 chmod 0755 "$stage_bin"
+reported=$("$stage_bin" version) || die "the downloaded binary does not run on this machine"
+[ "$reported" = "bbot ${tag#v}" ] || die "the downloaded binary is '$reported', not $tag"
+# Keep the binary that is being replaced, for 'bbot rollback', unless it is the same one.
+if [ -f "$BBOT_HOME/bin/bbot" ] && ! cmp -s "$stage_bin" "$BBOT_HOME/bin/bbot"; then
+  ln -f "$BBOT_HOME/bin/bbot" "$BBOT_HOME/bin/bbot.previous"
+fi
 mv -f "$stage_bin" "$BBOT_HOME/bin/bbot"
 
 # Atomic symlink from ~/.local/bin/bbot.
-stage_link="$LOCAL_BIN/bbot.new.$$"
 rm -f "$stage_link"
 ln -s "$BBOT_HOME/bin/bbot" "$stage_link"
 mv -f "$stage_link" "$LOCAL_BIN/bbot"
@@ -183,7 +193,6 @@ else
   unit_home="$BBOT_HOME"
 fi
 
-stage_unit="$UNIT_DIR/bbot.service.new.$$"
 cat > "$stage_unit" <<EOF
 [Unit]
 Description=bbot Telegram coding agent daemon

@@ -21,6 +21,8 @@ bbot releases are built and published by GitHub Actions whenever a `vX.Y.Z` tag 
    git push origin main "vX.Y.Z"
    ```
 
+The tag must contain `sdk/`: the starters written by that version of bbot refer to it. Never move or delete a published tag.
+
 ## What CI does on a `v*` tag
 
 `.github/workflows/release.yml` runs on `ubuntu-22.04` (for broad glibc compatibility; Blood targets x86-64-v3 by default):
@@ -28,3 +30,15 @@ bbot releases are built and published by GitHub Actions whenever a `vX.Y.Z` tag 
 1. Verifies the tag matches `VERSION` in `core/types.blood` and extracts the `## X.Y.Z` section from `CHANGELOG.md`.
 2. Installs Blood `0.0.23` (SHA-256 verified) and `clang`, then runs `blood check`, `blood test`, and `blood lint`.
 3. Builds `bbot-linux-x86_64`, smoke-tests it, generates `SHA256SUMS`, and publishes the GitHub Release with both assets attached.
+
+Releases are built without a cached Blood store. Pull requests and `main` do cache it, in the folder `ci.yml` names with `BLOOD_DB`.
+
+## When a release turns out to be broken
+
+`bbot rollback` puts `bbot.previous` back. If the new binary does not even start, the old one can do it alone:
+
+```sh
+~/.bbot/bin/bbot.previous rollback
+```
+
+Restart the service afterwards. An update never replaces the binary unless the new one matches its checksum and answers `version`, and `install.sh` does the same.

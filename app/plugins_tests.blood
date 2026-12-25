@@ -7,6 +7,10 @@ priv fn write_executable(path: str, content: str) needs { std.sys.Fs } fails { s
     std.sys.set_file_mode(fd, 493u32)? // 0755
 }
 
+priv fn test_store(home: str) -> PluginStore needs { std.sys.Env } {
+    PluginStore { home: home.clone(), base_env: capture_host_env() }
+}
+
 priv struct ShellOpts {
     build_json: str = "[]"
     test_json: str = "[]"
@@ -74,11 +78,11 @@ printf '{"text":"cwd=%s cfg=%s data=%s bin=%s","ask":"","error":""}\\n' "$$(pwd)
         std.sys.write_text(std.path.join(std.path.join(src, ".blood"), "store"), "cache")?
 
         // Leave behind a stale staging directory from a simulated prior crash.
-        let stale = std.path.join(std.path.join(std.path.join(std.path.join(home, "plugins"), "echo-plug"), "staging"), "crashed-123")
+        let stale = std.path.join(home, "plugins/.staging/crashed-123")
         std.sys.Fs.make_dir_all(stale)?
         std.sys.write_text(std.path.join(stale, "junk"), "leftover")?
 
-        let store = PluginStore.at(home)
+        let store = test_store(home)
         store.bbot_bin = "/opt/bbot/bin/bbot"
 
         let installed = store.install(src)?
@@ -97,7 +101,6 @@ printf '{"text":"cwd=%s cfg=%s data=%s bin=%s","ask":"","error":""}\\n' "$$(pwd)
         let listed = store.list()?
         assert listed.len() == 1
         assert listed[0].name == "echo-plug"
-        assert store.describe_tools()?.contains("bbot call echo-plug say")
 
         // Invoke verifies cwd, BBOT_PLUGIN_CONFIG, BBOT_PLUGIN_DATA, BBOT_BIN.
         let reply = store.invoke(installed, core.PluginRequest { kind: .Command, name: "echo_cmd", text: "hi" })?
@@ -115,7 +118,7 @@ test "build failure, test failure, check failure and unsafe symlink leave active
         let tmp = std.r#test.TempDir.with_prefix("bbot-plug-fail-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
-        let store = PluginStore.at(home)
+        let store = test_store(home)
 
         // Install working v1 first.
         let src_v1 = tmp.join("v1")?
@@ -241,7 +244,7 @@ test "invoke handles crash, timeout with process-group kill, oversized reply and
         let tmp = std.r#test.TempDir.with_prefix("bbot-plug-inv-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
-        let store = PluginStore.at(home)
+        let store = test_store(home)
 
         // Crash on command (passes check, exits 7 with stderr on command).
         let src_crash = tmp.join("crasher")?
@@ -352,7 +355,7 @@ test "rollback, version pruning (keep newest 3 + current/previous) and remove" {
         let tmp = std.r#test.TempDir.with_prefix("bbot-plug-rb-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
-        let store = PluginStore.at(home)
+        let store = test_store(home)
 
         // Install v1..v5 sequentially.
         for n in 1u64..=5u64 {
@@ -425,7 +428,7 @@ test "concurrent installs serialize under lock without interleaving" {
             .{ build_json: "[\"sh\",\"-c\",\"echo start-b >> '${log_file}'; sleep 0.15; echo end-b >> '${log_file}'\"]" },
         )?
 
-        let store_a = PluginStore.at(home)
+        let store_a = test_store(home)
         let store_b = store_a.clone()
 
         let (ra, rb) = scope {
@@ -457,7 +460,7 @@ test "per-plugin config writes 0600 files and masks secrets when listed" {
         let tmp = std.r#test.TempDir.with_prefix("bbot-plug-cfg-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
-        let store = PluginStore.at(home)
+        let store = test_store(home)
 
         let src = tmp.join("src-cfg")?
         make_shell_plugin(
@@ -476,10 +479,8 @@ test "per-plugin config writes 0600 files and masks secrets when listed" {
         let st = std.sys.Fs.stat(p.config_path)?
         assert (st.mode & 0o777u16) == 0o600u16
 
-        assert store.config_get("cfgtest", "units")? == .Some("metric")
-        assert store.config_get("cfgtest", "api_key")? == .Some("tok-999-secret")
-        assert store.config_get_masked("cfgtest", "units")? == .Some("metric")
-        assert store.config_get_masked("cfgtest", "api_key")? == .Some(core.SECRET_MASK)
+        // The plugin reads the real values from its file.
+        assert std.sys.Fs.read_text(p.config_path)? == "{\n  \"api_key\": \"tok-999-secret\",\n  \"units\": \"metric\"\n}\n"
 
         let entries = store.config_list("cfgtest")?
         assert entries.len() == 2
@@ -487,26 +488,25 @@ test "per-plugin config writes 0600 files and masks secrets when listed" {
         assert entries[1].key == "api_key" && entries[1].value == core.SECRET_MASK
 
         store.config_unset("cfgtest", "units")?
-        assert store.config_get("cfgtest", "units")? == .None
+        assert !store.config_list("cfgtest")?[0].is_set
     }
 }
 
-test "new_plugin writes Git SDK reference by default and builds+installs unchanged with path override" {
+test "a starter refers to the release of this version and installs unchanged" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bbot-plug-new-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
 
         // 1. Default Git SDK source points at https://github.com/varo6/bbot.git with tag and path "sdk".
-        let default_store = PluginStore.at(home)
+        let default_store = test_store(home)
         let git_dir = default_store.new_plugin("hello-git")?
         let git_pkg = std.sys.Fs.read_text(std.path.join(git_dir, "package.blood"))?
         assert git_pkg.contains("https://github.com/varo6/bbot.git")
-        assert git_pkg.contains("tag: \"${DEFAULT_SDK_GIT_TAG}\"")
+        assert git_pkg.contains("tag: \"v${core.VERSION}\"")
         assert git_pkg.contains("path: \"sdk\"")
 
-        // 2. Overriding sdk_source to a local Git repo tagged v0.1.0 lets `new` + `install`
-        // exercise the exact .Git dependency path unchanged.
+        // 2. A local repository with the tag of this version stands in for the release.
         let git_repo = tmp.join("bbot-sdk-repo")?
         let repo_sdk_dir = std.path.join(git_repo, "sdk")
         std.sys.Fs.make_dir_all(repo_sdk_dir)?
@@ -517,18 +517,16 @@ test "new_plugin writes Git SDK reference by default and builds+installs unchang
         std.sys.arg(mut init_cmd, "-c")
         std.sys.arg(
             mut init_cmd,
-            "git init -q && git config user.name test && git config user.email test@example.com && git add sdk && git commit -q -m 'sdk' && git tag ${DEFAULT_SDK_GIT_TAG}",
+            "git init -q && git config user.name test && git config user.email test@example.com && git add sdk && git commit -q -m 'sdk' && git tag v${core.VERSION}",
         )
         std.sys.in_dir(mut init_cmd, git_repo)
         let init_out = std.sys.Process.run_status(init_cmd)?
         assert init_out.status == .Code { code: 0 }
 
-        let local_store = PluginStore.at(tmp.join("home-local")?)
-        local_store.sdk_source = .Git {
-            url: "file://${git_repo}",
-            tag: DEFAULT_SDK_GIT_TAG,
-            path: "sdk",
-        }
+        let local_store = test_store(tmp.join("home-local")?)
+        local_store.sdk_url = "file://${git_repo}"
+        // Blood keeps a store for every folder it ever built in. This one goes away with the folder.
+        local_store.base_env.insert(0, "BLOOD_CACHE_DIR=${tmp.join("blood-cache")?}")?
 
         let hello_dir = local_store.new_plugin("hello")?
         let installed = local_store.install(hello_dir) catch {
@@ -553,5 +551,272 @@ test "new_plugin writes Git SDK reference by default and builds+installs unchang
             core.PluginRequest { kind: .Tool, name: "greet", input: tool_input },
         )?
         assert tool_reply == core.PluginReply { text: "Hola, Ada!", ask: "", error: "" }
+    }
+}
+
+priv const ANSWERS_CHECK: str = """
+#!/bin/sh
+req=$$(cat)
+case "$$req" in *'"kind":"check"'*) echo '{"text":""}'; exit ;; esac
+"""
+
+priv fn ask(store: PluginStore, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
+    store.invoke(store.get(name)?, core.PluginRequest { kind: .Tool, name: "say" })?.text
+}
+
+/// Installs a plugin that answers with `version`.
+priv fn install_version(store: PluginStore, tmp: std.r#test.TempDir, name: str, version: str, opts: ShellOpts = ShellOpts {}) -> InstalledPlugin
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PluginError }
+{
+    let src = std.path.join(tmp.path(), "src-${name}-${version}")
+    make_shell_plugin(src, name, version, "#!/bin/sh\ncat >/dev/null\necho '{\"text\":\"${version}\"}'\n", opts) catch { e => fail io_err(e) }
+    store.install(src)?
+}
+
+priv fn run_ok(argv: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..] { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "a damaged plugin does not take the others down and can be rolled back, replaced and removed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-dam-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = test_store(tmp.join("home")?)
+        let _ = install_version(store, tmp, "good", "g1")?
+        let _ = install_version(store, tmp, "bad", "b1")?
+        let b2 = install_version(store, tmp, "bad", "b2")?
+        let manifest = std.path.join(b2.active_dir, "plugin.json")
+
+        std.sys.write_text(manifest, "{nope")?
+        let seen = store.survey()?
+        assert seen.plugins.len() == 1 && seen.plugins[0].name == "good"
+        assert seen.damaged.len() == 1 && seen.damaged[0].name == "bad"
+        assert store.list()?.len() == 1
+
+        // Another plugin still installs, and going back works.
+        let _ = install_version(store, tmp, "third", "t1")?
+        assert store.rollback("bad")?.active_version == 1
+        assert ask(store, "bad")? == "b1"
+        // The way forward leads to the broken version, so it is refused.
+        assert (try store.rollback("bad")) is .Err(.Damaged { .. })
+        assert ask(store, "bad")? == "b1"
+
+        // Installing over a damaged version keeps the last one that works to go back to.
+        let b3 = install_version(store, tmp, "bad", "b3")?
+        std.sys.write_text(std.path.join(b3.active_dir, "plugin.json"), "")?
+        let b4 = install_version(store, tmp, "bad", "b4")?
+        assert b4.previous_version == .Some(1)
+        assert store.rollback("bad")?.active_version == 1
+
+        // Not even a version, or a manifest that is not a file, stops the rest.
+        std.sys.Fs.remove(std.path.join(b4.root_dir, "current"))?
+        assert store.survey()?.damaged[0].reason.contains("no active version")
+        store.remove("bad")?
+        assert store.survey()?.damaged.is_empty()
+        assert store.list()?.len() == 2
+    }
+}
+
+test "fifos and huge files are refused without waiting for them or reading them" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-fifo-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = test_store(tmp.join("home")?)
+        let p = install_version(store, tmp, "demo", "v1", .{ config_json: r#"[{"key":"k","description":"k"}]"# })?
+        let src = tmp.join("src-fifo")?
+        make_shell_plugin(src, "demo", "2", "#!/bin/sh\n")?
+        std.sys.Fs.remove(std.path.join(src, "plugin.json"))?
+        run_ok(["mkfifo", std.path.join(src, "plugin.json")])?
+        assert (try store.install(src)).is_err()
+
+        run_ok(["mkfifo", p.config_path.clone()])?
+        assert (try store.config_list("demo")).is_err()
+        std.sys.Fs.remove(p.config_path)?
+
+        let huge = tmp.join("src-huge")?
+        make_shell_plugin(huge, "demo", "2", "#!/bin/sh\n")?
+        let fd = std.sys.Fs.open(std.path.join(huge, "disk.img"), .CreateNew)?
+        let grown = try std.sys.Fs.truncate(fd, MAX_SOURCE_BYTES + 1)
+        std.sys.Fs.close(move fd)?
+        grown?
+        assert (try store.install(huge)) is .Err(.UnsafeSource { .. })
+        assert ask(store, "demo")? == "v1"
+    }
+}
+
+test "a source that holds bbot's own plugins folder is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-self-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+        make_shell_plugin(home, "demo", "1", "#!/bin/sh\necho '{}'\n")?
+        assert (try test_store(home).install(home)) is .Err(.UnsafeSource { .. })
+    }
+}
+
+test "read-only folders from a build do not block the next install or the removal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-ro-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+        let store = test_store(home)
+        let locked = "mkdir -p a/b && touch a/b/c && chmod -R a-w a"
+        let failing = try install_version(store, tmp, "demo", "v0", .{ build_json: "[\"sh\",\"-c\",\"${locked}; exit 1\"]" })
+        assert failing is .Err(.BuildFailed { .. })
+        for n in 1u64..=5u64 {
+            let p = install_version(store, tmp, "demo", "v${n}", .{ build_json: "[\"sh\",\"-c\",\"${locked}\"]" })?
+            assert p.active_version == n
+        }
+        assert store.get("demo")?.versions == [3, 4, 5]
+        store.remove("demo")?
+        assert !std.sys.Fs.exists(std.path.join(home, "plugins/demo"))?
+        assert !std.sys.Fs.exists(std.path.join(home, "plugins/.trash"))?
+    }
+}
+
+test "a build that spoils its manifest is not installed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-man-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = test_store(tmp.join("home")?)
+        let _ = install_version(store, tmp, "demo", "v1")?
+        for spoil in ["rm plugin.json", "echo { > plugin.json", "sed -i s/demo/other/ plugin.json"] {
+            let tried = try install_version(store, tmp, "demo", "v-${spoil.len()}", .{ build_json: "[\"sh\",\"-c\",\"${spoil}\"]" })
+            assert tried is .Err(.Manifest { .. })
+            assert ask(store, "demo")? == "v1"
+        }
+    }
+}
+
+test "processes a build leaves behind are killed and do not hold up the install" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-stray-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = test_store(tmp.join("home")?)
+        let held = tmp.join("held")?
+        // Both hold the lock until they are gone. One stays in the process group and keeps the output
+        // open, the other leaves the group.
+        let build = "exec 9>${held}; flock 9; sleep 60 & setsid sleep 60 & sleep 0.1"
+        let started = std.sys.Clock.now()
+        let _ = install_version(store, tmp, "demo", "v1", .{ build_json: "[\"sh\",\"-c\",\"${build}\"]" })?
+        run_ok(["flock", "-w", "20", held, "true"])?
+        assert std.sys.Clock.now() - started < 20_000_000_000
+    }
+}
+
+test "a build that prints without end keeps only the tail of its output" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-loud-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = test_store(tmp.join("home")?)
+        // More than the 64 MiB at which the standard library stops capturing.
+        let loud = "head -c 80000000 /dev/zero | tr '\\\\0' a; echo; echo LAST_LINE"
+        let _ = install_version(store, tmp, "demo", "v1", .{ build_json: "[\"sh\",\"-c\",\"${loud}\"]" })?
+        assert ask(store, "demo")? == "v1"
+        match try install_version(store, tmp, "demo", "v2", .{ build_json: "[\"sh\",\"-c\",\"${loud}; exit 3\"]" }) {
+            .Err(.BuildFailed { output }) => assert output.ends_with("LAST_LINE") && output.len() < 2 * ERROR_TAIL_BYTES
+            other => std.test.fail_msg("expected BuildFailed, got ${other}")
+        }
+    }
+}
+
+test "an answer counts as soon as the plugin exits, whatever it leaves running or prints as an error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-odd-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = test_store(tmp.join("home")?)
+        store.invoke_timeout_ns = 10_000_000_000
+        let odd: Vec<(str, str)> = [
+            ("background", "sleep 60 &"),
+            ("daemon", "setsid sleep 2 &"),
+            ("loud", "head -c 80000000 /dev/zero >&2"),
+            ("deaf", "trap '' TERM; exec <&-"),
+        ]
+        for (name, script) in odd {
+            let src = tmp.join("src-${name}")?
+            make_shell_plugin(src, name, "1", "${ANSWERS_CHECK}\n${script}\necho '{\"text\":\"fine\"}'\n")?
+            let _ = store.install(src) catch { e => { std.test.fail_msg("${name}: ${e}"); return } }
+            assert ask(store, name)? == "fine"
+        }
+
+        // It never reads its input, which does not fit in a pipe.
+        let src = tmp.join("src-ignores")?
+        make_shell_plugin(src, "ignores", "1", "#!/bin/sh\necho '{\"text\":\"fine\"}'\n")?
+        let p = store.install(src)?
+        let long = std.bytes.Bytes.new()
+        for _ in 0u64..40_000u64 { long.push_str("0123456789") }
+        assert store.invoke(p, core.PluginRequest { kind: .Command, name: "ignores", text: long.to_str()? })?.text == "fine"
+    }
+}
+
+test "undo, settings and removal do not wait for a build" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-wait-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = test_store(tmp.join("home")?)
+        let _ = install_version(store, tmp, "demo", "v1")?
+        let _ = install_version(store, tmp, "demo", "v2")?
+        let _ = install_version(store, tmp, "gone", "g1")?
+        let started = tmp.join("started")?
+        run_ok(["mkfifo", started.clone()])?
+        let release = tmp.join("release")?
+        let slow = tmp.join("src-slow")?
+        let build = "echo > ${started}; until test -e ${release}; do sleep 0.02; done"
+        make_shell_plugin(slow, "slow", "1", "#!/bin/sh\necho '{\"text\":\"s\"}'\n", .{ build_json: "[\"sh\",\"-c\",\"${build}\"]" })?
+        let builder = store.clone()
+        // The build waits for `release`, which is only written once the rest is done.
+        builder.build_timeout_ns = 20_000_000_000
+        scope {
+            let t = fork { try builder.install(slow) }
+            let failed: Option<str> = try {
+                run_ok(["timeout", "20", "cat", started])?
+                let _ = store.rollback("demo")?
+                store.config_set("demo", "k", "v")?
+                store.remove("gone")?
+                std.sys.write_text(release, "")?
+                .None
+            } catch {
+                std.sys.IoError { kind, path } => .Some("${path}: ${kind}")
+                std.sys.Nonzero { .. } => .Some("the build did not start")
+                e => .Some("${e}")
+            }
+            let _ = std.tasks.Task.join_ok(move t)?
+            assert failed == .None
+        }
+        assert store.get("demo")?.active_version == 1
+        assert ask(store, "slow")? == "s"
+    }
+}
+
+test "the build folder survives an install and is replaced when it is worn out" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-dir-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = test_store(tmp.join("home")?)
+        // Held open, so that a new folder cannot get the same inode number.
+        let _ = install_version(store, tmp, "demo", "v1", .{ build_json: r#"["sh","-c","head -c 100000 /dev/zero > fat"]"# })?
+        let dir = build_dir(store)
+        let first = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move first)
+        let id = std.sys.Fs.stat(dir)?.inode
+        assert std.sys.Fs.list(dir)?.is_empty()
+
+        let _ = install_version(store, tmp, "other", "o1")?
+        assert std.sys.Fs.stat(dir)?.inode == id
+        std.sys.write_text("${dir}.uses", "${BUILDS_PER_FOLDER}")?
+        let _ = install_version(store, tmp, "demo", "v2")?
+        assert std.sys.Fs.stat(dir)?.inode != id
+        assert std.sys.Fs.read_text("${dir}.uses")? == "1"
+        assert ask(store, "demo")? == "v2"
+    }
+}
+
+test "plugin builds do not see the owner's Blood store" {
+    let vars = std.sys.EnvMap.from([("BLOOD_DB", "/somewhere"), ("LANG", "C")])?
+    provide { std.sys.Env.Fixed(move vars) } {
+        assert capture_host_env() == ["LANG=C"]
     }
 }

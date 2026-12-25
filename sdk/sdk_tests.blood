@@ -50,13 +50,15 @@ priv layer EchoPlugin: Plugin {
 priv layer MinimalPlugin: Plugin {}
 
 test "decode_request and encode_reply handle all event kinds" {
-    let req = decode_request(r#"{"api":1,"kind":"tool","name":"forecast","text":"","chat":42,"input":{"city":"Madrid","days":3}}"#)?
+    let req = decode_request(r#"{"api":1,"kind":"tool","name":"forecast","text":"","chat":42,"input":{"city":"Madrid","days":3,"offset":-2,"metric":true}}"#)?
     assert req.api == 1
     assert req.kind == .Tool
     assert req.name == "forecast"
     assert req.chat == 42
     assert req.input.get_str("city") == .Some("Madrid")
     assert req.input.get_u64("days") == .Some(3)
+    assert req.input.get_i64("offset") == .Some(-2)
+    assert req.input.get_bool("metric") == .Some(true)
 
     let args = req.input.decode<GreetArgs>()?
     assert args == GreetArgs { city: "Madrid", days: 3 }
