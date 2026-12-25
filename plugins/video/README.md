@@ -45,10 +45,8 @@ It needs ffmpeg, and for YouTube also [Deno](https://deno.com) 2.3 or later or N
 sudo apt install ffmpeg   # on a Mac: brew install ffmpeg
 ```
 
-From a copy of this repository, with Blood 0.0.23 and clang 16 or later:
-
 ```sh
-bbot plugin install plugins/video
+bbot plugin install video
 ```
 
 yt-dlp itself comes with the first download, from its releases on GitHub and compared with their checksum. It is kept in the folder of the plugin, apart from any other on the machine. When a download fails and the copy was not compared with the latest release for a day, a newer one is fetched and the download tried once more. A new one that does not run does not replace the old one.

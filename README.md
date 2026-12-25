@@ -24,7 +24,7 @@ bbot puts **Claude Code**, **Codex** and **Antigravity** in your Telegram. It ru
 
 ### 🩸 Tiny
 
-One program of 2.3 MB that uses about 6 MB of memory while it waits. Agents and plugins run only when they have something to do.
+One program of 2.5 MB that uses about 6 MB of memory while it waits. Agents and plugins run only when they have something to do.
 
 </td>
 <td width="50%" valign="top">
@@ -86,7 +86,7 @@ loginctl enable-linger "$USER"
   - A Mac with Apple silicon and macOS 15 or later. The service is a launchd agent there: instead of step 3, use the command that the installer and `bbot setup` print.
 - At least one of `claude`, `codex` or `agy`, installed and signed in.
 - A bot token from [@BotFather](https://t.me/BotFather).
-- For the plugins below, and to let it write its own in Blood: [Blood](https://github.com/anomalyco/blood) 0.0.23 and clang 16 or later, both on your `PATH` when you run the installer. Plugins in other languages do not need them.
+- To let it write plugins of its own in Blood: [Blood](https://github.com/anomalyco/blood) 0.0.23 and clang 16 or later, both on your `PATH` when you run the installer. Plugins in other languages do not need them.
 
 </details>
 
@@ -137,7 +137,7 @@ The installer checks the download against its SHA-256, puts the program in `~/.b
 | `/engine` | Choose Claude, Codex or Antigravity |
 | `/model`, `/effort` | Choose the model and the reasoning effort |
 | `/cd` | Choose the working folder |
-| `/plugins` | List plugins, or undo the last change to one |
+| `/plugins` | Add, update and list plugins, or undo the last change to one |
 | `/update` | Update bbot |
 | `/status`, `/help` | What it is doing, and what it can do |
 
@@ -161,15 +161,14 @@ These are in this repository, and each has a README. None is part of the core:
 | 🎬&nbsp;[video](plugins/video/README.md) | Downloads the video of a link from YouTube, X, Instagram, TikTok and more, and sends it to you |
 | ✉️&nbsp;[mail](plugins/mail/README.md) | Reads and sends mail over IMAP and SMTP |
 
-The installer does not bring them. Get a copy of this repository and install the ones you want:
+The installer does not bring them. Send `/plugins` and press the ones you want, ask the agent for one, or use a terminal:
 
 ```sh
-git clone https://github.com/varo6/bbot.git && cd bbot
-bbot plugin install plugins/remind
-bbot plugin install plugins/memory
+bbot plugin list             # yours, and the ready ones
+bbot plugin install remind
 ```
 
-They work from the next message on, without a restart.
+They come already built, in under 1 MB each, and work from the next message on, without a restart. When an update of bbot brings later versions, one button updates them. It leaves alone any plugin that you or the agent wrote or changed.
 
 Ask for one that is not there:
 

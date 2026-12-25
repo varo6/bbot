@@ -14,10 +14,8 @@ It only reads. It cannot make, move or answer an event, because the link it uses
 
 ## Install
 
-From a copy of this repository, with Blood 0.0.23 and clang 16 or later:
-
 ```sh
-bbot plugin install plugins/calendar
+bbot plugin install calendar
 echo 'Europe/Madrid' | bbot plugin config calendar set timezone
 ```
 

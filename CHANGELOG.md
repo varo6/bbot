@@ -2,6 +2,12 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- Plugins come ready to use. Send `/plugins` and press one, ask for it, or run `bbot plugin install remind`. It takes seconds and needs neither Blood nor clang nor a copy of the repository.
+- When an update of bbot brings later versions of your plugins, one button updates them, and Undo goes back. A plugin that you or the agent wrote or changed is never touched. Those you installed from a copy of the repository count as yours: install them once by name to get updates.
+- The agent installs a ready plugin when it does what you ask for, and writes a new one only when none does.
+
 ## 0.1.7
 
 - bbot runs on Macs with Apple silicon and macOS 15 or later, and on Linux arm64, such as a Raspberry Pi 4 or 5 with a 64-bit system. The installer and the updates choose the right program.

@@ -20,14 +20,14 @@ On Linux, x86-64 or arm64, it needs `ffmpeg`, `curl` and `tar`:
 
 ```sh
 sudo apt install ffmpeg curl
-bbot plugin install plugins/voice
+bbot plugin install voice
 ```
 
 On a Mac it needs `ffmpeg` and the speech engine from [Homebrew](https://brew.sh), because whisper.cpp publishes no program for macOS:
 
 ```sh
 brew install ffmpeg whisper.cpp
-bbot plugin install plugins/voice
+bbot plugin install voice
 ```
 
 Installing downloads the model and, on Linux, the speech engine, 275 MB in all, and checks them against fixed checksums. If the line is slow, the first voice note goes on with the download from where it was, and the agent tells you so. They stay in the plugin's data folder, so an upgrade does not download them again.
