@@ -62,7 +62,7 @@ priv fn deliver(send: () -> Result<(), core.TelegramError>)
 
 /// Waits as long as Telegram asked, or else for `backoff` seconds. Returns false if bbot is ending.
 priv fn pause(e: core.TelegramError, backoff: u64) -> bool needs { std.tasks.Tasks } {
-    let seconds = std.num.min<u64>(e.retry_after() ?? backoff, MAX_PAUSE_SECONDS)
+    let seconds = std.num.clamp<u64>(e.retry_after() ?? backoff, 1u64, MAX_PAUSE_SECONDS)
     let slept: Result<(), std.tasks.Cancelled> = try std.tasks.sleep(std.time.seconds(seconds.to_i64()))
     slept.is_ok()
 }
@@ -82,8 +82,9 @@ pub struct Draft { priv reply: core.Reply, priv changed: bool = true }
 pub fn Draft.new() -> Draft { Draft { reply: core.Reply.new() } }
 
 pub fn Draft.apply(mut d: Draft, event: core.EngineEvent) {
+    let changes = !(event is .Session { .. } | .Done)
     d.reply.apply(event)
-    d.changed = true
+    if changes { d.changed = true }
 }
 
 /// Keeps the chat up to date with `draft` until `over`, and then leaves the final answer there. `bot`
@@ -93,7 +94,7 @@ pub fn show_turn(bot: Bot, at: Place, draft: std.sync.Mutex<Draft>, over: std.sy
 {
     let live = Live { at, started: std.sys.Clock.now() }
     loop {
-        live.refresh(bot, draft)
+        refresh_live(mut live, bot, draft)
         if over.wait_timeout(LOOK_EVERY_NS) { break }
     }
     let parts = draft.with { mut d => d.reply.parts(false) }
@@ -107,28 +108,50 @@ priv struct Live {
     started: u64
     next_edit: u64 = 0
     next_typing: u64 = 0
+    backoff_s: u64 = 1
     shown: Vec<Shown> = []
 }
 
 /// Brings the chat up to date if it is time to.
-priv fn Live.refresh(mut l: Live, bot: Bot, draft: std.sync.Mutex<Draft>) needs { http.Client, std.sys.Clock } {
+priv fn refresh_live(mut l: Live, bot: Bot, draft: std.sync.Mutex<Draft>) needs { http.Client, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= l.next_typing {
-        l.next_typing = now + TYPING_EVERY_NS
-        let _ = try bot.typing(l.at.chat, l.at.thread)
+        let typed: Result<(), core.TelegramError> = try bot.typing(l.at.chat, l.at.thread)
+        now = std.sys.Clock.now()
+        if typed is .Err(e) {
+            l.back_off(now, e)
+            return
+        }
+        l.next_typing = std.u64.saturating_add(now, TYPING_EVERY_NS)
     }
     if now < l.next_edit { return }
     let parts: Vec<str> = draft.with { mut d => if std.mem.replace(mut d.changed, false) { d.reply.parts(true) } else { [] } }
     // A reply being written always has something to show, so nothing here means nothing new.
     if parts.is_empty() { return }
-    l.next_edit = now + EDIT_EVERY_NS
     let sent: Result<(), core.TelegramError> = try l.show(bot, parts)
+    now = std.sys.Clock.now()
     if sent is .Err(e) {
         draft.with { mut d => d.changed = true }
-        if e.retry_after() is .Some(s) {
-            l.next_edit = std.u64.saturating_add(now, std.u64.saturating_mul(s, 1_000_000_000))
+        l.back_off(now, e)
+    } else {
+        l.backoff_s = 1
+        l.next_edit = std.u64.saturating_add(now, EDIT_EVERY_NS)
+    }
+}
+
+priv fn Live.back_off(mut l: Live, now: u64, e: core.TelegramError) {
+    let wait_ns = match e.retry_after() {
+        .Some(s) => std.u64.saturating_mul(std.num.clamp<u64>(s, 1u64, MAX_PAUSE_SECONDS), SECOND_NS)
+        .None => {
+            let s = l.backoff_s
+            l.backoff_s = std.num.min<u64>(l.backoff_s * 2, MAX_BACKOFF_SECONDS)
+            std.num.max<u64>(EDIT_EVERY_NS, std.u64.saturating_mul(s, SECOND_NS))
         }
     }
+    let until = std.u64.saturating_add(now, wait_ns)
+    l.next_edit = std.num.max<u64>(l.next_edit, until)
+    // Never send typing while rate-limited or while Telegram is out of reach.
+    l.next_typing = std.num.max<u64>(l.next_typing, until)
 }
 
 /// Writes the final answer.
@@ -136,7 +159,7 @@ priv fn Live.finish(mut l: Live, bot: Bot, parts: Vec<str>)
     needs { http.Client, std.sys.Clock, std.tasks.Tasks }
     fails { core.TelegramError }
 {
-    let old: Vec<Shown> = if std.sys.Clock.now() - l.started < REPOST_AFTER_NS { [] } else { std.mem.take(mut l.shown) }
+    let old: Vec<Shown> = if std.sys.Clock.now().saturating_sub(l.started) < REPOST_AFTER_NS { [] } else { std.mem.take(mut l.shown) }
     deliver() { try l.show(bot, parts) }?
     for m in old { let _ = try bot.delete_message(l.at.chat, m.id) }
 }

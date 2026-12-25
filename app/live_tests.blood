@@ -37,15 +37,36 @@ test "a message Telegram refuses is not sent again" {
     }
 }
 
-test "a wait of any length can be asked for" {
+test "a wait of any length can be asked for, and zero still waits at least a second" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         // Cancelled first, so that this checks the arithmetic and not the clock.
-        for seconds in [1_000_000_000_000u64, std.u64.MAX] {
+        for seconds in [0u64, 1_000_000_000_000u64, std.u64.MAX] {
             let waited = scope {
                 std.tasks.scope_token().cancel()
-                pause(.RateLimited { retry_after: seconds, description: "" }, 1)
+                pause(.RateLimited { retry_after: seconds, description: "" }, 0)
             }
             assert !waited
+        }
+    }
+}
+
+test "a 429 on typing or edit pauses both until retry_after passes" {
+    let rate30 = stub_ok_json(429, r#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":30}}"#)
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies([rate30.clone(), stub_ok_json(200, OK), stub_ok_json(200, SENT)]) } {
+            let bot = Bot.new("1:T").quick()
+            let draft = std.sync.Mutex.new(Draft.new())
+            let live = Live { at: Place { chat: 42, thread: .None }, started: std.sys.Clock.now() }
+            // Typing hits 429: must not immediately call sendMessage or retry before 30s.
+            refresh_live(mut live, bot, draft)
+            assert http.ClientStubCtrl.request_count() == 1
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            refresh_live(mut live, bot, draft)
+            assert http.ClientStubCtrl.request_count() == 1
+            std.sys.Clock.Test.advance(std.time.seconds(20))
+            refresh_live(mut live, bot, draft)
+            assert http.ClientStubCtrl.request_count() == 3
+            let _ = std.sync.Mutex.into_inner(move draft)
         }
     }
 }
@@ -79,13 +100,12 @@ test "the final answer is sent anew if its message was deleted" {
 
 test "the final answer outlives an outage" {
     let down: http.StubReply = .Err { kind: .Connect { detail: "refused" } }
-    // An edit is tried twice at once before anyone waits.
-    let replies: Vec<http.StubReply> = [stub_ok_json(200, OK), stub_ok_json(200, SENT), down.clone(), down.clone(), stub_ok_json(429, LATER), stub_ok_json(200, SENT)]
+    let replies: Vec<http.StubReply> = [stub_ok_json(200, OK), stub_ok_json(200, SENT), down, stub_ok_json(429, LATER), stub_ok_json(200, SENT)]
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         provide { ScriptedReplies(replies) } {
             show_short_turn()
             let (methods, last) = calls()
-            assert methods == "sendChatAction sendMessage editMessageText editMessageText editMessageText editMessageText "
+            assert methods == "sendChatAction sendMessage editMessageText editMessageText editMessageText "
             assert last.contains("The answer")
         }
     }
