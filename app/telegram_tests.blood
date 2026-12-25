@@ -139,6 +139,20 @@ test "bot retries transient network errors only for safe-to-repeat calls" {
             assert http.ClientStubCtrl.request_count() == 1u64
         }
     }
+
+    // quick() never retries internally, even for safe-to-repeat methods or 429 retry_after=0.
+    let replies_quick: Vec<http.StubReply> = [
+        .Err { kind: .Transport { detail: "connection reset" } }
+        stub_ok_json(200u16, r#"{"ok":true,"result":{"id":1,"username":"ok","first_name":"ok"}}"#)
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies_quick) } {
+            let bot: Bot = Bot.new("111:TOK").quick()
+            let res = try bot.get_me()
+            assert res is .Err(.Transport { retryable: true, .. })
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
 }
 
 test "bot falls back to plain text on BadHtml and treats NotModified as success" {

@@ -13,6 +13,7 @@ pub struct Bot {
     priv api_base: str = TELEGRAM_API_BASE
     priv max_retry_after_s: u64 = 30u64
     priv transient_backoff_ms: u64 = 250u64
+    priv retry: bool = true
 }
 
 /// `api_base` is where the Bot API answers: Telegram, unless a test runs a server of its own.
@@ -20,9 +21,17 @@ pub fn Bot.new(token: str, api_base: str = TELEGRAM_API_BASE) -> Bot {
     Bot { token: token.clone(), api_base: api_base.clone() }
 }
 
-/// The same bot, which reports a rate limit at once instead of sleeping: for callers that do their
-/// own waiting.
-pub fn Bot.quick(b: Bot) -> Bot { bot_with_retry_limits(b.clone(), 0, 0) }
+/// The same bot, which reports a failure at once instead of retrying or sleeping: for callers that
+/// do their own waiting.
+pub fn Bot.quick(b: Bot) -> Bot {
+    Bot {
+        token: b.token.clone()
+        api_base: b.api_base.clone()
+        max_retry_after_s: 0
+        transient_backoff_ms: 0
+        retry: false
+    }
+}
 
 priv fn bot_with_retry_limits(move b: Bot, max_retry_after_s: u64, transient_backoff_ms: u64) -> Bot {
     Bot {
@@ -30,6 +39,7 @@ priv fn bot_with_retry_limits(move b: Bot, max_retry_after_s: u64, transient_bac
         api_base: b.api_base
         max_retry_after_s
         transient_backoff_ms
+        retry: b.retry
     }
 }
 
@@ -142,6 +152,7 @@ priv fn execute_with_retry(b: Bot, req: http.ClientRequest, safe_to_repeat: bool
     fails { core.TelegramError }
 {
     let first: Result<http.ClientResponse, core.TelegramError> = try execute_once(b, req)
+    if !b.retry { return first? }
     match move first {
         .Ok(resp) => move resp
         .Err(err) => {
@@ -397,7 +408,10 @@ pub fn Bot.download(b: Bot, file_id: str, dest_path: str) -> u64
     try {
         std.sys.Fs.write(dest_path, resp.body)?
     } catch {
-        io_err => fail .Io { detail: core.redact_token("write $dest_path failed: $io_err", b.token) }
+        io_err => {
+            let _ = (try std.sys.Fs.remove(dest_path)).ok()
+            fail .Io { detail: core.redact_token("write $dest_path failed: $io_err", b.token) }
+        }
     }
     written
 }
@@ -563,8 +577,11 @@ pub fn Bot.send_file(
     needs { http.Client, std.sys.Clock, std.sys.Fs }
     fails { core.TelegramError }
 {
-    let file_bytes: Vec<u8> = try {
-        std.sys.Fs.read(path)?
+    if (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind is .File && st.len > core.TELEGRAM_MAX_UPLOAD_BYTES {
+        fail .FileTooLarge { size: st.len, limit: core.TELEGRAM_MAX_UPLOAD_BYTES }
+    }
+    let file_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, core.TELEGRAM_MAX_UPLOAD_BYTES)?
     } catch {
         io_err => fail .Io { detail: core.redact_token("read $path failed: $io_err", b.token) }
     }

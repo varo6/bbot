@@ -93,6 +93,9 @@ test "decode api errors: 429, not modified, bad html, 401, generic" {
     assert e429 == .RateLimited { retry_after: 12u64, description: "Too Many Requests: retry after 12" }
     assert e429.retry_after() == .Some(12u64)
 
+    let e429_zero = decode_api_error(429u16, r#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":0}}"#)
+    assert e429_zero.retry_after() == .Some(1u64)
+
     let e_not_mod = decode_api_error(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified: specified new message content and reply markup are exactly the same"}"#)
     assert e_not_mod == .NotModified
     assert e_not_mod.is_not_modified()
