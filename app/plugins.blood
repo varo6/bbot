@@ -502,22 +502,6 @@ priv fn switch_symlink_atomic(link_path: str, target: str) needs { std.sys.Fs } 
 }
 
 /// Atomically writes `text` to `path`, readable only by the owner from the start.
-priv fn write_private_file(path: str, text: str) needs { std.sys.Fs } fails { PluginError } {
-    let tmp = temp_path(path)
-    discard_tree(tmp)
-    let written: Result<(), std.sys.IoError> = try {
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600u32)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, text)?
-        std.sys.Fs.sync(fd, .Stable)?
-    }
-    if written is .Ok(_) { written = try std.sys.Fs.rename(tmp, path) }
-    if written is .Err(e) {
-        discard_tree(tmp)
-        fail io_err(e)
-    }
-}
-
 priv fn build_plugin_env(base_env: [str], config_path: str, data_dir: str, bbot_bin: str) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(base_env.len() + 3)
     for entry in base_env {
@@ -958,7 +942,7 @@ pub fn PluginStore.config_set(
     let cfg = read_config_map(plugin.config_path)?
     cfg.insert(key.clone(), value.clone())
     let encoded = encode_config_map(cfg)
-    write_private_file(plugin.config_path, encoded)?
+    write_private(plugin.config_path, encoded) catch { e => fail io_err(e) }
 }
 
 /// Removes a config key for `plugin_name`, preserving mode 0600 on `config.json`.
@@ -977,7 +961,7 @@ pub fn PluginStore.config_unset(
     let cfg = read_config_map(plugin.config_path)?
     let _ = cfg.remove(key)
     let encoded = encode_config_map(cfg)
-    write_private_file(plugin.config_path, encoded)?
+    write_private(plugin.config_path, encoded) catch { e => fail io_err(e) }
 }
 
 /// Scaffolds a working Blood starter plugin under `<home>/workspace/src/<name>` and returns its path.

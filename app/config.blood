@@ -90,13 +90,21 @@ priv fn load_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fail
     }
 }
 
+/// Replaces a file only the owner may read. The name on the way is fixed, so a write that was killed
+/// leaves nothing the next one does not reuse.
 priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file = std.sys.AtomicFile.create(path, 0o600)?
-    let failed: Option<std.sys.IoError> = try { file.write_all(text)?; .None } catch { e => .Some(e) }
-    if failed is .Some(e) {
-        file.abort()
-        fail e
+    let tmp = temp_path(path)
+    discard_tree(tmp)
+    let written: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        // Before the rename, or a power cut could leave an empty file and bbot could not start.
+        std.sys.Fs.sync(fd, .Ordered)?
     }
-    // Synced before the rename, or a power cut could leave an empty file and bbot could not start.
-    file.commit_with(.Some(.Ordered))?
+    if written is .Ok(_) { written = try std.sys.Fs.rename(tmp, path) }
+    if written is .Err(e) {
+        discard_tree(tmp)
+        fail std.sys.io(e.kind, e.path.clone())
+    }
 }

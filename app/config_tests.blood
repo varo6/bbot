@@ -21,6 +21,17 @@ test "config is private and state survives a round trip" {
     }
 }
 
+test "a write that was killed leaves nothing behind once another one works" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bbot")?
+        defer dir.close() ?? ()
+        std.sys.write_text(std.path.join(dir.path(), ".state.json.tmp"), "{\"off")?
+        save_state(dir.path(), State { offset: 7 })?
+        assert load_state(dir.path())?.offset == 7
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
 test "a missing or broken config says what to do" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/h")?
@@ -29,5 +40,15 @@ test "a missing or broken config says what to do" {
         std.sys.write_text("/h/config.json", "{")?
         let broken = try { let _ = load_config("/h")?; "" } catch { e => e.describe() }
         assert broken.contains("/h/config.json is not valid")
+    }
+}
+
+test "going back to this version works with the files of a later one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/state.json", r#"{"offset":7,"new":1,"chats":[{"chat":42,"session":"s","new":{}}]}"#)?
+        assert load_state("/h")?.chats == [Chat { chat: 42, session: "s" }]
+        std.sys.write_text("/h/config.json", r#"{"token":"1:x","owner":42,"new":[]}"#)?
+        assert load_config("/h")?.owner == 42
     }
 }
