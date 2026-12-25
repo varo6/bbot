@@ -17,7 +17,7 @@ priv fn rig(home: str, channel: i64 = 0) -> Rig {
     let d = Daemon {
         home: home.clone(), bbot: "/b/bbot", user_home: home.clone()
         config: Config { token: "1:T", owner: 42, channel }
-        state: State {}, bot: Bot.new("1:T"), store: PluginStore { home: home.clone() }
+        state: State {}, store: PluginStore { home: home.clone() }
     }
     Rig { d, q, turns, tasks }
 }
@@ -33,13 +33,13 @@ priv fn Rig.close(move r: Rig) {
 }
 
 priv fn Rig.message(mut r: Rig, id: i64, text: str)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Message, chat_id: 42, sender_id: .Some(42), text: text.clone() }, file: "" })
 }
 
 priv fn Rig.press(mut r: Rig, id: i64, data: str)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Callback, chat_id: 42, sender_id: .Some(42), callback_id: "c", callback_data: data.clone() }, file: "" })
 }
@@ -47,19 +47,25 @@ priv fn Rig.press(mut r: Rig, id: i64, data: str)
 /// The saved state, or an empty one: a `?` would skip `Rig.close`.
 priv fn saved(home: str) -> State needs { std.sys.Fs } { load_state(home) ?? State {} }
 
-/// What was sent to Telegram since the stub started, one body after another.
-priv fn sent() -> str needs { http.ClientStubCtrl } {
+/// What the loop has for Telegram so far, one post after another.
+priv fn Rig.sent(r: Rig) -> str {
     let out = ""
-    for req in http.ClientStubCtrl.requests() {
-        out.push(request_body_text(req))
+    for post in r.d.outbox {
+        match post {
+            .Say { at, text, keyboard } => {
+                out.push("to ${at.chat}: $text")
+                for row in keyboard { for b in row { out.push(" [${b.callback_data}]") } }
+            }
+            .Menu { commands } => for c in commands { out.push("/${c.command} ") }
+            .Pressed { callback } => out.push("pressed $callback")
+        }
         out.push("\n")
     }
     out
 }
 
 test "a message becomes a turn, and the conversation and offset are saved" {
-    provide { std.sys.Host, http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+    provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
         defer dir.close() ?? ()
         let r = rig(dir.path())
@@ -81,8 +87,7 @@ test "a message becomes a turn, and the conversation and offset are saved" {
 }
 
 test "stop reaches the worker, and unknown commands go to the agent" {
-    provide { std.sys.Host, http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+    provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
         defer dir.close() ?? ()
         let r = rig(dir.path())
@@ -92,14 +97,27 @@ test "stop reaches the worker, and unknown commands go to the agent" {
         r.message(2, "/stop")
         assert is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 })
         r.message(3, "/stop")
-        assert sent().contains("Nothing is running.")
+        assert r.sent().contains("Nothing is running.")
+        r.close()
+    }
+}
+
+test "a stop that comes as the turn ends leaves nothing behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        r.message(1, "hi")
+        r.message(2, "/stop")
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
+        assert !is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 })
+        assert r.d.active == 0
         r.close()
     }
 }
 
 test "changing the agent or the folder starts a new conversation" {
-    provide { std.sys.Host, http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+    provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
         defer dir.close() ?? ()
         let r = rig(dir.path())
@@ -112,7 +130,7 @@ test "changing the agent or the folder starts a new conversation" {
         assert r.d.state.chats[0] == Chat { chat: 42, engine: "codex" }
 
         r.message(4, "/cd /does/not/exist")
-        assert sent().contains("There is no folder")
+        assert r.sent().contains("There is no folder")
         r.message(5, "/cd ~")
         assert r.d.state.chats[0].cwd == (std.sys.Fs.resolve(dir.path()) ?? "")
         r.message(6, "/effort high")
@@ -124,8 +142,7 @@ test "changing the agent or the folder starts a new conversation" {
 }
 
 test "a new release is announced once, to the channel and the owner" {
-    provide { std.sys.Host, http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+    provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
         defer dir.close() ?? ()
         let current = core.SemVer { major: 0, minor: 1, patch: 0 }
@@ -135,30 +152,28 @@ test "a new release is announced once, to the channel and the owner" {
             let latest = core.Release { tag: "v9.0.0", version: version.clone(), notes: "Better.", assets: [] }
             on_event(mut r.d, r.q, .Checked { result: .Ok(app.update.UpdateCheck { current: current.clone(), latest, available: true }), asked: .None })
         }
-        assert http.ClientStubCtrl.requests().len() == 2
-        assert sent().contains("\"chat_id\":-100") && sent().contains("\"callback_data\":\"update\"")
+        assert r.d.outbox.len() == 2
+        assert r.sent().contains("to -100: ") && r.sent().contains("[update]")
         assert saved(dir.path()).announced == "v9.0.0"
         r.close()
     }
 }
 
 test "a failing periodic plugin complains once" {
-    provide { std.sys.Host, http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+    provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
         defer dir.close() ?? ()
         let r = rig(dir.path())
         r.d.schedule = [Schedule { plugin: "mail", due: 0, busy: true, error: "" }]
         for _ in 0..3 { on_event(mut r.d, r.q, .Ticked { plugin: "mail", error: "no server" }) }
-        assert http.ClientStubCtrl.requests().len() == 1
+        assert r.d.outbox.len() == 1
         assert !r.d.schedule[0].busy
         r.close()
     }
 }
 
 test "a new plugin is reported with an undo that only works for that version" {
-    provide { std.sys.Host, http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+    provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
         defer dir.close() ?? ()
         let src = std.path.join(dir.path(), "src")
@@ -170,11 +185,110 @@ test "a new plugin is reported with an undo that only works for that version" {
         r.message(1, "/echo hi")
         let job = r.tasks.try_recv()
         assert job is .Ok(.Command { text, .. }) && text == "hi"
-        assert sent().contains("undo:echo:1") && sent().contains("setMyCommands") == false
+        assert r.sent().contains("[undo:echo:1]") && r.sent().contains("/help") && r.sent().contains("/echo ")
         r.press(2, "undo:echo:7")
         assert r.d.plugins.len() == 1
         r.press(3, "undo:echo:1")
         assert r.d.plugins.is_empty()
         r.close()
+    }
+}
+
+test "a file arrives even if the owner deleted the inbox" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/bot1:T/getFile", 200, r#"{"ok":true,"result":{"file_id":"f","file_path":"a.txt","file_size":2}}"#)
+        http.ClientStubCtrl.on_get("/file/bot1:T/a.txt", 200, "hi")
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let update = core.Update { update_id: 5, kind: .Message, chat_id: 42, attachment: .Some(core.Attachment { kind: .Document, file_id: "f", file_name: "a.txt" }) }
+        let path = fetch_attachment(Bot.new("1:T"), std.path.join(dir.path(), "inbox"), update)
+        assert std.sys.Fs.read_text(path)? == "hi"
+    }
+}
+
+/// Telegram taking a second for everything.
+priv layer Slow: http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+test "a slow Telegram does not hold up the agent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+        let events = std.sync.Channel.unbounded<Event>()
+        let stopped = std.sync.Shared.new_mutex(no_turns())
+        let request = core.TurnRequest { engine: .Claude, prompt: "", system: "", cwd: "" }
+        let job = TurnJob { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, request }
+        let inv = sh_inv(r#"printf '{"type":"system","subtype":"init","session_id":"s"}\n'"#, "", "")
+        provide { Slow } {
+            scope {
+                let turn = fork { take_turn(Bot.new("1:T").quick(), job, inv, events, stopped) }
+                let first = events.recv_timeout(700_000_000)
+                turn.join_ok()
+                assert first is .Ok(.Began { session: "s", .. })
+            }
+        }
+        std.sync.Shared.release_mutex(move stopped)
+        std.sync.Channel.release(move events)
+    }
+}
+
+/// A home with a config, and version 9 ready to install.
+priv fn ready_to_update(home: str) needs { http.ClientStubCtrl, std.sys.Fs } fails { std.sys.IoError } {
+    save_config(home, Config { token: "1:T", owner: 42 })?
+    let script = "#!/bin/sh\necho bbot 9.0.0\n"
+    let base = "https://github.com/varo6/bbot"
+    http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+    http.ClientStubCtrl.on_get("/repos/varo6/bbot/releases/latest", 200, """
+{"tag_name":"v9.0.0","body":"","assets":[{"name":"bbot-linux-x86_64","browser_download_url":"$base/bin"},{"name":"SHA256SUMS","browser_download_url":"$base/sums"}]}
+""")
+    http.ClientStubCtrl.on_get("/varo6/bbot/bin", 200, script)
+    http.ClientStubCtrl.on_get("/varo6/bbot/sums", 200, "${core.sha256_hex(std.crypto.sha256(script))}  bbot-linux-x86_64\n")
+}
+
+/// Telegram with one button press to deliver and, after it, a poll that is told to come back in ten
+/// minutes.
+priv layer OnePress: http.Client needs { http.Client, std.tasks.Tasks } {
+    let polls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url.ends_with("/getUpdates") {
+            let n = std.sync.Mutex.with(polls) { mut n => { n += 1; n } }
+            if n == 1 { return http.Client.open(http.ClientRequest.get("https://test/press"))? }
+            return http.Client.open(http.ClientRequest.get("https://test/wait"))?
+        }
+        // Slow, and cut short when the daemon ends, like a real connection.
+        if req.url.ends_with("/sendMessage") {
+            std.tasks.sleep(std.time.millis(300)) catch {
+                _ => fail http.ClientError.Request { method: req.method, url: "", kind: .Cancelled }
+            }
+        }
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+test "after an update the daemon says so and ends, whatever Telegram told the poll" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let home = dir.path()
+        ready_to_update(home)?
+        http.ClientStubCtrl.on_get("/press", 200, r#"{"ok":true,"result":[{"update_id":1,"callback_query":{"id":"c","from":{"id":42},"data":"update","message":{"message_id":1,"chat":{"id":42,"type":"private"}}}}]}"#)
+        http.ClientStubCtrl.on_get("/wait", 429, r#"{"ok":false,"error_code":429,"description":"later","parameters":{"retry_after":600}}"#)
+        provide { OnePress } {
+            let started = std.sys.Clock.now()
+            run_daemon(home, std.path.join(home, "bbot"), PluginStore { home: home.clone() })?
+            assert std.sys.Clock.now() - started < 9_000_000_000
+        }
+        let told = false
+        for req in http.ClientStubCtrl.requests() { if request_body_text(req).contains("is installed") { told = true } }
+        assert told
+        assert std.sys.Fs.read_text(std.path.join(home, "bbot"))?.contains("9.0.0")
     }
 }

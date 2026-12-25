@@ -4,6 +4,9 @@ namespace app
 /// Telegram slows a bot down that edits one chat much faster than this.
 priv const EDIT_EVERY_NS: u64 = 1_500_000_000
 
+/// How often to look for something new to show.
+priv const LOOK_EVERY_NS: u64 = 100_000_000
+
 /// "typing…" disappears by itself after five seconds.
 priv const TYPING_EVERY_NS: u64 = 4_500_000_000
 
@@ -11,21 +14,57 @@ priv const TYPING_EVERY_NS: u64 = 4_500_000_000
 /// final answer is sent as a new message.
 priv const REPOST_AFTER_NS: u64 = 60_000_000_000
 
+/// Times Telegram may answer that it is broken before a message is given up, about five minutes.
+priv const MAX_SERVER_ERRORS: u64 = 10
+
+/// No wait is longer than a day, whatever number Telegram sends.
+priv const MAX_PAUSE_SECONDS: u64 = 86_400
+
 /// A chat, or one topic of it.
 @derive(Copy, Eq, Show)
 pub struct Place { pub chat: i64, pub thread: Option<i64> }
 
-/// Sends Markdown, in as many messages as it takes. The buttons go under the last one.
+/// Sends Markdown, in as many messages as it takes. The buttons go under the last one. `bot` must be
+/// a `quick` one.
 pub fn say(bot: Bot, at: Place, markdown: str, keyboard: Vec<Vec<core.InlineButton>> = [])
-    needs { http.Client, std.sys.Clock, std.sys.Stdio }
+    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     let parts = core.split_message(markdown)
     let left = parts.len()
     for html in parts {
         left -= 1
-        let sent = try bot.send(at.chat, html, .Some("HTML"), at.thread, if left == 0 { keyboard.clone() } else { [] })
+        let sent: Result<(), core.TelegramError> = try deliver() {
+            (try bot.send(at.chat, html, .Some("HTML"), at.thread, if left == 0 { keyboard.clone() } else { [] })).map { move _ => () }
+        }
         if sent is .Err(e) { return log("could not send a message: ${e.describe()}") }
     }
+}
+
+/// Calls `send` until Telegram takes the message or refuses it. While Telegram is out of reach there
+/// is nothing better to do than wait. A reply lost on the way back means a message sent twice, which
+/// is better than an answer nobody sees.
+priv fn deliver(send: () -> Result<(), core.TelegramError>)
+    needs { std.tasks.Tasks }
+    fails { core.TelegramError }
+{
+    let backoff: u64 = 1
+    let server_errors: u64 = 0
+    loop {
+        let sent: Result<(), core.TelegramError> = send()
+        let .Err(e) = move sent else { return }
+        if e is .Api { .. } { server_errors += 1 }
+        let hopeless = e.retry_after() is .None && !is_transient_retryable(e)
+        if hopeless || server_errors > MAX_SERVER_ERRORS { fail move e }
+        if !pause(e, backoff) { fail move e }
+        backoff = std.num.min<u64>(backoff * 2, MAX_BACKOFF_SECONDS)
+    }
+}
+
+/// Waits as long as Telegram asked, or else for `backoff` seconds. Returns false if bbot is ending.
+priv fn pause(e: core.TelegramError, backoff: u64) -> bool needs { std.tasks.Tasks } {
+    let seconds = std.num.min<u64>(e.retry_after() ?? backoff, MAX_PAUSE_SECONDS)
+    let slept: Result<(), std.tasks.Cancelled> = try std.tasks.sleep(std.time.seconds(seconds.to_i64()))
+    slept.is_ok()
 }
 
 /// systemd keeps stderr in the journal and adds the time.
@@ -33,60 +72,84 @@ pub fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 
 priv struct Shown { id: i64, html: str }
 
+/// What an agent has said so far. One task writes it while another shows it, so a slow Telegram does
+/// not hold up the agent or `/stop`.
+pub struct Draft { priv reply: core.Reply, priv changed: bool = true }
+
+pub fn Draft.new() -> Draft { Draft { reply: core.Reply.new() } }
+
+pub fn Draft.apply(mut d: Draft, event: core.EngineEvent) {
+    d.reply.apply(event)
+    d.changed = true
+}
+
+/// Keeps the chat up to date with `draft` until `over`, and then leaves the final answer there. `bot`
+/// must be a `quick` one.
+pub fn show_turn(bot: Bot, at: Place, draft: std.sync.Mutex<Draft>, over: std.sync.WaitFlag)
+    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let live = Live { at, started: std.sys.Clock.now() }
+    loop {
+        live.refresh(bot, draft)
+        if over.wait_timeout(LOOK_EVERY_NS) { break }
+    }
+    let parts = draft.with { mut d => d.reply.parts(false) }
+    let shown: Result<(), core.TelegramError> = try live.finish(bot, parts)
+    if shown is .Err(e) { log("could not show an answer: ${e.describe()}") }
+}
+
 /// One turn's messages.
-pub struct Live {
-    priv at: Place
-    priv started: u64
-    priv next_edit: u64 = 0
-    priv next_typing: u64 = 0
-    priv changed: bool = true
-    priv reply: core.Reply
-    priv shown: Vec<Shown> = []
+priv struct Live {
+    at: Place
+    started: u64
+    next_edit: u64 = 0
+    next_typing: u64 = 0
+    shown: Vec<Shown> = []
 }
 
-pub fn Live.new(at: Place) -> Live needs { std.sys.Clock } {
-    Live { at, started: std.sys.Clock.now(), reply: core.Reply.new() }
-}
-
-pub fn Live.apply(mut l: Live, event: core.EngineEvent) {
-    l.reply.apply(event)
-    l.changed = true
-}
-
-/// Brings the chat up to date if it is time to. `bot` should fail at once on a rate limit, so that a
-/// slow Telegram does not hold up the agent or `/stop`.
-pub fn Live.refresh(mut l: Live, bot: Bot) needs { http.Client, std.sys.Clock } {
+/// Brings the chat up to date if it is time to.
+priv fn Live.refresh(mut l: Live, bot: Bot, draft: std.sync.Mutex<Draft>) needs { http.Client, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= l.next_typing {
         l.next_typing = now + TYPING_EVERY_NS
         let _ = try bot.typing(l.at.chat, l.at.thread)
     }
-    if !l.changed || now < l.next_edit { return }
+    if now < l.next_edit { return }
+    let parts: Vec<str> = draft.with { mut d => if std.mem.replace(mut d.changed, false) { d.reply.parts(true) } else { [] } }
+    // A reply being written always has something to show, so nothing here means nothing new.
+    if parts.is_empty() { return }
     l.next_edit = now + EDIT_EVERY_NS
-    let sent: Result<(), core.TelegramError> = try l.show(bot, l.reply.parts(true))
-    match sent {
-        .Ok(_) => l.changed = false
-        .Err(e) => if e.retry_after() is .Some(s) {
+    let sent: Result<(), core.TelegramError> = try l.show(bot, parts)
+    if sent is .Err(e) {
+        draft.with { mut d => d.changed = true }
+        if e.retry_after() is .Some(s) {
             l.next_edit = std.u64.saturating_add(now, std.u64.saturating_mul(s, 1_000_000_000))
         }
     }
 }
 
 /// Writes the final answer.
-pub fn Live.finish(mut l: Live, bot: Bot) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
-    let parts = l.reply.parts(false)
-    if std.sys.Clock.now() - l.started < REPOST_AFTER_NS { return l.show(bot, parts)? }
-    let old = std.mem.take(mut l.shown)
-    l.show(bot, parts)?
+priv fn Live.finish(mut l: Live, bot: Bot, parts: Vec<str>)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { core.TelegramError }
+{
+    let old: Vec<Shown> = if std.sys.Clock.now() - l.started < REPOST_AFTER_NS { [] } else { std.mem.take(mut l.shown) }
+    deliver() { try l.show(bot, parts) }?
     for m in old { let _ = try bot.delete_message(l.at.chat, m.id) }
 }
 
+/// Can be called again after a failure, and goes on where it was.
 priv fn Live.show(mut l: Live, bot: Bot, parts: Vec<str>) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
     let i: u64 = 0
     for html in parts {
         if i < l.shown.len() {
             if l.shown[i].html != html {
-                bot.edit(l.at.chat, l.shown[i].id, html)?
+                let edited: Result<(), core.TelegramError> = try bot.edit(l.at.chat, l.shown[i].id, html)
+                if edited is .Err(e) {
+                    // The owner may have deleted the message.
+                    if !(e is .Api { code: 400, .. }) { fail move e }
+                    l.shown[i].id = bot.send(l.at.chat, html, .Some("HTML"), l.at.thread)?
+                }
                 l.shown[i].html = html.clone()
             }
         } else {
@@ -96,7 +159,7 @@ priv fn Live.show(mut l: Live, bot: Bot, parts: Vec<str>) needs { http.Client, s
         i += 1
     }
     while l.shown.len() > i {
-        let extra = l.shown.pop() catch { _ => return }
-        bot.delete_message(l.at.chat, extra.id)?
+        let extra = l.shown.pop() catch { NotFound {} => return }
+        let _ = try bot.delete_message(l.at.chat, extra.id)
     }
 }

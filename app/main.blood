@@ -25,17 +25,22 @@ usage: bbot COMMAND
 pub struct Failure { pub message: str }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host } {
-        let failed: Option<str> = try { command_line(std.os.args())?; .None } catch { e => .Some(e.message) }
-        if failed is .Some(message) {
-            std.sys.Stdio.eprintln(message)
-            return 1
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        // Set only to try the daemon against a server on this machine, which has no certificate.
+        let test_api = std.sys.Env.var("BBOT_TELEGRAM_API")
+        let config = http.ClientReactorConfig.default().with_allow_http(test_api.is_some()).with_allow_private_ips(test_api.is_some())
+        provide { http.Client.Reactor(config) } {
+            let failed: Option<str> = try { command_line(std.os.args(), test_api ?? TELEGRAM_API_BASE)?; .None } catch { e => .Some(e.message) }
+            if failed is .Some(message) {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+            0
         }
-        0
     }
 }
 
-priv fn command_line(args: Vec<str>)
+priv fn command_line(args: Vec<str>, telegram_api: str)
     needs {
         http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio
         std.tasks.Tasks
@@ -48,7 +53,7 @@ priv fn command_line(args: Vec<str>)
         "run" => {
             let home = store.home.clone()
             let bbot = store.bbot_bin.clone()
-            try { run_daemon(home, bbot, move store)? } catch {
+            try { run_daemon(home, bbot, move store, telegram_api)? } catch {
                 ConfigError.Io { error } => fail Failure { message: "$error" }
                 std.sys.IoError { kind, path } => fail Failure { message: "$path: $kind" }
                 e => fail Failure { message: e.describe() }
@@ -63,7 +68,7 @@ priv fn command_line(args: Vec<str>)
             print("Went back to the previous version. Restart the service to use it.")
         }
         "call" => call_tool(store, second, arg(args, 2), arg(args, 3))?
-        "send" => send_owner(store.home, args)?
+        "send" => send_owner(store.home, args, telegram_api)?
         "plugin" => plugin_command(store, args)?
         "help" | "--help" => print(USAGE.trim())
         _ => fail Failure { message: USAGE.trim() }
@@ -126,13 +131,13 @@ priv fn call_tool(store: PluginStore, plugin: str, tool: str, input: str)
     print(reply.text)
 }
 
-priv fn send_owner(home: str, args: Vec<str>)
+priv fn send_owner(home: str, args: Vec<str>, telegram_api: str)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { Failure }
 {
     let config = open_config(home)?
     if config.owner == 0 { fail Failure { message: "no owner yet. Run `bbot setup`" } }
-    let bot = Bot.new(config.token)
+    let bot = Bot.new(config.token, telegram_api)
     let file = if arg(args, 1) == "--file" { arg(args, 2) } else { "" }
     let words: Vec<str> = []
     for i in (if file.is_empty() { 1u64 } else { 3u64 })..args.len() { words.push(arg(args, i)) }
