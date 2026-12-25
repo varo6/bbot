@@ -37,6 +37,69 @@ test "every part fits in a message, streaming or not" {
     }
 }
 
+priv const MARKDOWN: [str; 34] = [
+    "word", "foo_bar", " ", "    ", "\t", "\n", "\n", "\n\n", "\r", "\r\n", "**", "*", "_", "~~", "`",
+    "```", "\n```\n", "\n~~~~\n", "```py\n", "#", "# ", "\n## Title ##\n", ">", "\n> ", "- ", "1. ", "---",
+    "|", "| a | b |\n", "| --- | :-: |\n", "\\", "[x](https://a.b/c)", "<&>", "🚀",
+]
+
+priv fn markdown(mut t: std.Tape, max_pieces: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(max_pieces) { out.push(MARKDOWN[t.pick(MARKDOWN.len())]) }
+    out
+}
+
+test "splitting a text while it grows gives the same parts as splitting it once" {
+    verify.property(seed: 303, trials: 400) { mut t =>
+        let limit = t.uint_span(1, 60)
+        let splitter = Splitter { limit }
+        // Two texts, as when a finished message is not what its deltas said.
+        for _ in 0..2 {
+            let text = if t.pick(6) == 0 { t.utf8(80) } else { markdown(mut t, 40) }
+            let end: u64 = 0
+            while end < text.len() {
+                end = text.floor_char_boundary(std.num.min(end + t.uint_span(4, 12), text.len()))
+                let prefix: view str = text[0..end]
+                if splitter_parts(mut splitter, prefix) != split_message(prefix, limit) { return false }
+            }
+        }
+        true
+    }
+}
+
+test "a table that turns out not to be one does not move the text before it" {
+    let splitter = Splitter { limit: 12 }
+    assert splitter_parts(mut splitter, "p\n\naaaa\nb|\n|-") == split_message("p\n\naaaa\nb|\n|-", 12)
+    assert splitter_parts(mut splitter, "p\n\naaaa\nb|\n|-x") == ["p", "aaaa\nb|\n|-x"]
+}
+
+test "a reply shown at every step ends up like one shown once" {
+    verify.property(seed: 404, trials: 60) { mut t =>
+        let events: Vec<EngineEvent> = []
+        let live = Reply.new()
+        let written = ""
+        for _ in 0..10 {
+            let text = markdown(mut t, 12)
+            // Long enough to fill several messages.
+            for _ in 0..t.pick(8) { text.push(text.clone()) }
+            let event: EngineEvent = match t.pick(5) {
+                0 => .Message { text: written.clone() }
+                1 => .Message { text }
+                _ => .Delta { text }
+            }
+            match event {
+                .Delta { text } => written.push(text)
+                _ => written = ""
+            }
+            live.apply(event)
+            events.push(event)
+            let streaming = t.bool()
+            if live.parts(streaming) != shown(events, streaming) { return false }
+        }
+        true
+    }
+}
+
 test "commands are told apart from messages and paths" {
     assert Command.parse("/cd@bbot_varo_bot  /tmp/x ") == .Some(Command { name: "cd", args: "/tmp/x" })
     assert Command.parse("/new") == .Some(Command { name: "new", args: "" })
