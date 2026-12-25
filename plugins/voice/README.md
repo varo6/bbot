@@ -64,7 +64,7 @@ Words wrong, on public recordings read aloud: 6% in Spanish and 10% in English w
 
 ## Limits
 
-- bbot 0.1.1 does not tell the agent that a voice note was forwarded. Until it does, do not forward voice notes from people you do not trust without writing what you want done with them.
+- It needs bbot 0.1.3 or later. Older versions do not tell the agent that a voice note was forwarded, so it would take the words of others as yours.
 - Names, numbers and words from other languages can be misheard. The agent is told to ask before it does something that cannot be undone because of one.
 - Recordings can last 60 minutes, which takes about twenty calls, and files can have 2 GB.
 - It does not tell who is speaking. When several people talk, a voice much quieter than the others can be left out.
