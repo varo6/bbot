@@ -4,6 +4,7 @@ Each section is published as the notes of its GitHub release and in the updates 
 
 ## Next
 
+- New plugin calendar: ask about your events and free time, see today and tomorrow with /calendar, and get a notice before each event. It is read-only and uses each calendar's private link.
 - memory 0.2.1: finds much more, because the agent now also looks for words that mean the same. A document found by its title shows the piece that answers.
 
 ## 0.1.6

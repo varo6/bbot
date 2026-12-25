@@ -125,6 +125,7 @@ These are in this repository, and each has a README. None is part of the core:
 |---|---|
 | ⏰&nbsp;[remind](plugins/remind/README.md) | Reminders, and work that the agent does at a time or every so often |
 | 🧠&nbsp;[memory](plugins/memory/README.md) | Remembers facts about you across conversations, and keeps documents such as your CV with their versions |
+| 📅&nbsp;[calendar](plugins/calendar/README.md) | Answers "what do I have tomorrow?" from your Google, iCloud, Outlook or Nextcloud calendars, and tells you before an event starts |
 | 🖥️&nbsp;[watch](plugins/watch/README.md) | Says how the machine is, and warns you when a disk fills up, a service fails or a website goes down |
 | 🎤&nbsp;[voice](plugins/voice/README.md) | Understands your voice notes, turned into text on your own machine |
 | 🎬&nbsp;[video](plugins/video/README.md) | Downloads the video of a link from YouTube, X, Instagram, TikTok and more, and sends it to you |
