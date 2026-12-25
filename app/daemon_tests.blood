@@ -421,6 +421,21 @@ test "after an update the daemon says so and ends, whatever Telegram told the po
     }
 }
 
+test "the daemon runs without its guide, as on a full disk" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let home = dir.path()
+        ready_to_update(home)?
+        // A folder with the name of the guide cannot be replaced by it.
+        std.sys.Fs.make_dir_all(std.path.join(home, "workspace/AGENTS.md"))?
+        http.ClientStubCtrl.on_get("/press", 200, r#"{"ok":true,"result":[{"update_id":1,"callback_query":{"id":"c","from":{"id":42},"data":"update","message":{"message_id":1,"chat":{"id":42,"type":"private"}}}}]}"#)
+        http.ClientStubCtrl.on_get("/wait", 429, r#"{"ok":false,"error_code":429,"description":"later","parameters":{"retry_after":600}}"#)
+        provide { OnePress } { run_daemon(home, std.path.join(home, "bbot"), PluginStore { home: home.clone() })? }
+        assert std.sys.Fs.read_text(std.path.join(home, "bbot"))?.contains("9.0.0")
+    }
+}
+
 test "a damaged plugin is reported as damaged, and a button brings its previous version back" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?

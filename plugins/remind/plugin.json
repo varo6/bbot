@@ -1,7 +1,7 @@
 {
   "api": 1,
   "name": "remind",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Reminders and scheduled work",
   "run": ["./remind"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o remind"],

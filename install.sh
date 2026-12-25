@@ -37,7 +37,7 @@ UNIT_DIR="$HOME/.config/systemd/user"
 ASSET_NAME="bbot-linux-x86_64"
 SUMS_NAME="SHA256SUMS"
 
-stage_bin="$BBOT_HOME/bin/bbot.new"
+stage_bin="$BBOT_HOME/bin/bbot.new.$$"
 stage_link="$LOCAL_BIN/bbot.new.$$"
 stage_unit="$UNIT_DIR/bbot.service.new.$$"
 
