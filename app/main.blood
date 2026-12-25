@@ -1,5 +1,212 @@
+/// The command line.
 namespace app
 
-pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host } { std.sys.Stdio.write_out("bbot ${core.VERSION}\n")? }
+priv const USAGE: str = """
+usage: bbot COMMAND
+
+  run                                start the daemon
+  setup [--token-file F] [--channel ID] [--pair]
+                                     write the config and pair the owner
+  doctor                             check config, agents, plugins and network
+  version                            print the version
+  update [--check]                   install the latest release
+  rollback                           go back to the version before the update
+  call PLUGIN TOOL [JSON]            call a plugin tool
+  send [--file PATH] [TEXT]          message the owner; no text reads stdin
+  plugin new NAME                    write a starter plugin
+  plugin install DIR                 build, test and activate a plugin
+  plugin list | remove NAME | rollback NAME
+  plugin config NAME                 list its settings
+  plugin config NAME set KEY         read the value from stdin
+  plugin config NAME unset KEY
+"""
+
+/// What the user is told before bbot exits with 1.
+pub struct Failure { pub message: str }
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let failed: Option<str> = try { command_line(std.os.args())?; .None } catch { e => .Some(e.message) }
+        if failed is .Some(message) {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+        0
+    }
+}
+
+priv fn command_line(args: Vec<str>)
+    needs {
+        http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio
+        std.tasks.Tasks
+    }
+    fails { Failure }
+{
+    let store = PluginStore.from_env()
+    let second = arg(args, 1)
+    match arg(args, 0) {
+        "run" => {
+            let home = store.home.clone()
+            let bbot = store.bbot_bin.clone()
+            try { run_daemon(home, bbot, move store)? } catch {
+                ConfigError.Io { error } => fail Failure { message: "$error" }
+                std.sys.IoError { kind, path } => fail Failure { message: "$path: $kind" }
+                e => fail Failure { message: e.describe() }
+            }
+        }
+        "setup" => setup(store.home, store.bbot_bin, args)?
+        "doctor" => doctor(store)?
+        "version" | "--version" => print("bbot ${core.VERSION}")
+        "update" => update_binary(store.bbot_bin, second == "--check")?
+        "rollback" => {
+            let _ = app.update.rollback(store.bbot_bin) catch { e => fail Failure { message: e.describe() } }
+            print("Went back to the previous version. Restart the service to use it.")
+        }
+        "call" => call_tool(store, second, arg(args, 2), arg(args, 3))?
+        "send" => send_owner(store.home, args)?
+        "plugin" => plugin_command(store, args)?
+        "help" | "--help" => print(USAGE.trim())
+        _ => fail Failure { message: USAGE.trim() }
+    }
+}
+
+priv fn arg(args: Vec<str>, i: u64) -> str { args.get_cloned(i) ?? "" }
+
+/// The value after `name`, or nothing.
+pub fn option_value(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if arg(args, i) == name { return args.get_cloned(i + 1) }
+    }
+    .None
+}
+
+/// Output goes to a person or an agent. If they stopped reading there is nobody left to tell.
+pub fn print(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$text\n")
+}
+
+pub fn read_stdin() -> str needs { std.sys.Stdio } fails { Failure } {
+    let bytes = std.sys.Stdio.read_all_bytes(1_048_576) catch { e => fail Failure { message: "could not read stdin: $e" } }
+    bytes.to_str() catch { _ => fail Failure { message: "stdin is not UTF-8" } }
+}
+
+pub fn open_config(home: str) -> Config needs { std.sys.Fs } fails { Failure } {
+    load_config(home) catch { e => fail Failure { message: e.describe() } }
+}
+
+priv fn update_binary(bbot: str, only_check: bool)
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure }
+{
+    let found = app.update.check() catch { e => fail Failure { message: e.describe() } }
+    if !found.available { return print("bbot ${core.VERSION} is the latest version.") }
+    if only_check { return print("bbot ${found.latest.tag} is available.\n\n${found.latest.notes}") }
+    let done = app.update.apply(bbot, found.latest) catch { e => fail Failure { message: e.describe() } }
+    print("Installed ${done.tag}. Restart the service to use it.")
+}
+
+priv fn call_tool(store: PluginStore, plugin: str, tool: str, input: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure }
+{
+    let value = if input.is_empty() { core.empty_json_object() } else {
+        std.json.Value.parse(input) catch { e => fail Failure { message: "the arguments are not JSON: $e" } }
+    }
+    let reply = try {
+        let installed = store.get(plugin)?
+        if !installed.manifest.tools.any({ t => t.name == tool }) {
+            fail Failure { message: "plugin '$plugin' has no tool '$tool'" }
+        }
+        store.invoke(installed, core.PluginRequest { kind: .Tool, name: tool.clone(), input: value })?
+    } catch {
+        Failure { message } => fail Failure { message }
+        e => fail Failure { message: "$e" }
+    }
+    if !reply.error.is_empty() { fail Failure { message: reply.error } }
+    print(reply.text)
+}
+
+priv fn send_owner(home: str, args: Vec<str>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Failure }
+{
+    let config = open_config(home)?
+    if config.owner == 0 { fail Failure { message: "no owner yet. Run `bbot setup`" } }
+    let bot = Bot.new(config.token)
+    let file = if arg(args, 1) == "--file" { arg(args, 2) } else { "" }
+    let words: Vec<str> = []
+    for i in (if file.is_empty() { 1u64 } else { 3u64 })..args.len() { words.push(arg(args, i)) }
+    let text = std.text.join(words, " ")
+    if text.is_empty() && file.is_empty() { text = read_stdin()? }
+    let sent: Result<(), core.TelegramError> = try {
+        if !file.is_empty() {
+            // Captions are short, so a long text follows the file as a message of its own.
+            let _ = bot.send_file(config.owner, file)?
+        }
+        if !text.trim().is_empty() {
+            for html in core.split_message(text) { let _ = bot.send(config.owner, html)? }
+        }
+    }
+    if sent is .Err(e) { fail Failure { message: e.describe() } }
+}
+
+priv fn plugin_command(store: PluginStore, args: Vec<str>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure }
+{
+    let name = arg(args, 2)
+    if name.is_empty() && arg(args, 1) != "list" { fail Failure { message: USAGE.trim() } }
+    try {
+        match arg(args, 1) {
+            "new" => print("Created ${store.new_plugin(name)?}")
+            "install" => {
+                let p = store.install(name)?
+                print("Installed ${p.name} ${p.manifest.version}")
+                let missing = missing_settings(store, p)?
+                if !missing.is_empty() { print("It still needs these settings: ${std.text.join(missing, ", ")}") }
+            }
+            "list" => for p in store.list()? { print("${p.name} ${p.manifest.version}  ${p.manifest.description}") }
+            "remove" => {
+                store.remove(name)?
+                print("Removed $name")
+            }
+            "rollback" => {
+                let p = store.rollback(name)?
+                print("${p.name} is back to ${p.manifest.version}")
+            }
+            "config" => plugin_config(store, name, arg(args, 3), arg(args, 4))?
+            _ => fail Failure { message: USAGE.trim() }
+        }
+    } catch {
+        Failure { message } => fail Failure { message }
+        e => fail Failure { message: "$e" }
+    }
+}
+
+priv fn plugin_config(store: PluginStore, name: str, action: str, key: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure, PluginError }
+{
+    match action {
+        "" => for entry in store.config_list(name)? { print("${entry.key} = ${if entry.is_set { entry.value.clone() } else { "(not set)" }}") }
+        "set" => {
+            // Taken from stdin so that a secret never shows up in the process list or shell history.
+            store.config_set(name, key, read_stdin()?.trim())?
+            print("Saved $key")
+        }
+        "unset" => {
+            store.config_unset(name, key)?
+            print("Removed $key")
+        }
+        _ => fail Failure { message: USAGE.trim() }
+    }
+}
+
+/// The required settings a plugin does not have yet.
+pub fn missing_settings(store: PluginStore, p: InstalledPlugin) -> Vec<str> needs { std.sys.Fs } fails { PluginError } {
+    let missing: Vec<str> = []
+    for entry in store.config_list(p.name)? {
+        if !entry.is_set && p.manifest.config.any({ c => c.key == entry.key && c.required }) { missing.push(entry.key.clone()) }
+    }
+    missing
 }

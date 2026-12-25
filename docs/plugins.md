@@ -77,7 +77,7 @@ Validation rules:
 ```
 
 - `text`: Markdown sent to the owner (for `command`/`tick`) or returned to the agent (for `tool`). Empty means nothing to send.
-- `ask`: starts an agent turn with this prompt.
+- `ask`: starts an agent turn with this prompt. Ignored for `tool`, where an agent is already asking.
 - `error`: reports a failure. A non-empty `error` during `check` aborts installation.
 - Exit status must be `0`. Any non-zero exit, signal, timeout, oversized stdout, or invalid JSON is treated as an error.
 
@@ -325,7 +325,7 @@ with tempfile.TemporaryDirectory() as tmp:
 bbot plugin new hello
 bbot plugin install ~/.bbot/workspace/src/hello
 bbot plugin list
-bbot plugin config hello greeting "Hola"
+echo "Hola" | bbot plugin config hello set greeting
 bbot call hello greet '{"name":"Ada"}'
 bbot plugin rollback hello
 bbot plugin remove hello

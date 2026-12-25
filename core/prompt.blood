@@ -76,3 +76,43 @@ Declare them in `config`. The owner sets them in a terminal with `$bbot plugin c
 Run `blood guide` before writing any: the language is new and changes often. `blood check`, `blood test` and `blood lint` tell you what is wrong. A plugin that uses the network or starts processes has to list those capabilities in its `package.blood`.
 """.trim()
 }
+
+/// The owner's message as the agent sees it. `file` is where an attachment was saved, or empty.
+pub fn owner_prompt(update: Update, file: str) -> str {
+    let out = ""
+    if !update.reply_to_text.is_empty() {
+        out.push("In reply to this message:\n")
+        for line in update.reply_to_text.split("\n") { out.push("> $line\n") }
+        out.push("\n")
+    }
+    out.push(update.text)
+    if !file.is_empty() {
+        if !update.text.is_empty() { out.push("\n\n") }
+        out.push("[The owner sent a file: $file]")
+    }
+    out
+}
+
+/// Names a file in `inbox/`. The name comes from outside, so only plain characters survive; the update
+/// number keeps two files with one name apart.
+pub fn inbox_name(update_id: i64, attachment: Attachment) -> str {
+    let out = "$update_id-"
+    if attachment.file_name.is_empty() {
+        out.push(match attachment.kind {
+            .Photo => "photo.jpg"
+            .Voice => "voice.ogg"
+            .Audio => "audio.mp3"
+            .Video => "video.mp4"
+            .Document => "file"
+        })
+        return out
+    }
+    let taken: u64 = 0
+    for c in attachment.file_name.chars() {
+        if taken == 80 { break }
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        if plain { std.text.push_char(mut out, c) } else { out.push("_") }
+        taken += 1
+    }
+    out
+}

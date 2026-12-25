@@ -1,0 +1,700 @@
+/// The daemon. One loop owns all the state and never waits on an agent or a plugin: those run in a
+/// fixed set of workers that report back through one channel.
+namespace app
+
+/// Agents that can run at once, each in its own chat or topic. More turns than this wait.
+priv const TURN_WORKERS: u64 = 4
+
+/// Plugin calls and update checks have their own workers, so that long turns cannot hold them up.
+priv const TASK_WORKERS: u64 = 2
+
+/// How long Telegram may hold a poll open. Longer means fewer requests while idle.
+priv const POLL_SECONDS: u64 = 50
+
+/// The loop wakes at least this often, to notice plugins installed from a terminal.
+priv const WAKE_NS: u64 = 60_000_000_000
+
+priv const UPDATE_CHECK_NS: u64 = 21_600_000_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+priv const MAX_BACKOFF_SECONDS: u64 = 60
+
+priv const EFFORTS: [str; 4] = ["low", "medium", "high", "xhigh"]
+
+priv enum Event {
+    Incoming { update: core.Update, file: str }
+    Began { chat: u64, turn: u64, session: str }
+    Ended { chat: u64, turn: u64 }
+    Ask { chat: u64, prompt: str }
+    Ticked { plugin: str, error: str }
+    Checked { result: Result<app.update.UpdateCheck, app.update.UpdateError>, asked: Option<Place> }
+    Updated { result: Result<app.update.UpdateResult, app.update.UpdateError>, at: Place }
+}
+
+priv struct TurnJob {
+    chat: u64
+    turn: u64
+    at: Place
+    request: core.TurnRequest
+}
+
+priv enum TaskJob {
+    Command { plugin: InstalledPlugin, name: str, text: str, chat: u64, at: Place }
+    Tick { plugin: InstalledPlugin, chat: u64, at: Place }
+    Check { asked: Option<Place> }
+    Update { at: Place }
+}
+
+@derive(Copy, Eq)
+priv struct TurnKey { chat: u64, turn: u64 }
+
+/// Where the loop sends work.
+priv linear struct Queues {
+    turns: std.sync.Sink<TurnJob>
+    tasks: std.sync.Sink<TaskJob>
+    /// Turns the owner stopped. Their worker takes them out when the agent is gone.
+    stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>
+}
+
+priv struct Schedule { plugin: str, due: u64, busy: bool, error: str }
+
+priv struct Daemon {
+    home: str
+    bbot: str
+    user_home: str
+    config: Config
+    state: State
+    bot: Bot
+    store: PluginStore
+    /// One per entry of `state.chats`, in the same order.
+    turns: Vec<core.ChatState> = []
+    /// Turns handed to the workers and not finished, stopped ones included.
+    active: u64 = 0
+    plugins: Vec<InstalledPlugin> = []
+    schedule: Vec<Schedule> = []
+    next_check: u64 = 0
+    /// The new binary is in place; restart when no agent is working.
+    restart: bool = false
+}
+
+/// Runs until an update is installed. Fails only if the configuration cannot be used.
+pub fn run_daemon(home: str, bbot: str, move store: PluginStore)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { ConfigError, std.sys.IoError }
+{
+    let config = load_config(home)?
+    if config.owner == 0 {
+        fail ConfigError.Invalid { path: std.path.join(home, "config.json"), why: "no owner yet. Run `bbot setup`" }
+    }
+    let state = load_state(home)?
+    let owner = config.owner
+    let offset = state.offset
+    prepare_workspace(home, bbot)?
+    let inbox = std.path.join(home, "inbox")
+    std.sys.Fs.make_dir_all(inbox)?
+
+    let bot = Bot.new(config.token)
+    let turns = std.sync.Channel.unbounded<TurnJob>()
+    let tasks = std.sync.Channel.unbounded<TaskJob>()
+    let events = std.sync.Channel.unbounded<Event>()
+    let stopped = std.sync.Shared.new_mutex(no_turns())
+    let q = Queues { turns: turns.sink(), tasks: tasks.sink(), stopped: stopped.share() }
+    let user_home = std.sys.Env.var("HOME") ?? "/"
+    let d = Daemon { home: home.clone(), bbot: bbot.clone(), user_home, config, state, bot: Bot.new(bot.token), store: store.clone() }
+    for _ in d.state.chats { d.turns.push(core.ChatState.new()) }
+    for i in 0..d.turns.len() { d.turns[i].session = d.state.chats[i].session.clone() }
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = [fork { poll(bot, owner, offset, inbox, events) }]
+        for _ in 0..TURN_WORKERS { workers.push(fork { work_turns(bot, turns, events, stopped) }) }
+        for _ in 0..TASK_WORKERS { workers.push(fork { work_tasks(bot, store, bbot, tasks, events) }) }
+        d.start()
+        while !(d.restart && d.active == 0) {
+            let got = events.recv_timeout(d.sleep_for())
+            if move got is .Ok(event) { on_event(mut d, q, move event) }
+            d.run_due(q)
+        }
+        for w in move workers { std.tasks.Task.cancel(move w) }
+    }
+    let Queues { turns: turn_sink, tasks: task_sink, stopped: stop_handle } = move q
+    std.sync.Sink.release(move turn_sink)
+    std.sync.Sink.release(move task_sink)
+    std.sync.Shared.release_mutex(move stop_handle)
+    std.sync.Shared.release_mutex(move stopped)
+    std.sync.Channel.release(move turns)
+    std.sync.Channel.release(move tasks)
+    std.sync.Channel.release(move events)
+}
+
+priv fn no_turns() -> Vec<TurnKey> { [] }
+
+/// Writes the guide agents read, under the names all three look for.
+pub fn prepare_workspace(home: str, bbot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(home, "workspace")
+    std.sys.Fs.make_dir_all(std.path.join(dir, "src"))?
+    let guide = core.workspace_guide(bbot)
+    for name in ["AGENTS.md", "CLAUDE.md"] { std.sys.Fs.write_atomic(std.path.join(dir, name), guide)? }
+}
+
+/// Feeds Telegram updates to the loop. Attachments are downloaded here, so a file and the message
+/// after it stay in order without making the loop wait.
+priv fn poll(bot: Bot, owner: i64, start: i64, inbox: str, events: std.sync.Channel<Event>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let offset = start
+    let backoff: u64 = 1
+    while !std.tasks.scope_cancelled() {
+        let got: Result<Vec<core.Update>, core.TelegramError> = try bot.get_updates(offset, POLL_SECONDS)
+        match move got {
+            .Err(e) => {
+                log("could not read updates: ${e.describe()}")
+                std.time.sleep(std.time.seconds((e.retry_after() ?? backoff).to_i64()))
+                backoff = std.num.min<u64>(backoff * 2, MAX_BACKOFF_SECONDS)
+            }
+            .Ok(updates) => {
+                backoff = 1
+                for update in move updates {
+                    if update.update_id >= offset { offset = std.i64.saturating_add(update.update_id, 1) }
+                    if update.sender_id != .Some(owner) { continue }
+                    let file = fetch_attachment(bot, inbox, update)
+                    let _ = events.send(.Incoming { update, file })
+                }
+            }
+        }
+    }
+}
+
+priv fn fetch_attachment(bot: Bot, inbox: str, update: core.Update) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let .Some(attachment) = update.attachment else { return "" }
+    let path = std.path.join(inbox, core.inbox_name(update.update_id, attachment))
+    let saved = try bot.download(attachment.file_id, path)
+    if saved is .Err(e) {
+        say(bot, Place { chat: update.chat_id, thread: update.thread_id }, "⚠️ I could not download the file: ${e.describe()}")
+        return ""
+    }
+    path
+}
+
+priv fn work_turns(bot: Bot, jobs: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
+    needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let impatient = bot_with_retry_limits(Bot.new(bot.token), 0, 0)
+    while (try jobs.recv()).ok() is .Some(job) {
+        let key = TurnKey { chat: job.chat, turn: job.turn }
+        let cancel = std.tasks.CancelSource.new()
+        if is_stopped(stopped, key) { cancel.cancel() }
+        let live = Live.new(job.at)
+        live.refresh(impatient)
+        run_turn(job.request.engine, core.invocation(job.request), .Some(cancel.token())) { move tick =>
+            if tick is .Some(event) {
+                if event is .Session { id } {
+                    let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone() })
+                }
+                live.apply(event)
+            }
+            if is_stopped(stopped, key) { cancel.cancel() }
+            live.refresh(impatient)
+        }
+        std.tasks.CancelSource.close(move cancel)
+        std.sync.Shared.with_mutex(stopped) { mut keys => keys.retain { k => k != key } }
+        let shown: Result<(), core.TelegramError> = try live.finish(bot)
+        if shown is .Err(e) { log("could not show an answer: ${e.describe()}") }
+        let _ = events.send(.Ended { chat: job.chat, turn: job.turn })
+    }
+}
+
+priv fn Queues.stop(q: Queues, key: TurnKey) {
+    std.sync.Shared.with_mutex(q.stopped) { mut keys => keys.push(key) }
+}
+
+priv fn is_stopped(stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>, key: TurnKey) -> bool {
+    std.sync.Shared.with_mutex(stopped) { mut keys => keys.any({ k => k == key }) }
+}
+
+priv fn work_tasks(bot: Bot, store: PluginStore, bbot: str, jobs: std.sync.Channel<TaskJob>, events: std.sync.Channel<Event>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    while (try jobs.recv()).ok() is .Some(job) {
+        match move job {
+            .Command { plugin, name, text, chat, at } => {
+                let error = answer(bot, store, plugin, core.PluginRequest { kind: .Command, name, text, chat: at.chat }, chat, at, events)
+                if !error.is_empty() { say(bot, at, "⚠️ ${plugin.name}: $error") }
+            }
+            .Tick { plugin, chat, at } => {
+                let error = answer(bot, store, plugin, core.PluginRequest { kind: .Tick }, chat, at, events)
+                let _ = events.send(.Ticked { plugin: plugin.name, error })
+            }
+            .Check { asked } => {
+                let result = try app.update.check()
+                let _ = events.send(.Checked { result, asked })
+            }
+            .Update { at } => {
+                let result: Result<app.update.UpdateResult, app.update.UpdateError> = try {
+                    let found = app.update.check()?
+                    .Ok(app.update.apply(bbot, found.latest)?)
+                } catch { e => .Err(e) }
+                let _ = events.send(.Updated { result, at })
+            }
+        }
+    }
+}
+
+/// Runs a plugin and passes on what it says. Returns its error, or nothing.
+priv fn answer(bot: Bot, store: PluginStore, plugin: InstalledPlugin, request: core.PluginRequest, chat: u64, at: Place, events: std.sync.Channel<Event>) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let reply = store.invoke(plugin, request) catch { e => return "$e" }
+    if !reply.text.trim().is_empty() { say(bot, at, reply.text) }
+    if !reply.ask.trim().is_empty() {
+        let _ = events.send(.Ask { chat, prompt: reply.ask.clone() })
+    }
+    reply.error
+}
+
+priv fn Daemon.owner_place(d: Daemon) -> Place { Place { chat: d.config.owner, thread: .None } }
+
+priv fn Daemon.place(d: Daemon, chat: u64) -> Place {
+    let c = d.state.chats[chat]
+    Place { chat: c.chat, thread: if c.thread == 0 { .None } else { .Some(c.thread) } }
+}
+
+/// The index of a chat in `state.chats` and `turns`, adding it on first use.
+priv fn Daemon.chat_at(mut d: Daemon, at: Place) -> u64 {
+    let index = d.state.chat(at.chat, at.thread ?? 0)
+    while d.turns.len() < d.state.chats.len() { d.turns.push(core.ChatState.new()) }
+    index
+}
+
+priv fn Daemon.say(d: Daemon, at: Place, text: str, keyboard: Vec<Vec<core.InlineButton>> = [])
+    needs { http.Client, std.sys.Clock, std.sys.Stdio }
+{
+    say(d.bot, at, text, keyboard)
+}
+
+priv fn Daemon.save(d: Daemon) needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = try save_state(d.home, d.state)
+    if saved is .Err(e) { log("could not save state.json: $e") }
+}
+
+priv fn Daemon.start(mut d: Daemon) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if d.state.version != core.VERSION {
+        if !d.state.version.is_empty() { d.say(d.owner_place(), "✅ bbot is now version ${core.VERSION}.") }
+        d.state.version = core.VERSION
+        d.save()
+    }
+    d.plugins = d.store.list() catch { e => { log("could not list plugins: $e"); [] } }
+    d.publish_commands()
+    d.reschedule()
+    log("bbot ${core.VERSION} is running")
+}
+
+priv fn Daemon.publish_commands(d: Daemon) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let menu = core.core_menu()
+    for p in d.plugins {
+        for c in p.manifest.commands {
+            menu.push(core.BotCommand { command: c.name.clone(), description: if c.description.is_empty() { p.name.clone() } else { core.clip(c.description, 200) } })
+        }
+    }
+    let sent = try d.bot.set_commands(menu)
+    if sent is .Err(e) { log("could not publish the commands: ${e.describe()}") }
+}
+
+/// Lines up the periodic plugins with the ones installed, keeping the clock of those that stay.
+priv fn Daemon.reschedule(mut d: Daemon) needs { std.sys.Clock } {
+    let old = std.mem.take(mut d.schedule)
+    for p in d.plugins {
+        if p.manifest.every == 0 { continue }
+        let due = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(p.manifest.every, SECOND_NS))
+        let entry = Schedule { plugin: p.name.clone(), due, busy: false, error: "" }
+        for s in old {
+            if s.plugin == p.name {
+                entry = Schedule { plugin: p.name.clone(), due: std.num.min<u64>(s.due, due), busy: s.busy, error: s.error.clone() }
+            }
+        }
+        d.schedule.push(entry)
+    }
+}
+
+priv fn Daemon.sleep_for(d: Daemon) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wait = std.num.min<u64>(WAKE_NS, std.u64.saturating_sub(d.next_check, now))
+    for s in d.schedule {
+        if !s.busy { wait = std.num.min<u64>(wait, std.u64.saturating_sub(s.due, now)) }
+    }
+    wait
+}
+
+priv fn Daemon.run_due(mut d: Daemon, q: Queues) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.refresh_plugins(d.owner_place())
+    let now = std.sys.Clock.now()
+    if now >= d.next_check {
+        d.next_check = now + UPDATE_CHECK_NS
+        let _ = q.tasks.send(.Check { asked: .None })
+    }
+    let at = d.owner_place()
+    let chat = d.chat_at(at)
+    for i in 0..d.schedule.len() {
+        if d.schedule[i].busy || now < d.schedule[i].due { continue }
+        for p in d.plugins {
+            if p.name != d.schedule[i].plugin { continue }
+            d.schedule[i].busy = true
+            d.schedule[i].due = std.u64.saturating_add(now, std.u64.saturating_mul(p.manifest.every, SECOND_NS))
+            let _ = q.tasks.send(.Tick { plugin: p.clone(), chat, at })
+        }
+    }
+}
+
+/// Notices plugins that appeared, changed or went away since the last look, whoever did it, and tells
+/// the owner with a way back.
+priv fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let now = d.store.list() catch { e => return log("could not list plugins: $e") }
+    let changed = false
+    for p in now {
+        let before: Option<u64> = .None
+        for o in d.plugins { if o.name == p.name { before = .Some(o.active_version) } }
+        if before == .Some(p.active_version) { continue }
+        changed = true
+        let news = match before {
+            .None => "🧩 New plugin **${p.name}** ${p.manifest.version}: ${p.manifest.description}"
+            .Some(v) => if p.active_version > v { "🧩 **${p.name}** is now ${p.manifest.version}." } else { "↩️ **${p.name}** is back to ${p.manifest.version}." }
+        }
+        for c in p.manifest.commands { news.push("\n/${c.name} ${c.description}") }
+        d.say(at, news, [[undo_button(p)]])
+    }
+    for o in d.plugins {
+        if now.any({ p => p.name == o.name }) { continue }
+        changed = true
+        d.say(at, "🗑 Plugin **${o.name}** was removed.")
+    }
+    d.plugins = now
+    if !changed { return }
+    d.publish_commands()
+    d.reschedule()
+}
+
+/// The version travels with the button, so an old message cannot undo a newer change.
+priv fn undo_button(p: InstalledPlugin) -> core.InlineButton {
+    core.InlineButton { text: "Undo", callback_data: "undo:${p.name}:${p.active_version}" }
+}
+
+priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    match move event {
+        .Incoming { update, file } => {
+            // Saved before acting: after a crash a message is lost rather than run twice.
+            d.state.offset = std.i64.saturating_add(update.update_id, 1)
+            d.save()
+            match update.kind {
+                .Message => d.on_message(q, update, file)
+                .Callback => d.on_button(q, update)
+                .Other => {}
+            }
+        }
+        .Began { chat, turn, session } => d.feed(q, chat, .Began { id: turn, session })
+        .Ended { chat, turn } => {
+            d.active -= 1
+            d.refresh_plugins(d.place(chat))
+            d.feed(q, chat, .Ended { id: turn })
+        }
+        .Ask { chat, prompt } => d.feed(q, chat, .Message { text: prompt })
+        .Ticked { plugin, error } => d.on_ticked(plugin, error)
+        .Checked { result, asked } => d.on_checked(result, asked)
+        .Updated { result, at } => match result {
+            .Ok(done) => {
+                d.say(at, "⬇️ ${done.tag} is installed. Restarting as soon as no agent is working.")
+                d.restart = true
+            }
+            .Err(e) => d.say(at, "⚠️ The update failed and nothing changed: ${e.describe()}")
+        }
+    }
+}
+
+/// Steps one chat's state machine and carries out what it asks for.
+priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    for effect in core.step(mut d.turns[chat], input) {
+        match effect {
+            .StartTurn { id, prompt, session } => {
+                let request = d.request(chat, prompt, session)
+                d.active += 1
+                let _ = q.turns.send(TurnJob { chat, turn: id, at: d.place(chat), request })
+            }
+            .CancelTurn { id } => q.stop(TurnKey { chat, turn: id })
+            .SaveSession { session } => {
+                d.state.chats[chat].session = session.clone()
+                d.save()
+            }
+            .Tell { key } => d.say(d.place(chat), match key {
+                .QueueFull => "⚠️ Too many messages are waiting. This one was not added."
+                .NothingRunning => "Nothing is running."
+                .NewSession => "🆕 New conversation."
+            })
+        }
+    }
+}
+
+priv fn Daemon.engine(d: Daemon, chat: u64) -> core.Engine {
+    core.Engine.parse(d.state.chats[chat].engine) ?? core.Engine.parse(d.config.engine) ?? .Claude
+}
+
+/// Where the agent works: the chat's folder, else the configured one, else the workspace.
+priv fn Daemon.folder(d: Daemon, chat: u64) -> str {
+    let own = d.state.chats[chat].cwd
+    if !own.is_empty() { return own.clone() }
+    if !d.config.cwd.is_empty() { return d.config.cwd.clone() }
+    std.path.join(d.home, "workspace")
+}
+
+priv fn Daemon.request(d: Daemon, chat: u64, prompt: str, session: str) -> core.TurnRequest {
+    let manifests: Vec<core.Manifest> = []
+    for p in d.plugins { manifests.push(p.manifest.clone()) }
+    let c = d.state.chats[chat]
+    core.TurnRequest {
+        engine: d.engine(chat)
+        prompt: prompt.clone()
+        system: core.system_prompt(std.path.join(d.home, "workspace"), d.bbot, core.describe_tools(manifests))
+        cwd: d.folder(chat)
+        session: session.clone()
+        model: c.model.clone()
+        effort: c.effort.clone()
+    }
+}
+
+/// Ends the conversation without a message, because the caller has a better one.
+priv fn Daemon.forget(mut d: Daemon, q: Queues, chat: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    for effect in core.step(mut d.turns[chat], .New) {
+        if effect is .CancelTurn { id } { q.stop(TurnKey { chat, turn: id }) }
+    }
+    d.state.chats[chat].session = ""
+    d.save()
+}
+
+priv fn Daemon.on_ticked(mut d: Daemon, plugin: str, error: str) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    for i in 0..d.schedule.len() {
+        if d.schedule[i].plugin != plugin { continue }
+        d.schedule[i].busy = false
+        // A plugin that keeps failing says so once, not on every tick.
+        if d.schedule[i].error == error { return }
+        d.schedule[i].error = error.clone()
+        if !error.is_empty() { d.say(d.owner_place(), "⚠️ $plugin: $error") }
+    }
+}
+
+priv fn Daemon.on_checked(mut d: Daemon, result: Result<app.update.UpdateCheck, app.update.UpdateError>, asked: Option<Place>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    match result {
+        .Err(e) => match asked {
+            .Some(at) => d.say(at, "⚠️ I could not check for updates: ${e.describe()}")
+            .None => log("could not check for updates: ${e.describe()}")
+        }
+        .Ok(check) => {
+            let tag = check.latest.tag
+            let is_new = check.available && d.state.announced != tag
+            let news = "🚀 **bbot $tag**\n\n${check.latest.notes}"
+            if is_new && d.config.channel != 0 { d.say(Place { chat: d.config.channel, thread: .None }, news) }
+            if check.available && (is_new || asked.is_some()) {
+                d.say(asked ?? d.owner_place(), news, [[core.InlineButton { text: "Update", callback_data: "update" }]])
+            } else if asked is .Some(at) {
+                d.say(at, "bbot ${core.VERSION} is the latest version.")
+            }
+            if is_new {
+                d.state.announced = tag.clone()
+                d.save()
+            }
+        }
+    }
+}
+
+priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let at = Place { chat: update.chat_id, thread: update.thread_id }
+    let chat = d.chat_at(at)
+    if core.Command.parse(update.text) is .Some(command) && file.is_empty() {
+        if d.on_command(q, chat, at, command) { return }
+    }
+    let prompt = core.owner_prompt(update, file)
+    // A sticker or a failed download leaves nothing to ask.
+    if !prompt.trim().is_empty() { d.feed(q, chat, .Message { text: prompt }) }
+}
+
+/// Runs a command. Returns false if neither bbot nor a plugin has it: the agents have slash commands
+/// of their own.
+priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, command: core.Command) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let args = command.args
+    match command.name {
+        "new" => d.feed(q, chat, .New)
+        "stop" => d.feed(q, chat, .Stop)
+        "engine" => d.set_engine(q, chat, at, args)
+        "model" => {
+            if args.is_empty() {
+                let now = d.state.chats[chat].model
+                d.say(at, "Model: **${if now.is_empty() { "the agent's default" } else { now.clone() }}**\n\n`/model NAME` changes it and `/model default` goes back.")
+            } else {
+                d.state.chats[chat].model = if args == "default" { "" } else { args.clone() }
+                d.save()
+                d.say(at, "Model: **$args**, from the next message on.")
+            }
+        }
+        "effort" => d.set_effort(chat, at, args)
+        "cd" => d.set_folder(q, chat, at, args)
+        "plugins" => d.list_plugins(at)
+        "update" => {
+            let _ = q.tasks.send(.Check { asked: .Some(at) })
+        }
+        "status" => d.say(at, d.status(chat))
+        "help" | "start" => d.say(at, d.help())
+        name => {
+            // It may have been installed a moment ago from a terminal.
+            d.refresh_plugins(at)
+            for p in d.plugins {
+                if !p.manifest.commands.any({ c => c.name == name }) { continue }
+                let _ = q.tasks.send(.Command { plugin: p.clone(), name: name.clone(), text: args.clone(), chat, at })
+                return true
+            }
+            return false
+        }
+    }
+    true
+}
+
+priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let _ = try d.bot.answer_callback(update.callback_id)
+    let at = Place { chat: update.chat_id, thread: update.thread_id }
+    let chat = d.chat_at(at)
+    let parts = update.callback_data.split(":")
+    match parts.get_cloned(0) ?? "" {
+        "engine" => d.set_engine(q, chat, at, parts.get_cloned(1) ?? "")
+        "effort" => d.set_effort(chat, at, parts.get_cloned(1) ?? "")
+        "update" => {
+            d.say(at, "⏳ Downloading the update…")
+            let _ = q.tasks.send(.Update { at })
+        }
+        "undo" => d.undo(at, parts.get_cloned(1) ?? "", parts.get_cloned(2) ?? "")
+        _ => {}
+    }
+}
+
+priv fn Daemon.set_engine(mut d: Daemon, q: Queues, chat: u64, at: Place, name: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let now = d.engine(chat)
+    let .Some(engine) = core.Engine.parse(name) else {
+        let row: Vec<core.InlineButton> = []
+        for e in [core.Engine.Claude, core.Engine.Codex, core.Engine.Antigravity] {
+            row.push(core.InlineButton { text: e.name(), callback_data: "engine:${e.name()}" })
+        }
+        return d.say(at, "Agent: **${now.name()}**", [row])
+    }
+    if engine == now { return d.say(at, "Already using **${now.name()}**.") }
+    // Conversations, models and effort levels belong to one agent.
+    d.forget(q, chat)
+    d.state.chats[chat].engine = engine.name()
+    d.state.chats[chat].model = ""
+    d.state.chats[chat].effort = ""
+    d.save()
+    d.say(at, "Now using **${engine.name()}**, in a new conversation.")
+}
+
+priv fn Daemon.set_effort(mut d: Daemon, chat: u64, at: Place, level: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    if level.is_empty() {
+        let now = d.state.chats[chat].effort
+        let row: Vec<core.InlineButton> = []
+        for e in EFFORTS { row.push(core.InlineButton { text: e.clone(), callback_data: "effort:$e" }) }
+        let rows: Vec<Vec<core.InlineButton>> = [row, [core.InlineButton { text: "default", callback_data: "effort:default" }]]
+        return d.say(at, "Effort: **${if now.is_empty() { "the agent's default" } else { now.clone() }}**", rows)
+    }
+    d.state.chats[chat].effort = if level == "default" { "" } else { level.clone() }
+    d.save()
+    d.say(at, "Effort: **$level**, from the next message on.")
+}
+
+priv fn Daemon.set_folder(mut d: Daemon, q: Queues, chat: u64, at: Place, path: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    if path.is_empty() {
+        return d.say(at, "Folder: `${d.folder(chat)}`\n\n`/cd PATH` changes it and `/cd default` goes back.")
+    }
+    let target = ""
+    if path != "default" {
+        let full = if path.starts_with("~") { "${d.user_home}${path[1..path.len()]}" } else { std.path.join(d.folder(chat), path) }
+        let found: Option<str> = try {
+            let real = std.sys.Fs.resolve(full)?
+            if std.sys.Fs.stat(real)?.kind is .Dir { .Some(real) } else { .None }
+        } catch { _ => .None }
+        let .Some(real) = found else { return d.say(at, "⚠️ There is no folder `$full`.") }
+        target = real
+    }
+    // Agents file their conversations by folder, so the current one cannot follow.
+    d.forget(q, chat)
+    d.state.chats[chat].cwd = target
+    d.save()
+    d.say(at, "Working in `${d.folder(chat)}`, in a new conversation.")
+}
+
+priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.refresh_plugins(at)
+    if d.plugins.is_empty() { return d.say(at, "No plugins yet. Ask for a feature and I will write one.") }
+    let text = "**Plugins**"
+    let buttons: Vec<Vec<core.InlineButton>> = []
+    for p in d.plugins {
+        text.push("\n- **${p.name}** ${p.manifest.version}: ${p.manifest.description}")
+        if p.previous_version.is_some() {
+            buttons.push([core.InlineButton { text: "Undo ${p.name} ${p.manifest.version}", callback_data: undo_button(p).callback_data }])
+        }
+    }
+    d.say(at, text, buttons)
+}
+
+priv fn Daemon.undo(mut d: Daemon, at: Place, name: str, version: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let failed: Option<PluginError> = try {
+        let plugin = d.store.get(name)?
+        if "${plugin.active_version}" != version {
+            return d.say(at, "**$name** has changed since then. See /plugins.")
+        }
+        if plugin.previous_version.is_some() {
+            let _ = d.store.rollback(name)?
+        } else {
+            d.store.remove(name)?
+        }
+        .None
+    } catch { e => .Some(e) }
+    if failed is .Some(e) { return d.say(at, "⚠️ $e") }
+    d.refresh_plugins(at)
+}
+
+priv fn Daemon.status(d: Daemon, chat: u64) -> str {
+    let c = d.state.chats[chat]
+    let turn = d.turns[chat]
+    let work = if turn.is_running() { "working, ${turn.queue.len()} waiting" } else { "idle" }
+    """
+**bbot ${core.VERSION}**
+- Agent: ${d.engine(chat).name()}, $work
+- Model: ${if c.model.is_empty() { "default" } else { c.model.clone() }}
+- Effort: ${if c.effort.is_empty() { "default" } else { c.effort.clone() }}
+- Folder: `${d.folder(chat)}`
+- Plugins: ${d.plugins.len()}
+- Agents working in all chats: ${d.active}
+""".trim()
+}
+
+priv fn Daemon.help(d: Daemon) -> str {
+    let out = "Write to me and an agent on your machine gets to work. Ask for a new feature and it becomes a plugin.\n"
+    for c in core.core_menu() { out.push("\n/${c.command} ${c.description}") }
+    for p in d.plugins {
+        for c in p.manifest.commands { out.push("\n/${c.name} ${c.description}") }
+    }
+    out
+}

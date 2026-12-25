@@ -34,7 +34,7 @@ priv fn run_turn_bounded(
     on_event: (move Option<core.EngineEvent>) -> (),
 ) needs { std.sys.Process, std.tasks.Tasks } {
     if is_cancelled(cancel) {
-        on_event(.Some(.Failed { message: "turn cancelled" }))
+        on_event(.Some(.Failed { message: "Stopped." }))
         return
     }
 
@@ -151,7 +151,7 @@ priv fn run_turn_bounded(
     if cancelled || is_cancelled(cancel) {
         child.abort()
         if !terminal_emitted {
-            on_event(.Some(.Failed { message: "turn cancelled" }))
+            on_event(.Some(.Failed { message: "Stopped." }))
         }
         return
     }
@@ -185,7 +185,7 @@ priv fn run_turn_bounded(
     if cancelled || is_cancelled(cancel) {
         child.abort()
         if !terminal_emitted {
-            on_event(.Some(.Failed { message: "turn cancelled" }))
+            on_event(.Some(.Failed { message: "Stopped." }))
         }
         return
     }

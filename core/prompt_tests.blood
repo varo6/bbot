@@ -16,3 +16,18 @@ test "the guide's example manifest is valid" {
     assert manifest.name == "weather"
     assert manifest.tools.len() == 1
 }
+
+test "the owner's message carries the quote and the file" {
+    let quoted = Update { update_id: 1, text: "why?", reply_to_text: "a\nb" }
+    assert owner_prompt(quoted, "") == "In reply to this message:\n> a\n> b\n\nwhy?"
+    assert owner_prompt(Update { update_id: 1 }, "/i/1-a.pdf") == "[The owner sent a file: /i/1-a.pdf]"
+}
+
+test "inbox names never leave the folder" {
+    assert inbox_name(7, Attachment { kind: .Photo, file_id: "x" }) == "7-photo.jpg"
+    assert inbox_name(7, Attachment { kind: .Document, file_id: "x", file_name: "../a b.pdf" }) == "7-.._a_b.pdf"
+    verify.property(seed: 3, trials: 200) { mut t =>
+        let name = inbox_name(1, Attachment { kind: .Document, file_id: "x", file_name: t.utf8(200) })
+        !name.contains("/") && name.starts_with("1-") && name.len() <= 82
+    }
+}

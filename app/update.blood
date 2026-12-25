@@ -18,6 +18,17 @@ pub enum UpdateError {
     Io { detail: str }
 }
 
+pub fn UpdateError.describe(e: UpdateError) -> str {
+    match e {
+        .Http { status, detail } => if status == 0 { detail.clone() } else { "GitHub answered $status: $detail" }
+        .Parse { detail } | .VerifyExec { detail } | .Io { detail } => detail.clone()
+        .MissingAsset { name } => "the release has no $name"
+        .ChecksumMismatch { .. } => "the download does not match its checksum"
+        .VersionMismatch { expected, actual } => "expected version $expected, got $actual"
+        .NoPrevious { .. } => "there is no previous version"
+    }
+}
+
 @derive(Eq, Show)
 pub struct UpdateCheck {
     pub current: core.SemVer

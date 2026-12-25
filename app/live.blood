@@ -11,12 +11,31 @@ priv const TYPING_EVERY_NS: u64 = 4_500_000_000
 /// final answer is sent as a new message.
 priv const REPOST_AFTER_NS: u64 = 60_000_000_000
 
+/// A chat, or one topic of it.
+@derive(Copy, Eq, Show)
+pub struct Place { pub chat: i64, pub thread: Option<i64> }
+
+/// Sends Markdown, in as many messages as it takes. The buttons go under the last one.
+pub fn say(bot: Bot, at: Place, markdown: str, keyboard: Vec<Vec<core.InlineButton>> = [])
+    needs { http.Client, std.sys.Clock, std.sys.Stdio }
+{
+    let parts = core.split_message(markdown)
+    let left = parts.len()
+    for html in parts {
+        left -= 1
+        let sent = try bot.send(at.chat, html, .Some("HTML"), at.thread, if left == 0 { keyboard.clone() } else { [] })
+        if sent is .Err(e) { return log("could not send a message: ${e.describe()}") }
+    }
+}
+
+/// systemd keeps stderr in the journal and adds the time.
+pub fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
 priv struct Shown { id: i64, html: str }
 
 /// One turn's messages.
 pub struct Live {
-    priv chat: i64
-    priv thread: Option<i64>
+    priv at: Place
     priv started: u64
     priv next_edit: u64 = 0
     priv next_typing: u64 = 0
@@ -25,8 +44,8 @@ pub struct Live {
     priv shown: Vec<Shown> = []
 }
 
-pub fn Live.new(chat: i64, thread: Option<i64>) -> Live needs { std.sys.Clock } {
-    Live { chat, thread, started: std.sys.Clock.now(), reply: core.Reply.new() }
+pub fn Live.new(at: Place) -> Live needs { std.sys.Clock } {
+    Live { at, started: std.sys.Clock.now(), reply: core.Reply.new() }
 }
 
 pub fn Live.apply(mut l: Live, event: core.EngineEvent) {
@@ -40,7 +59,7 @@ pub fn Live.refresh(mut l: Live, bot: Bot) needs { http.Client, std.sys.Clock } 
     let now = std.sys.Clock.now()
     if now >= l.next_typing {
         l.next_typing = now + TYPING_EVERY_NS
-        let _ = try bot.typing(l.chat, l.thread)
+        let _ = try bot.typing(l.at.chat, l.at.thread)
     }
     if !l.changed || now < l.next_edit { return }
     l.next_edit = now + EDIT_EVERY_NS
@@ -59,7 +78,7 @@ pub fn Live.finish(mut l: Live, bot: Bot) needs { http.Client, std.sys.Clock } f
     if std.sys.Clock.now() - l.started < REPOST_AFTER_NS { return l.show(bot, parts)? }
     let old = std.mem.take(mut l.shown)
     l.show(bot, parts)?
-    for m in old { let _ = try bot.delete_message(l.chat, m.id) }
+    for m in old { let _ = try bot.delete_message(l.at.chat, m.id) }
 }
 
 priv fn Live.show(mut l: Live, bot: Bot, parts: Vec<str>) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
@@ -67,17 +86,17 @@ priv fn Live.show(mut l: Live, bot: Bot, parts: Vec<str>) needs { http.Client, s
     for html in parts {
         if i < l.shown.len() {
             if l.shown[i].html != html {
-                bot.edit(l.chat, l.shown[i].id, html)?
+                bot.edit(l.at.chat, l.shown[i].id, html)?
                 l.shown[i].html = html.clone()
             }
         } else {
-            let id = bot.send(l.chat, html, .Some("HTML"), l.thread)?
+            let id = bot.send(l.at.chat, html, .Some("HTML"), l.at.thread)?
             l.shown.push(Shown { id, html: html.clone() })
         }
         i += 1
     }
     while l.shown.len() > i {
         let extra = l.shown.pop() catch { _ => return }
-        bot.delete_message(l.chat, extra.id)?
+        bot.delete_message(l.at.chat, extra.id)?
     }
 }

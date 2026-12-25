@@ -1,0 +1,180 @@
+namespace app
+
+priv const OK_MESSAGE: str = r#"{"ok":true,"result":{"message_id":1}}"#
+
+/// Everything `Daemon.on_event` touches, without the workers: jobs stay in their channels.
+priv linear struct Rig {
+    d: Daemon
+    q: Queues
+    turns: std.sync.Channel<TurnJob>
+    tasks: std.sync.Channel<TaskJob>
+}
+
+priv fn rig(home: str, channel: i64 = 0) -> Rig {
+    let turns = std.sync.Channel.unbounded<TurnJob>()
+    let tasks = std.sync.Channel.unbounded<TaskJob>()
+    let q = Queues { turns: turns.sink(), tasks: tasks.sink(), stopped: std.sync.Shared.new_mutex(no_turns()) }
+    let d = Daemon {
+        home: home.clone(), bbot: "/b/bbot", user_home: home.clone()
+        config: Config { token: "1:T", owner: 42, channel }
+        state: State {}, bot: Bot.new("1:T"), store: PluginStore { home: home.clone() }
+    }
+    Rig { d, q, turns, tasks }
+}
+
+priv fn Rig.close(move r: Rig) {
+    let Rig { q, turns, tasks, .. } = move r
+    let Queues { turns: a, tasks: b, stopped } = move q
+    std.sync.Sink.release(move a)
+    std.sync.Sink.release(move b)
+    std.sync.Shared.release_mutex(move stopped)
+    std.sync.Channel.release(move turns)
+    std.sync.Channel.release(move tasks)
+}
+
+priv fn Rig.message(mut r: Rig, id: i64, text: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Message, chat_id: 42, sender_id: .Some(42), text: text.clone() }, file: "" })
+}
+
+priv fn Rig.press(mut r: Rig, id: i64, data: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Callback, chat_id: 42, sender_id: .Some(42), callback_id: "c", callback_data: data.clone() }, file: "" })
+}
+
+/// The saved state, or an empty one: a `?` would skip `Rig.close`.
+priv fn saved(home: str) -> State needs { std.sys.Fs } { load_state(home) ?? State {} }
+
+/// What was sent to Telegram since the stub started, one body after another.
+priv fn sent() -> str needs { http.ClientStubCtrl } {
+    let out = ""
+    for req in http.ClientStubCtrl.requests() {
+        out.push(request_body_text(req))
+        out.push("\n")
+    }
+    out
+}
+
+test "a message becomes a turn, and the conversation and offset are saved" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        r.message(10, "hello")
+        let job = r.turns.try_recv()
+        assert job is .Ok(j) && j.request.prompt == "hello" && j.request.engine is .Claude && j.request.cwd.ends_with("/workspace")
+        assert saved(dir.path()).offset == 11
+
+        on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s1" })
+        assert saved(dir.path()).chats[0].session == "s1"
+        r.message(11, "and more")
+        assert r.turns.len() == 0
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
+        let next = r.turns.try_recv()
+        assert next is .Ok(j) && j.request.session == "s1" && j.request.prompt == "and more"
+        assert r.d.active == 1
+        r.close()
+    }
+}
+
+test "stop reaches the worker, and unknown commands go to the agent" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        r.message(1, "/compact")
+        let job = r.turns.try_recv()
+        assert job is .Ok(j) && j.request.prompt == "/compact"
+        r.message(2, "/stop")
+        assert is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 })
+        r.message(3, "/stop")
+        assert sent().contains("Nothing is running.")
+        r.close()
+    }
+}
+
+test "changing the agent or the folder starts a new conversation" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        r.message(1, "hi")
+        let _ = r.turns.try_recv()
+        on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s1" })
+        r.message(2, "/model opus")
+        r.press(3, "engine:codex")
+        assert is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 })
+        assert r.d.state.chats[0] == Chat { chat: 42, engine: "codex" }
+
+        r.message(4, "/cd /does/not/exist")
+        assert sent().contains("There is no folder")
+        r.message(5, "/cd ~")
+        assert r.d.state.chats[0].cwd == (std.sys.Fs.resolve(dir.path()) ?? "")
+        r.message(6, "/effort high")
+        r.message(7, "go")
+        let job = r.turns.try_recv()
+        assert job is .Ok(j) && j.request.engine is .Codex && j.request.session == "" && j.request.effort == "high"
+        r.close()
+    }
+}
+
+test "a new release is announced once, to the channel and the owner" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let current = core.SemVer { major: 0, minor: 1, patch: 0 }
+        let version = core.SemVer { major: 9, minor: 0, patch: 0 }
+        let r = rig(dir.path(), -100)
+        for _ in 0..2 {
+            let latest = core.Release { tag: "v9.0.0", version: version.clone(), notes: "Better.", assets: [] }
+            on_event(mut r.d, r.q, .Checked { result: .Ok(app.update.UpdateCheck { current: current.clone(), latest, available: true }), asked: .None })
+        }
+        assert http.ClientStubCtrl.requests().len() == 2
+        assert sent().contains("\"chat_id\":-100") && sent().contains("\"callback_data\":\"update\"")
+        assert saved(dir.path()).announced == "v9.0.0"
+        r.close()
+    }
+}
+
+test "a failing periodic plugin complains once" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        r.d.schedule = [Schedule { plugin: "mail", due: 0, busy: true, error: "" }]
+        for _ in 0..3 { on_event(mut r.d, r.q, .Ticked { plugin: "mail", error: "no server" }) }
+        assert http.ClientStubCtrl.requests().len() == 1
+        assert !r.d.schedule[0].busy
+        r.close()
+    }
+}
+
+test "a new plugin is reported with an undo that only works for that version" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let src = std.path.join(dir.path(), "src")
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"echo","version":"1.0","run":["sh","-c","cat >/dev/null; echo '{}'"],"commands":[{"name":"echo"}]}"#)?
+        let r = rig(dir.path())
+        let _ = r.d.store.install(src) catch { _ => { assert false; return r.close() } }
+
+        r.message(1, "/echo hi")
+        let job = r.tasks.try_recv()
+        assert job is .Ok(.Command { text, .. }) && text == "hi"
+        assert sent().contains("undo:echo:1") && sent().contains("setMyCommands") == false
+        r.press(2, "undo:echo:7")
+        assert r.d.plugins.len() == 1
+        r.press(3, "undo:echo:1")
+        assert r.d.plugins.is_empty()
+        r.close()
+    }
+}

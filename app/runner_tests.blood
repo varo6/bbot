@@ -182,7 +182,7 @@ test "runner stops the whole process group when cancelled via CancelToken" {
         assert count_terminals(events.view_of()) == 1
         assert events == [
             .Session { id: "t-can" },
-            .Failed { message: "turn cancelled" },
+            .Failed { message: "Stopped." },
         ]
 
         // Confirm the grandchild in the process group was killed too.
@@ -217,7 +217,7 @@ test "runner stops child promptly when enclosing task scope is cancelled" {
         assert count_terminals(events.view_of()) == 1
         assert events == [
             .Session { id: "t-scope" },
-            .Failed { message: "turn cancelled" },
+            .Failed { message: "Stopped." },
         ]
     }
 }

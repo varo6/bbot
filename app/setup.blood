@@ -1,0 +1,120 @@
+/// First-time configuration, and the checks that tell what is missing.
+namespace app
+
+/// Pairing gives up after this long without the owner's message.
+priv const PAIR_POLLS: u64 = 20
+priv const PAIR_POLL_SECONDS: u64 = 30
+
+pub fn setup(home: str, bbot: str, args: Vec<str>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { Failure }
+{
+    std.sys.Fs.make_dir_all(home) catch { e => fail Failure { message: "$e" } }
+    let old = try { load_config(home)? } catch {
+        ConfigError.Missing { .. } => Config { token: "" }
+        e => fail Failure { message: e.describe() }
+    }
+    let token = if option_value(args, "--token-file") is .Some(path) {
+        (std.sys.Fs.read_text(path) catch { _ => fail Failure { message: "could not read $path" } }).trim()
+    } else if !old.token.is_empty() { old.token.clone() } else {
+        print("Create a bot with https://t.me/BotFather, paste its token here and press Enter and Ctrl-D:")
+        read_stdin()?.trim()
+    }
+    let config = Config { token, owner: old.owner, channel: old.channel, engine: old.engine, cwd: old.cwd }
+    if option_value(args, "--channel") is .Some(id) {
+        config.channel = std.text.parse_i64(id) catch { _ => fail Failure { message: "a channel id is a number like -1001234567890" } }
+    }
+
+    let bot = Bot.new(config.token)
+    let me = bot.get_me() catch { e => fail Failure { message: "Telegram did not accept the token: ${e.describe()}" } }
+    print("Connected to @${me.username}.")
+    if config.owner == 0 || args.any({ a => a == "--pair" }) { config.owner = pair(bot, me.username)? }
+
+    save_config(home, config) catch { e => fail Failure { message: "$e" } }
+    prepare_workspace(home, bbot) catch { e => fail Failure { message: "$e" } }
+    print("Saved. Start bbot with `systemctl --user enable --now bbot`, or `bbot run` to try it in this terminal.")
+}
+
+/// Waits for the person at this terminal to send a code from their Telegram account. Only they can
+/// see it, so whoever sends it is the owner.
+priv fn pair(bot: Bot, username: str) -> i64
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { Failure }
+{
+    let random = std.sys.Random.bytes(16) catch { _ => fail Failure { message: "the system has no random numbers" } }
+    let code = std.text.to_hex(random)
+    print("Open this link with the account that will own the bot, and press Start:\n\n  https://t.me/$username?start=$code\n\nWaiting…")
+    let offset: i64 = 0
+    for _ in 0..PAIR_POLLS {
+        let updates = bot.get_updates(offset, PAIR_POLL_SECONDS) catch {
+            e => fail Failure { message: "could not read messages; stop the bbot service first if it is running. ${e.describe()}" }
+        }
+        for u in updates {
+            offset = std.i64.saturating_add(u.update_id, 1)
+            if u.chat_type != "private" || u.text != "/start $code" { continue }
+            let .Some(owner) = u.sender_id else { continue }
+            // Reading once more marks the message as handled, so the daemon does not see it.
+            let _ = try bot.get_updates(offset, 0)
+            let _ = try bot.send(owner, "✅ Paired. I only answer you.")
+            return owner
+        }
+    }
+    fail Failure { message: "nobody pressed Start. Run `bbot setup` again" }
+}
+
+/// Prints one line per check and fails if any of them did.
+pub fn doctor(store: PluginStore)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure }
+{
+    let bad: u64 = 0
+    print("✓ bbot ${core.VERSION} in ${store.home}")
+    let config: Option<Config> = try { .Some(load_config(store.home)?) } catch { e => {
+        print("✗ config: ${e.describe()}")
+        bad += 1
+        .None
+    } }
+    if config is .Some(c) {
+        let me = try Bot.new(c.token).get_me()
+        match me {
+            .Ok(user) => print("✓ Telegram: @${user.username}")
+            .Err(e) => {
+                print("✗ Telegram: ${e.describe()}")
+                bad += 1
+            }
+        }
+        if c.owner == 0 {
+            print("✗ no owner: run `bbot setup`")
+            bad += 1
+        }
+    }
+    let agents: u64 = 0
+    for program in ["claude", "codex", "agy"] {
+        if std.sys.which(program, .AllowScripts) is .Some(path) {
+            print("✓ $program: $path")
+            agents += 1
+        } else { print("- $program is not installed") }
+    }
+    if agents == 0 {
+        print("✗ no agent found on PATH")
+        bad += 1
+    }
+    for tool in ["blood", "clang"] {
+        if std.sys.which(tool, .AllowScripts) is .None { print("- $tool is not on PATH: plugins written in Blood cannot be built") }
+    }
+    let plugins = try store.list()
+    match plugins {
+        .Ok(installed) => for p in installed {
+            let missing = missing_settings(store, p) ?? []
+            if missing.is_empty() { print("✓ plugin ${p.name} ${p.manifest.version}") } else {
+                print("✗ plugin ${p.name} needs: ${std.text.join(missing, ", ")}")
+                bad += 1
+            }
+        }
+        .Err(e) => {
+            print("✗ plugins: $e")
+            bad += 1
+        }
+    }
+    if bad > 0 { fail Failure { message: "$bad problems found" } }
+}

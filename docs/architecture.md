@@ -127,4 +127,7 @@ Releases are GitHub releases with a `bbot-linux-x86_64` binary and a `SHA256SUMS
 | `core/plugin.blood`, `app/plugins.blood`, `sdk/` | Manifest, protocol, install and rollback |
 | `core/turn.blood` | The per-chat turn state machine |
 | `core/release.blood`, `app/update.blood` | Versions, checksums, self-update |
-| `app/config.blood`, `app/daemon.blood`, `app/main.blood` | Config, state, the daemon loop, the command line |
+| `core/reply.blood`, `core/command.blood`, `core/prompt.blood` | The answer being written, slash commands, what agents are told |
+| `app/config.blood` | Config and saved state |
+| `app/daemon.blood`, `app/live.blood` | The daemon loop and its workers, a running turn's messages |
+| `app/main.blood`, `app/setup.blood` | The command line, pairing and `doctor` |
