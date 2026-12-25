@@ -1,0 +1,199 @@
+/// The files of the plugin. Tools, commands and ticks run at the same time, each in its own process.
+///
+/// `calendars.json` has the links and is changed under its lock. `copies/N.ics` is the last copy of
+/// calendar N and `copies/N.json` what is known about it: both change under that same lock, and only
+/// while the calendar is still in the list. `agenda.json` belongs to the ticks, one at a time.
+///
+/// The links are not in the settings of the manifest, because those are single values with fixed names:
+/// a list of calendars would be one text that the owner types whole each time, and a link would be saved
+/// before anybody has seen whether it works. This file is as private as that one: 0600.
+namespace calendar
+
+@derive(Eq, std.Json)
+pub struct Source {
+    /// Never used again, so that what is left of a calendar cannot pass for a new one.
+    pub id: u64
+    pub name: str
+    pub link: str
+}
+
+@derive(Eq, std.Json)
+pub struct Settings {
+    pub next_id: u64 = 1
+    /// How long before an event the owner hears of it. None is never.
+    pub notice_minutes: Option<u64> = .Some(15)
+    pub calendars: Vec<Source> = []
+}
+
+/// What is known about the copy of one calendar.
+@derive(Eq, Show, std.Json)
+pub struct Notes {
+    pub etag: str = ""
+    pub modified: str = ""
+    pub size: u64 = 0
+    /// Changes with each new copy.
+    pub version: u64 = 0
+    /// When the server last said that the copy holds.
+    pub good_at: i64 = 0
+    pub tried_at: i64 = 0
+    /// The first try of those that failed since. 0 when the last one went well.
+    pub failing_since: i64 = 0
+    pub fault: str = ""
+}
+
+pub fn Settings.find(s: Settings, name: str) -> Option<Source> {
+    let wanted = std.text.lower(name.trim())
+    for source in s.calendars { if std.text.lower(source.name) == wanted { return .Some(source.clone()) } }
+    .None
+}
+
+priv const MAX_CALENDARS: u64 = 20
+
+/// Whether a calendar with this name and link can be added.
+pub fn Settings.check_new(s: Settings, name: str, link: str) fails { Wrong } {
+    if s.find(name) is .Some(there) { fail wrong("there is a calendar called ${there.name} already. Use another name, or remove that one first") }
+    for source in s.calendars { if source.link == link { fail wrong("that calendar is here already: it is ${source.name}") } }
+    if s.calendars.len() >= MAX_CALENDARS { fail wrong("there are $MAX_CALENDARS calendars already. Remove one first") }
+}
+
+pub fn trouble(path: str, e: std.sys.IoError) -> Wrong { wrong("$path could not be used: ${e.kind}") }
+
+pub fn data_path(ctx: sdk.Context, name: str) -> str fails { Wrong } { ctx.data_path(name) catch { e => fail wrong(e.message) } }
+
+pub fn copy_path(ctx: sdk.Context, id: u64, end: str) -> str fails { Wrong } { data_path(ctx, "copies/$id.$end")? }
+
+/// Replaces a file in one step, so that a crash leaves the old one or the new one. The name on the way
+/// is fixed: a write that was killed leaves nothing the next one does not use.
+priv fn replace_file(path: str, text: str) needs { std.sys.Fs } fails { Wrong } {
+    write_private("$path.tmp", std.bytes.of_str(text))?
+    std.sys.Fs.rename("$path.tmp", path) catch { e => fail trouble(path, e) }
+}
+
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Wrong } {
+    try {
+        // One that is there may have been made by somebody with other ideas about who reads it.
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        // Before the rename, or a power cut could leave an empty file.
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch { e => fail trouble(path, e) }
+}
+
+/// Nothing when there is no such file.
+priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } fails { Wrong } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, path: at } => fail trouble(path, std.sys.IoError { kind, path: at })
+        std.Malformed { .. } => fail wrong("$path is damaged: it is not UTF-8")
+    }
+}
+
+pub fn load_settings(ctx: sdk.Context) -> Settings needs { std.sys.Fs } fails { Wrong } {
+    let path = data_path(ctx, "calendars.json")?
+    let .Some(text) = read_file(path)? else { return Settings {} }
+    // Never what the reader of JSON says: it could have a piece of a link in it.
+    std.json.decode<Settings>(text) catch { _ => fail wrong("$path is damaged. Repair it, or delete it and add the calendars again") }
+}
+
+/// Reads the settings, changes them and saves them, with nobody else in between.
+pub fn change_settings<R>(ctx: sdk.Context, change: (mut Settings) -> R fails E) -> R needs { std.sys.Fs } fails { Wrong, E } {
+    let path = data_path(ctx, "calendars.json")?
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail trouble(path, e) }
+    defer lock.release()
+    let settings = load_settings(ctx)?
+    let before = settings.clone()
+    let result = change(mut settings)?
+    if settings != before { replace_file(path, std.json.encode(settings))? }
+    result
+}
+
+/// Notes that are damaged or missing only cost one more download.
+pub fn load_notes(ctx: sdk.Context, id: u64) -> Notes needs { std.sys.Fs } fails { Wrong } {
+    (try std.json.decode<Notes>(read_file(copy_path(ctx, id, "json")?)? ?? "{}")).ok() ?? Notes {}
+}
+
+/// Writes what is known about a calendar, with its new copy if there is one. Nothing is left of one that
+/// was removed meanwhile.
+pub fn save_copy(ctx: sdk.Context, id: u64, notes: Notes, is_new: bool) needs { std.sys.Fs } fails { Wrong } {
+    let path = data_path(ctx, "calendars.json")?
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail trouble(path, e) }
+    defer lock.release()
+    if !load_settings(ctx)?.calendars.any({ source => source.id == id }) { return remove_copy(ctx, id)? }
+    // The copy goes first. With old notes it is only asked for once more.
+    if is_new {
+        let copy = copy_path(ctx, id, "ics")?
+        let new = copy_path(ctx, id, "new")?
+        std.sys.Fs.rename(new, copy) catch { e => fail trouble(copy, e) }
+    }
+    replace_file(copy_path(ctx, id, "json")?, std.json.encode(notes))?
+}
+
+pub fn remove_copy(ctx: sdk.Context, id: u64) needs { std.sys.Fs } fails { Wrong } {
+    for end in ["ics", "json", "new"] { remove_quietly(copy_path(ctx, id, end)?) }
+}
+
+pub fn remove_quietly(path: str) needs { std.sys.Fs } { let _ = (try std.sys.Fs.remove(path)).ok() }
+
+pub fn make_folders(ctx: sdk.Context) needs { std.sys.Fs } fails { Wrong } {
+    let path = data_path(ctx, "copies")?
+    std.sys.Fs.make_dir_all(path) catch { e => fail trouble(path, e) }
+}
+
+/// Everything in it comes from the calendars, except what was told. Without that, a notice may come twice.
+pub fn load_agenda(ctx: sdk.Context) -> Agenda needs { std.sys.Fs } fails { Wrong } {
+    (try std.json.decode<Agenda>(read_file(data_path(ctx, "agenda.json")?)? ?? "{}")).ok() ?? Agenda {}
+}
+
+pub fn save_agenda(ctx: sdk.Context, agenda: Agenda) needs { std.sys.Fs } fails { Wrong } {
+    replace_file(data_path(ctx, "agenda.json")?, std.json.encode(agenda))?
+}
+
+/// The right to be the only one at something, or nothing while another process has it.
+pub fn try_lock(ctx: sdk.Context, name: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { Wrong } {
+    let path = data_path(ctx, name)?
+    std.sys.Fs.try_lock_path(path) catch { e => fail trouble(path, e) }
+}
+
+/// What `bbot plugin config` saved. There is no file until something is set.
+pub fn read_config(path: str) -> str needs { std.sys.Fs } fails { Wrong } { read_file(path)? ?? "{}" }
+
+pub fn now_seconds() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.time.wall_ns(), 1_000_000_000) }
+
+priv const LOCAL_TIME: str = "/etc/localtime"
+priv const ZONE_FOLDER: str = "zoneinfo/"
+pub const SET_ZONE: str = "echo 'Europe/Madrid' | bbot plugin config calendar set timezone"
+
+/// The setting as it was written, or nothing.
+pub fn zone_setting(ctx: sdk.Context) -> str fails { Wrong } {
+    let config = ctx.config_value() catch { e => fail wrong(e.message) }
+    match config.get_view("timezone") { .Some(value) => (value.as_str() ?? "").trim(), .None => "" }
+}
+
+pub fn find_zone(ctx: sdk.Context) -> Zone needs { std.sys.Fs } fails { Wrong } {
+    let name = zone_setting(ctx)?
+    if name.is_empty() { return server_zone()? }
+    // Works on a machine without time zone data.
+    if name == "UTC" { return Zone { name, rules: time.TimeZone.utc() } }
+    let rules = time.load_system(name) catch {
+        _ => {
+            if !(std.sys.Fs.exists(time.DEFAULT_ZONEINFO_DIR) ?? false) { fail wrong("this machine has no time zone data. Install the package tzdata") }
+            fail wrong("the setting `timezone` is \"${one_line(name, 60)}\", which is not a time zone. Set a name such as Europe/Madrid: $SET_ZONE")
+        }
+    }
+    Zone { name, rules }
+}
+
+/// The variable TZ is left out on purpose: the shell of an agent and the service of bbot can have
+/// different ones, and then an answer and a notice would not agree.
+priv fn server_zone() -> Zone needs { std.sys.Fs } fails { Wrong } {
+    let path = std.sys.Fs.resolve(LOCAL_TIME) ?? LOCAL_TIME
+    let rules = try { time.TimeZone.parse(std.sys.Fs.read_regular_bounded(path, time.MAX_TZIF_BYTES)?)? } catch {
+        // What the C library does without that file.
+        std.sys.IoError { kind: .NotFound, .. } => return Zone { name: "UTC", rules: time.TimeZone.utc(), chosen: false }
+        _ => fail wrong("could not read the server's time zone from $LOCAL_TIME. Set one: $SET_ZONE")
+    }
+    let name = match (try std.text.rsplit_once(path, ZONE_FOLDER)).ok() { .Some(pair) => pair.after, .None => "local time" }
+    Zone { name, rules, chosen: false }
+}

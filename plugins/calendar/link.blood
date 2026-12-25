@@ -1,0 +1,34 @@
+/// The links of calendars. Whoever has one reads the whole calendar, so nothing in here puts one, or a
+/// part of one, in a message. Pure.
+namespace calendar
+
+pub const LINK_HELP: str = "The link is the private or secret address in iCal format, and most of them end in .ics. Where each provider has it: https://github.com/varo6/bbot/tree/main/plugins/calendar"
+
+/// The https address of a link somebody pasted. `testing` also takes plain http.
+pub fn parse_link(text: str, testing: bool) -> str fails { Wrong } {
+    let trimmed = text.trim_matches("<>\"' ")
+    let lower = std.text.ascii_lower_str(trimmed)
+    let link = trimmed.clone()
+    for scheme in ["webcal://", "webcals://"] {
+        if lower.starts_with(scheme) { link = "https://${trimmed[scheme.len()..]}" }
+    }
+    let url = http.parse_url(link) catch { _ => fail wrong("that is not a link to a calendar. It begins with https:// or webcal://. $LINK_HELP") }
+    if !(url.scheme is .Https) && !testing {
+        fail wrong("that link begins with http://, and anybody on the way could read the calendar. Use one that begins with https://")
+    }
+    http.url_text(url)
+}
+
+/// The only part of a link that is ever shown.
+pub fn host_of(link: str) -> str {
+    let .Some(url) = (try http.parse_url(link)).ok() else { return "an address that is not valid" }
+    one_line(url.host, 80)
+}
+
+/// The names the owner gives to calendars. They are typed on a phone and shown next to each event.
+pub fn parse_name(text: str) -> str fails { Wrong } {
+    let fine = !text.is_empty() && text.len() <= 24
+    for c in text.chars() { if !std.text.is_alphanumeric(c) && c != '-' && c != '_' { fine = false } }
+    if !fine { fail wrong("the name of a calendar is one short word, such as work or familia") }
+    text.clone()
+}

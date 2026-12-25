@@ -1,0 +1,42 @@
+namespace calendar
+
+test "what is known after each answer" {
+    let first = (Notes {}).after(Answer { etag: "\"a\"", size: 10 }, 100)
+    assert first == Notes { etag: "\"a\"", size: 10, version: 1, good_at: 100, tried_at: 100 }
+    let failed = first.after(Answer { fault: "no" }, 200).after(Answer { fault: "still no" }, 300)
+    assert failed == Notes { tried_at: 300, failing_since: 200, fault: "still no", ..first.clone() }
+    assert failed.after(Answer { same: true }, 400) == Notes { good_at: 400, tried_at: 400, ..first.clone() }
+    assert failed.after(Answer { size: 11 }, 400) == Notes { size: 11, version: 2, good_at: 400, tried_at: 400 }
+}
+
+test "when a server is asked again" {
+    let notes = Notes { tried_at: 1_000, size: 10 }
+    assert !notes.is_due(true, 300, 1_299) && notes.is_due(true, 300, 1_300)
+    // Without a copy, sooner. After the clock was set back, at once.
+    assert notes.is_due(false, 300, 1_060) && notes.is_due(true, 300, 900)
+    let heavy = Notes { size: 5_000_000, ..notes.clone() }
+    assert !heavy.is_due(true, 300, 4_599) && heavy.is_due(true, 300, 4_600)
+    assert (Notes { etag: "x", ..heavy.clone() }).is_due(true, 300, 1_300)
+}
+
+test "what a server says instead of a calendar" {
+    assert body_fault(b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n") == ""
+    assert body_fault(b"\n <!DOCTYPE html><title>Sign in</title>").contains("web page")
+    assert body_fault(b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT").contains("without its end")
+    for other in ["", "{}", "BEGIN:VCARD"] { assert body_fault(std.bytes.of_str(other).view_of()).contains("not a calendar") }
+    assert status_fault(404).contains("does not have it") && status_fault(503).contains("status 503")
+}
+
+test "an answer says how old its copy is" {
+    let zone = Zone { name: "UTC", rules: time.TimeZone.utc() }
+    let c = parse_calendar(b"BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    let zones = find_zones(c, zone) { _name => .None }
+    let book: Option<Book> = .Some(Book { name: "work", calendar: c, zones })
+    assert copy_warning("work", Notes { good_at: 1_000 }, book, zone, 2_000) == ""
+    let failing = Notes { good_at: 0, failing_since: 900, fault: "its server does not accept connections" }
+    let said = copy_warning("work", failing, book, zone, 10_800)
+    assert said == "work could not be read since Thu 1 Jan 1970, 00:15: its server does not accept connections. This is the copy of work from 3 h ago, without later changes."
+    assert copy_warning("work", failing, book, zone, 900 + LONG).contains("/calendar add NAME LINK")
+    assert copy_warning("work", Notes { good_at: 0 }, book, zone, 10_800).contains("from 3 h ago")
+    assert copy_warning("work", Notes {}, .None, zone, 10_800).contains("has not been read yet")
+}
