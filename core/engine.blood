@@ -220,16 +220,34 @@ pub fn Decoder.decode_bytes(mut d: Decoder, chunk: [u8]) -> Vec<EngineEvent> {
     if start < n {
         let tail = chunk[start..n]
         if !d.dropping_line {
-            let room = if d.line_buf.len() <= d.max_line_bytes {
-                d.max_line_bytes - d.line_buf.len()
-            } else {
-                0
-            }
-            if tail.len > room {
-                d.line_buf.clear()
+            if d.line_buf.is_empty() && is_skippable_claude_line(d, tail) {
                 d.dropping_line = true
             } else {
-                d.line_buf.push_bytes(tail)
+                let room = if d.line_buf.len() <= d.max_line_bytes {
+                    d.max_line_bytes - d.line_buf.len()
+                } else {
+                    0
+                }
+                if tail.len > room {
+                    d.line_buf.clear()
+                    d.dropping_line = true
+                } else if d.engine is .Claude && !d.session_id.is_empty() && tail.len > CLAUDE_TOOL_RESULT.len() {
+                    // Check the prefix before copying a large chunk into `line_buf`.
+                    let head = CLAUDE_TOOL_RESULT.len()
+                    d.line_buf.push_bytes(tail[0..head])
+                    if is_skippable_claude_line(d, d.line_buf.view_of()) {
+                        d.line_buf.clear()
+                        d.dropping_line = true
+                    } else {
+                        d.line_buf.push_bytes(tail[head..tail.len])
+                    }
+                } else {
+                    d.line_buf.push_bytes(tail)
+                    if is_skippable_claude_line(d, d.line_buf.view_of()) {
+                        d.line_buf.clear()
+                        d.dropping_line = true
+                    }
+                }
             }
         }
     }
@@ -268,6 +286,19 @@ priv fn strip_line_end(bytes: [u8]) -> u64 {
     end
 }
 
+priv fn is_skippable_claude_line(d: Decoder, raw: [u8]) -> bool {
+    // Tool results can be megabytes and say nothing the reply needs once the session is known.
+    // Parsing one into a tree takes over fifteen times its size in memory.
+    if !(d.engine is .Claude) || d.session_id.is_empty() {
+        return false
+    }
+    let lo: u64 = 0
+    while lo < raw.len && is_ascii_ws(raw[lo]) {
+        lo += 1
+    }
+    std.bytes.starts_with(raw[lo..raw.len], CLAUDE_TOOL_RESULT)
+}
+
 priv fn decode_line_bytes(mut d: Decoder, raw: [u8], mut out: Vec<EngineEvent>) {
     // Trim leading/trailing ASCII whitespace before parsing.
     let lo: u64 = 0
@@ -281,9 +312,7 @@ priv fn decode_line_bytes(mut d: Decoder, raw: [u8], mut out: Vec<EngineEvent>) 
     if lo >= hi || raw[lo] != '{' {
         return
     }
-    // Tool results can be megabytes and say nothing the reply needs once the session is known.
-    // Parsing one into a tree takes over fifteen times its size in memory.
-    if d.engine is .Claude && !d.session_id.is_empty() && std.bytes.starts_with(raw[lo..hi], CLAUDE_TOOL_RESULT) {
+    if is_skippable_claude_line(d, raw[lo..hi]) {
         return
     }
     let parsed: Option<std.json.Value> = try {

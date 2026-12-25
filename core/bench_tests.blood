@@ -84,10 +84,25 @@ pub fn bench_ignore_a_2mb_tool_result(mut b: std.perf.Bencher) -> u64 {
 @budget(max_heap_allocs: 0)
 priv fn ignore_without_memory(mut d: Decoder, line: str) -> u64 { d.decode_bytes(line).len() }
 
+@budget(max_heap_allocs: 0)
+priv fn ignore_chunked_without_memory(mut d: Decoder, line: [u8], step: u64) -> u64 {
+    let events: u64 = 0
+    let at: u64 = 0
+    while at < line.len {
+        let end = std.num.min(at + step, line.len)
+        events += d.decode_bytes(line[at..end]).len()
+        at = end
+    }
+    events
+}
+
 test "a tool result is dropped without parsing it" {
     let line = tool_result_line(20_000)
     let d = started_claude()
     assert ignore_without_memory(mut d, line) == 0
+    // Real stdout arrives in pipe-sized chunks; a multi-megabyte tool result must not buffer into `line_buf`.
+    let big = std.bytes.of_str(tool_result_line(200_000))
+    assert ignore_chunked_without_memory(mut d, big.view_of(), 4_096) == 0
 }
 
 /// Rendering all of the answer takes over 10,000 allocations.

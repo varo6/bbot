@@ -3,6 +3,8 @@ namespace core
 
 /// Maximum file size Telegram allows bots to download (20 MiB).
 pub const TELEGRAM_MAX_FILE_BYTES: u64 = 20u64 * 1024u64 * 1024u64
+/// Maximum file size Telegram allows bots to upload (50 MiB).
+pub const TELEGRAM_MAX_UPLOAD_BYTES: u64 = 50u64 * 1024u64 * 1024u64
 
 /// Kind of incoming Telegram update.
 @derive(Copy, Eq, Show)
@@ -415,7 +417,8 @@ priv fn decode_api_error_value(http_status: u16, val: view std.json.Value) -> Te
 
 priv fn classify_api_error(code: u16, move description: str, retry_after: Option<u64>) -> TelegramError {
     if code == 429u16 {
-        return .RateLimited { retry_after: retry_after ?? 1u64, description }
+        // A zero retry_after would spin without pausing; always wait at least one second.
+        return .RateLimited { retry_after: std.num.max<u64>(retry_after ?? 1u64, 1u64), description }
     }
     if code == 401u16 {
         return .Unauthorized { description }

@@ -41,14 +41,21 @@ pub fn Reply.parts(mut r: Reply, streaming: bool) -> Vec<str> {
     // Telegram refuses a message that shows nothing, such as an empty code block.
     parts.retain { part => !telegram_html_to_plain(part).trim().is_empty() }
     let note = if streaming {
-        if r.tool.is_empty() { if parts.is_empty() { "<i>Thinking…</i>" } else { "" } } else { "<i>⚙ ${escape_html(r.tool)}</i>" }
+        if r.tool.is_empty() { if parts.is_empty() { "<i>Thinking…</i>" } else { "" } } else { "<i>⚙ ${escape_html(clip(r.tool, 140))}</i>" }
     } else if !r.failure.is_empty() {
         "⚠️ ${escape_html(clip(r.failure, 200))}"
     } else if parts.is_empty() { "<i>Done, with nothing to say.</i>" } else { "" }
     if !note.is_empty() {
-        if parts.is_empty() { parts.push(note) } else {
+        if parts.is_empty() {
+            parts.push(note)
+        } else {
             let last = parts.len() - 1
-            parts[last].push("\n\n$note")
+            // Astral characters count as two UTF-16 code units, so a note can push a full part past 4096.
+            if telegram_html_len(parts[last]) + 2u64 + telegram_html_len(note) <= TELEGRAM_MAX_MESSAGE_LEN {
+                parts[last].push("\n\n$note")
+            } else {
+                parts.push(note)
+            }
         }
     }
     parts

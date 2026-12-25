@@ -32,9 +32,25 @@ test "every part fits in a message, streaming or not" {
             let text = "${t.utf8(3000)}\n```\n${t.ascii(3000)}"
             r.apply(if t.bool() { .Delta { text } } else { .Message { text } })
         }
-        r.apply(.Tool { name: "Bash", detail: t.utf8(120) })
+        r.apply(.Tool { name: t.utf8(300), detail: t.utf8(200) })
+        if t.bool() { r.apply(.Failed { message: t.utf8(300) }) }
         r.parts(t.bool()).all { p => telegram_html_len(p) <= TELEGRAM_MAX_MESSAGE_LEN }
     }
+}
+
+test "a long tool name or astral failure note never overflows Telegram's 4096 UTF-16 limit" {
+    let full = "a".repeat(REPLY_PART_LEN)
+    let r = Reply.new()
+    r.apply(.Message { text: full.clone() })
+    r.apply(.Tool { name: "mcp_server_".repeat(40), detail: "🚀".repeat(120) })
+    let streaming_parts = r.parts(true)
+    assert streaming_parts.len() == 1 && streaming_parts.all { p => telegram_html_len(p) <= TELEGRAM_MAX_MESSAGE_LEN }
+
+    let r2 = Reply.new()
+    r2.apply(.Message { text: full })
+    r2.apply(.Failed { message: "🚀".repeat(200) })
+    let final_parts = r2.parts(false)
+    assert final_parts.len() == 2 && final_parts.all { p => telegram_html_len(p) <= TELEGRAM_MAX_MESSAGE_LEN }
 }
 
 priv const MARKDOWN: [str; 34] = [

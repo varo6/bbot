@@ -25,6 +25,23 @@ test "the saved progress reads back, and damage counts as a first run" {
     }
 }
 
+test "progress.json is replaced atomically with mode 0600" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-mail-prog-")?
+        defer dir.close() ?? ()
+        let ctx = sdk.Context.for_test("{}", dir.path())
+        let first = Progress { account: "a b", validity: 5, last: 9 }
+        save_progress(ctx, first)?
+        let second = Progress { account: "a b", validity: 5, last: 10 }
+        save_progress(ctx, second)?
+        assert read_progress(ctx) == second
+        let path = ctx.data_path("progress.json")?
+        assert (std.sys.Fs.stat(path)?.mode & 0o777u16) == 0o600u16
+        let entries = std.sys.Fs.list(dir.path())?
+        assert entries.len() == 1 && entries[0].name == "progress.json"
+    }
+}
+
 /// Orders of the steps of a tick that look reasonable and are wrong.
 @derive(Copy, Eq, Hash, Show)
 priv enum Order {

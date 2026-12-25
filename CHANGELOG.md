@@ -2,6 +2,13 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- Lower memory use during long Claude Code turns: large tool outputs are skipped as they stream instead of buffered in memory.
+- More resilient when Telegram is unreachable or rate-limiting: plugin ticks and commands no longer stall behind failed sends, rate limits with a zero wait no longer spin, and streaming turns back off typing and edits together.
+- Very long answers that end with a tool status or an error containing emoji stay within Telegram's message limit instead of being rejected.
+- mail 0.1.1: saves its inbox progress atomically and readable only by the owner, so a power cut or full disk cannot corrupt it.
+
 ## 0.1.9
 
 - What the commands do now also works when you just ask for it, in your own words and language: another model, more thinking, another agent or folder, a new conversation, an update. "Start over and look at my mail" does both. Each change shows in the chat.

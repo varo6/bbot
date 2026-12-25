@@ -96,7 +96,7 @@ priv fn run_turn_bounded(
         if exit is .None {
             exit = child.try_wait() catch { std.sys.IoError { .. } => .Some(.Unknown) }
             exited_at = std.sys.Clock.now()
-        } else if std.sys.Clock.now() - exited_at > LINGER_NS { break }
+        } else if std.sys.Clock.now().saturating_sub(exited_at) > LINGER_NS { break }
 
         let quiet = false
         if stdout_open {
