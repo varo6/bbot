@@ -1,0 +1,122 @@
+namespace watch
+
+/// A small world: what is watched, what was found, and what the owner was told each minute.
+priv struct Server {
+    state: State = State {}
+    book: Book = Book.standard()
+    found: Found = Found.nothing()
+    boot: str = "one"
+    now: i64 = 1_000_000
+}
+
+/// One tick. An empty text means that nothing was said.
+priv fn Server.tick(mut w: Server, arrives: bool = true) -> str fails { Wrong } {
+    w.now += 60
+    let watches = w.book.open()?
+    w.state.advance(w.now, Boot { id: w.boot.clone(), at: w.now - 45 }, watches, w.book, w.found, judge(watches, w.found, w.now))
+    w.state.seen = w.now
+    let text = w.state.message(w.now, watches, w.book)
+    if text.is_empty() { return "" }
+    w.state.trying(w.now, watches, w.book)
+    if arrives { w.state.heard(w.now, watches, w.book) }
+    // What is saved is all that is left of a tick.
+    w.state = std.json.decode<State>(std.json.encode(w.state)) ?? State {}
+    text
+}
+
+priv fn Server.fill(mut w: Server, used: u64) { w.found.disks = .Ok([Disk { path: "/", device: "/dev/a", used: used * 1_048_576, free: (100 - used) * 1_048_576 }]) }
+
+priv fn failed(id: str) -> Unit { Unit { id: id.clone(), kind: "simple", load: "loaded", active: "failed", result: "exit-code" } }
+
+test "several problems are one message, and each one ends" {
+    let w = Server {}
+    w.fill(97)
+    w.found.system = .Answered { failed: [failed("a_b.service")] }
+    assert w.tick()? == ""
+    assert w.tick()? == "🔴 **Disk /** is 97% full, 3.0 GB free\n🔴 **a\\_b.service** has failed (exit-code)"
+    w.found.system = .Answered { failed: [] }
+    w.fill(50)
+    for _ in 0..3u64 { assert w.tick()? == "" }
+    let said = w.tick()?
+    assert said.contains("🟢 **Disk /** is fine again after 2 min") && said.contains("🟢 **a\\_b.service** is fine again")
+    assert w.tick()? == ""
+}
+
+test "a message that does not arrive is said again until it does" {
+    let w = Server {}
+    w.fill(97)
+    assert w.tick()? == ""
+    for _ in 0..5u64 { assert w.tick(false)?.starts_with("🔴 **Disk /**") }
+    assert w.tick()?.contains(", for 6 min")
+    assert w.tick()? == ""
+}
+
+test "what is not watched any more ends without a word" {
+    let w = Server {}
+    w.fill(97)
+    let _ = w.tick()?
+    assert w.tick()? != ""
+    w.book.drop("disk")
+    for _ in 0..9u64 { assert w.tick()? == "" }
+    assert w.state.troubles.is_empty()
+}
+
+test "a mute holds an alert back, and what lasts longer is told" {
+    let w = Server {}
+    w.fill(97)
+    w.book.mute("disk", w.now + 600, w.now)
+    for _ in 0..9u64 { assert w.tick()? == "" }
+    assert w.state.open_troubles().len() == 1
+    assert w.tick()?.starts_with("🔴 **Disk /**")
+}
+
+test "nothing ends because it could not be read" {
+    let w = Server {}
+    w.found.system = .Answered { failed: [failed("a.service")] }
+    let _ = w.tick()?
+    assert w.tick()?.contains("a.service")
+    w.found.system = .Silent { why: "systemctl did not answer in 10 s" }
+    let said: str = ""
+    for _ in 0..9u64 { said.push(w.tick()?) }
+    assert said.contains("**systemd** does not answer") && !said.contains("🟢")
+}
+
+test "a restart is told once, whenever the message gets through" {
+    let w = Server {}
+    assert w.tick()? == ""
+    w.boot = "two"
+    w.now += 600
+    assert w.tick(false)? == "🔄 The machine restarted 45 s ago. It was last seen 10 min before that"
+    assert w.tick()? != "" && w.tick()? == ""
+    w.boot = "three"
+    w.book.mute("", w.now + 600, w.now)
+    assert w.tick()? == ""
+    w.book.mute("", 0, w.now)
+    assert w.tick()? == ""
+}
+
+test "a long list is cut" {
+    let w = Server {}
+    let units: Vec<Unit> = []
+    for i in 0..40u64 { units.push(failed("u$i.service")) }
+    w.found.system = .Answered { failed: units }
+    let _ = w.tick()?
+    let said = w.tick()?
+    assert said.ends_with("…and 25 more. /server shows them")
+    // They are all known now.
+    assert w.tick()? == ""
+}
+
+test "no state traps, whatever the file says" {
+    verify.property(seed: 51, trials: 300) { mut t =>
+        let text = std.text.from_utf8_lossy(t.bytes(20))
+        let w = Server { now: t.draw<i64>() / 2 }
+        w.state = State { seen: t.draw<i64>(), boot: text.clone(), restart: .Some(Restart { seen: t.draw<i64>(), booted: t.draw<i64>() }) }
+        w.state.troubles = [Trouble { watch: "disk", key: "disk:/", title: text.clone(), alarm: Alarm { bad: true, run: t.draw<i64>(), phase: .Over { since: t.draw<i64>(), until: t.draw<i64>(), told: .Some(t.draw<i64>()) } } }]
+        w.fill(t.pick(100))
+        for _ in 0..3u64 { let _ = w.tick() ?? "" }
+        let machine = Machine { name: text, uptime: .Some(t.draw<i64>()), found: w.found, temperature: .None, usage: [] }
+        let _ = machine_text(machine, w.state, w.book, t.draw<i64>())
+        true
+    }
+}

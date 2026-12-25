@@ -1,0 +1,161 @@
+/// Turns what was found into readings, one for each thing that can be wrong. Pure.
+namespace watch
+
+/// What systemd answered when asked for the units that failed.
+@derive(Eq, Show)
+pub enum Manager {
+    /// It is not here, as in most containers.
+    Absent
+    Silent { why: str }
+    Answered { failed: Vec<Unit> }
+}
+
+/// How a web address answered.
+@derive(Eq, Show, std.Json)
+pub struct Page {
+    /// 0 when there was no answer.
+    pub status: u64 = 0
+    /// Empty when all is as expected.
+    pub fault: str = ""
+    /// The server does not speak the only TLS there is here, and it never will by itself.
+    pub hopeless: bool = false
+    /// When its certificate ends, in Unix seconds. 0 when unknown.
+    pub expires: i64 = 0
+}
+
+@derive(Eq)
+pub struct Found {
+    pub disks: Result<Vec<Disk>, str>
+    pub memory: Option<Memory> = .None
+    pub load: Option<[u64; 3]> = .None
+    pub cpus: u64 = 1
+    pub system: Manager = .Absent
+    pub user: Manager = .Absent
+    /// The units with a watch of their own, by the name of the watch, or why one is not known.
+    pub units: Map<str, Result<Unit, str>>
+    /// By address.
+    pub pages: Map<str, Page>
+}
+
+pub fn Found.nothing() -> Found { Found { disks: .Ok([]), units: Map.new(), pages: Map.new() } }
+
+/// Whether something that was wrong and is not among the readings any more is fine: a unit that is no
+/// longer in the list of failed ones, or a disk that was taken out. Not when the list is missing.
+pub fn Found.clears(f: Found, key: str) -> bool {
+    if key.starts_with("disk") { return f.disks.is_ok() }
+    if key.starts_with("user_unit") { return !(f.user is .Silent) }
+    if key.starts_with("unit") { return !(f.system is .Silent) }
+    false
+}
+
+@derive(Eq, Show)
+pub struct Reading {
+    /// The name of the watch it belongs to, and its own.
+    pub watch: str
+    pub key: str
+    /// For a message: "**title** fault".
+    pub title: str
+    pub mark: Mark
+    pub fault: str = ""
+}
+
+/// A disk has to get this much emptier before it counts as fine again, in points. The same goes for
+/// memory.
+priv const MARGIN: u64 = 3
+/// Certificates are renewed about a month before they end, or two weeks for the short ones.
+priv const CERTIFICATE_DAYS: i64 = 10
+
+/// Under a limit, over it, or in between.
+priv fn against(value: u64, limit: u64, margin: u64) -> Mark {
+    if value >= limit { .Bad } else if value.saturating_add(margin) > limit { .Between } else { .Good }
+}
+
+pub fn judge(watches: [Watch], found: Found, now: i64) -> Vec<Reading> {
+    let names: Vec<str> = []
+    for w in watches { names.push(w.name.clone()) }
+    let out: Vec<Reading> = []
+    for w in watches {
+        let reading = Reading { watch: w.name.clone(), key: w.name.clone(), title: "", mark: .Unknown }
+        match w.target {
+            .Disks => match found.disks {
+                .Ok(disks) => for d in disks {
+                    let key = Target.Disk { path: d.path.clone() }.name()
+                    if !names.contains(key) { out.push(disk_reading(w, key, d)) }
+                }
+                .Err(why) => out.push(Reading { title: "The disks", mark: .Bad, fault: "could not be read: $why", ..reading })
+            }
+            .Disk { path } => match found.disks {
+                .Ok(disks) => match disks.find_index({ d => d.path == path }) {
+                    .Some(i) => out.push(disk_reading(w, w.name, disks[i]))
+                    .None => out.push(Reading { title: "Disk ${plain(path)}", mark: .Bad, fault: "is not mounted", ..reading })
+                }
+                .Err(why) => out.push(Reading { title: "Disk ${plain(path)}", mark: .Bad, fault: "could not be read: $why", ..reading })
+            }
+            .Memory => if found.memory is .Some(m) {
+                let used = percent(m.used(), m.total)
+                out.push(Reading { title: "Memory", mark: against(used, w.limit, MARGIN), fault: "is $used% used, ${show_size(m.available)} left", ..reading })
+            }
+            .Load => if found.load is .Some(load) {
+                let limit = std.u64.saturating_mul(if w.limit == 0 { found.cpus } else { w.limit }, 100)
+                // The average of 5 minutes: the one of 1 minute jumps, and the one of 15 comes late.
+                out.push(Reading { title: "Load", mark: against(load[1], limit, limit / 10), fault: "is ${show_load(load[1])} on ${found.cpus} CPUs", ..reading })
+            }
+            .Units => {
+                for (manager, user, title) in [(found.system.clone(), false, "systemd"), (found.user.clone(), true, "systemd of this user")] {
+                    match manager {
+                        .Absent => {}
+                        .Silent { why } => out.push(Reading { key: if user { "user_units" } else { "units" }, title: title.clone(), mark: .Bad, fault: "does not answer: $why", ..reading.clone() })
+                        .Answered { failed } => for u in failed {
+                            let key = Target.Unit { name: u.id.clone(), user }.name()
+                            if !names.contains(key) { out.push(Reading { key, title: plain(u.id), mark: .Bad, fault: u.fault(), ..reading.clone() }) }
+                        }
+                    }
+                }
+            }
+            .Unit { name, .. } => {
+                let fault: str = match found.units.get_view(w.name) {
+                    .Some(.Ok(unit)) => unit.fault()
+                    .Some(.Err(why)) => "cannot be checked: $why"
+                    .None => continue
+                }
+                out.push(Reading { title: plain(name), mark: if fault.is_empty() { .Good } else { .Bad }, fault, ..reading })
+            }
+            .Web { url } => if found.pages.get_view(url) is .Some(page) {
+                let title = plain(show_address(url))
+                out.push(Reading { title: title.clone(), mark: if page.fault.is_empty() { .Good } else { .Bad }, fault: page.fault.clone(), ..reading.clone() })
+                if url.starts_with("https:") {
+                    let left = page.expires.saturating_sub(now)
+                    let mark: Mark = if page.expires == 0 { .Unknown } else if left < CERTIFICATE_DAYS * 86_400 { .Bad } else { .Good }
+                    out.push(Reading { key: "certificate:$url", title: "The certificate of $title", mark, fault: "ends in ${show_time(left)}", ..reading })
+                }
+            }
+            .Reboot => {}
+        }
+    }
+    out
+}
+
+priv fn disk_reading(w: Watch, key: str, d: Disk) -> Reading {
+    Reading {
+        watch: w.name.clone()
+        key: key.clone()
+        title: "Disk ${plain(d.path)}"
+        mark: against(d.percent(), w.limit, MARGIN)
+        fault: "is ${d.percent()}% full, ${show_size(d.free)} free"
+    }
+}
+
+pub fn show_load(hundredths: u64) -> str { "${hundredths / 100}.${hundredths % 100 / 10}${hundredths % 10}" }
+
+/// An address as a person writes it.
+pub fn show_address(url: str) -> str {
+    let short = if url.starts_with("https://") { url.replace("https://", "") } else { url.clone() }
+    let slashes: u64 = 0
+    let path: view str = short.replace("http://", "")
+    for c in path.chars() { if c == '/' { slashes += 1 } }
+    if slashes == 1 && short.ends_with("/") {
+        let bare: view str = short[..short.len() - 1]
+        return bare.to_owned()
+    }
+    one_line(short, 80)
+}
