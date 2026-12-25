@@ -1,0 +1,57 @@
+namespace remind
+
+priv fn sample(id: u64, at: Moment, repeat: Repeat = .Once, task: bool = false) -> Entry {
+    Entry { id, task, text: "say \"hi\"\nñ 🙂", at, repeat }
+}
+
+test "a book reads back as it was" {
+    verify.property(seed: 41, trials: 200) { mut t =>
+        let book = Book { next_id: t.draw<u64>() }
+        for _ in 0..t.pick(5) {
+            let at: Moment = if t.pick(2) == 0 { .Instant(t.pick(4_000_000_000).to_i64()) } else { .OnWall(Wall { day: t.pick(80_000).to_i64(), minute: t.pick(1_440).to_i64() }) }
+            let entry = sample(t.pick(1_000), at, draw_repeat(mut t), t.pick(2) == 1)
+            entry.text = std.text.from_utf8_lossy(t.bytes(30))
+            book.entries.push(entry)
+        }
+        (try read_book(write_book(book))).ok() == .Some(book)
+    }
+}
+
+test "what is saved can be read by a person" {
+    let book = Book {}
+    let _ = book.add(false, "Call mum", .OnWall(Wall { day: 20_819, minute: 540 }), .Weekdays(1))?
+    assert write_book(book) == r#"{"next_id":2,"entries":[{"id":1,"task":false,"text":"Call mum","at":"2027-01-01 09:00","repeat":"Mon"}]}"#
+}
+
+test "a damaged book is refused, not emptied" {
+    for text in ["", "{}", "{\"next_id\":1,\"entries\":[", r#"{"next_id":1,"entries":[{"id":1,"task":false,"text":"a","at":"soon","repeat":""}]}"#, r#"{"next_id":1,"entries":[{"id":1,"task":false,"text":"a","at":"@1","repeat":"monthly 0"}]}"#] {
+        assert (try read_book(text)) is .Err(_)
+    }
+}
+
+test "the one that waited longest goes first, and numbers are not used again" {
+    let utc = Zone { name: "UTC", rules: time.TimeZone.utc() }
+    let book = Book {}
+    let _ = book.add(false, "a", .Instant(300), .Once)?
+    let _ = book.add(false, "b", .Instant(200), .Minutes(1))?
+    let _ = book.add(true, "c", .Instant(100), .Once)?
+    assert book.due(false, [], utc, 199) is .None
+    assert book.due(false, [], utc, 500) == .Some(Job { id: 2, due: 200 })
+    assert book.due(false, [2], utc, 500) == .Some(Job { id: 1, due: 300 })
+    assert book.due(true, [], utc, 500) == .Some(Job { id: 3, due: 100 })
+    // Five times went by while the machine was off, and they count as one.
+    book.settle(Job { id: 2, due: 200 }, utc, 500)
+    assert book.due(false, [1], utc, 559) is .None && book.due(false, [1], utc, 560) == .Some(Job { id: 2, due: 560 })
+    // A second time for the same job changes nothing.
+    book.settle(Job { id: 2, due: 200 }, utc, 700)
+    assert book.due(false, [1], utc, 700) == .Some(Job { id: 2, due: 560 })
+    book.settle(Job { id: 3, due: 100 }, utc, 500)
+    assert book.find(3) is .None
+    assert book.add(false, "d", .Instant(1), .Once)?.id == 4
+}
+
+test "a full book says so" {
+    let book = Book {}
+    for _ in 0..MAX_ENTRIES { let _ = book.add(false, "a", .Instant(1), .Once)? }
+    assert (try book.add(false, "a", .Instant(1), .Once)) is .Err(e) && e.message.contains("Remove some")
+}

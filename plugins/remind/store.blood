@@ -1,0 +1,119 @@
+/// The files and the programs the plugin uses. Tools, commands and ticks run at the same time, each in
+/// its own process, so the book is read and saved under a lock.
+namespace remind
+
+priv const BOOK_FILE: str = "reminders.json"
+priv const LOCAL_TIME: str = "/etc/localtime"
+priv const ZONE_FOLDER: str = "zoneinfo/"
+
+/// `bbot send` needs less than this unless Telegram makes it wait, and a tick has 60 seconds.
+priv const SEND_NS: u64 = 40_000_000_000
+
+priv fn data_path(ctx: sdk.Context, name: str) -> str fails { Wrong } {
+    ctx.data_path(name) catch { e => fail Wrong { message: e.message } }
+}
+
+priv fn load_book(path: str) -> Book needs { std.sys.Fs } fails { Wrong } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return Book {} }
+            fail Wrong { message: "could not read $path: $kind" }
+        }
+        std.Malformed { .. } => fail Wrong { message: "$path is damaged: it is not UTF-8. Nothing was changed" }
+    }
+    // An empty book in its place would lose what is still readable in there.
+    read_book(text) catch { e => fail Wrong { message: "$path is damaged: ${e.message}. Repair it or delete it. Nothing was changed" } }
+}
+
+/// Replaces the book in one step, so that a crash leaves the old one or the new one. The name of the
+/// temporary file is fixed, which the lock allows: a killed process leaves one file at most.
+priv fn save_book(path: str, book: Book) needs { std.sys.Fs } fails { Wrong } {
+    let tmp = "$path.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, write_book(book))?
+        // Before the rename, or a power cut could leave an empty file.
+        std.sys.Fs.sync(fd, .Ordered)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Wrong { message: "could not save $path: $kind" }
+    }
+}
+
+pub fn current_book(ctx: sdk.Context) -> Book needs { std.sys.Fs } fails { Wrong } {
+    load_book(data_path(ctx, BOOK_FILE)?)?
+}
+
+/// Reads the book, changes it and saves it, with nobody else in between.
+pub fn change_book<T>(ctx: sdk.Context, change: (mut Book) -> T fails E) -> T needs { std.sys.Fs } fails { Wrong, E } {
+    let path = data_path(ctx, BOOK_FILE)?
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail Wrong { message: "could not lock $path: ${e.kind}" } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let book = load_book(path)?
+    let result = change(mut book)?
+    save_book(path, book)?
+    result
+}
+
+/// Held for a whole tick. After a restart of bbot the tick of the one before may still be at work, and
+/// both would send the same reminder.
+pub fn tick_lock(ctx: sdk.Context) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { Wrong } {
+    let path = data_path(ctx, "tick")?
+    std.sys.Fs.try_lock_path(path) catch { e => fail Wrong { message: "could not lock $path: ${e.kind}" } }
+}
+
+/// What `bbot plugin config` saved. There is no file until something is set.
+pub fn read_config(path: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => "{}"
+        _ => fail Wrong { message: "could not read $path" }
+    }
+}
+
+pub fn now_seconds() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.time.wall_ns(), 1_000_000_000) }
+
+pub fn find_zone(ctx: sdk.Context) -> Zone needs { std.sys.Fs } fails { Wrong } {
+    let config = ctx.config_value() catch { e => fail Wrong { message: e.message } }
+    let name = match config.get_view("timezone") { .Some(value) => (value.as_str() ?? "").trim(), .None => "" }
+    if name.is_empty() { server_zone()? } else { named_zone(move name)? }
+}
+
+priv fn named_zone(move name: str) -> Zone needs { std.sys.Fs } fails { Wrong } {
+    // Works on a machine without time zone data.
+    if name == "UTC" { return Zone { name, rules: time.TimeZone.utc() } }
+    let rules = time.load_system(name) catch {
+        _ => {
+            if !(std.sys.Fs.exists(time.DEFAULT_ZONEINFO_DIR) ?? false) {
+                fail Wrong { message: "this machine has no time zone data. Install the package tzdata" }
+            }
+            fail Wrong { message: "the setting `timezone` is \"${clip(name, 60)}\", which is not a time zone. Set a name such as Europe/Madrid: echo 'Europe/Madrid' | bbot plugin config remind set timezone" }
+        }
+    }
+    Zone { name, rules }
+}
+
+/// The variable TZ is left out on purpose: the shell of an agent and the service of bbot can have
+/// different ones, and then a reminder would be set in one zone and sent in another.
+priv fn server_zone() -> Zone needs { std.sys.Fs } fails { Wrong } {
+    let path = std.sys.Fs.resolve(LOCAL_TIME) ?? LOCAL_TIME
+    let rules = try { time.TimeZone.parse(std.sys.Fs.read_regular_bounded(path, time.MAX_TZIF_BYTES)?)? } catch {
+        // What the C library does without that file.
+        std.sys.IoError { kind: .NotFound, .. } => return Zone { name: "UTC", rules: time.TimeZone.utc(), chosen: false }
+        _ => fail Wrong { message: "could not read the server's time zone from $LOCAL_TIME. Set one: echo 'Europe/Madrid' | bbot plugin config remind set timezone" }
+    }
+    let name = match (try std.text.rsplit_once(path, ZONE_FOLDER)).ok() { .Some(pair) => pair.after, .None => "local time" }
+    Zone { name, rules, chosen: false }
+}
+
+/// Gives the owner a message and says whether Telegram took it.
+pub fn send_message(ctx: sdk.Context, text: str) needs { std.sys.Process } fails { Wrong } {
+    let cmd = std.sys.command(ctx.bbot_bin)
+    std.sys.arg(mut cmd, "send")
+    std.sys.arg(mut cmd, text)
+    cmd.timeout_ns = SEND_NS
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail Wrong { message: "${ctx.bbot_bin}: $kind" }
+        std.sys.Nonzero { output } => fail Wrong { message: clip(output.stderr.trim(), 200) }
+    }
+}

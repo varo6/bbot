@@ -1,0 +1,73 @@
+/// The order in which a tick does things, which decides what a crash can cost.
+///
+/// A **reminder** is sent first and marked as done second. `bbot send` ends well only after Telegram
+/// took the message, so a reminder is never lost. If the plugin dies in between, the next tick sends
+/// it once more.
+///
+/// A **task** is answered with `ask` first and marked as done second. bbot uses an answer only if the
+/// plugin ends well, which is after the mark, so a task never runs twice. If the plugin dies before
+/// the mark, nothing ran and the next tick starts it. If the plugin, bbot or the machine dies after
+/// the mark and before the agent starts, that run is lost.
+namespace remind
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Act {
+    /// Look for the reminder or the task that has waited longest.
+    Find { task: bool }
+    /// Save the book as it is. A full disk has to show up before the message leaves: a reminder that
+    /// cannot be marked as done would be sent on every tick.
+    Rehearse
+    Send { job: Job }
+    Settle { job: Job }
+    /// Write the answer for bbot, with a task or without one. There is one per tick.
+    Answer { job: Option<Job> }
+    End
+}
+
+/// How the last act went. A tick that cannot answer or settle must end badly, and gets no further.
+@derive(Copy, Eq, Hash, Show)
+pub enum Heard {
+    Found { job: Option<Job> }
+    Done
+    Failed
+}
+
+@derive(Eq, Hash, Show)
+pub struct Round {
+    pub act: Act = .Find { task: false }
+    /// The reminder being sent.
+    pub job: Option<Job> = .None
+    /// Reminders this tick already tried. One that Telegram refuses must not hold up the others.
+    pub tried: Vec<u64> = []
+}
+
+pub fn Round.next(mut r: Round, heard: Heard) {
+    r.act = match r.act {
+        .Find { task: false } => match heard {
+            .Found { job: .Some(job) } => {
+                r.job = .Some(job)
+                r.tried.push(job.id)
+                .Rehearse
+            }
+            _ => .Find { task: true }
+        }
+        .Rehearse => match (heard, r.job) {
+            (.Done, .Some(job)) => .Send { job }
+            // Nothing can be marked as done, so a task must not start either.
+            _ => .Answer { job: .None }
+        }
+        .Send { job } => if heard is .Done { .Settle { job } } else { .Find { task: false } }
+        .Find { task: true } => .Answer { job: match heard { .Found { job } => job, _ => .None } }
+        .Answer { job: .Some(job) } => {
+            r.job = .None
+            .Settle { job }
+        }
+        .Settle { .. } => if r.job is .Some(_) {
+            r.job = .None
+            .Find { task: false }
+        } else {
+            .End
+        }
+        .Answer { job: .None } | .End => .End
+    }
+}

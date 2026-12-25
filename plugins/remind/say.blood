@@ -1,0 +1,71 @@
+/// Everything the plugin says. Fixed texts are in English, and what the owner wrote stays as it is.
+namespace remind
+
+/// A tick can be some seconds late, and more when several things are due at once. That is not worth
+/// a word.
+priv const LATE_SECONDS: i64 = 120
+
+/// How much of a text fits in a list on a phone.
+priv const PHONE_TEXT: u64 = 160
+
+priv fn kind_of(e: Entry) -> str { if e.task { "Task" } else { "Reminder" } }
+
+pub fn reminder_message(e: Entry, job: Job, zone: Zone, now: i64) -> str {
+    if now - job.due < LATE_SECONDS { return "⏰ ${e.text}" }
+    "⏰ ${e.text}\n\n_Late: this was for ${say_time(zone, job.due)}._"
+}
+
+/// What the agent is asked to do. bbot may join it with other messages of the owner, so it says where
+/// it comes from.
+pub fn task_prompt(e: Entry, job: Job, zone: Zone, now: i64) -> str {
+    let late = if now - job.due < LATE_SECONDS { "" } else { " It is late: now it is ${say_time(zone, now)}." }
+    "[Scheduled task ${e.id}, which I set for ${say_time(zone, job.due)}.$late Do it now and give me the result.]\n\n${e.text}"
+}
+
+/// Which time zone was used, and how to change it if nobody chose it.
+priv fn say_zone(zone: Zone) -> str {
+    if zone.chosen { return "Time zone: ${zone.name}." }
+    "Time zone: ${zone.name}, the server's, because `timezone` is not set. If the owner lives in another one, set it and these times move to it: echo 'Europe/Madrid' | bbot plugin config remind set timezone"
+}
+
+priv fn say_when(e: Entry, zone: Zone, now: i64) -> str {
+    let due = zone.instant(e.at)
+    let out = "${say_time(zone, due)}, ${say_wait(zone, now, due)}"
+    if !(e.repeat is .Once) { out.push(", ${say_repeat(e.repeat)}") }
+    out
+}
+
+/// For the agent, which has to tell the owner the exact time.
+pub fn added(e: Entry, zone: Zone, now: i64) -> str {
+    "${kind_of(e)} ${e.id} is set for ${say_when(e, zone, now)}.\nNow it is ${say_time(zone, now)}. ${say_zone(zone)}"
+}
+
+/// Complete, so that it can be set again.
+pub fn removed(e: Entry, zone: Zone, now: i64) -> str {
+    "Removed ${std.text.ascii_lower_str(kind_of(e))} ${e.id} (${say_when(e, zone, now)}): ${e.text}"
+}
+
+priv fn by_time(book: Book, zone: Zone) -> Vec<Entry> {
+    let entries = book.entries.clone()
+    entries.sort_by { a, b => zone.instant(a.at).cmp(zone.instant(b.at)) }
+    entries
+}
+
+pub fn list_for_agent(book: Book, zone: Zone, now: i64) -> str {
+    let out = "Now it is ${say_time(zone, now)}. ${say_zone(zone)}\n"
+    if book.entries.is_empty() { out.push("Nothing is pending.") }
+    for e in by_time(book, zone) { out.push("\n${e.id}. ${kind_of(e)}, ${say_when(e, zone, now)}: ${e.text}") }
+    out
+}
+
+pub fn list_for_owner(book: Book, zone: Zone, now: i64) -> str {
+    if book.entries.is_empty() { return "Nothing is pending. Ask me to remind you of something, or to do something at a certain time." }
+    let out = ""
+    for e in by_time(book, zone) {
+        let text = clip(std.text.join(std.text.split_whitespace(e.text), " "), PHONE_TEXT)
+        out.push("${if e.task { "🤖" } else { "⏰" }} **${e.id}** $text\n${say_when(e, zone, now)}\n\n")
+    }
+    out.push("Remove one with `/reminders remove ${by_time(book, zone)[0].id}`.")
+    if !zone.chosen { out.push(" Times are in ${zone.name}, the server's zone. Tell me where you live to change it.") }
+    out
+}

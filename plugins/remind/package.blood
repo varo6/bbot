@@ -1,0 +1,13 @@
+Package {
+    name: "remind"
+    entry: "remind.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "sdk", source: .Git { url: "https://github.com/varo6/bbot.git", tag: "v0.1.1", path: "sdk" } }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Process]
+}

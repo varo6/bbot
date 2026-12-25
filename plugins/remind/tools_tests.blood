@@ -1,0 +1,114 @@
+/// The tools and the command, on a disk in memory and with the clock at [[NOW]].
+namespace remind
+
+priv fn at_now() needs { std.sys.Fs, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    std.sys.Clock.Test.advance(std.time.seconds(NOW))
+    std.sys.Fs.make_dir_all("/data")?
+}
+
+/// UTC needs no files, so it is the zone of these tests.
+priv fn context(config: str = r#"{"timezone":"UTC"}"#) -> sdk.Context { sdk.Context.for_test(config) }
+
+priv fn call(name: str, input: str, config: str = r#"{"timezone":"UTC"}"#) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { run_tool(context(config), name, sdk.Input.from_json(input)?)? } catch {
+        Wrong { message } => "error: $message"
+        sdk.Error { message } => "error: $message"
+    }
+}
+
+priv fn command(text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { run_command(context(), text)? } catch { e => "error: ${e.message}" }
+}
+
+test "add, list and remove" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        at_now()?
+        std.test.assert_eq("add", call("add_reminder", r#"{"text":"Llamar a mamá","when":"tomorrow 09:00"}"#), "Reminder 1 is set for Sat 26 Dec 2026, 09:00 UTC, in 23 h 28 min.\nNow it is Fri 25 Dec 2026, 09:31 UTC. Time zone: UTC.")
+        std.test.assert_eq("task", call("add_task", r#"{"text":"summarise my mail","when":"08:00","repeat":"weekdays"}"#), "Task 2 is set for Mon 28 Dec 2026, 08:00 UTC, in 3 days, every Mon, Tue, Wed, Thu, Fri.\nNow it is Fri 25 Dec 2026, 09:31 UTC. Time zone: UTC.")
+        std.test.assert_eq("wait", call("add_reminder", r#"{"text":"tea","when":"in 5 minutes","repeat":null}"#), "Reminder 3 is set for Fri 25 Dec 2026, 09:36 UTC, in 5 min.\nNow it is Fri 25 Dec 2026, 09:31 UTC. Time zone: UTC.")
+        std.test.assert_eq("list", call("list", "{}"), """
+Now it is Fri 25 Dec 2026, 09:31 UTC. Time zone: UTC.
+
+3. Reminder, Fri 25 Dec 2026, 09:36 UTC, in 5 min: tea
+1. Reminder, Sat 26 Dec 2026, 09:00 UTC, in 23 h 28 min: Llamar a mamá
+2. Task, Mon 28 Dec 2026, 08:00 UTC, in 3 days, every Mon, Tue, Wed, Thu, Fri: summarise my mail
+""".trim())
+        std.test.assert_eq("phone", command(""), """
+⏰ **3** tea
+Fri 25 Dec 2026, 09:36 UTC, in 5 min
+
+⏰ **1** Llamar a mamá
+Sat 26 Dec 2026, 09:00 UTC, in 23 h 28 min
+
+🤖 **2** summarise my mail
+Mon 28 Dec 2026, 08:00 UTC, in 3 days, every Mon, Tue, Wed, Thu, Fri
+
+Remove one with `/reminders remove 3`.
+""".trim())
+        assert command("remove 3") == "Removed reminder 3 (Fri 25 Dec 2026, 09:36 UTC, in 5 min): tea"
+        assert call("remove", r#"{"id":"2"}"#).starts_with("Removed task 2 (")
+        assert call("remove", r#"{"id":1}"#).starts_with("Removed reminder 1 (")
+        assert call("remove", r#"{"id":1}"#).contains("there is no reminder or task 1")
+        assert command("").starts_with("Nothing is pending")
+        assert call("add_reminder", r#"{"text":"x","when":"09:00"}"#).starts_with("Reminder 4 ")
+    }
+}
+
+test "mistakes say what to do and save nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        at_now()?
+        for (name, input, want) in [
+            ("add_reminder", r#"{"when":"09:00"}"#, "`text` is missing")
+            ("add_reminder", r#"{"text":"x"}"#, "`when` is missing")
+            ("add_reminder", r#"{"text":"x","when":"today 09:00"}"#, "is in the past. Now it is Fri 25 Dec 2026, 09:31 UTC")
+            ("add_reminder", r#"{"text":"x","when":"soon"}"#, "Now it is Fri 25 Dec 2026, 09:31 UTC")
+            ("add_reminder", r#"{"text":"x","when":"09:00","every":"daily"}"#, "there is no field \"every\". Use text, when, repeat")
+            ("add_reminder", r#"{"text":"x","when":"09:00","repeat":"yearly"}"#, "monthly 15")
+            ("add_task", r#"{"text":"x","repeat":"1 minute"}"#, "more often than every 5 minutes")
+            ("remove", "{}", "give the number")
+            ("remove", r#"{"id":-1}"#, "give the number")
+        ] {
+            let said = call(name, input)
+            assert said.starts_with("error: ") && said.contains(want)
+        }
+        assert command("delete everything").contains("/reminders remove 3")
+        assert !std.sys.Fs.exists("/data/reminders.json")?
+    }
+}
+
+test "without a setting the answer says whose zone it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        at_now()?
+        let said = call("add_reminder", r#"{"text":"x","when":"10:00"}"#, "{}")
+        assert said.contains("Time zone: UTC, the server's") && said.contains("bbot plugin config remind set timezone")
+        assert call("list", "{}", r#"{"timezone":"Madrid"}"#).starts_with("error: ")
+        assert call("list", "{}", "{").starts_with("error: ")
+    }
+}
+
+test "a damaged file stays as it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        at_now()?
+        std.sys.write_text("/data/reminders.json", "{\"next_id\":")?
+        assert call("add_reminder", r#"{"text":"x","when":"10:00"}"#).contains("is damaged")
+        assert std.sys.Fs.read_text("/data/reminders.json")? == "{\"next_id\":"
+    }
+}
+
+test "control characters do not get through" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        at_now()?
+        let _ = call("add_reminder", r#"{"text":" a\u0000b\u001b[1m\nc ","when":"10:00"}"#)
+        assert current_book(context())?.entries[0].text == "ab[1m\nc"
+    }
+}
+
+test "what the owner and the agent get when the time comes" {
+    let madrid = test_zone("Europe/Madrid")?
+    let entry = Entry { id: 7, task: true, text: "Resume mi correo", at: .Instant(NOW), repeat: .Once }
+    let job = Job { id: 7, due: NOW }
+    assert reminder_message(entry, job, madrid, NOW + 60) == "⏰ Resume mi correo"
+    assert reminder_message(entry, job, madrid, NOW + 7_200) == "⏰ Resume mi correo\n\n_Late: this was for Fri 25 Dec 2026, 10:31 CET._"
+    assert task_prompt(entry, job, madrid, NOW) == "[Scheduled task 7, which I set for Fri 25 Dec 2026, 10:31 CET. Do it now and give me the result.]\n\nResume mi correo"
+    assert task_prompt(entry, job, madrid, NOW + 7_200).contains(" It is late: now it is Fri 25 Dec 2026, 12:31 CET. Do it now")
+}

@@ -1,0 +1,110 @@
+namespace remind
+
+/// A new message is not started later than this in a tick, which has 60 seconds with everything.
+priv const LAST_SEND_NS: u64 = 10_000_000_000
+
+/// A phone or Telegram can be out of reach for a while. A failure is worth a message when a reminder
+/// has waited this long for it.
+priv const QUIET_SECONDS: i64 = 600
+
+priv fn answer(ctx: sdk.Context, request: sdk.Request) -> sdk.Reply needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        match request.kind {
+            .Command => sdk.Reply.text(run_command(ctx, request.text)?)
+            .Tool => sdk.Reply.text(run_tool(ctx, request.name, request.input)?)
+            .Check | .Tick => sdk.Reply.ok()
+        }
+    } catch { e => sdk.Reply.err(e.message) }
+}
+
+priv fn say(reply: sdk.Reply) needs { std.sys.Stdio } fails { Wrong } {
+    std.sys.Stdio.write_out("${sdk.encode_reply(reply)}\n") catch { e => fail Wrong { message: "could not answer: ${e.kind}" } }
+}
+
+/// Carries out what [[Round]] says. A failure while answering or settling ends the process badly, and
+/// then bbot does not use the answer.
+priv fn work(ctx: sdk.Context, zone: Zone) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    let started = std.sys.Clock.now()
+    let now = now_seconds()
+    let round = Round {}
+    let fault = ""
+    while true {
+        let heard: Heard = match round.act {
+            .Find { task } => {
+                let late = !task && std.sys.Clock.now() - started > LAST_SEND_NS
+                .Found { job: if late { .None } else { current_book(ctx)?.due(task, round.tried, zone, now) } }
+            }
+            .Rehearse => try {
+                change_book(ctx) { mut _book => () }?
+                .Done
+            } catch {
+                e => {
+                    fault = e.message
+                    .Failed
+                }
+            }
+            .Send { job } => match current_book(ctx)?.find(job.id) {
+                .Some(entry) => try {
+                    send_message(ctx, reminder_message(entry, job, zone, now))?
+                    .Done
+                } catch {
+                    e => {
+                        if now - job.due > QUIET_SECONDS { fault = "could not send reminder ${job.id}, and I keep trying: ${e.message}" }
+                        .Failed
+                    }
+                }
+                // Removed a moment ago.
+                .None => .Failed
+            }
+            .Settle { job } => {
+                change_book(ctx) { mut book => book.settle(job, zone, now) }?
+                .Done
+            }
+            .Answer { job } => {
+                let reply = sdk.Reply.err(fault)
+                if job is .Some(j) && current_book(ctx)?.find(j.id) is .Some(entry) { reply.ask = task_prompt(entry, j, zone, now) }
+                say(reply)?
+                .Done
+            }
+            .End => return
+        }
+        round.next(heard)
+    }
+}
+
+priv fn tick(ctx: sdk.Context) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    let ready: Option<Zone> = try {
+        if current_book(ctx)?.entries.is_empty() { .None } else { .Some(find_zone(ctx)?) }
+    } catch { e => return say(sdk.Reply.err(e.message))? }
+    let .Some(zone) = ready else { return say(sdk.Reply.ok())? }
+    let .Some(lock) = tick_lock(ctx)? else { return say(sdk.Reply.ok())? }
+    defer std.sys.Fs.Lock.release(move lock)
+    work(ctx, zone)?
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    let config_path = std.sys.Env.var("BBOT_PLUGIN_CONFIG") ?? ""
+    let ctx = sdk.Context {
+        config_json: read_config(config_path)?,
+        config_path,
+        data_dir: std.sys.Env.var("BBOT_PLUGIN_DATA") ?? "",
+        bbot_bin: std.sys.Env.var("BBOT_BIN") ?? "bbot",
+    }
+    let raw = std.sys.Stdio.read_all_bytes(sdk.MAX_REQUEST_BYTES) catch { e => fail Wrong { message: "could not read the request: ${e.kind}" } }
+    let request = sdk.decode_request_bytes(raw) catch { e => return say(sdk.Reply.err(e.message))? }
+    if request.kind is .Tick { tick(ctx)? } else { say(answer(ctx, request))? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run()?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("remind: ${e.message}")
+                1
+            }
+        }
+    }
+}
