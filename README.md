@@ -31,7 +31,7 @@ systemctl --user enable --now bbot
 loginctl enable-linger   # keep it running after you log out
 ```
 
-The installer checks the download against its SHA-256, puts the program in `~/.bbot/bin`, links it from `~/.local/bin` and writes a systemd user service.
+The installer checks the download against its SHA-256, puts the program in `~/.bbot/bin`, links it from `~/.local/bin` and writes a systemd user service. The service looks for agents in the `PATH` you had at that moment, so run the installer again if you install one somewhere new.
 
 ## Use
 
