@@ -83,7 +83,7 @@ If you give `bbot setup --channel ID` a channel where the bot is an administrato
 ```sh
 blood pkg fetch
 blood test && blood check && blood lint
-blood build app.main --release -o bbot
+blood build app.main --release --opt z -o bbot
 ```
 
 [docs/architecture.md](docs/architecture.md) explains how it is put together: a pure `core` with exhaustively checked state machines, and a thin `app` around it. [docs/releasing.md](docs/releasing.md) covers releases.

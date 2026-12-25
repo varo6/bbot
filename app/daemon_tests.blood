@@ -292,3 +292,27 @@ test "after an update the daemon says so and ends, whatever Telegram told the po
         assert std.sys.Fs.read_text(std.path.join(home, "bbot"))?.contains("9.0.0")
     }
 }
+
+test "a damaged plugin is reported as damaged, and a button brings its previous version back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let src = std.path.join(dir.path(), "src")
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"echo","version":"1.0","run":["sh","-c","cat >/dev/null; echo '{}'"]}"#)?
+        let r = rig(dir.path())
+        let _ = r.d.store.install(src) catch { _ => { assert false; return r.close() } }
+        let _ = r.d.store.install(src) catch { _ => { assert false; return r.close() } }
+        r.message(1, "/plugins")
+        let broken = try std.sys.write_text(std.path.join(dir.path(), "plugins/echo/versions/2/plugin.json"), "{")
+        assert broken is .Ok(_)
+
+        r.message(2, "/plugins")
+        assert r.d.plugins.is_empty()
+        let told = r.sent()
+        assert told.contains("is damaged") && !told.contains("was removed")
+        r.press(3, "undo:echo:0")
+        assert r.d.plugins.len() == 1 && r.d.plugins[0].active_version == 1
+        r.close()
+    }
+}

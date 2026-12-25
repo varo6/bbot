@@ -105,12 +105,18 @@ pub fn doctor(store: PluginStore)
     for tool in ["blood", "clang"] {
         if std.sys.which(tool, .AllowScripts) is .None { print("- $tool is not on PATH: plugins written in Blood cannot be built") }
     }
-    let plugins = try store.list()
+    let plugins = try store.survey()
     match plugins {
-        .Ok(installed) => for p in installed {
-            let missing = missing_settings(store, p) ?? []
-            if missing.is_empty() { print("✓ plugin ${p.name} ${p.manifest.version}") } else {
-                print("✗ plugin ${p.name} needs: ${std.text.join(missing, ", ")}")
+        .Ok(seen) => {
+            for p in seen.plugins {
+                let missing = missing_settings(store, p) ?? []
+                if missing.is_empty() { print("✓ plugin ${p.name} ${p.manifest.version}") } else {
+                    print("✗ plugin ${p.name} needs: ${std.text.join(missing, ", ")}")
+                    bad += 1
+                }
+            }
+            for p in seen.damaged {
+                print("✗ plugin ${p.name} is damaged: ${p.reason}")
                 bad += 1
             }
         }

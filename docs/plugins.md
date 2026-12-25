@@ -22,7 +22,7 @@ bbot runs one process per event, writes one JSON object to stdin, reads one JSON
   "version": "0.1.0",
   "description": "Weather by city",
   "run": ["./weather"],
-  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood build -o weather"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o weather"],
   "test": ["blood", "test"],
   "commands": [
     { "name": "weather", "description": "Forecast for a city" }
@@ -108,7 +108,7 @@ Package {
   "version": "0.1.0",
   "description": "hello plugin for bbot",
   "run": ["./hello"],
-  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood build -o hello"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o hello"],
   "test": ["blood", "test"],
   "commands": [
     { "name": "hello", "description": "Greet a person" }

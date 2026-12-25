@@ -170,7 +170,11 @@ priv fn plugin_command(store: PluginStore, args: Vec<str>)
                 let missing = missing_settings(store, p)?
                 if !missing.is_empty() { print("It still needs these settings: ${std.text.join(missing, ", ")}") }
             }
-            "list" => for p in store.list()? { print("${p.name} ${p.manifest.version}  ${p.manifest.description}") }
+            "list" => {
+                let seen = store.survey()?
+                for p in seen.plugins { print("${p.name} ${p.manifest.version}  ${p.manifest.description}") }
+                for p in seen.damaged { print("${p.name} is damaged: ${p.reason}") }
+            }
             "remove" => {
                 store.remove(name)?
                 print("Removed $name")
@@ -189,7 +193,7 @@ priv fn plugin_command(store: PluginStore, args: Vec<str>)
 }
 
 priv fn plugin_config(store: PluginStore, name: str, action: str, key: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio }
     fails { Failure, PluginError }
 {
     match action {

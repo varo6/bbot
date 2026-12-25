@@ -411,7 +411,8 @@ priv fn Daemon.run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.
 /// Notices plugins that appeared, changed or went away since the last look, whoever did it, and tells
 /// the owner with a way back.
 priv fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let now = d.store.list() catch { e => return log("could not list plugins: $e") }
+    let seen = d.store.survey() catch { e => return log("could not list plugins: $e") }
+    let now = seen.plugins
     let changed = false
     for p in now {
         let before: Option<u64> = .None
@@ -428,7 +429,11 @@ priv fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, 
     for o in d.plugins {
         if now.any({ p => p.name == o.name }) { continue }
         changed = true
-        d.say(at, "🗑 Plugin **${o.name}** was removed.")
+        let reason: Option<str> = .None
+        for p in seen.damaged { if p.name == o.name { reason = .Some(p.reason.clone()) } }
+        if reason is .Some(why) {
+            d.say(at, "⚠️ Plugin **${o.name}** is damaged and off: $why", [[repair_button(o.name)]])
+        } else { d.say(at, "🗑 Plugin **${o.name}** was removed.") }
     }
     d.plugins = now
     if !changed { return }
@@ -441,8 +446,13 @@ priv fn undo_button(p: InstalledPlugin) -> core.InlineButton {
     core.InlineButton { text: "Undo", callback_data: "undo:${p.name}:${p.active_version}" }
 }
 
+/// A damaged plugin has no version to compare with, so the button carries none.
+priv fn repair_button(name: str) -> core.InlineButton {
+    core.InlineButton { text: "Go back to the previous version of $name", callback_data: "undo:$name:0" }
+}
+
 priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     match move event {
         .Incoming { update, file } => {
@@ -630,7 +640,7 @@ priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, comman
 }
 
 priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     d.outbox.push(.Pressed { callback: update.callback_id.clone() })
     let at = Place { chat: update.chat_id, thread: update.thread_id }
@@ -709,7 +719,9 @@ priv fn Daemon.set_folder(mut d: Daemon, q: Queues, chat: u64, at: Place, path: 
 
 priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.refresh_plugins(at)
-    if d.plugins.is_empty() { return d.say(at, "No plugins yet. Ask for a feature and I will write one.") }
+    let damaged: Vec<DamagedPlugin> = []
+    if (try d.store.survey()) is .Ok(seen) { damaged = seen.damaged }
+    if d.plugins.is_empty() && damaged.is_empty() { return d.say(at, "No plugins yet. Ask for a feature and I will write one.") }
     let text = "**Plugins**"
     let buttons: Vec<Vec<core.InlineButton>> = []
     for p in d.plugins {
@@ -718,14 +730,23 @@ priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std
             buttons.push([core.InlineButton { text: "Undo ${p.name} ${p.manifest.version}", callback_data: undo_button(p).callback_data }])
         }
     }
+    for p in damaged {
+        text.push("\n- ⚠️ **${p.name}** is damaged: ${p.reason}")
+        buttons.push([repair_button(p.name)])
+    }
     d.say(at, text, buttons)
 }
 
 priv fn Daemon.undo(mut d: Daemon, at: Place, name: str, version: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     let failed: Option<PluginError> = try {
-        let plugin = d.store.get(name)?
+        let found = try d.store.get(name)
+        if found is .Err(.Damaged { .. }) {
+            let _ = d.store.rollback(name)?
+            return d.refresh_plugins(at)
+        }
+        let plugin = found?
         if "${plugin.active_version}" != version {
             return d.say(at, "**$name** has changed since then. See /plugins.")
         }

@@ -1028,7 +1028,7 @@ Package {
   "version": "0.1.0",
   "description": "${name} plugin for bbot",
   "run": ["./${name}"],
-  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood build -o ${name}"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o ${name}"],
   "test": ["blood", "test"],
   "commands": [
     { "name": "${ident}", "description": "Greet using ${name}" }

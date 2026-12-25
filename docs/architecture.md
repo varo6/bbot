@@ -35,6 +35,7 @@ state.json                  per-chat session, engine, model; Telegram offset
 bin/bbot                    the running binary; bin/bbot.previous after an update
 workspace/                  where agents run: AGENTS.md, CLAUDE.md, src/<plugin>/
 inbox/                      files sent by the owner
+plugins/.build/             where plugins are built, one at a time
 plugins/<name>/versions/<n>/   an installed build, never modified
 plugins/<name>/current         symlink to the active version
 plugins/<name>/previous        symlink to the version before it
@@ -91,7 +92,7 @@ The program runs with its version folder as the working directory and with `BBOT
 
 ### Installing
 
-`bbot plugin install DIR` copies `DIR` to a staging folder, runs `build`, runs `test`, sends a `check` event and requires a reply without an error. Only then does it move the folder to `versions/<n>` and switch `current`. Any failure leaves the active version untouched. `bbot plugin rollback NAME` switches back to `previous`.
+`bbot plugin install DIR` copies `DIR` to a build folder that all plugins share, one at a time, runs `build`, runs `test`, sends a `check` event and requires a reply without an error. Only then does it move the folder to `versions/<n>` and switch `current`. Any failure leaves the active version untouched. `bbot plugin rollback NAME` switches back to `previous`. A plugin whose files no longer load is reported as damaged and does not affect the others.
 
 ### How agents use plugins
 
