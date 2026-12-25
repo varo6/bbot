@@ -1,0 +1,102 @@
+/// The reminders and tasks that are pending, and what happens to one when its time comes.
+namespace remind
+
+/// Far more than a person has, and few enough to read and save on every tick.
+pub const MAX_ENTRIES: u64 = 200
+
+@derive(Eq, Hash, Show)
+pub struct Entry {
+    pub id: u64
+    /// A task starts the agent with `text`. A reminder only says it.
+    pub task: bool
+    pub text: str
+    pub at: Moment
+    pub repeat: Repeat
+}
+
+@derive(Eq, Hash, Show)
+pub struct Book {
+    /// Numbers are never used again, so that an old `remove 3` cannot hit something new.
+    pub next_id: u64 = 1
+    pub entries: Vec<Entry> = []
+}
+
+/// One time of one entry.
+@derive(Copy, Eq, Hash, Show)
+pub struct Job { pub id: u64, pub due: i64 }
+
+@derive(std.Json)
+priv struct SavedEntry {
+    pub id: u64
+    pub task: bool
+    pub text: str
+    pub at: str
+    pub repeat: str
+}
+
+@derive(std.Json)
+priv struct SavedBook {
+    pub next_id: u64
+    pub entries: Vec<SavedEntry>
+}
+
+pub fn write_book(book: Book) -> str {
+    let entries: Vec<SavedEntry> = []
+    for e in book.entries {
+        entries.push(SavedEntry { id: e.id, task: e.task, text: e.text.clone(), at: write_moment(e.at), repeat: write_repeat(e.repeat) })
+    }
+    std.json.encode(SavedBook { next_id: book.next_id, entries })
+}
+
+pub fn read_book(text: str) -> Book fails { Wrong } {
+    let saved = std.json.decode<SavedBook>(text) catch { e => fail Wrong { message: "$e" } }
+    let book = Book { next_id: saved.next_id }
+    for e in saved.entries {
+        let .Some(at) = read_moment(e.at) else { fail Wrong { message: "number ${e.id} has the time \"${clip(e.at, 60)}\"" } }
+        book.entries.push(Entry { id: e.id, task: e.task, text: e.text.clone(), at, repeat: parse_repeat(e.repeat)? })
+    }
+    book
+}
+
+pub fn Book.add(mut b: Book, task: bool, text: str, at: Moment, repeat: Repeat) -> Entry fails { Wrong } {
+    if b.entries.len() >= MAX_ENTRIES { fail Wrong { message: "there are already $MAX_ENTRIES pending. Remove some first: `list` shows them" } }
+    let entry = Entry { id: b.next_id, task, text: text.clone(), at, repeat }
+    b.next_id += 1
+    b.entries.push(entry.clone())
+    entry
+}
+
+pub fn Book.find(b: Book, id: u64) -> Option<Entry> {
+    for e in b.entries { if e.id == id { return .Some(e.clone()) } }
+    .None
+}
+
+pub fn Book.remove(mut b: Book, id: u64) { b.entries.retain({ e => e.id != id }) }
+
+/// The reminder or task that has waited longest, leaving out those in `tried`.
+pub fn Book.due(b: Book, task: bool, tried: [u64], zone: Zone, now: i64) -> Option<Job> {
+    let first: Option<Job> = .None
+    for e in b.entries {
+        if e.task != task || tried.any({ id => id == e.id }) { continue }
+        let due = zone.instant(e.at)
+        if due > now { continue }
+        if first is .Some(best) && best.due <= due { continue }
+        first = .Some(Job { id: e.id, due })
+    }
+    first
+}
+
+/// Marks `job` as done: the entry moves to its next time after `now`, or goes away. Repetitions that
+/// went by while the machine was off are passed over, so they count as one.
+pub fn Book.settle(mut b: Book, job: Job, zone: Zone, now: i64) {
+    for i in 0..b.entries.len() {
+        let e = b.entries[i]
+        // It may have been removed in the meantime.
+        if e.id != job.id || zone.instant(e.at) != job.due { continue }
+        match next_after(e.at, e.repeat, zone, now) {
+            .Some(next) => b.entries[i].at = next
+            .None => b.remove(job.id)
+        }
+        return
+    }
+}

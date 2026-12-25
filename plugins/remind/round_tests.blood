@@ -1,0 +1,272 @@
+/// The tick as bbot runs it, with everything that can go wrong around it. The model runs the real
+/// [[Round]] and the real [[Book]] and only stands in for the disk, Telegram and bbot.
+namespace remind
+
+/// Time goes from minute 0 to this one.
+priv const LAST_MINUTE: i64 = 2
+priv const SLOTS: u64 = 3
+/// How many times something may break in one history.
+priv const MAX_MISHAPS: u8 = 2
+
+/// Orders and shortcuts that look reasonable and are wrong.
+@derive(Copy, Eq, Hash, Show)
+priv enum Mistake {
+    Nothing
+    /// Marks a reminder as done and then sends it.
+    MarksFirst
+    /// Sends without having tried the disk.
+    SkipsRehearsal
+    /// bbot uses the answer of a plugin that died.
+    TrustsTheDead
+    /// Starts a task and does not mark it.
+    LeavesTaskUnmarked
+}
+
+/// The entries of the model, by number: a reminder and a task that happen once, and one of each every
+/// minute.
+priv const ONCE_REMINDER: u64 = 1
+priv const REPEATING_REMINDER: u64 = 2
+priv const ONCE_TASK: u64 = 3
+priv const REPEATING_TASK: u64 = 4
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    /// On disk.
+    pub book: Book
+    pub now: i64 = 0
+    pub disk_full: bool = false
+    /// The tick at work, when it started, and whether bbot is still there to hear it.
+    pub round: Option<Round> = .None
+    pub started: i64 = 0
+    pub heard_by_bbot: bool = true
+    /// Nothing went wrong in this tick.
+    pub clean: bool = true
+    /// The task in the answer the plugin wrote.
+    pub answered: Option<Job> = .None
+    /// The task bbot has read and not started yet.
+    pub handed: Option<Job> = .None
+    /// By entry and minute.
+    pub done: [u8; 12] = [0; 12]
+    pub settled: [bool; 12] = [false; 12]
+    /// Runs that went down with the plugin or with bbot after they were marked.
+    pub dropped: [bool; 12] = [false; 12]
+    pub removed: bool = false
+    pub mishaps: u8 = 0
+    /// A tick without trouble left something behind that was due.
+    pub left_behind: bool = false
+}
+
+priv fn slot(job: Job) -> u64 { (job.id - 1) * SLOTS + (job.due / MINUTE).to_u64() }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Event {
+    Minute
+    Tick
+    /// The plugin does its next act, or bbot starts the task it holds.
+    Next
+    /// Telegram takes nothing.
+    Refuse
+    /// Telegram took the message, and the plugin cannot know.
+    LoseReceipt
+    PluginDies
+    BbotDies
+    DiskFills
+    DiskHasRoom
+    /// The owner removes the reminder that repeats.
+    Remove
+}
+
+priv struct TickModel {
+    priv mistake: Mistake
+    priv zone: Zone
+}
+
+priv fn end_badly(mut w: World, mistake: Mistake) {
+    if mistake is .TrustsTheDead && w.heard_by_bbot {
+        w.handed = w.answered
+    } else if w.answered is .Some(job) && w.settled[slot(job)] {
+        // Killed after the mark and before its end: the one moment in which the plugin loses a run.
+        w.dropped[slot(job)] = true
+    }
+    w.round = .None
+    w.answered = .None
+}
+
+priv fn settle(mut w: World, m: TickModel, job: Job) {
+    if m.mistake is .LeavesTaskUnmarked && job.id >= ONCE_TASK { return }
+    w.book.settle(job, m.zone, w.started)
+    w.settled[slot(job)] = true
+}
+
+/// Carries out the act the plugin is at, as `work` does.
+priv fn carry_out(mut w: World, m: TickModel, event: Event) {
+    let .Some(round) = w.round.clone() else { return }
+    let heard: Heard = match round.act {
+        .Find { task } => .Found(w.book.due(task, round.tried, m.zone, w.started))
+        .Rehearse => {
+            if m.mistake is .MarksFirst && round.job is .Some(job) { settle(mut w, m, job) }
+            if w.disk_full && !(m.mistake is .SkipsRehearsal) { .Failed } else { .Done }
+        }
+        .Send { job } => {
+            if !(event is .Refuse) { w.done[slot(job)] += 1 }
+            if event is .Next { .Done } else { .Failed }
+        }
+        .Settle { job } => {
+            if w.disk_full { return end_badly(mut w, m.mistake) }
+            settle(mut w, m, job)
+            .Done
+        }
+        .Answer { job } => {
+            w.answered = job
+            .Done
+        }
+        .End => {
+            // Every reminder that was due left, and one of the tasks.
+            if w.clean {
+                if w.book.due(false, [], m.zone, w.started) is .Some(_) { w.left_behind = true }
+                if w.answered is .None && w.book.due(true, [], m.zone, w.started) is .Some(_) { w.left_behind = true }
+            }
+            if w.heard_by_bbot { w.handed = w.answered } else if w.answered is .Some(job) { w.dropped[slot(job)] = true }
+            w.round = .None
+            w.answered = .None
+            return
+        }
+    }
+    round.next(heard)
+    w.round = .Some(round)
+}
+
+impl verify.Model<World, Event> for TickModel {
+    fn init(_m: Self, mut out: Vec<World>) {
+        let at: Moment = .Instant(MINUTE)
+        let entries: Vec<Entry> = [
+            Entry { id: ONCE_REMINDER, task: false, text: "", at, repeat: .Once }
+            Entry { id: REPEATING_REMINDER, task: false, text: "", at, repeat: .Minutes(1) }
+            Entry { id: ONCE_TASK, task: true, text: "", at, repeat: .Once }
+            Entry { id: REPEATING_TASK, task: true, text: "", at, repeat: .Minutes(1) }
+        ]
+        out.push(World { book: Book { next_id: 5, entries } })
+    }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Event>) {
+        if w.now < LAST_MINUTE { out.push(.Minute) }
+        if !w.removed { out.push(.Remove) }
+        if w.disk_full { out.push(.DiskHasRoom) }
+        if w.round is .None && w.handed is .None { out.push(.Tick) } else { out.push(.Next) }
+        if w.round is .Some(r) && r.act is .Send { .. } { out.push(.Refuse) }
+        if w.mishaps == MAX_MISHAPS { return }
+        if w.round is .Some(r) {
+            out.push(.PluginDies)
+            if r.act is .Send { .. } { out.push(.LoseReceipt) }
+        }
+        if w.heard_by_bbot && (w.round is .Some(_) || w.handed is .Some(_)) { out.push(.BbotDies) }
+        if !w.disk_full { out.push(.DiskFills) }
+    }
+
+    fn step(m: Self, before: World, event: Event) -> Option<World> {
+        let w = before.clone()
+        match event {
+            .Minute => w.now += 1
+            .Remove => {
+                w.book.remove(REPEATING_REMINDER)
+                w.removed = true
+            }
+            .DiskHasRoom => w.disk_full = false
+            .Tick => {
+                w.round = .Some(Round {})
+                w.started = w.now * MINUTE
+                w.heard_by_bbot = true
+                w.clean = !w.disk_full
+            }
+            .Next => match w.handed {
+                .Some(job) if w.round is .None => {
+                    w.done[slot(job)] += 1
+                    w.handed = .None
+                }
+                _ => carry_out(mut w, m, event)
+            }
+            .Refuse => {
+                w.clean = false
+                carry_out(mut w, m, event)
+            }
+            .LoseReceipt => {
+                w.clean = false
+                w.mishaps += 1
+                carry_out(mut w, m, event)
+            }
+            .PluginDies => {
+                w.mishaps += 1
+                end_badly(mut w, m.mistake)
+            }
+            .BbotDies => {
+                w.mishaps += 1
+                if w.handed is .Some(job) { w.dropped[slot(job)] = true }
+                w.handed = .None
+                w.heard_by_bbot = false
+            }
+            .DiskFills => {
+                w.mishaps += 1
+                w.clean = false
+                w.disk_full = true
+            }
+        }
+        .Some(w)
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let fail_with: str = ""
+        for id in 1u64..=4 {
+            let task = id >= ONCE_TASK
+            for minute in 0..SLOTS {
+                let i = (id - 1) * SLOTS + minute
+                let job = Job { id, due: minute.to_i64() * MINUTE }
+                let coming = w.answered == .Some(job) || w.handed == .Some(job)
+                if w.settled[i] && w.done[i] == 0 && !coming && !w.dropped[i] { fail_with = "lost" }
+                if !task && w.dropped[i] { fail_with = "lost" }
+                if task && w.done[i] > 1 { fail_with = "ran_twice" }
+                if !task && w.done[i] > 1 + w.mishaps { fail_with = "said_too_often" }
+            }
+            let there = w.book.find(id) is .Some(_)
+            let once = id == ONCE_REMINDER || id == ONCE_TASK
+            let over = once && w.settled[(id - 1) * SLOTS + 1]
+            if there == (over || (w.removed && id == REPEATING_REMINDER)) { fail_with = "forgotten" }
+        }
+        if w.left_behind { fail_with = "left_behind" }
+        if !fail_with.is_empty() { broken.push(verify.FailureId.invariant("tick", .Custom(fail_with))) }
+    }
+}
+
+impl verify.Named<Event> for TickModel {
+    fn action_name(_m: Self, event: Event) -> str {
+        match event {
+            .Minute => "minute"
+            .Tick => "tick"
+            .Next => "next"
+            .Refuse => "refuse"
+            .LoseReceipt => "lose_receipt"
+            .PluginDies => "plugin_dies"
+            .BbotDies => "bbot_dies"
+            .DiskFills => "disk_fills"
+            .DiskHasRoom => "disk_has_room"
+            .Remove => "remove"
+        }
+    }
+}
+
+priv fn tick_proof(mistake: Mistake) -> verify.Proof<Event> {
+    let zone = Zone { name: "UTC", rules: time.TimeZone.utc() }
+    verify.spec<TickModel, World, Event>(TickModel { mistake, zone }).try_explore(.{ name: "remind_tick" }).verdict
+}
+
+test "exhaustive model: no reminder is lost, no task runs twice, and nothing due is left behind" {
+    tick_proof(.Nothing).assert_proved()
+}
+
+test "the model catches the orders that are wrong" {
+    verify.assert_all_break([
+        verify.breaks("marks_first", tick_proof(.MarksFirst), .{ kind: .Some(.Custom("lost")) }),
+        verify.breaks("skips_rehearsal", tick_proof(.SkipsRehearsal), .{ kind: .Some(.Custom("said_too_often")) }),
+        verify.breaks("trusts_the_dead", tick_proof(.TrustsTheDead), .{ kind: .Some(.Custom("ran_twice")) }),
+        verify.breaks("leaves_task_unmarked", tick_proof(.LeavesTaskUnmarked), .{ kind: .Some(.Custom("ran_twice")) }),
+    ])
+}
