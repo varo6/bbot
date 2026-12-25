@@ -1,0 +1,141 @@
+/// When something is worth a message. Pure, and proved in `alarm_model_tests.blood`.
+///
+/// A reading alone decides nothing: a problem counts once it was there for a while, and it is over
+/// once it was gone for a while. What the owner was told is part of the state, so a message that
+/// could not be sent stays due, whatever restarts in between.
+namespace watch
+
+/// All times are in seconds.
+@derive(Copy)
+pub struct Rule {
+    /// How long something has to be wrong. More than zero, so it always takes two readings.
+    pub confirm: i64
+    /// How long it has to be fine before it counts as over.
+    pub settle: i64
+    /// How often to insist while it stays wrong.
+    pub repeat: i64
+    /// Trouble that comes back within this time is the same trouble. Each time it does, it has to be
+    /// fine for twice as long before it counts as over.
+    pub calm: i64
+    pub max_bouts: u8
+}
+
+/// Readings come every minute. The clock may be set while running, so this is less than one period.
+pub const CONFIRM: i64 = 30
+
+pub fn Rule.standard(confirm: i64) -> Rule {
+    Rule { confirm: std.num.max<i64>(confirm, CONFIRM), settle: 150, repeat: 86_400, calm: 3_600, max_bouts: 4 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Mark {
+    Good
+    Bad
+    /// Under the limit, but too close to it to call the problem over.
+    Between
+    /// It could not be read. That says nothing about it.
+    Unknown
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Phase {
+    Well
+    /// Wrong since `since`. The owner knows since `told`.
+    Ill { since: i64, told: Option<i64> }
+    /// Fine again since `until`, and the owner has not heard it yet.
+    Over { since: i64, until: i64, told: Option<i64> }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct Alarm {
+    /// What the last readings say, and since when they all say it.
+    pub bad: bool = false
+    pub run: i64 = 0
+    pub phase: Phase = .Well
+    /// When the last problem ended, and how many came one after another.
+    pub ended: i64 = 0
+    pub bouts: u8 = 0
+    /// A message was on its way and nobody knows whether it arrived.
+    pub tried: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum News { Alert, Reminder, Recovery }
+
+/// The machine's clock can go back. A moment that has not come yet would otherwise hold an alert
+/// until it does.
+priv fn past(t: i64, now: i64) -> i64 { std.num.min<i64>(t, now) }
+
+priv fn Alarm.clamp(mut a: Alarm, now: i64) {
+    a.run = past(a.run, now)
+    a.ended = past(a.ended, now)
+    a.phase = match a.phase {
+        .Well => .Well
+        .Ill { since, told } => .Ill { since: past(since, now), told: told.map { move t => past(t, now) } }
+        .Over { since, until, told } => .Over { since: past(since, now), until: past(until, now), told: told.map { move t => past(t, now) } }
+    }
+}
+
+priv fn Alarm.settle_time(a: Alarm, rule: Rule) -> i64 {
+    let time = rule.settle
+    for _ in 0..std.num.min<u8>(a.bouts, rule.max_bouts) { time *= 2 }
+    time
+}
+
+/// Takes in one reading. A problem that begins and ends while its alerts are muted is never told,
+/// unless the owner may have heard of it.
+pub fn Alarm.observe(mut a: Alarm, now: i64, mark: Mark, rule: Rule, muted: bool) {
+    a.clamp(now)
+    let bad = match mark {
+        .Good => false
+        .Bad => true
+        .Between => a.phase is .Ill
+        .Unknown => return
+    }
+    if bad != a.bad {
+        a.bad = bad
+        a.run = now
+    }
+    let lasted = now.saturating_sub(a.run)
+    if a.phase is .Ill { since, told } {
+        if !bad && lasted >= a.settle_time(rule) {
+            a.ended = a.run
+            a.phase = if muted && told is .None && !a.tried { .Well } else { .Over { since, until: a.run, told } }
+        }
+    } else if bad && lasted >= rule.confirm {
+        let back = a.ended > 0 && a.run.saturating_sub(a.ended) < rule.calm
+        a.bouts = if back { std.num.min<u8>(a.bouts.saturating_add(1), rule.max_bouts) } else { 0 }
+        a.phase = match a.phase {
+            // The owner who has not heard that it was over does not need to hear that it is back.
+            .Over { since, told, .. } => .Ill { since, told: if a.tried { .None } else { told } }
+            _ => .Ill { since: a.run, told: .None }
+        }
+    }
+}
+
+/// What the owner has to hear.
+pub fn Alarm.due(a: Alarm, now: i64, rule: Rule) -> Option<News> {
+    match a.phase {
+        .Well => .None
+        // It may be back already, and then there is nothing to say.
+        .Over => if a.bad { .None } else { .Some(.Recovery) }
+        // It may be over already, and then the recovery says it all.
+        .Ill if !a.bad => .None
+        .Ill { told: .None, .. } => .Some(.Alert)
+        .Ill { told: .Some(at), .. } => if now.saturating_sub(at) >= rule.repeat { .Some(.Reminder) } else { .None }
+    }
+}
+
+/// The owner has heard what was due.
+pub fn Alarm.heard(mut a: Alarm, now: i64) {
+    a.tried = false
+    a.phase = match a.phase {
+        .Ill { since, .. } => .Ill { since, told: .Some(now) }
+        _ => .Well
+    }
+}
+
+/// Nothing in it matters any more.
+pub fn Alarm.is_idle(a: Alarm, now: i64, rule: Rule) -> bool {
+    a.phase is .Well && !a.bad && now.saturating_sub(a.ended) >= rule.calm
+}

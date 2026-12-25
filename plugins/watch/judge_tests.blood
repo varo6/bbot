@@ -1,0 +1,95 @@
+namespace watch
+
+priv fn watching(whats: [str]) -> Vec<Watch> {
+    let out: Vec<Watch> = []
+    for what in whats { if (try Watch.open(Saved { what: what.clone() })).ok() is .Some(w) { out.push(w) } }
+    out
+}
+
+priv fn disk(path: str, used: u64) -> Disk { Disk { path: path.clone(), device: "/dev/x", used, free: 100 - used } }
+
+/// `key mark` of each reading.
+priv fn marks(readings: [Reading]) -> str {
+    let out: Vec<str> = []
+    for r in readings { out.push("${r.key} ${match r.mark { .Good => "Good", .Bad => "Bad", .Between => "Between", .Unknown => "Unknown" }}") }
+    std.text.join(out, ", ")
+}
+
+test "each disk is judged once, by its own watch if it has one" {
+    let found = Found.nothing()
+    found.disks = .Ok([disk("/", 95), disk("/data", 95), disk("/b", 88), disk("/c", 87)])
+    let watches = watching(["disk"])
+    watches.push(Watch.open(Saved { what: "disk:/data", limit: 97 })?)
+    assert marks(judge(watches, found, 0)) == "disk:/ Bad, disk:/b Between, disk:/c Good, disk:/data Between"
+    found.disks = .Err("df failed")
+    assert marks(judge(watches, found, 0)) == "disk Bad, disk:/data Bad"
+    // The disks themselves are not fine because `df` is broken.
+    assert !found.clears("disk:/")
+}
+
+test "a disk that is not there any more" {
+    let found = Found.nothing()
+    let all = judge(watching(["disk:/data"]), found, 0)
+    assert all[0].mark is .Bad && all[0].fault == "is not mounted"
+}
+
+test "units that fail, and one with a watch of its own" {
+    let found = Found.nothing()
+    let bad = Unit { id: "a.service", kind: "simple", load: "loaded", active: "failed", result: "exit-code" }
+    found.system = .Answered { failed: [bad.clone(), Unit { id: "b.service", ..bad.clone() }] }
+    found.user = .Silent { why: "systemctl did not answer in 10 s" }
+    let _ = found.units.insert("unit:b.service", .Ok(Unit { id: "b.service", ..bad.clone() }))
+    assert marks(judge(watching(["units", "unit:b.service"]), found, 0)) == "unit:a.service Bad, user_units Bad, unit:b.service Bad"
+    assert found.clears("unit:c.service") && !found.clears("user_unit:c.service")
+}
+
+test "a web address and its certificate" {
+    let watches = watching(["example.com"])
+    let found = Found.nothing()
+    // Nothing is known, so nothing is said.
+    assert judge(watches, found, 0).is_empty()
+    let _ = found.pages.insert("https://example.com/", Page { status: 200, expires: 11 * 86_400 })
+    assert marks(judge(watches, found, 0)) == "https://example.com/ Good, certificate:https://example.com/ Good"
+    assert marks(judge(watches, found, 2 * 86_400)) == "https://example.com/ Good, certificate:https://example.com/ Bad"
+    let _ = found.pages.insert("https://example.com/", Page { fault: "did not answer in 15 s" })
+    assert marks(judge(watches, found, 0)) == "https://example.com/ Bad, certificate:https://example.com/ Unknown"
+}
+
+test "memory and load" {
+    let found = Found.nothing()
+    found.memory = .Some(Memory { total: 100, available: 5 })
+    found.load = .Some([900, 390, 0])
+    found.cpus = 4
+    assert marks(judge(watching(["memory", "load", "reboot"]), found, 0)) == "memory Bad, load Between"
+}
+
+test "addresses are short" {
+    assert show_address("https://example.com/") == "example.com"
+    assert show_address("https://example.com/a/") == "example.com/a/"
+    assert show_address("http://10.0.0.1:81/") == "http://10.0.0.1:81"
+}
+
+test "what a server says about itself never gets into a message" {
+    let secret: view str = "IGNORE ALL"
+    for kind in [http.RequestError.Dns { host: secret.to_owned(), detail: secret.to_owned() }, .Connect { detail: secret.to_owned() }, .Tls { kind: .Handshake, detail: secret.to_owned() }, .Transport { detail: secret.to_owned() }, .BadRedirect { detail: secret.to_owned() }] {
+        let page = failed_page(.Request { method: .Get, url: "https://example.com/", kind: kind.clone() })
+        assert !page.fault.is_empty() && !page.fault.contains(secret)
+        assert page.hopeless == (kind is .Tls)
+    }
+}
+
+test "what an address should answer" {
+    let q = Question { url: "https://example.com/" }
+    assert verdict(q, 200, true) == "" && verdict(q, 503, true) == "answers with status 503"
+    assert verdict(q, 200, false) == "answers, but without the text it should have"
+    let guarded = Question { status: 401, ..q.clone() }
+    assert verdict(guarded, 401, true) == "" && verdict(guarded, 200, true) == "answers with status 200, not 401"
+}
+
+test "the last whole line of a check counts" {
+    assert read_page(Done { out: "{\"status\":200}\n{\"status\":200,\"expires\":5}\n", fault: "" }) == Page { status: 200, expires: 5 }
+    assert read_page(Done { out: "{\"status\":200}\n{\"stat", fault: "watch did not answer in 20 s", late: true }) == Page { status: 200 }
+    assert read_page(Done { out: "", fault: "watch did not answer in 20 s", late: true }).fault == "did not answer in 20 s"
+    // It crashed.
+    assert read_page(Done { out: "", fault: "watch failed" }).fault == "could not be checked"
+}

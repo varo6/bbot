@@ -1,0 +1,131 @@
+/// What a tick remembers, and what it makes of new readings. Pure.
+///
+/// The order of a tick is what keeps messages from being lost: note that a message is on its way,
+/// send it, note that it arrived. `alarm_model_tests.blood` proves it for every place where the
+/// plugin can die in between.
+namespace watch
+
+/// One thing that is wrong, or was not long ago.
+@derive(Eq, Show, std.Json)
+pub struct Trouble {
+    pub watch: str
+    pub key: str
+    pub title: str
+    /// What the last bad reading said.
+    pub fault: str = ""
+    pub alarm: Alarm = Alarm {}
+}
+
+/// The machine restarted, and the owner does not know yet.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Restart {
+    /// The last tick before it, and the moment it started again.
+    pub seen: i64
+    pub booted: i64
+}
+
+/// Saved in `state.json`. Only a tick writes it.
+@derive(Eq, Show, std.Json)
+pub struct State {
+    /// The last tick. 0 before the first one.
+    pub seen: i64 = 0
+    /// Changes every time the machine starts.
+    pub boot: str = ""
+    pub restart: Option<Restart> = .None
+    pub troubles: Vec<Trouble> = []
+    /// Why the last message could not be sent.
+    pub unsent: str = ""
+}
+
+/// The machine that is running now.
+@derive(Eq, Show)
+pub struct Boot {
+    pub id: str
+    pub at: i64
+}
+
+pub fn State.advance(mut s: State, now: i64, boot: Boot, watches: [Watch], mutes: Book, found: Found, readings: [Reading]) {
+    s.note_restart(now, boot, watches, mutes)
+    let old = std.mem.take(mut s.troubles)
+    let seen: Set<str> = Set.new()
+    for r in readings {
+        let trouble = Trouble { watch: "", key: r.key.clone(), title: "" }
+        if old.find_index({ t => t.key == r.key }) is .Some(i) { trouble = old[i].clone() }
+        trouble.watch = r.watch.clone()
+        trouble.title = r.title.clone()
+        if r.mark is .Bad { trouble.fault = r.fault.clone() }
+        let _ = seen.insert(r.key.clone())
+        s.take_in(now, trouble, r.mark, watches, mutes)
+    }
+    for t in old {
+        if seen.contains(t.key) { continue }
+        s.take_in(now, t, if found.clears(t.key) { .Good } else { .Unknown }, watches, mutes)
+    }
+}
+
+/// Drops what belongs to no watch: the owner removed it, and does not want to hear how it ended.
+priv fn State.take_in(mut s: State, now: i64, trouble: Trouble, mark: Mark, watches: [Watch], mutes: Book) {
+    for w in watches {
+        if w.name != trouble.watch { continue }
+        let t = trouble.clone()
+        t.alarm.observe(now, mark, w.rule(), mutes.is_muted(t.watch, t.key, now))
+        if !t.alarm.is_idle(now, w.rule()) { s.troubles.push(t) }
+        return
+    }
+}
+
+priv fn State.note_restart(mut s: State, now: i64, boot: Boot, watches: [Watch], mutes: Book) {
+    if boot.id.is_empty() { return }
+    if !s.boot.is_empty() && s.boot != boot.id { s.restart = .Some(Restart { seen: s.seen, booted: boot.at }) }
+    s.boot = boot.id.clone()
+    let name = Target.Reboot.name()
+    if !watches.any({ w => w.name == name }) || mutes.is_muted(name, name, now) { s.restart = .None }
+}
+
+/// What the owner has to hear now, as one message. Empty when there is nothing.
+pub fn State.message(s: State, now: i64, watches: [Watch], mutes: Book) -> str {
+    let alerts: Vec<str> = []
+    let endings: Vec<str> = []
+    if s.restart is .Some(r) { alerts.push(restart_line(r, now)) }
+    for t in s.troubles {
+        match s.news(t, now, watches, mutes) {
+            .Some(.Recovery) => endings.push(recovery_line(t))
+            .Some(news) => alerts.push(trouble_line(t, now, news is .Reminder))
+            .None => {}
+        }
+    }
+    for line in endings { alerts.push(line.clone()) }
+    join_lines(alerts, MAX_LINES)
+}
+
+/// More than a phone shows at once. `/server` has the rest.
+priv const MAX_LINES: u64 = 15
+
+priv fn State.news(_s: State, t: Trouble, now: i64, watches: [Watch], mutes: Book) -> Option<News> {
+    if mutes.is_muted(t.watch, t.key, now) { return .None }
+    for w in watches { if w.name == t.watch { return t.alarm.due(now, w.rule()) } }
+    .None
+}
+
+/// A message with all that is due is about to go out.
+pub fn State.trying(mut s: State, now: i64, watches: [Watch], mutes: Book) {
+    for i in 0..s.troubles.len() {
+        if s.news(s.troubles[i], now, watches, mutes).is_some() { s.troubles[i].alarm.tried = true }
+    }
+}
+
+/// The owner has that message.
+pub fn State.heard(mut s: State, now: i64, watches: [Watch], mutes: Book) {
+    s.restart = .None
+    s.unsent = ""
+    for i in 0..s.troubles.len() {
+        if s.news(s.troubles[i], now, watches, mutes).is_some() { s.troubles[i].alarm.heard(now) }
+    }
+}
+
+/// What was wrong at the last look, whether the owner was told or not.
+pub fn State.open_troubles(s: State) -> Vec<Trouble> {
+    let out: Vec<Trouble> = []
+    for t in s.troubles { if t.alarm.bad { out.push(t.clone()) } }
+    out
+}

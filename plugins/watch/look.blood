@@ -1,0 +1,173 @@
+/// Looks at the machine: `/proc`, `/sys`, `df`, `systemctl`, and the web addresses.
+namespace watch
+
+bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+
+/// The daemon kills a plugin after 60 seconds, and an alert has to be sent after this.
+priv const COMMAND_SECONDS: u64 = 10
+priv const PROPERTIES: str = "Id,Type,LoadState,ActiveState,SubState,Result"
+priv fn read_line(path: str) -> str needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    text.trim()
+}
+
+pub fn read_boot(now: i64) -> Boot needs { std.sys.Fs } {
+    Boot { id: read_line("/proc/sys/kernel/random/boot_id"), at: now - (parse_uptime(read_line("/proc/uptime")) ?? 0) }
+}
+
+/// Whether systemd runs the machine, or the services of this user.
+pub fn has_manager(user: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let place = if user { std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", "systemd") } else { "/run/systemd/system" }
+    place != "systemd" && ((try std.sys.Fs.exists(place)).ok() ?? false)
+}
+
+priv fn systemctl(user: bool, args: [str]) -> Job {
+    let argv: Vec<str> = ["systemctl"]
+    if user { argv.push("--user") }
+    argv.push("show")
+    argv.push("--property=$PROPERTIES")
+    for a in args { argv.push(a.clone()) }
+    Job { argv, seconds: COMMAND_SECONDS }
+}
+
+/// What a job is about.
+priv enum Part {
+    Disks
+    Failed { user: bool }
+    Units { user: bool, names: Vec<str> }
+    Page { url: str }
+}
+
+/// Finds out what these watches need, all at once.
+pub fn look(watches: [Watch]) -> Found needs { Host } {
+    let found = Found.nothing()
+    let parts: Vec<(Part, Job)> = []
+    let pages: Vec<(Part, Job)> = []
+    let units: [Vec<str>; 2] = [[], []]
+    for w in watches {
+        match w.target {
+            // Only the machine's own disks: asking about one on the network can hang.
+            .Disks | .Disk => if !parts.any({ p => p.0 is .Disks }) { parts.push((.Disks, Job { argv: ["df", "-l", "-P", "-k", "-T"], seconds: COMMAND_SECONDS })) }
+            .Memory => found.memory = parse_memory(read_line("/proc/meminfo"))
+            .Load => {
+                found.load = parse_load(read_line("/proc/loadavg"))
+                found.cpus = count_cpus(read_line("/proc/stat"))
+            }
+            .Units => for user in [false, true] {
+                if has_manager(user) { parts.push((.Failed { user }, systemctl(user, ["--state=failed", "*"]))) }
+            }
+            .Unit { name, user } => if user { units[1].push(name.clone()) } else { units[0].push(name.clone()) }
+            .Web { url } => pages.push((.Page { url: url.clone() }, page_job(Question { url: url.clone(), status: w.status, text: w.text.clone() })))
+            .Reboot => {}
+        }
+    }
+    for user in [false, true] {
+        let names = units[if user { 1u64 } else { 0u64 }].clone()
+        if names.is_empty() { continue }
+        if has_manager(user) {
+            let args: Vec<str> = ["--"]
+            for name in names { args.push(name.clone()) }
+            parts.push((.Units { user, names }, systemctl(user, args)))
+        } else {
+            for name in names { let _ = found.units.insert(Target.Unit { name: name.clone(), user }.name(), .Err("systemd is not here")) }
+        }
+    }
+    for page in pages { parts.push(page.clone()) }
+    let jobs: Vec<Job> = []
+    for part in parts { jobs.push(part.1.clone()) }
+    let results = run_all(jobs)
+    for i in 0..parts.len() { found.take(parts[i].0, results[i]) }
+    found
+}
+
+priv fn page_job(q: Question) -> Job needs { std.sys.Process } {
+    Job { argv: [(try std.sys.Process.self_path()).ok() ?? "./watch", "probe"], input: std.json.encode(q), seconds: WEB_SECONDS }
+}
+
+priv fn Found.take(mut f: Found, part: Part, done: Done) {
+    match part {
+        .Disks => {
+            let disks = parse_disks(done.out)
+            // One mount nobody may look at makes `df` fail after it told of all the others.
+            f.disks = if !disks.is_empty() { .Ok(disks) } else { .Err(if done.fault.is_empty() { "df lists none" } else { done.fault.clone() }) }
+        }
+        .Failed { user } => {
+            let failed: Vec<Unit> = []
+            for u in parse_units(done.out) { if u.active == "failed" { failed.push(u.clone()) } }
+            let manager: Manager = if done.fault.is_empty() { .Answered { failed } } else { .Silent { why: done.fault.clone() } }
+            if user { f.user = manager } else { f.system = manager }
+        }
+        .Units { user, names } => {
+            // One block for each name, in their order. The names in them can be other ones, of an alias.
+            let units = parse_units(done.out)
+            let why = if done.fault.is_empty() { "systemctl gave an answer that makes no sense" } else { done.fault.clone() }
+            for i in 0..names.len() {
+                let unit: Result<Unit, str> = if done.fault.is_empty() && units.len() == names.len() { .Ok(units[i].clone()) } else { .Err(why.clone()) }
+                let _ = f.units.insert(Target.Unit { name: names[i].clone(), user }.name(), unit)
+            }
+        }
+        .Page { url } => {
+            let _ = f.pages.insert(url.clone(), read_page(done))
+        }
+    }
+}
+
+/// The last whole line counts: the certificate comes later than the rest, or never.
+pub fn read_page(done: Done) -> Page {
+    let page = Page { fault: if done.late { "did not answer in $WEB_SECONDS s" } else { "could not be checked" } }
+    for line in done.out.split("\n") {
+        if (try std.json.decode<Page>(line)).ok() is .Some(said) { page = said }
+    }
+    page
+}
+
+/// Everything `/server` shows.
+pub fn look_around() -> Machine needs { Host } {
+    let watches: Vec<Watch> = []
+    for target in [Target.Disks, Target.Memory, Target.Load, Target.Units] {
+        watches.push(Watch { target: target.clone(), name: target.name(), limit: 0, status: 0, text: "", minutes: 0, added: 0 })
+    }
+    let before = read_processes()
+    let started = std.sys.Clock.now()
+    let found = look(watches)
+    // Long enough for the busiest ones to show.
+    std.time.sleep(std.time.nanos(std.u64.saturating_sub(1_000_000_000, std.sys.Clock.now() - started)))
+    let after = read_processes()
+    let hundredths = (std.sys.Clock.now() - started) / 10_000_000
+    Machine {
+        name: read_line("/proc/sys/kernel/hostname")
+        uptime: parse_uptime(read_line("/proc/uptime"))
+        found
+        temperature: read_temperature()
+        usage: usage(before, after, hundredths)
+    }
+}
+
+priv fn read_processes() -> Map<str, Process> needs { std.sys.Fs } {
+    let out: Map<str, Process> = Map.new()
+    for entry in (try std.sys.Fs.list("/proc")).ok() ?? [] {
+        let first: [u8] = entry.name
+        if first.len() == 0 || !std.text.is_ascii_digit(first[0]) { continue }
+        // It may have ended meanwhile.
+        if parse_process(read_bytes("/proc/${entry.name}/stat")) is .Some(p) { let _ = out.insert(entry.name.clone(), p) }
+    }
+    out
+}
+
+/// The name of a process does not have to be UTF-8.
+priv fn read_bytes(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((try std.sys.Fs.read(path)).ok() ?? []) }
+
+priv fn read_temperature() -> Option<i64> needs { std.sys.Fs } {
+    let values: Vec<i64> = []
+    for (place, name_file, prefix) in [("/sys/class/hwmon", "name", "temp"), ("/sys/class/thermal", "type", "temp")] {
+        for sensor in (try std.sys.Fs.list(place)).ok() ?? [] {
+            let folder = std.path.join(place, sensor.name)
+            if !is_cpu_sensor(read_line(std.path.join(folder, name_file))) { continue }
+            for file in (try std.sys.Fs.list(folder)).ok() ?? [] {
+                if file.name != "temp" && !(file.name.starts_with(prefix) && file.name.ends_with("_input")) { continue }
+                if (try std.num.parse_i64(read_line(std.path.join(folder, file.name)))).ok() is .Some(value) { values.push(value) }
+            }
+        }
+    }
+    highest_temperature(values)
+}

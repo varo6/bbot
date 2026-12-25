@@ -1,0 +1,60 @@
+/// The two files of this plugin. The tools write `watches.json` and a tick writes `state.json`, each
+/// under a lock of its own, so no copy of the plugin undoes what another one did.
+namespace watch
+
+priv fn trouble_with(path: str, e: std.sys.IoError) -> Wrong { wrong("$path could not be used: ${e.kind}") }
+
+priv fn load<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fails { Wrong } {
+    try {
+        .Some(std.json.decode<T>(std.sys.Fs.read_text(path)?)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, path: at } => fail trouble_with(path, std.sys.IoError { kind, path: at })
+        _ => fail wrong("$path is damaged. Repair it, or delete it to start again")
+    }
+}
+
+/// Replaces a file. The name on the way is fixed, so a write that was killed leaves nothing the next
+/// one does not reuse.
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { Wrong } {
+    let tmp = "$path.tmp"
+    let done: Result<(), std.sys.IoError> = try {
+        if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        // Before the rename, or a power cut could leave an empty file.
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    if done is .Ok(_) { done = try std.sys.Fs.rename(tmp, path) }
+    if done is .Err(e) { fail trouble_with(path, e) }
+}
+
+pub fn load_book(ctx: sdk.Context) -> Book needs { std.sys.Fs } fails { Wrong, sdk.Error } {
+    load<Book>(ctx.data_path("watches.json")?)? ?? Book.standard()
+}
+
+/// Changes what is watched. Nothing is saved when `change` fails.
+pub fn change_book<R>(ctx: sdk.Context, change: |mut Book| -> R fails E) -> R needs { std.sys.Fs } fails { Wrong, sdk.Error, E } {
+    let path = ctx.data_path("watches.json")?
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail trouble_with(path, e) }
+    defer lock.release()
+    let book = load_book(ctx)?
+    let result = change(mut book)?
+    save(path, std.json.encode(book))?
+    result
+}
+
+pub fn load_state(ctx: sdk.Context) -> State needs { std.sys.Fs } fails { Wrong, sdk.Error } {
+    load<State>(ctx.data_path("state.json")?)? ?? State {}
+}
+
+pub fn save_state(ctx: sdk.Context, state: State) needs { std.sys.Fs } fails { Wrong, sdk.Error } {
+    save(ctx.data_path("state.json")?, std.json.encode(state))?
+}
+
+/// The right to be the one tick, or nothing while another one runs.
+pub fn try_tick_lock(ctx: sdk.Context) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { Wrong, sdk.Error } {
+    let path = ctx.data_path("state.json")?
+    std.sys.Fs.try_lock_path(path) catch { e => fail trouble_with(path, e) }
+}

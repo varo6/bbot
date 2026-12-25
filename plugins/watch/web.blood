@@ -1,0 +1,164 @@
+/// Asks one web address, in a process of its own: looking up a name has no time limit, so the only
+/// sure one is the end of the process. What the page says is never shown to anybody.
+namespace watch
+
+@derive(Eq, Show, std.Json)
+pub struct Question {
+    pub url: str
+    pub status: u64 = 0
+    pub text: str = ""
+}
+
+/// The whole time for one address, and what its answer gets of it.
+pub const WEB_SECONDS: u64 = 20
+priv const ANSWER_SECONDS: u64 = 15
+priv const MAX_HOPS: u64 = 10
+/// Enough for the text of any page a person writes.
+priv const MAX_BODY: u64 = 2_097_152
+priv const READ_SIZE: u64 = 65_536
+
+bundle Web = { http.Client, std.sys.Clock }
+bundle Tls = { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+/// The authorities of the system, or those in the file that `SSL_CERT_FILE` names, as every other
+/// program understands it.
+pub layer Roots(file: str): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if !file.is_empty() { return .Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(file)?) } }
+        provide { std.sys.TlsRoots.Live } { std.sys.TlsRoots.system_roots()? }
+    }
+}
+
+@derive(Copy)
+priv struct Answer {
+    status: u64
+    has_text: bool
+}
+
+/// Follows redirects, except one that is the expected answer.
+priv fn get(q: Question) -> Answer needs { Web } fails { http.ClientError, Wrong } {
+    let url = http.parse_url(q.url) catch { _ => fail wrong("is not a web address") }
+    let end = std.sys.Clock.now() + ANSWER_SECONDS * 1_000_000_000
+    for _ in 0..MAX_HOPS {
+        let left = end.saturating_sub(std.sys.Clock.now()) / 1_000_000
+        if left == 0 { fail wrong("did not answer in $ANSWER_SECONDS s") }
+        let named = http.ClientRequest.get(http.url_text(url)).with_header("User-Agent", "bbot-watch") catch { _ => fail wrong("could not be asked") }
+        let (code, headers, body) = http.Client.open(named.with_timeout(http.ClientTimeout { total_ms: left }))?.into_parts()
+        defer body.close_quiet()
+        let status = code.to_u64()
+        if !http.is_redirect(code) || status == q.status {
+            return Answer { status, has_text: q.text.is_empty() || read_until(mut body, q.text)? }
+        }
+        let .Some(target) = headers.get("Location") else { return Answer { status, has_text: q.text.is_empty() } }
+        url = http.resolve_location(url, target) catch { _ => fail wrong("redirects to an address that makes no sense") }
+    }
+    fail wrong("redirects without end")
+}
+
+priv fn read_until(mut body: http.BodyHandle, text: str) -> bool needs { http.Client } fails { http.ClientError } {
+    let page = std.bytes.Bytes.new()
+    while page.len() < MAX_BODY {
+        let chunk = http.Client.read_body(mut body, READ_SIZE)?
+        page.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    std.text.from_utf8_lossy(page.view_of()).contains(text)
+}
+
+/// What to say about an answer. Nothing when it is the one to expect.
+pub fn verdict(q: Question, status: u64, has_text: bool) -> str {
+    if q.status != 0 && status != q.status { return "answers with status $status, not ${q.status}" }
+    if q.status == 0 && (status < 200 || status > 299) { return "answers with status $status" }
+    if !has_text { return "answers, but without the text it should have" }
+    ""
+}
+
+/// In words of our own, because a server decides what is in the details.
+pub fn failed_page(e: http.ClientError) -> Page {
+    let page = Page {}
+    page.fault = match e {
+        .Response { .. } => "gives an answer that is not valid"
+        .Request { kind, .. } => match kind {
+            .Dns { .. } => "cannot be found: its name could not be looked up"
+            .Connect { .. } => "does not accept connections"
+            .Timeout { .. } => "did not answer in $ANSWER_SECONDS s"
+            .Tls { kind: tls_kind, .. } => match tls_kind {
+                .Expired => "has a certificate that has expired"
+                .UnknownCa => "has a certificate that nobody this machine trusts has signed"
+                .HostnameMismatch => "has a certificate for another name"
+                .BadCert => "has a certificate that is not valid"
+                .Handshake | .Protocol => {
+                    page.hopeless = true
+                    "does not speak TLS 1.3, or its TLS is broken"
+                }
+                _ => "closed the connection while TLS was starting"
+            }
+            .TooManyRedirects { .. } | .BadRedirect { .. } | .Downgrade { .. } => "redirects to an address that makes no sense"
+            _ => "closed the connection without an answer"
+        }
+    }
+    page
+}
+
+pub fn ask_page(q: Question) -> Page needs { Web } {
+    try {
+        let answer = get(q)?
+        Page { status: answer.status, fault: verdict(q, answer.status, answer.has_text) }
+    } catch {
+        Wrong { message } => Page { fault: message }
+        e => failed_page(e)
+    }
+}
+
+/// When the certificate of an https address ends, or 0. The http library checks it and does not
+/// tell, so this makes a connection of its own. It waits as long as the process lives.
+pub fn certificate_end(address: str) -> i64 needs { Tls } {
+    (try read_certificate_end(address)).ok() ?? 0
+}
+
+@derive(Copy)
+priv struct Unreadable {}
+
+priv fn read_certificate_end(address: str) -> i64 needs { Tls } fails { Unreadable } {
+    try {
+        let url = http.parse_url(address)?
+        let host = url.host.replace("[", "").replace("]", "")
+        let config = tls.ClientConfig { server_name: tls.ServerName.parse(host)?, roots: tls.TrustStore.system()? }
+        let seed: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut seed, std.sys.Random.bytes(32)?)
+        let addresses: Vec<str> = if (try std.sys.IpAddr.parse(host)).is_ok() { [host.clone()] } else { std.sys.Dns.resolve(host)? }
+        for text in addresses {
+            let ip = std.sys.IpAddr.parse(text)?
+            let fd = match move try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, url.port), .Some(std.os.Timespec { sec: 3, nsec: 0 })) {
+                .Ok(fd) => fd
+                .Err(_) => continue
+            }
+            defer std.sys.Net.close_quiet(move fd)
+            return shake_hands(fd, tls.TlsHandshake.client(move config, seed, std.sys.Clock.wall()))?
+        }
+        fail Unreadable {}
+    } catch { _ => fail Unreadable {} }
+}
+
+priv fn shake_hands(fd: std.os.Fd, move start: tls.TlsHandshake) -> i64 needs { std.sys.Net } fails { tls.Error, std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    loop (hs: tls.TlsHandshake = start) {
+        match move hs.step(mut rx, mut tx)? {
+            .Established { session, peer } => {
+                session.abort()
+                break peer.not_after
+            }
+            .NeedMore { hs: next } => {
+                let moved = try {
+                    std.sys.Net.send(fd, tx.view_of())?
+                    tx.clear()
+                    std.sys.Net.recv(fd, mut rx)?
+                }
+                if moved is .Ok(n) && n > 0 { continue(next) }
+                let _ = next.abort()
+                fail std.sys.io(.UnexpectedEof, "")
+            }
+        }
+    }
+}

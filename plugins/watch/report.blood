@@ -1,0 +1,150 @@
+/// What the owner reads. It has to fit on a phone. Pure.
+namespace watch
+
+/// Shorter than this, the length says nothing yet.
+priv const WORTH_SAYING: i64 = 300
+
+pub fn trouble_line(t: Trouble, now: i64, again: bool) -> str {
+    let lasted = match t.alarm.phase { .Ill { since, .. } => now.saturating_sub(since), _ => 0 }
+    let time = if lasted >= WORTH_SAYING { ", for ${show_time(lasted)}" } else { "" }
+    "🔴 ${if again { "Still: " } else { "" }}**${t.title}** ${plain(t.fault)}$time"
+}
+
+pub fn recovery_line(t: Trouble) -> str {
+    let lasted = match t.alarm.phase { .Over { since, until, .. } => until.saturating_sub(since), _ => 0 }
+    "🟢 **${t.title}** is fine again after ${show_time(lasted)}"
+}
+
+pub fn restart_line(r: Restart, now: i64) -> str {
+    let off = r.booted.saturating_sub(r.seen)
+    // bbot may have been off for longer than the machine.
+    "🔄 The machine restarted ${show_time(now.saturating_sub(r.booted))} ago. It was last seen ${show_time(off)} before that"
+}
+
+pub fn join_lines(lines: [str], max: u64) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i == max {
+            out.push("\n…and ${lines.len() - max} more. /server shows them")
+            break
+        }
+        if i > 0 { out.push("\n") }
+        out.push(lines[i])
+    }
+    out
+}
+
+/// The machine at one moment.
+pub struct Machine {
+    pub name: str
+    pub uptime: Option<i64>
+    pub found: Found
+    pub temperature: Option<i64>
+    pub usage: Vec<Usage>
+}
+
+/// The answer to `/server` and to `status`.
+pub fn machine_text(m: Machine, state: State, book: Book, now: i64) -> str {
+    let out: str = "🖥 **${plain(m.name)}**"
+    if m.uptime is .Some(up) { out.push(", up ${show_time(up)}") }
+    for t in state.open_troubles() {
+        out.push("\n${trouble_line(t, now, false)}${if book.is_muted(t.watch, t.key, now) { " (muted)" } else { "" }}")
+    }
+    out.push("\n")
+    if m.found.load is .Some(load) { out.push("\nLoad ${show_load(load[0])} on ${m.found.cpus} CPUs") }
+    if m.temperature is .Some(t) { out.push(", $t °C") }
+    if m.found.memory is .Some(memory) {
+        out.push("\nMemory ${percent(memory.used(), memory.total)}%, ${show_size(memory.available)} left")
+        if memory.swap_total > 0 { out.push(", swap ${percent(memory.swap_total.saturating_sub(memory.swap_free), memory.swap_total)}%") }
+    }
+    match m.found.disks {
+        .Ok(disks) => for d in disks { out.push("\nDisk ${plain(d.path)} ${d.percent()}%, ${show_size(d.free)} free") }
+        .Err(why) => out.push("\nThe disks could not be read: ${plain(why)}")
+    }
+    out.push("\n${units_text(m.found)}")
+    let by_cpu = m.usage.clone()
+    by_cpu.sort_by { a, b => b.cpu.cmp(a.cpu) }
+    let by_memory = m.usage.clone()
+    by_memory.sort_by { a, b => b.memory.cmp(a.memory) }
+    out.push("\n\nBusiest: ${top(by_cpu, true)}\nBiggest: ${top(by_memory, false)}")
+    out.push("\n\n${watching_text(state, book, now)}")
+    out
+}
+
+priv fn top(usage: [Usage], cpu: bool) -> str {
+    let parts: Vec<str> = []
+    for u in usage {
+        if parts.len() == 3 || (cpu && u.cpu == 0) { break }
+        let name = plain(u.name)
+        parts.push("$name ${if cpu { "${u.cpu}%" } else { show_size(u.memory) }}${if u.count > 1 { " (${u.count})" } else { "" }}")
+    }
+    if parts.is_empty() { "nothing" } else { std.text.join(parts, ", ") }
+}
+
+priv fn units_text(found: Found) -> str {
+    if found.system is .Absent && found.user is .Absent { return "systemd is not here, so no units are watched" }
+    let failed: Vec<str> = []
+    let notes: Vec<str> = []
+    for (manager, whose) in [(found.system.clone(), "systemd"), (found.user.clone(), "systemd of this user")] {
+        match manager {
+            .Absent => notes.push("$whose is not here")
+            .Silent { why } => notes.push("$whose does not answer: ${plain(why)}")
+            .Answered { failed: units } => for u in units { failed.push(plain(u.id)) }
+        }
+    }
+    let all = failed.len()
+    failed.truncate(8)
+    if all > failed.len() { failed.push("and ${all - failed.len()} more") }
+    let text = if all > 0 { "Failed units: ${std.text.join(failed, ", ")}" } else { "No failed units" }
+    for note in notes { text.push(". $note") }
+    text
+}
+
+priv fn watching_text(state: State, book: Book, now: i64) -> str {
+    let out: str = "Watching ${book.watches.len()} things, "
+    out.push(if state.seen == 0 { "not checked yet" } else { "checked ${show_time(now.saturating_sub(state.seen))} ago" })
+    for m in book.mutes {
+        if m.until > now { out.push(". ${if m.what.is_empty() { "All alerts are" } else { "${plain(m.what)} is" }} muted for ${show_time(m.until - now)} more") }
+    }
+    if !state.unsent.is_empty() { out.push(". The last alert could not be sent and will be tried again: ${plain(state.unsent)}") }
+    out
+}
+
+/// The answer to `list`.
+pub fn list_text(watches: [Watch], state: State, book: Book, has_systemd: bool, now: i64) -> str {
+    let out: str = "Watched every minute. The names go before the colon."
+    if watches.len() == 0 { out = "Nothing is being watched." }
+    for w in watches {
+        out.push("\n- ${w.name} : ${describe(w)}. ")
+        let wrong: Vec<str> = []
+        for t in state.open_troubles() {
+            if t.watch != w.name { continue }
+            let what = if t.key == w.name { "" } else { "${t.key} " }
+            wrong.push("$what${t.fault}")
+        }
+        out.push(if !wrong.is_empty() { "WRONG now: ${std.text.join(wrong, "; ")}" } else if !has_systemd && w.target is .Units | .Unit { "Not watched, because systemd is not here" } else if w.added >= state.seen { "Not checked yet" } else { "Fine" })
+    }
+    for m in book.mutes {
+        if m.until > now { out.push("\nMuted: ${if m.what.is_empty() { "everything" } else { m.what }}, for ${show_time(m.until - now)} more") }
+    }
+    out
+}
+
+/// What a watch waits for.
+pub fn describe(w: Watch) -> str {
+    let what = match w.target {
+        .Disks => "each disk without a watch of its own, from ${w.limit}% full"
+        .Disk => "this disk, from ${w.limit}% full"
+        .Memory => "memory, from ${w.limit}% used"
+        .Load => "load average, from ${if w.limit == 0 { "the number of CPUs" } else { "${w.limit}" }}"
+        .Units => "any systemd unit that fails"
+        .Unit { user, .. } => "this ${if user { "user" } else { "system" }} unit, when it is not running"
+        .Reboot => "restarts of the machine"
+        .Web { url } => {
+            let expected = if w.status == 0 { "" } else { " with status ${w.status}" }
+            let text = if w.text.is_empty() { "" } else { " and the text \"${w.text}\"" }
+            "it has to answer$expected$text${if url.starts_with("https:") { ", and its certificate must not be about to end" } else { "" }}"
+        }
+    }
+    "$what${if w.minutes == 0 { "" } else { ", for ${w.minutes} min" }}"
+}

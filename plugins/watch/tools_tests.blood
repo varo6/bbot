@@ -1,0 +1,45 @@
+namespace watch
+
+priv fn call(name: str, json: str) -> str needs { Host } {
+    let ctx = sdk.Context.for_test("{}", "/data")
+    let input = sdk.Input.from_json(json) catch { e => return "ERROR ${e.message}" }
+    try { run_tool(ctx, name, input)? } catch {
+        Wrong { message } => "ERROR $message"
+        sdk.Error { message } => "ERROR $message"
+    }
+}
+
+test "remove, mute and list work on what is saved" {
+    provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/data")?
+        // As left by a copy that was killed while it wrote.
+        std.sys.Fs.write_atomic("/data/watches.json.tmp", "{\"watch")?
+        assert call("list", "{}").contains("- memory : ")
+        assert call("remove", r#"{"what":"memory"}"#) == "memory is not watched any more"
+        assert call("remove", r#"{"what":"memory"}"#) == "ERROR \"memory\" is not being watched. The names are: disk, units, reboot"
+        assert !call("list", "{}").contains("memory")
+        assert call("mute", r#"{"for":"2h","what":"disk"}"#) == "Alerts for disk are muted for 2 h. The owner hears then what is still wrong"
+        assert call("list", "{}").contains("Muted: disk, for 2 h more")
+        assert call("mute", r#"{"for":0,"what":"disk"}"#) == "Alerts for disk are on again"
+        assert !call("list", "{}").contains("Muted")
+        assert call("add", r#"{"what":"reboot"}"#).starts_with("Changed reboot")
+    }
+}
+
+test "every mistake says what to do" {
+    provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/data")?
+        for (name, json, hint) in [
+            ("add", "{}", "Use a web address"), ("add", r#"{"url":"example.com"}"#, "Use: what, limit"), ("add", r#"{"what":"disk","limit":"lots"}"#, "whole number"),
+            ("mute", "{}", "30m"), ("mute", r#"{"for":"soon"}"#, "30m"), ("remove", "{}", "The names are"), ("stop", "{}", "There are: status"), ("list", r#"{"a":1}"#, "takes none"),
+        ] {
+            let said = call(name, json)
+            assert said.starts_with("ERROR ") && said.contains(hint)
+        }
+        std.sys.Fs.write_atomic("/data/watches.json", "{\"watch")?
+        for name in ["list", "status"] { assert call(name, "{}") == "ERROR /data/watches.json is damaged. Repair it, or delete it to start again" }
+        assert call("remove", r#"{"what":"disk"}"#).contains("is damaged")
+        // It is left for the owner to repair.
+        assert std.sys.Fs.read_text("/data/watches.json")? == "{\"watch"
+    }
+}

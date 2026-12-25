@@ -1,0 +1,93 @@
+namespace watch
+
+/// The name that `text` gets, or "" when it is refused.
+priv fn name_of(text: str) -> str {
+    match try Target.parse(text) { .Ok(target) => target.name(), .Err(_) => "" }
+}
+
+test "an agent can write a watch in many ways" {
+    for (text, name) in [
+        ("disks", "disk"), ("Memory", "memory"), ("CPU", "load"), ("restart", "reboot"), ("units", "units"),
+        ("/data/", "disk:/data"), ("disk:/", "disk:/"), ("disk:/a b", "disk:/a b"),
+        ("nginx", "unit:nginx.service"), ("nginx.service", "unit:nginx.service"), ("backup.timer", "unit:backup.timer"),
+        ("getty@tty1.service", "unit:getty@tty1.service"), ("user_unit:bbot.service", "user_unit:bbot.service"),
+        ("MiDominio.com", "https://midominio.com/"), ("example.com/a?b=1#c", "https://example.com/a?b=1"),
+        ("http://example.com", "http://example.com/"), ("https://example.com:8443/x", "https://example.com:8443/x"),
+        ("localhost:3000", "http://localhost:3000/"), ("192.168.1.10", "http://192.168.1.10/"), ("10.0.0.1:81/x", "http://10.0.0.1:81/x"),
+    ] { assert "$text > ${name_of(text)}" == "$text > $name" }
+}
+
+test "what cannot be watched is refused" {
+    for text in ["", "  ", "--property=x.service", "-H.service", "a b.service", "*.service", "unit:", "unit:$$(id).service", "disk:data", "disk:/a\nb", "https://user:pass@example.com/", "https://exa mple.com", "https://", "a;b", "ñu"] {
+        assert "$text > ${name_of(text)}" == "$text > "
+    }
+}
+
+test "every name in the list is read back as the same watch" {
+    verify.property(seed: 21, trials: 600) { mut t =>
+        let text = std.text.from_utf8_lossy(t.bytes(60))
+        let starts = ["", "disk:/", "unit:", "user_unit:", "https://", "http://a.b/", "/"]
+        let name = name_of("${starts[t.pick(7)]}$text")
+        name.is_empty() || name_of(name) == name
+    }
+}
+
+test "settings have to fit the watch" {
+    let good = Watch.open(Saved { what: "disk", limit: 80 })?
+    assert good.limit == 80 && good.rule().confirm == CONFIRM
+    assert Watch.open(Saved { what: "disk" })?.limit == 90
+    assert Watch.open(Saved { what: "load" })?.rule().confirm == 900
+    for bad in [
+        Saved { what: "disk", limit: 100 }, Saved { what: "nginx", limit: 1 }, Saved { what: "disk", status: 200 }, Saved { what: "disk", text: "x" },
+        Saved { what: "example.com", status: 99 }, Saved { what: "example.com", status: 600 }, Saved { what: "load", limit: 20_000 },
+        Saved { what: "reboot", minutes: 1 }, Saved { what: "disk", minutes: 1_441 },
+    ] { assert (try Watch.open(bad)).is_err() }
+}
+
+test "a book changes a watch it has, and has a limit" {
+    let b = Book.standard()
+    assert b.open()?.len() == 4
+    assert b.put(Saved { what: "disks", limit: 70 })? && b.watches.len() == 4 && b.watches[0].limit == 70
+    for i in 4..MAX_WATCHES { assert !b.put(Saved { what: "https://example.com/$i" })? }
+    assert (try b.put(Saved { what: "https://example.com/one-more" })).is_err()
+    b.drop("disk")
+    assert !b.put(Saved { what: "https://example.com/one-more" })?
+}
+
+test "names are found as the owner says them" {
+    let names: [str] = ["disk", "https://midominio.com/", "user_unit:bbot.service", "disk:/data"]
+    assert find_name(names, "midominio.com")? == "https://midominio.com/"
+    assert find_name(names, "bbot")? == "user_unit:bbot.service"
+    assert find_name(names, "/data")? == "disk:/data"
+    let missing = try find_name(names, "nginx")
+    if missing is .Err(e) { assert e.message.contains("https://midominio.com/") } else { assert false }
+}
+
+test "mutes" {
+    let b = Book.standard()
+    b.mute("", 200, 100)
+    assert b.is_muted("disk", "disk:/", 199) && !b.is_muted("disk", "disk:/", 200)
+    b.mute("disk:/data", 500, 200)
+    // The old one is gone by then.
+    assert b.mutes.len() == 1
+    assert b.is_muted("disk", "disk:/data", 300) && !b.is_muted("disk", "disk:/", 300)
+    b.mute("disk:/data", 300, 300)
+    assert b.mutes.is_empty()
+}
+
+test "durations" {
+    for (text, seconds) in [("30m", 1_800i64), ("2 hours", 7_200), ("1D", 86_400), ("1w", 604_800), ("0", 0), ("0h", 0), ("365d", MAX_MUTE)] {
+        assert parse_duration(text)? == seconds
+    }
+    for text in ["", "30", "m", "-1h", "1.5h", "2 fortnights", "366d", "99999999999999999999d", "18446744073709551615w"] { assert (try parse_duration(text)).is_err() }
+}
+
+test "a damaged or strange file does not trap" {
+    verify.property(seed: 22, trials: 500) { mut t =>
+        let text = std.text.from_utf8_lossy(t.bytes(40))
+        let _ = parse_duration(text) ?? 0
+        let b = Book { watches: [Saved { what: text.clone(), limit: t.draw<u64>(), status: t.draw<u64>(), minutes: t.draw<u64>(), added: t.draw<i64>() }], mutes: [Mute { what: text, until: t.draw<i64>() }] }
+        if (try b.open()).ok() is .Some(watches) { for w in watches { let _ = describe(w); let _ = w.rule() } }
+        (std.json.decode<Book>(std.json.encode(b)) ?? Book.standard()) == b
+    }
+}

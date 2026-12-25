@@ -1,0 +1,247 @@
+/// What Linux and systemd say about the machine, read from their text. Pure. Nothing here can trap,
+/// and what is not understood is left out.
+namespace watch
+
+/// All in KiB.
+@derive(Copy, Eq, Show)
+pub struct Memory {
+    pub total: u64 = 0
+    pub available: u64 = 0
+    pub swap_total: u64 = 0
+    pub swap_free: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Disk {
+    pub path: str
+    pub device: str
+    /// In KiB. What is reserved for root is in neither.
+    pub used: u64
+    pub free: u64
+}
+
+@derive(Eq, Show, Default)
+pub struct Unit {
+    pub id: str = ""
+    pub kind: str = ""
+    pub load: str = ""
+    pub active: str = ""
+    pub sub: str = ""
+    pub result: str = ""
+}
+
+/// One process in `/proc`. Its name comes from the process itself.
+@derive(Eq, Show)
+pub struct Process {
+    pub name: str
+    /// In hundredths of a second, since it started.
+    pub cpu: u64
+    pub memory: u64
+}
+
+@derive(Eq, Show)
+pub struct Usage {
+    pub name: str
+    pub count: u64
+    /// In percent of one CPU.
+    pub cpu: u64
+    pub memory: u64
+}
+
+priv fn number(text: str) -> Option<u64> { (try std.num.parse_u64(text)).ok() }
+
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in line.replace("\t", " ").split(" ") { if !word.is_empty() { out.push(word.clone()) } }
+    out
+}
+
+priv fn word(all: Vec<str>, i: u64) -> str { all.get_cloned(i) ?? "" }
+
+pub fn parse_memory(text: str) -> Option<Memory> {
+    let m = Memory {}
+    for line in text.lines() {
+        let all = words(line)
+        let .Some(value) = number(word(all, 1)) else { continue }
+        match word(all, 0) {
+            "MemTotal:" => m.total = value
+            "MemAvailable:" => m.available = value
+            "SwapTotal:" => m.swap_total = value
+            "SwapFree:" => m.swap_free = value
+            _ => {}
+        }
+    }
+    if m.total == 0 { .None } else { .Some(m) }
+}
+
+pub fn Memory.used(m: Memory) -> u64 { m.total.saturating_sub(m.available) }
+
+/// The load averages of 1, 5 and 15 minutes, in hundredths.
+pub fn parse_load(text: str) -> Option<[u64; 3]> {
+    let all = words(text)
+    let out: [u64; 3] = [0; 3]
+    for i in 0..3 {
+        // Always two decimals.
+        let .Some(n) = number(word(all, i).replace(".", "")) else { return .None }
+        out[i] = n
+    }
+    .Some(out)
+}
+
+/// How many CPUs `/proc/stat` lists.
+pub fn count_cpus(text: str) -> u64 {
+    let count: u64 = 0
+    for line in text.lines() {
+        let bytes: [u8] = line
+        if line.starts_with("cpu") && bytes.len() > 3 && std.text.is_ascii_digit(bytes[3]) { count += 1 }
+    }
+    std.num.max<u64>(count, 1)
+}
+
+/// The whole seconds of `/proc/uptime`.
+pub fn parse_uptime(text: str) -> Option<i64> {
+    let bytes: [u8] = text
+    let whole: view str = text[..std.num.min<u64>(bytes.find_byte(0, bytes.len(), '.'), bytes.len())]
+    match number(whole) { .Some(n) if n < 10_000_000_000 => .Some(n.to_i64()), _ => .None }
+}
+
+/// File systems that are not a disk, or that are full by design.
+priv fn is_disk(kind: str) -> bool {
+    match kind {
+        "tmpfs" | "devtmpfs" | "ramfs" | "squashfs" | "erofs" | "iso9660" | "udf" | "efivarfs" | "overlay" | "autofs" => false
+        _ => !kind.starts_with("fuse.")
+    }
+}
+
+/// The disks in the output of `df -P -k -T`. The same disk mounted twice counts once, where its path
+/// is shortest.
+pub fn parse_disks(text: str) -> Vec<Disk> {
+    let disks: Vec<Disk> = []
+    for line in text.lines() {
+        let all = words(line)
+        let (.Some(used), .Some(free)) = (number(word(all, 3)), number(word(all, 4))) else { continue }
+        if used.saturating_add(free) == 0 || !word(all, 5).ends_with("%") { continue }
+        let path = std.text.join(std.slice.to_vec(all.view_of()[std.num.min<u64>(6, all.len())..]), " ")
+        if !path.starts_with("/") { continue }
+        // The root of a container is an overlay, and it does fill up.
+        if path != "/" && !is_disk(word(all, 1)) { continue }
+        let disk = Disk { path, device: word(all, 0), used, free }
+        let known = disks.find_index({ d => d.device == disk.device && d.device.starts_with("/") })
+        match known {
+            .Some(i) => if disk.path.len() < disks[i].path.len() { disks[i] = disk }
+            .None => disks.push(disk)
+        }
+    }
+    disks
+}
+
+pub fn Disk.percent(d: Disk) -> u64 { percent(d.used, d.used.saturating_add(d.free)) }
+
+/// The units in the output of `systemctl show`: `Key=value` lines with an empty line in between.
+pub fn parse_units(text: str) -> Vec<Unit> {
+    let units: Vec<Unit> = []
+    let unit = Unit {}
+    for line in "$text\n".split("\n") {
+        if line.is_empty() {
+            if !unit.id.is_empty() { units.push(unit) }
+            unit = Unit {}
+            continue
+        }
+        let bytes: [u8] = line
+        let equals = bytes.find_byte(0, bytes.len(), '=')
+        if equals >= bytes.len() { continue }
+        let key: view str = line[..equals]
+        let rest: view str = line[equals + 1..]
+        let value = one_line(rest, 255)
+        match key {
+            "Id" => unit.id = value
+            "Type" => unit.kind = value
+            "LoadState" => unit.load = value
+            "ActiveState" => unit.active = value
+            "SubState" => unit.sub = value
+            "Result" => unit.result = value
+            _ => {}
+        }
+    }
+    units
+}
+
+/// What is wrong with a unit that should be running, or nothing.
+pub fn Unit.fault(u: Unit) -> str {
+    let why = if u.result.is_empty() || u.result == "success" { "" } else { " (${u.result})" }
+    if u.load == "not-found" { return "does not exist any more" }
+    if u.load == "masked" { return "is masked, so it cannot run" }
+    match u.active {
+        "active" | "reloading" | "refreshing" => ""
+        "failed" => "has failed$why"
+        // systemd is waiting to start it once more.
+        "activating" => if u.sub == "auto-restart" { "keeps failing and being restarted$why" } else if u.kind == "oneshot" { "" } else { "does not finish starting" }
+        // A task that runs from time to time is not running most of the time.
+        "inactive" => if u.kind == "oneshot" && why.is_empty() { "" } else { "is not running$why" }
+        state => "is $state"
+    }
+}
+
+/// `/proc/<pid>/stat`. The name can hold anything, also spaces and parentheses.
+pub fn parse_process(text: str) -> Option<Process> {
+    let bytes: [u8] = text
+    let open = bytes.find_byte(0, bytes.len(), '(')
+    let close: u64 = 0
+    for i in 0..bytes.len() { if bytes[i] == ')' { close = i } }
+    if close <= open { return .None }
+    let all = words(std.text.from_utf8_lossy(bytes[close + 1..]))
+    let (.Some(user), .Some(system), .Some(pages)) = (number(word(all, 11)), number(word(all, 12)), number(word(all, 21))) else { return .None }
+    .Some(Process {
+        name: process_name(std.text.from_utf8_lossy(bytes[open + 1..close]))
+        cpu: user.saturating_add(system)
+        // bbot is built for x86-64, where a page is 4 KiB.
+        memory: pages.saturating_mul(4)
+    })
+}
+
+/// Any program can call itself anything, and an agent reads this.
+priv fn process_name(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = raw
+    for c in bytes {
+        let fine = std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_' || c == '/' || c == ':' || c == '+' || c == '@'
+        out.push_byte(if fine { c } else { '_' })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// What each program used between two looks at `/proc`, all its processes together.
+pub fn usage(before: Map<str, Process>, after: Map<str, Process>, hundredths: u64) -> Vec<Usage> {
+    let sums: Map<str, Usage> = Map.new()
+    after.for_each { pid, now =>
+        let start: u64 = match before.get_view(pid) {
+            .Some(then) => if then.name == now.name { then.cpu } else { now.cpu }
+            // It is new, so all it used is from this time.
+            .None => 0
+        }
+        let sum = sums.lookup(now.name) ?? Usage { name: now.name.clone(), count: 0, cpu: 0, memory: 0 }
+        sum.count += 1
+        sum.cpu = sum.cpu.saturating_add(now.cpu.saturating_sub(start))
+        sum.memory = sum.memory.saturating_add(now.memory)
+        sums.insert(now.name.clone(), sum)
+    }
+    let out = sums.values()
+    for u in mut out { u.cpu = std.u64.saturating_mul(u.cpu, 100) / std.num.max<u64>(hundredths, 1) }
+    out
+}
+
+/// Whether a sensor with this name is in the CPU.
+pub fn is_cpu_sensor(name: str) -> bool {
+    for known in ["coretemp", "k10temp", "zenpower", "x86_pkg_temp", "cpu", "soc"] { if name.contains(known) { return true } }
+    false
+}
+
+/// The highest of some temperatures in thousandths of a degree, in degrees.
+pub fn highest_temperature(values: [i64]) -> Option<i64> {
+    let best: Option<i64> = .None
+    for value in values {
+        // A sensor that is not connected says something absurd.
+        if value > 0 && value < 150_000 { best = .Some(std.num.max<i64>(best ?? 0, value / 1_000)) }
+    }
+    best
+}
