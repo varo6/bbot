@@ -58,8 +58,8 @@ priv fn command_line(args: Vec<str>, telegram_api: str)
                 e => fail Failure { message: e.describe() }
             }
         }
-        "setup" => setup(store.home, store.bbot_bin, args)?
-        "doctor" => doctor(store)?
+        "setup" => setup(store.home, store.bbot_bin, args, telegram_api)?
+        "doctor" => doctor(store, telegram_api)?
         "version" | "--version" => print("bbot ${core.VERSION}")
         "update" => update_binary(store.bbot_bin, second == "--check")?
         "rollback" => {
@@ -92,6 +92,17 @@ pub fn print(text: str) needs { std.sys.Stdio } {
 pub fn read_stdin() -> str needs { std.sys.Stdio } fails { Failure } {
     let bytes = std.sys.Stdio.read_all_bytes(1_048_576) catch { e => fail Failure { message: "could not read stdin: $e" } }
     bytes.to_str() catch { _ => fail Failure { message: "stdin is not UTF-8" } }
+}
+
+/// One line of stdin, so that nobody has to know Ctrl-D.
+pub fn read_line() -> str needs { std.sys.Stdio } fails { Failure } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 4_096 && !bytes.view_of().any({ b => b == '\n' }) {
+        let n = std.sys.Stdio.read_in(mut bytes) catch { e => fail Failure { message: "could not read stdin: $e" } }
+        if n == 0 { break }
+    }
+    let text = bytes.to_str() catch { _ => fail Failure { message: "stdin is not UTF-8" } }
+    text.split("\n").get_cloned(0) ?? ""
 }
 
 pub fn open_config(home: str) -> Config needs { std.sys.Fs } fails { Failure } {

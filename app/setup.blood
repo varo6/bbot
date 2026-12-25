@@ -5,8 +5,17 @@ namespace app
 priv const PAIR_POLLS: u64 = 20
 priv const PAIR_POLL_SECONDS: u64 = 30
 
-pub fn setup(home: str, bbot: str, args: Vec<str>)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+priv const ENGINES: [core.Engine; 3] = [.Claude, .Codex, .Antigravity]
+
+/// The agents on PATH.
+priv fn installed_engines() -> Vec<core.Engine> needs { std.sys.Env, std.sys.Fs } {
+    let found: Vec<core.Engine> = []
+    for e in ENGINES { if std.sys.which(e.program(), .AllowScripts).is_some() { found.push(e) } }
+    found
+}
+
+pub fn setup(home: str, bbot: str, args: Vec<str>, telegram_api: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { Failure }
 {
     std.sys.Fs.make_dir_all(home) catch { e => fail Failure { message: "$e" } }
@@ -17,15 +26,15 @@ pub fn setup(home: str, bbot: str, args: Vec<str>)
     let token = if option_value(args, "--token-file") is .Some(path) {
         (std.sys.Fs.read_text(path) catch { _ => fail Failure { message: "could not read $path" } }).trim()
     } else if !old.token.is_empty() { old.token.clone() } else {
-        print("Create a bot with https://t.me/BotFather, paste its token here and press Enter and Ctrl-D:")
-        read_stdin()?.trim()
+        print("Create a bot with https://t.me/BotFather, paste its token here and press Enter:")
+        read_line()?.trim()
     }
-    let config = Config { token, owner: old.owner, channel: old.channel, engine: old.engine, cwd: old.cwd }
+    let config = Config { token, owner: old.owner, channel: old.channel, engine: core.choose_engine(old.engine, installed_engines()), cwd: old.cwd }
     if option_value(args, "--channel") is .Some(id) {
         config.channel = std.text.parse_i64(id) catch { _ => fail Failure { message: "a channel id is a number like -1001234567890" } }
     }
 
-    let bot = Bot.new(config.token)
+    let bot = Bot.new(config.token, telegram_api)
     let me = bot.get_me() catch { e => fail Failure { message: "Telegram did not accept the token: ${e.describe()}" } }
     print("Connected to @${me.username}.")
     if config.owner == 0 || args.any({ a => a == "--pair" }) { config.owner = pair(bot, me.username)? }
@@ -66,7 +75,7 @@ priv fn pair(bot: Bot, username: str) -> i64
 }
 
 /// Prints one line per check and fails if any of them did.
-pub fn doctor(store: PluginStore)
+pub fn doctor(store: PluginStore, telegram_api: str)
     needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { Failure }
 {
@@ -78,7 +87,7 @@ pub fn doctor(store: PluginStore)
         .None
     } }
     if config is .Some(c) {
-        let me = try Bot.new(c.token).get_me()
+        let me = try Bot.new(c.token, telegram_api).get_me()
         match me {
             .Ok(user) => print("✓ Telegram: @${user.username}")
             .Err(e) => {
@@ -91,15 +100,15 @@ pub fn doctor(store: PluginStore)
             bad += 1
         }
     }
-    let agents: u64 = 0
-    for program in ["claude", "codex", "agy"] {
-        if std.sys.which(program, .AllowScripts) is .Some(path) {
-            print("✓ $program: $path")
-            agents += 1
-        } else { print("- $program is not installed") }
+    for e in ENGINES {
+        if std.sys.which(e.program(), .AllowScripts) is .Some(path) { print("✓ ${e.program()}: $path") } else { print("- ${e.program()} is not installed") }
     }
-    if agents == 0 {
+    let agents = installed_engines()
+    if agents.is_empty() {
         print("✗ no agent found on PATH")
+        bad += 1
+    } else if config is .Some(c) && core.choose_engine(c.engine, agents) != c.engine {
+        print("✗ new chats use ${c.engine}, which is not installed. Run `bbot setup` again to use ${agents[0].name()}")
         bad += 1
     }
     for tool in ["blood", "clang"] {
@@ -125,5 +134,5 @@ pub fn doctor(store: PluginStore)
             bad += 1
         }
     }
-    if bad > 0 { fail Failure { message: "$bad problems found" } }
+    if bad > 0 { fail Failure { message: if bad == 1 { "1 problem found" } else { "$bad problems found" } } }
 }

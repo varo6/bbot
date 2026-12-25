@@ -226,14 +226,18 @@ say "  symlink: $LOCAL_BIN/bbot"
 say "  service: $UNIT_DIR/bbot.service"
 say ""
 say "Next steps:"
+n=1
+step() { say "  $n. $*"; n=$((n + 1)); }
 case ":${PATH:-}:" in
   *":$LOCAL_BIN:"*) ;;
   *)
-    say "  1. Add $LOCAL_BIN to your PATH:"
-    say "       export PATH=\"\$HOME/.local/bin:\$PATH\""
+    step "Add $LOCAL_BIN to your PATH:"
+    say "     export PATH=\"\$HOME/.local/bin:\$PATH\""
     ;;
 esac
-say "  - Run 'bbot setup' to write your config and pair Telegram."
-say "  - Then enable and start the user service:"
-say "      systemctl --user daemon-reload"
-say "      systemctl --user enable --now bbot.service"
+step "Pair your Telegram account:  bbot setup"
+step "Check that all is well:      bbot doctor"
+step "Start it, also after a restart and when you log out:"
+say "     systemctl --user daemon-reload"
+say "     systemctl --user enable --now bbot"
+say "     loginctl enable-linger"

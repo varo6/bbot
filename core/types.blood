@@ -15,6 +15,22 @@ pub fn Engine.name(e: Engine) -> str {
     }
 }
 
+/// The command that starts it.
+pub fn Engine.program(e: Engine) -> str {
+    match e {
+        .Claude => "claude"
+        .Codex => "codex"
+        .Antigravity => "agy"
+    }
+}
+
+/// The agent a new chat gets: the one in the config if it is there, else the first that is.
+pub fn choose_engine(wanted: str, installed: [Engine]) -> str {
+    let known = Engine.parse(wanted) ?? .Claude
+    if installed.len == 0 || installed.any({ e => e == known }) { return wanted.clone() }
+    installed[0].name()
+}
+
 pub fn Engine.parse(name: str) -> Option<Engine> {
     match name {
         "claude" => .Some(.Claude)

@@ -587,7 +587,7 @@ priv fn Daemon.request(d: Daemon, chat: u64, prompt: str, session: str) -> core.
     let manifests: Vec<core.Manifest> = []
     for p in d.plugins { manifests.push(p.manifest.clone()) }
     let c = d.state.chats[chat]
-    let system = core.system_prompt(std.path.join(d.home, "workspace"), d.bbot, core.describe_tools(manifests))
+    let system = core.system_prompt(d.home, d.bbot, core.describe_tools(manifests))
     let knows = session.is_empty() || c.told == core.prompt_mark(system)
     core.TurnRequest {
         engine: d.engine(chat)

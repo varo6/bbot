@@ -2,6 +2,13 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- The agent finds the files you sent it, also in a new conversation and in scheduled work. Before, it could look in the wrong folder.
+- New plugins written in Blood work sooner: the starter now says how to reach files, the clock and chance.
+- `bbot setup` takes the token when you press Enter, and picks an agent that is installed. `bbot doctor` says when the agent of new chats is missing.
+- The installer says how to keep bbot running after you log out.
+- remind 0.2.0: reminders for every year, such as birthdays, and "in half an hour again" after a reminder came.
 ## 0.1.5
 
 - Videos and songs that the agent or a plugin sends play in the chat. Before, they arrived as files.

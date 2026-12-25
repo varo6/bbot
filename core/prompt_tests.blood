@@ -1,11 +1,13 @@
 namespace core
 
 test "the system prompt lists tools only when there are some" {
-    let bare = system_prompt("/w", "/b/bbot", "")
-    assert bare.contains("/w/AGENTS.md")
+    let bare = system_prompt("/h", "/b/bbot", "")
+    assert bare.contains("/h/workspace/AGENTS.md")
     assert bare.contains("`/b/bbot send [--file PATH] TEXT`")
+    // Without it an agent that was not there when the file came looks in its own folder, and finds nothing.
+    assert bare.contains("sent you are in /h/inbox,")
     assert !bare.contains("Installed plugin tools")
-    assert system_prompt("/w", "/b/bbot", "bbot call a b '{}'").ends_with("\nbbot call a b '{}'")
+    assert system_prompt("/h", "/b/bbot", "bbot call a b '{}'").ends_with("\nbbot call a b '{}'")
 }
 
 test "the guide's example manifest is valid" {

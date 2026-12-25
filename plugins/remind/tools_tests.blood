@@ -63,7 +63,7 @@ test "mistakes say what to do and save nothing" {
             ("add_reminder", r#"{"text":"x","when":"today 09:00"}"#, "is in the past. Now it is Fri 25 Dec 2026, 09:31 UTC")
             ("add_reminder", r#"{"text":"x","when":"soon"}"#, "Now it is Fri 25 Dec 2026, 09:31 UTC")
             ("add_reminder", r#"{"text":"x","when":"09:00","every":"daily"}"#, "there is no field \"every\". Use text, when, repeat")
-            ("add_reminder", r#"{"text":"x","when":"09:00","repeat":"yearly"}"#, "monthly 15")
+            ("add_reminder", r#"{"text":"x","when":"09:00","repeat":"yearly"}"#, "yearly 03-15")
             ("add_task", r#"{"text":"x","repeat":"1 minute"}"#, "more often than every 5 minutes")
             ("remove", "{}", "give the number")
             ("remove", r#"{"id":-1}"#, "give the number")

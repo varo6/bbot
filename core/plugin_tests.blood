@@ -191,7 +191,7 @@ test "the tools always fit in one argument of a command line" {
     let m = parse_manifest("{\"api\":1,\"name\":\"fat\",\"version\":\"1\",\"run\":[\"x\"],\"tools\":[$many]}")?
     let block = describe_tools([m])
     assert block.contains("bbot call fat t0 ") && block.contains("more tools do not fit here")
-    let inv = invocation(TurnRequest { engine: .Codex, prompt: "", system: system_prompt("/w", "/b", block), cwd: "" })
+    let inv = invocation(TurnRequest { engine: .Codex, prompt: "", system: system_prompt("/h", "/b", block), cwd: "" })
     for a in inv.args { assert a.len() < 131_072 && !a.contains("\0") }
 }
 
