@@ -1,0 +1,89 @@
+/// The command lines of yt-dlp and ffmpeg. Pure. No shell ever sees them.
+namespace video
+
+/// Where things are for one job.
+@derive(Eq, Show)
+pub struct Place {
+    pub engine: str
+    pub folder: str
+    pub cache: str
+    pub proxy: str
+    pub has_cookies: bool = false
+}
+
+priv fn Place.start(p: Place) -> Vec<str> {
+    let argv: Vec<str> = [p.engine.clone()]
+    // Nothing that is set up on the machine for other uses, and no code from elsewhere.
+    for a in ["--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-exec", "--color", "no_color"] { argv.push(a.clone()) }
+    // YouTube needs one of these. The first one that is installed is used.
+    for runtime in ["deno", "node", "quickjs", "bun"] {
+        argv.push("--js-runtimes")
+        argv.push(runtime.clone())
+    }
+    for a in ["--proxy", p.proxy.clone(), "--cache-dir", p.cache.clone(), "--socket-timeout", "20", "--retries", "5"] { argv.push(a.clone()) }
+    if p.has_cookies {
+        argv.push("--cookies")
+        argv.push("${p.folder}/cookies.txt")
+    }
+    argv
+}
+
+/// Asks what is behind the link, and downloads nothing.
+pub fn look_command(p: Place, wish: Wish) -> Vec<str> {
+    let argv = p.start()
+    for a in ["--dump-json", "--no-playlist", "--playlist-items", "${wish.item}", "--", wish.link.clone()] { argv.push(a.clone()) }
+    argv
+}
+
+/// Downloads what was found in the last look, as `got` with some ending.
+pub fn download_command(p: Place, wish: Wish, plan: Plan, seconds: u64) -> Vec<str> {
+    let argv = p.start()
+    for a in ["--load-info-json", "${p.folder}/info.json", "--format=${plan.format}", "--output", "${p.folder}/got.%(ext)s", "--no-part", "--no-progress", "--no-mtime", "--no-continue"] { argv.push(a.clone()) }
+    if !plan.audio {
+        argv.push("--merge-output-format")
+        argv.push("mp4/mkv")
+    }
+    if wish.from != 0 || wish.to != 0 {
+        argv.push("--download-sections")
+        argv.push("*${wish.from}-${if wish.to == 0 { "inf" } else { "${wish.to}" }}")
+        // Exact to the moment, which means encoding it. A long piece starts a few seconds early instead.
+        if !plan.audio && seconds != 0 && seconds <= MAX_ENCODE_SECONDS {
+            argv.push("--force-keyframes-at-cuts")
+            argv.push("--downloader-args")
+            argv.push("ffmpeg_o:-preset veryfast -pix_fmt yuv420p")
+        }
+    }
+    argv
+}
+
+/// What is inside a file. The formats are named so that a file cannot pass for a list of other files.
+priv const CONTAINERS: str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,flv,avi,ogg,mp3,aac,wav,flac"
+
+pub fn probe_command(file: str) -> Vec<str> {
+    ["ffprobe", "-v", "error", "-format_whitelist", CONTAINERS, "-protocol_whitelist", "file", "-show_format", "-show_streams", "-of", "json", "-i", "file:$file"]
+}
+
+pub fn finish_command(file: str, out: str, f: Finish) -> Vec<str> {
+    let argv: Vec<str> = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-format_whitelist", CONTAINERS, "-protocol_whitelist", "file", "-i", "file:$file"]
+    if !f.audio {
+        for a in ["-map", "0:V:0"] { argv.push(a.clone()) }
+        match f.encode {
+            .Some(e) => {
+                // The short side is the one with the lines, whichever way the phone was held.
+                let size = "scale=w='if(gt(iw,ih),-2,min(iw,${e.lines}))':h='if(gt(iw,ih),min(ih,${e.lines}),-2)'"
+                for a in ["-vf", size, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "${e.kbps}k", "-bufsize", "${e.kbps * 2}k", "-pix_fmt", "yuv420p"] { argv.push(a.clone()) }
+            }
+            .None => for a in ["-c:v", "copy"] { argv.push(a.clone()) }
+        }
+        // Without this name iPhones do not play HEVC.
+        if f.hevc { for a in ["-tag:v", "hvc1"] { argv.push(a.clone()) } }
+    }
+    for a in ["-map", if f.audio { "0:a:0" } else { "0:a:0?" }] { argv.push(a.clone()) }
+    match f.sound_kbps {
+        .Some(kbps) => for a in ["-c:a", "aac", "-ac", "2", "-b:a", "${kbps}k"] { argv.push(a.clone()) }
+        .None => for a in ["-c:a", "copy"] { argv.push(a.clone()) }
+    }
+    // The index goes first, so that it plays while it arrives.
+    for a in ["-map_chapters", "-1", "-movflags", "+faststart", "-f", "mp4", "file:$out"] { argv.push(a.clone()) }
+    argv
+}

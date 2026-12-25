@@ -1,0 +1,156 @@
+/// The only way out for yt-dlp and ffmpeg: a proxy that connects to the internet and to nothing
+/// inside this machine or its network. Checking the link alone would not do. A page can redirect, a
+/// video can name addresses of its own, and a name can mean another address a moment later.
+namespace video
+
+/// What a program asks its proxy for.
+@derive(Eq, Show)
+pub struct Ask {
+    pub host: str
+    pub port: u16
+    /// What the site has to get first. Empty when the program will talk to it by itself.
+    pub head: str = ""
+}
+
+priv const MAX_HEAD: u64 = 65_536
+priv const CHUNK: u64 = 65_536
+priv const CONNECT_TIME: std.os.Timespec = std.os.Timespec { sec: 10, nsec: 0 }
+priv const REFUSED: str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+priv const UNREACHABLE: str = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+/// Reads the head of a request to a proxy, up to and with its empty line.
+pub fn read_ask(head: str) -> Option<Ask> {
+    let lines = head.split("\r\n")
+    let first = lines.get_cloned(0) ?? return .None
+    let words = first.split(" ")
+    if words.len() != 3 { return .None }
+    let is_tunnel = words[0] == "CONNECT"
+    if !is_tunnel && !std.text.ascii_lower_str(words[1]).starts_with("http://") { return .None }
+    let url = (try http.parse_url(if is_tunnel { "https://${words[1]}/" } else { words[1] })).ok() ?? return .None
+    let ask = Ask { host: url.host.trim_matches("[]"), port: url.port }
+    if is_tunnel { return .Some(ask) }
+    // One request for each connection, because the next one can be for another site.
+    ask.head = "${words[0]} ${url.target} ${words[2]}\r\nConnection: close\r\n"
+    for i in 1..lines.len() {
+        let name = std.text.ascii_lower_str(lines[i])
+        if lines[i].is_empty() || name.starts_with("connection:") || name.starts_with("proxy-") { continue }
+        ask.head.push("${lines[i]}\r\n")
+    }
+    ask.head.push("\r\n")
+    .Some(ask)
+}
+
+bundle Sockets = { std.sys.Net, std.sys.Dns, std.tasks.Tasks }
+
+/// The addresses of a host that may be reached. One that may not refuses them all.
+priv fn open_addresses(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> needs { std.sys.Net, std.sys.Dns } {
+    let names: Vec<str> = if http.parse_ip(host) is .Some(_) { [host.clone()] } else { (try std.sys.Dns.resolve(host)).ok() ?? return .Some([]) }
+    let own = (try std.sys.Net.local_addrs()).ok() ?? []
+    let out: Vec<std.sys.SocketAddr> = []
+    for name in names {
+        if http.is_private(name) || own.any({ a => a.text() == name }) { return .None }
+        if (try std.sys.SocketAddr.parse_ip(name, port)).ok() is .Some(address) { out.push(address) }
+    }
+    .Some(out)
+}
+
+/// Passes on what one side says until it ends or the other one is gone.
+priv fn pump(from: std.os.Fd, to: std.os.Fd) needs { std.sys.Net } {
+    let bytes = std.bytes.Bytes.with_capacity(CHUNK)
+    loop {
+        bytes.clear()
+        let n = (try std.sys.Net.recv_upto(from, mut bytes, CHUNK)).ok() ?? 0
+        if n == 0 || (try std.sys.Net.send(to, bytes.view_of())) is .Err(_) { break }
+    }
+    let _ = (try std.sys.Net.shutdown_write(to)).ok()
+}
+
+priv fn read_head(client: std.os.Fd, mut got: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    while got.len() < MAX_HEAD {
+        let n = (try std.sys.Net.recv_upto(client, mut got, CHUNK)).ok() ?? 0
+        if n == 0 { return .None }
+        if (try std.text.find(std.text.from_utf8_lossy(got.view_of()), "\r\n\r\n")).ok() is .Some(at) { return .Some(at + 4) }
+    }
+    .None
+}
+
+priv fn serve(client: std.os.Fd, refused: std.sync.Atomic<bool>) needs { Sockets } {
+    let got = std.bytes.Bytes.new()
+    let end = read_head(client, mut got) ?? return
+    if end > got.len() { return }
+    let ask = read_ask(std.text.from_utf8_lossy(got.view_of()[..end])) ?? return
+    let .Some(addresses) = open_addresses(ask.host, ask.port) else {
+        refused.store(true, .Release)
+        let _ = (try std.sys.Net.send(client, REFUSED)).ok()
+        return
+    }
+    for address in addresses {
+        match move try std.sys.Net.connect(address, .Some(CONNECT_TIME)) {
+            .Err(_) => {}
+            .Ok(site) => {
+                let begun: Result<(), std.sys.IoError> = try {
+                    if ask.head.is_empty() { std.sys.Net.send(client, "HTTP/1.1 200 OK\r\n\r\n")? } else { std.sys.Net.send(site, ask.head)? }
+                    // The start of a body can come with the head.
+                    if got.len() > end { std.sys.Net.send(site, got.view_of()[end..])? }
+                }
+                if begun is .Ok(_) {
+                    scope {
+                        let back = fork { pump(site, client) }
+                        pump(client, site)
+                        std.tasks.Task.join_ok(move back)
+                    }
+                }
+                std.sys.Net.close_quiet(move site)
+                return
+            }
+        }
+    }
+    let _ = (try std.sys.Net.send(client, UNREACHABLE)).ok()
+}
+
+/// Serves each connection in a task of its own until the scope around it is cancelled.
+priv fn accept_all(listener: std.os.Fd, refused: std.sync.Atomic<bool>) needs { Sockets } {
+    let arrived = std.sync.Channel.new<std.os.Fd>(0)
+    scope {
+        let served: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        while !std.tasks.scope_cancelled() {
+            match move try std.sys.Net.accept(listener) {
+                .Err(_) => { let _ = (try std.tasks.sleep(std.time.millis(50))).ok() }
+                .Ok(client) => {
+                    match move arrived.send(move client) {
+                        .Ok(_) => {}
+                        .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+                    }
+                    served.push(fork {
+                        match move try arrived.recv() {
+                            .Err(_) => {}
+                            .Ok(client) => {
+                                serve(client, refused)
+                                std.sys.Net.close_quiet(move client)
+                            }
+                        }
+                    })
+                }
+            }
+        }
+        for task in move served { std.tasks.Task.join_ok(move task) }
+    }
+    std.sync.Channel.close_drain(move arrived) { move client => std.sys.Net.close_quiet(move client) }
+}
+
+/// Runs `work` with the address of a proxy that lives as long as it does. Also says whether the
+/// proxy had to refuse something.
+@inline
+pub fn with_gate<R>(work: str -> R) -> (R, bool) needs { Sockets } fails { Wrong } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail wrong("the server has no free port: ${e.kind}") }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { e => fail wrong("the server has no free port: ${e.kind}") }
+    let refused = std.sync.Atomic.new(false)
+    let result = scope {
+        let serving = fork { accept_all(listener, refused) }
+        let result = work("http://127.0.0.1:$port")
+        std.tasks.Task.cancel(move serving)
+        result
+    }
+    (result, refused.load(.Acquire))
+}

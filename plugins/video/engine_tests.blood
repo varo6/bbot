@@ -1,0 +1,19 @@
+namespace video
+
+test "the checksum is the one of that file" {
+    let a = "a".repeat(64)
+    let b = "B".repeat(64)
+    let sums = "$a  yt-dlp\n$b  yt-dlp_linux\nshort  yt-dlp_macos\n"
+    assert find_sum(sums, "yt-dlp") == .Some(a)
+    assert find_sum(sums, "yt-dlp_linux") == .Some("b".repeat(64))
+    assert find_sum(sums, "yt-dlp_macos") is .None
+    assert find_sum(sums, "yt-dlp_linux_aarch64") is .None
+}
+
+test "property: a list of anything gives a checksum or nothing" {
+    verify.property(seed: 61, trials: 300) { mut t =>
+        let sums = std.text.from_utf8_lossy(t.bytes(300).view_of())
+        if find_sum("$sums  yt-dlp_linux\n$sums", "yt-dlp_linux") is .Some(sum) { assert sum.len() == 64 }
+        true
+    }
+}
