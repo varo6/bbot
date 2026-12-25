@@ -27,6 +27,16 @@ priv fn check(ctx: sdk.Context, limit: Limit) needs { Machine, std.sys.Stdio } f
     }
 }
 
+/// Whether the file is a voice note that bbot saved. Both paths are resolved, because a link leads to
+/// the same file under another name.
+priv fn from_owner(ctx: sdk.Context, path: str) -> bool needs { std.sys.Fs } {
+    try {
+        // `inbox` is next to `plugins/voice/data`, which is three folders deep.
+        let inbox = std.sys.Fs.resolve(std.path.join(ctx.data_dir, "../../../inbox"))?
+        is_voice_note(std.sys.Fs.resolve(path)?, inbox)
+    } catch { std.sys.IoError { .. } => false }
+}
+
 priv fn transcribe_tool(ctx: sdk.Context, input: sdk.Input, limit: Limit) -> str needs { Machine } fails { sdk.Error } {
     let path = (input.get_str("path") ?? "").trim()
     if path.is_empty() { fail wrong("path is missing: give the full path of the voice note, audio or video file") }
@@ -42,7 +52,7 @@ priv fn transcribe_tool(ctx: sdk.Context, input: sdk.Input, limit: Limit) -> str
     defer std.sys.Fs.Lock.release(move lock)
     if prepare(places, settings.model, limit)? is .Unfinished { done, total } { return show_download(done, total) }
     match transcribe(places, settings, path, limit)? {
-        .Done { known, text_file } => show_transcript(path, known, text_file)
+        .Done { known, text_file } => show_transcript(from_owner(ctx, path), known, text_file)
         .Unfinished { known } => show_unfinished(known)
     }
 }
