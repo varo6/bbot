@@ -273,6 +273,15 @@ priv fn decode_reply_to_text(msg: view std.json.Value) -> str {
     json_message_text(reply)
 }
 
+/// The topic a message is in. Outside topics Telegram also numbers the replies to a message, and
+/// takes no answer to that number.
+priv fn decode_topic(msg: view std.json.Value) -> Option<i64> {
+    match msg.get_view("is_topic_message") {
+        .Some(v) if v.as_bool() == .Some(true) => json_field_i64(msg, "message_thread_id")
+        _ => .None
+    }
+}
+
 priv fn decode_message_update(update_id: i64, msg: view std.json.Value) -> Update {
     if !msg.is_object() {
         return Update { update_id }
@@ -283,7 +292,7 @@ priv fn decode_message_update(update_id: i64, msg: view std.json.Value) -> Updat
     }
     let .Some(chat_id) = json_field_i64(chat, "id") else { return Update { update_id } }
     let chat_type: str = json_field_str(chat, "type")
-    let thread_id: Option<i64> = json_field_i64(msg, "message_thread_id")
+    let thread_id: Option<i64> = decode_topic(msg)
     let sender_id: Option<i64> = match msg.get_view("from") {
         .Some(from_v) => if from_v.is_object() { json_field_i64(from_v, "id") } else { .None }
         .None => .None
@@ -333,7 +342,7 @@ priv fn decode_callback_update(update_id: i64, cq: view std.json.Value) -> Updat
                     chat_type = json_field_str(chat, "type")
                 }
             }
-            thread_id = json_field_i64(msg, "message_thread_id")
+            thread_id = decode_topic(msg)
             message_id = json_field_i64(msg, "message_id")
             text = json_message_text(msg)
             reply_to_text = decode_reply_to_text(msg)

@@ -1,7 +1,7 @@
 namespace core
 
 test "decode text message with thread and reply" {
-    let body: str = r#"{"ok":true,"result":[{"update_id":101,"message":{"message_id":55,"message_thread_id":7,"from":{"id":42},"chat":{"id":-100123,"type":"supergroup"},"text":"hello world","reply_to_message":{"text":"earlier note"}}}]}"#
+    let body: str = r#"{"ok":true,"result":[{"update_id":101,"message":{"message_id":55,"message_thread_id":7,"is_topic_message":true,"from":{"id":42},"chat":{"id":-100123,"type":"supergroup"},"text":"hello world","reply_to_message":{"text":"earlier note"}}}]}"#
     let updates = decode_updates(body)?
     assert updates.len() == 1u64
     let u = updates[0]
@@ -15,6 +15,11 @@ test "decode text message with thread and reply" {
     assert u.text == "hello world"
     assert u.reply_to_text == "earlier note"
     assert u.attachment == .None
+}
+
+test "a reply outside topics is not a topic" {
+    let body: str = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":9,"message_thread_id":7,"from":{"id":42},"chat":{"id":-100123,"type":"supergroup"},"text":"x"}}]}"#
+    assert decode_updates(body)?[0].thread_id == .None
 }
 
 test "decode attachments: largest photo, document, voice, audio, video" {
@@ -46,7 +51,7 @@ test "decode photo picks largest dimensions when file_size missing" {
 }
 
 test "decode callback query" {
-    let body: str = r#"{"ok":true,"result":[{"update_id":202,"callback_query":{"id":"cb-9","from":{"id":42},"data":"engine:codex","message":{"message_id":88,"message_thread_id":3,"chat":{"id":42,"type":"private"},"text":"Pick engine"}}}]}"#
+    let body: str = r#"{"ok":true,"result":[{"update_id":202,"callback_query":{"id":"cb-9","from":{"id":42},"data":"engine:codex","message":{"message_id":88,"message_thread_id":3,"is_topic_message":true,"chat":{"id":42,"type":"private"},"text":"Pick engine"}}}]}"#
     let updates = decode_updates(body)?
     assert updates.len() == 1u64
     let u = updates[0]
