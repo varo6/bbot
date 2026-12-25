@@ -2,12 +2,13 @@
 /// of Windows, and any program may describe a zone of its own in the file.
 namespace calendar
 
-/// The names of Windows, from windowsZones.xml of the Unicode CLDR.
+/// The names of Windows, from windowsZones.xml of the Unicode CLDR. Where that has an old IANA name, this
+/// has the new one: Ubuntu 24.04 comes without the old ones.
 priv const WINDOWS: [(str, str); 142] = [
     ("AUS Central Standard Time", "Australia/Darwin"), ("AUS Eastern Standard Time", "Australia/Sydney"), ("Afghanistan Standard Time", "Asia/Kabul"),
     ("Alaskan Standard Time", "America/Anchorage"), ("Alberta Standard Time", "America/Edmonton"), ("Aleutian Standard Time", "America/Adak"),
     ("Altai Standard Time", "Asia/Barnaul"), ("Arab Standard Time", "Asia/Riyadh"), ("Arabian Standard Time", "Asia/Dubai"),
-    ("Arabic Standard Time", "Asia/Baghdad"), ("Argentina Standard Time", "America/Buenos_Aires"), ("Astrakhan Standard Time", "Europe/Astrakhan"),
+    ("Arabic Standard Time", "Asia/Baghdad"), ("Argentina Standard Time", "America/Argentina/Buenos_Aires"), ("Astrakhan Standard Time", "Europe/Astrakhan"),
     ("Atlantic Standard Time", "America/Halifax"), ("Aus Central W. Standard Time", "Australia/Eucla"), ("Azerbaijan Standard Time", "Asia/Baku"),
     ("Azores Standard Time", "Atlantic/Azores"), ("Bahia Standard Time", "America/Bahia"), ("Bangladesh Standard Time", "Asia/Dhaka"),
     ("Belarus Standard Time", "Europe/Minsk"), ("Bougainville Standard Time", "Pacific/Bougainville"),
@@ -23,18 +24,18 @@ priv const WINDOWS: [(str, str); 142] = [
     ("E. Europe Standard Time", "Europe/Chisinau"), ("E. South America Standard Time", "America/Sao_Paulo"),
     ("Easter Island Standard Time", "Pacific/Easter"), ("Eastern Standard Time", "America/New_York"),
     ("Eastern Standard Time (Mexico)", "America/Cancun"), ("Egypt Standard Time", "Africa/Cairo"),
-    ("Ekaterinburg Standard Time", "Asia/Yekaterinburg"), ("FLE Standard Time", "Europe/Kiev"), ("Fiji Standard Time", "Pacific/Fiji"),
+    ("Ekaterinburg Standard Time", "Asia/Yekaterinburg"), ("FLE Standard Time", "Europe/Kyiv"), ("Fiji Standard Time", "Pacific/Fiji"),
     ("GMT Standard Time", "Europe/London"), ("GTB Standard Time", "Europe/Bucharest"), ("Georgian Standard Time", "Asia/Tbilisi"),
-    ("Greenland Standard Time", "America/Godthab"), ("Greenwich Standard Time", "Atlantic/Reykjavik"),
-    ("Haiti Standard Time", "America/Port-au-Prince"), ("Hawaiian Standard Time", "Pacific/Honolulu"), ("India Standard Time", "Asia/Calcutta"),
+    ("Greenland Standard Time", "America/Nuuk"), ("Greenwich Standard Time", "Atlantic/Reykjavik"),
+    ("Haiti Standard Time", "America/Port-au-Prince"), ("Hawaiian Standard Time", "Pacific/Honolulu"), ("India Standard Time", "Asia/Kolkata"),
     ("Iran Standard Time", "Asia/Tehran"), ("Israel Standard Time", "Asia/Jerusalem"), ("Jordan Standard Time", "Asia/Amman"),
     ("Kaliningrad Standard Time", "Europe/Kaliningrad"), ("Korea Standard Time", "Asia/Seoul"), ("Libya Standard Time", "Africa/Tripoli"),
     ("Line Islands Standard Time", "Pacific/Kiritimati"), ("Lord Howe Standard Time", "Australia/Lord_Howe"),
     ("Magadan Standard Time", "Asia/Magadan"), ("Magallanes Standard Time", "America/Punta_Arenas"), ("Manitoba Standard Time", "America/Winnipeg"),
     ("Marquesas Standard Time", "Pacific/Marquesas"), ("Mauritius Standard Time", "Indian/Mauritius"), ("Middle East Standard Time", "Asia/Beirut"),
     ("Montevideo Standard Time", "America/Montevideo"), ("Morocco Standard Time", "Africa/Casablanca"), ("Mountain Standard Time", "America/Denver"),
-    ("Mountain Standard Time (Mexico)", "America/Mazatlan"), ("Myanmar Standard Time", "Asia/Rangoon"),
-    ("N. Central Asia Standard Time", "Asia/Novosibirsk"), ("Namibia Standard Time", "Africa/Windhoek"), ("Nepal Standard Time", "Asia/Katmandu"),
+    ("Mountain Standard Time (Mexico)", "America/Mazatlan"), ("Myanmar Standard Time", "Asia/Yangon"),
+    ("N. Central Asia Standard Time", "Asia/Novosibirsk"), ("Namibia Standard Time", "Africa/Windhoek"), ("Nepal Standard Time", "Asia/Kathmandu"),
     ("New Zealand Standard Time", "Pacific/Auckland"), ("Newfoundland Standard Time", "America/St_Johns"),
     ("Norfolk Standard Time", "Pacific/Norfolk"), ("North Asia East Standard Time", "Asia/Irkutsk"), ("North Asia Standard Time", "Asia/Krasnoyarsk"),
     ("North Korea Standard Time", "Asia/Pyongyang"), ("Omsk Standard Time", "Asia/Omsk"), ("Pacific SA Standard Time", "America/Santiago"),
@@ -50,7 +51,7 @@ priv const WINDOWS: [(str, str); 142] = [
     ("Tasmania Standard Time", "Australia/Hobart"), ("Tocantins Standard Time", "America/Araguaina"), ("Tokyo Standard Time", "Asia/Tokyo"),
     ("Tomsk Standard Time", "Asia/Tomsk"), ("Tonga Standard Time", "Pacific/Tongatapu"), ("Transbaikal Standard Time", "Asia/Chita"),
     ("Turkey Standard Time", "Europe/Istanbul"), ("Turks And Caicos Standard Time", "America/Grand_Turk"),
-    ("US Eastern Standard Time", "America/Indianapolis"), ("US Mountain Standard Time", "America/Phoenix"), ("UTC", "Etc/UTC"),
+    ("US Eastern Standard Time", "America/Indiana/Indianapolis"), ("US Mountain Standard Time", "America/Phoenix"), ("UTC", "Etc/UTC"),
     ("UTC+12", "Etc/GMT-12"), ("UTC+13", "Etc/GMT-13"), ("UTC-02", "Etc/GMT+2"), ("UTC-08", "Etc/GMT+8"), ("UTC-09", "Etc/GMT+9"),
     ("UTC-11", "Etc/GMT+11"), ("Ulaanbaatar Standard Time", "Asia/Ulaanbaatar"), ("Venezuela Standard Time", "America/Caracas"),
     ("Vladivostok Standard Time", "Asia/Vladivostok"), ("Volgograd Standard Time", "Europe/Volgograd"),
