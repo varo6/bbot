@@ -52,7 +52,17 @@ Any other slash command goes to the agent, so Claude Code's own commands work.
 
 ## Plugins
 
-Ask for one:
+These are in this repository, and each has a README. None is part of the core:
+
+| Plugin | What it does |
+|---|---|
+| [remind](plugins/remind/README.md) | Reminders, and work that the agent does at a time or every so often |
+| [memory](plugins/memory/README.md) | Remembers facts about you across conversations, and keeps documents such as your CV with their versions |
+| [mail](plugins/mail/README.md) | Reads and sends mail over IMAP and SMTP |
+
+From a copy of this repository, `bbot plugin install plugins/remind` installs one.
+
+Ask for one that is not there:
 
 > Add a /disk command that tells me how full the disks are, and warn me when one goes over 90 %.
 
