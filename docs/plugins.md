@@ -329,6 +329,7 @@ with tempfile.TemporaryDirectory() as tmp:
 ```sh
 bbot plugin new hello
 bbot plugin install ~/.bbot/workspace/src/hello
+bbot plugin install remind
 bbot plugin list
 echo "Hola" | bbot plugin config hello set greeting
 bbot call hello greet '{"name":"Ada"}'
@@ -336,7 +337,9 @@ bbot plugin rollback hello
 bbot plugin remove hello
 ```
 
-What `install` does:
+`install` takes the folder of a plugin, or the name of a ready one. The ready ones are those in [`plugins/`](../plugins), which every release of bbot carries built and tested, so they need neither Blood nor clang. `bbot plugin list` shows them.
+
+What `install` does with a folder:
 
 1. Waits for any other build. Undo, settings, removal and calls do not wait for a build, only for the moment in which another command changes the installed plugins.
 2. Kills what an interrupted build left running in the build folder and empties it.
@@ -347,6 +350,16 @@ What `install` does:
 
 All plugins are built in the same folder, `$BBOT_HOME/plugins/.build`, one at a time. Blood ties its store to a folder, so this is what makes a second install quick. The folder is replaced after 25 builds to keep that store small. Do not work in it.
 
+With a name, it downloads the plugin from the release of the bbot that runs, compares it with its checksum, unpacks it and goes on from the `check` event. If the current folder holds one with that name, it installs that folder.
+
+### Updates of ready plugins
+
+After an update of bbot, a button installs the later versions of the ready plugins you have. `/plugins` has it too, and in a terminal `bbot plugin install NAME` does it for one. Settings and data stay, and Undo goes back.
+
+Only a version that came from a release and is still as it came is updated like this. One that you or the agent installed from a folder or changed is yours. To go from yours to the ready one, install it by name.
+
+To change a ready plugin, copy its folder from this repository, at the tag of your bbot, to `$BBOT_HOME/workspace/src/<name>`, change it and install that folder.
+
 ### Undo
 
 The Undo button goes back to the previous version. A plugin without one is turned off: it does nothing, and its versions, settings and data stay. `/plugins` and `bbot plugin rollback NAME` turn it on again. Only `bbot plugin remove NAME` deletes data.
@@ -355,6 +368,6 @@ The Undo button goes back to the previous version. A plugin without one is turne
 
 A plugin whose files no longer load (no `current`, an unreadable `plugin.json`, a manifest for another name) does not affect the others. Calling it says what is wrong with it. To repair it:
 
-- `bbot plugin install DIR` puts a new version in place, and keeps the last version that still loads as the one to go back to.
+- `bbot plugin install DIR`, or `NAME` for a ready one, puts a new version in place, and keeps the last version that still loads as the one to go back to.
 - `bbot plugin rollback NAME` returns to the previous version. It refuses if that one is damaged too.
 - `bbot plugin remove NAME` deletes it, with its settings and data.

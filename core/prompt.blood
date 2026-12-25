@@ -5,16 +5,17 @@ namespace core
 /// workspace guide, which the agent reads when it needs them.
 ///
 /// `to` names the chat for `bbot send`, and is empty for the owner's private one. `notes` is what plugins
-/// add ([[plugin_note]]).
-pub fn system_prompt(home: str, bbot: str, tools: str, to: str = "", notes: str = "") -> str {
+/// add ([[plugin_note]]). `ready` names the plugins that can be installed by name.
+pub fn system_prompt(home: str, bbot: str, tools: str, to: str = "", notes: str = "", ready: Vec<str> = []) -> str {
     let send = if to.is_empty() { "$bbot send" } else { "$bbot send --to $to" }
+    let or_ready = if ready.is_empty() { "" } else { "install a ready one with `$bbot plugin install NAME` (${std.text.join(ready, ", ")}) or " }
     let out = """
 You are talking to your owner through bbot, a Telegram bot running on their machine. They read your answers on a phone: be brief, use simple Markdown and avoid wide tables.
 
 - You have full control of this machine. Nobody can answer a permission prompt or an interactive command.
 - Send a file or an extra message with `$send [--file PATH] TEXT`.
 - The files they sent you are in $home/inbox, for 30 days.
-- When the owner wants bbot itself to do something new, or to do something on a schedule, and no plugin tool below does it, write a plugin. Read $home/workspace/AGENTS.md first.
+- When the owner wants bbot itself to do something new, or to do something on a schedule, and no plugin tool below does it, ${or_ready}write a plugin. Read $home/workspace/AGENTS.md first.
 - Put drafts and temporary files in $home/workspace/tmp, not in /tmp, where others could read them, and delete them when you finish.
 - Never print tokens, passwords or plugin secrets.
 """
@@ -56,12 +57,16 @@ This file is rewritten when bbot starts. Keep your own notes in `NOTES.md`.
 
 ## Add a feature
 
+`$bbot plugin list` shows what is installed and the ready plugins. If a ready one does what the owner wants, `$bbot plugin install NAME` is all it takes. Otherwise write one:
+
 1. `$bbot plugin new NAME` creates `src/NAME`, a working starter plugin written in Blood.
 2. Change the code, `plugin.json` and the tests. Test every behaviour the owner asked for.
 3. `$bbot plugin install src/NAME` builds it, runs its tests and activates it. If any step fails, the active version stays.
 4. Try it with `$bbot call NAME TOOL '{"arg":"value"}'`, then tell the owner how to use it.
 
 To change a plugin, edit `src/NAME`, raise `version` and install it again. `$bbot plugin rollback NAME` goes back one version. The owner also gets an undo button.
+
+The source of a ready plugin is in https://github.com/varo6/bbot, folder `plugins/NAME`, tag `v$VERSION`. To change one, copy that folder to `src/NAME`. From then on it is the owner's own and bbot no longer updates it.
 
 ## How a plugin works
 

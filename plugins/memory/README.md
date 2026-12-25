@@ -28,10 +28,8 @@ The agent has six tools: `save`, `search`, `profile`, `keep_document`, `get_docu
 
 ## Install
 
-From a copy of this repository, with Blood 0.0.23 and clang 16 or later:
-
 ```sh
-bbot plugin install plugins/memory
+bbot plugin install memory
 ```
 
 There are no settings. To search inside PDFs, the machine needs `pdftotext`, which is in the package `poppler-utils` (`poppler` on Arch and macOS). Without it the PDF is kept, and the agent can read it and add the text itself.

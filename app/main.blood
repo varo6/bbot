@@ -14,7 +14,8 @@ usage: bbot COMMAND
   call PLUGIN TOOL [JSON]            call a plugin tool
   send [--file PATH] [TEXT]          message the owner; no text reads stdin
   plugin new NAME                    write a starter plugin
-  plugin install DIR                 build, test and activate a plugin
+  plugin install NAME                add or update a ready plugin; `plugin list` shows them
+  plugin install DIR                 build, test and activate a plugin of your own
   plugin list | remove NAME | rollback NAME
   plugin config NAME                 list its settings
   plugin config NAME set KEY         read the value from stdin
@@ -186,7 +187,7 @@ priv fn send_owner(home: str, args: Vec<str>, telegram_api: str)
 }
 
 priv fn plugin_command(store: PluginStore, args: Vec<str>)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Failure }
 {
     let name = arg(args, 2)
@@ -195,16 +196,25 @@ priv fn plugin_command(store: PluginStore, args: Vec<str>)
         match arg(args, 1) {
             "new" => print("Created ${store.new_plugin(name)?}")
             "install" => {
-                let p = store.install(name)?
+                // A folder with that name comes first, as it always did.
+                let by_name = core.is_valid_plugin_name(name) && !((try std.sys.Fs.exists(name)).ok() ?? false)
+                let p = if by_name { store.install_ready(name)? } else { store.install(name)? }
                 print("Installed ${p.name} ${p.manifest.version}")
                 let missing = missing_settings(store, p)?
                 if !missing.is_empty() { print("It still needs these settings: ${std.text.join(missing, ", ")}") }
             }
             "list" => {
                 let seen = store.survey()?
-                for p in seen.plugins { print("${p.name} ${p.manifest.version}  ${p.manifest.description}") }
+                let offers = find_offers(seen)
+                for p in seen.plugins {
+                    let later = ""
+                    for u in offers.updates { if u.name == p.name { later = " (${u.version} is ready)" } }
+                    print("${p.name} ${p.manifest.version}$later  ${p.manifest.description}")
+                }
                 for name in seen.off { print("$name is off") }
                 for p in seen.damaged { print("${p.name} is damaged: ${p.reason}") }
+                if !offers.others.is_empty() { print("\nReady for `bbot plugin install NAME`:") }
+                for p in offers.others { print("${p.name}  ${p.description}") }
             }
             "remove" => {
                 store.remove(name)?

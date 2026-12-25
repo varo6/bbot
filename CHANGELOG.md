@@ -4,6 +4,9 @@ Each section is published as the notes of its GitHub release and in the updates 
 
 ## Next
 
+- Plugins come ready to use. Send `/plugins` and press one, ask for it, or run `bbot plugin install remind`. It takes seconds and needs neither Blood nor clang nor a copy of the repository.
+- When an update of bbot brings later versions of your plugins, one button updates them, and Undo goes back. A plugin that you or the agent wrote or changed is never touched. Those you installed from a copy of the repository count as yours: install them once by name to get updates.
+- The agent installs a ready plugin when it does what you ask for, and writes a new one only when none does.
 - calendar 0.2.0: you can also add a calendar by asking for it, with its link. `/calendar add` still does it without the agent seeing the link.
 
 ## 0.1.7

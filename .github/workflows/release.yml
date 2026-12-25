@@ -73,105 +73,100 @@ jobs:
           if-no-files-found: error
 
   build:
-    name: ${{ matrix.host }}
+    name: ${{ matrix.part }} ${{ matrix.host }}
     needs: notes
     strategy:
       matrix:
+        part: [bbot, plugins]
+        host: [linux-x86_64, linux-arm64, macos-arm64]
         # Ubuntu 22.04 for wide glibc compatibility. Blood targets x86-64-v3 by default, and on arm64
         # processors newer than that of a Raspberry Pi 4, where only `generic` runs.
         include:
-          - runner: ubuntu-22.04
-            host: linux-x86_64
+          - host: linux-x86_64
+            runner: ubuntu-22.04
             sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
-          - runner: ubuntu-22.04-arm
-            host: linux-arm64
+          - host: linux-arm64
+            runner: ubuntu-22.04-arm
             sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
             cpu: generic
-          - runner: macos-15
-            host: macos-arm64
+          - host: macos-arm64
+            runner: macos-15
             sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
-      ASSET: bbot-${{ matrix.host }}
-      BLOOD_ARCHIVE: blood-0.0.23-${{ matrix.host }}.tar.gz
-      BLOOD_SHA256: ${{ matrix.sha256 }}
+      CPU: ${{ matrix.cpu }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      # Xcode brings clang on macOS.
-      - name: Install clang 18
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          # Blood requires Clang 16+; ubuntu-22.04 default apt ships Clang 14.
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
-            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" |
-            sudo tee /etc/apt/sources.list.d/apt-llvm-18.list >/dev/null
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends clang-18
-          echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
-          clang-18 --version | head -n 1
-
-      - name: Cache Blood toolchain
-        id: blood-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: ./.github/actions/blood
         with:
-          path: ~/.local/blood
-          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+          host: ${{ matrix.host }}
+          sha256: ${{ matrix.sha256 }}
 
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
-        if: steps.blood-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${BLOOD_ARCHIVE}"
-          curl -fsSL "$url" -o "$tmp/${BLOOD_ARCHIVE}"
-          echo "${BLOOD_SHA256}  $tmp/${BLOOD_ARCHIVE}" | shasum -a 256 -c -
-          mkdir -p "$HOME/.local/blood"
-          tar -xzf "$tmp/${BLOOD_ARCHIVE}" -C "$HOME/.local/blood"
-          test -x "$HOME/.local/blood/blood"
-          test -s "$HOME/.local/blood/std-store/sysroot.k2"
-
-      - name: Add Blood to PATH
-        run: |
-          set -euo pipefail
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-          "$HOME/.local/blood/blood" --version
-
-      - name: Check, test, and lint
+      - name: Check, test, lint and build bbot
+        if: matrix.part == 'bbot'
         run: |
           set -euo pipefail
           blood pkg fetch
           blood check
           blood test
           blood lint
+          if [ -n "$CPU" ]; then export BLOOD_CPU="$CPU"; fi
+          mkdir -p dist
+          blood build app.main --release --opt z -o "dist/bbot-${{ matrix.host }}"
+          ls -l dist
 
-      - name: Build the binary and try it
-        env:
-          CPU: ${{ matrix.cpu }}
+      - name: Test, build and pack the plugins
+        if: matrix.part == 'plugins'
         run: |
           set -euo pipefail
           if [ -n "$CPU" ]; then export BLOOD_CPU="$CPU"; fi
-          mkdir -p dist
-          blood build app.main --release --opt z -o "dist/$ASSET"
-          chmod 0755 "dist/$ASSET"
-          ls -l "dist/$ASSET"
-          python3 scripts/e2e.py "dist/$ASSET"
+          scripts/pack-plugins.sh "${{ matrix.host }}" dist
+          ls -l dist
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ env.ASSET }}
-          path: dist/${{ env.ASSET }}
+          name: ${{ matrix.part }}-${{ matrix.host }}
+          path: dist
           if-no-files-found: error
 
-  # Nothing is published unless every system has its binary.
-  publish:
+  # Installs bbot and then each plugin by name, from the very files that are published.
+  try:
+    name: try ${{ matrix.host }}
     needs: build
+    strategy:
+      matrix:
+        include:
+          - host: linux-x86_64
+            runner: ubuntu-22.04
+          - host: linux-arm64
+            runner: ubuntu-22.04-arm
+          - host: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          pattern: "*-${{ matrix.host }}"
+          merge-multiple: true
+
+      - run: |
+          set -euo pipefail
+          chmod 0755 "dist/bbot-${{ matrix.host }}"
+          python3 scripts/e2e.py "dist/bbot-${{ matrix.host }}" dist
+
+  # Nothing is published unless every system has its binary and all its plugins, and they work.
+  publish:
+    needs: try
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -188,12 +183,13 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum bbot-linux-x86_64 bbot-linux-arm64 bbot-macos-arm64 > SHA256SUMS
+          sha256sum bbot-linux-x86_64 bbot-linux-arm64 bbot-macos-arm64 plugin-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
             bbot-linux-x86_64 \
             bbot-linux-arm64 \
             bbot-macos-arm64 \
+            plugin-*.tar.gz \
             SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "bbot $GITHUB_REF_NAME" \

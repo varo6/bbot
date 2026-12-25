@@ -13,7 +13,7 @@ There is no resident agent process, so an idle bbot is a single process waiting 
 
 One loop owns all the state and never touches the network. A poller feeds it updates, a fixed set of workers runs agents and plugins, and one sender delivers what the loop says, in order. While a turn runs, a second task shows its progress, so a slow Telegram does not hold up the agent or `/stop`.
 
-Set `BBOT_TELEGRAM_API` to try the daemon against a fake Bot API on the same machine. Plain HTTP and private addresses are allowed only then.
+Set `BBOT_TELEGRAM_API` to try the daemon against a fake Bot API on the same machine. Plain HTTP and private addresses are allowed only then, and ready plugins come from `/releases` on that server.
 
 ## Packages
 
@@ -37,6 +37,7 @@ bbot.log                    0600, macOS only: what the daemon printed; bbot.log.
 workspace/                  where agents run: AGENTS.md, CLAUDE.md, src/<plugin>/
 inbox/                      files sent by the owner, deleted after 30 days
 plugins/.build/             where plugins are built, one at a time
+plugins/.fetched/           where a ready plugin is unpacked and checked
 plugins/<name>/versions/<n>/   an installed build, never modified
 plugins/<name>/current         symlink to the active version
 plugins/<name>/previous        symlink to the version before it
@@ -95,13 +96,21 @@ The program runs with its version folder as the working directory and with `BBOT
 
 `bbot plugin install DIR` copies `DIR` to a build folder that all plugins share, one at a time, runs `build`, runs `test`, sends a `check` event and requires a reply without an error. Only then does it move the folder to `versions/<n>` and switch `current`. Any failure leaves the active version untouched. `bbot plugin rollback NAME` switches back to `previous`. A plugin whose files no longer load is reported as damaged and does not affect the others.
 
+### Ready plugins
+
+Each release carries the plugins of `plugins/` built for each system, one `plugin-NAME-HOST.tar.gz` for each, with their checksums in the same `SHA256SUMS` as the binary. `core/ready.blood` has the list, with the versions that this version of bbot was released with, so nothing has to be asked over the network to know what there is or what is out of date.
+
+`bbot plugin install NAME` takes the archive from the release of the bbot that is running and not from the latest: the two were tested together, and a new version of a plugin always comes with one of bbot. It compares the checksum, unpacks the archive (plain files side by side, no folders and no links), sends `check` and activates it like any other version. Nothing is built on the machine, and the tests ran before the release was published. In a folder that holds one with that name, it installs that folder.
+
+A version that came from a release has a file `.release` with the checksum of each of its files, published in the same step as the version. bbot offers to update a plugin only if the active version has that record and still matches it, and asks again, once the new one is ready, that the same version is still active. What was installed from a folder never has a record, so it is the owner's. Installing by name is an explicit wish: it does replace the owner's version, which stays as the one to go back to.
+
 ### How agents use plugins
 
 Agents call a tool with `bbot call PLUGIN TOOL '{"city":"Madrid"}'` from their shell. The system prompt lists the installed tools in one line each. Agents keep the system prompt a conversation began with, so when it changes bbot repeats it once, in front of the next message. That works the same in Claude Code, Codex and Antigravity and needs no MCP server.
 
 ### How bbot improves itself
 
-When the owner asks for a feature, the agent writes a plugin in `workspace/src/<name>`, with tests, and installs it with the same command. The new plugin is active for the next message. bbot reports what changed and offers an undo button. Agents never edit the core, so core updates always apply cleanly.
+When the owner asks for a feature, the agent installs the ready plugin that has it, or writes one in `workspace/src/<name>`, with tests, and installs it with the same command. The new plugin is active for the next message. bbot reports what changed and offers an undo button. Agents never edit the core, so core updates always apply cleanly.
 
 ## Commands of the binary
 
@@ -122,7 +131,7 @@ bbot plugin new|install|list|remove|rollback|config
 
 ## Updates
 
-Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64`, `bbot-linux-arm64` and `bbot-macos-arm64`, and a `SHA256SUMS` file. bbot asks for the one of its own system, so these names never change. The daemon checks every six hours, posts new release notes to the updates channel and offers the owner an update button. An update verifies the checksum, runs the new binary's `version` command, keeps the old binary as `bbot.previous` and ends, and the service starts the new one.
+Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64`, `bbot-linux-arm64` and `bbot-macos-arm64`, a `SHA256SUMS` file and the [ready plugins](#ready-plugins). bbot asks for the binary of its own system, so these names never change. The daemon checks every six hours, posts new release notes to the updates channel and offers the owner an update button. An update verifies the checksum, runs the new binary's `version` command, keeps the old binary as `bbot.previous` and ends, and the service starts the new one. That one says so to the owner, with a button for the plugins it brings later versions of. Each is updated by itself, and one that fails its `check` stays at the version it had.
 
 ## Linux and macOS
 
@@ -144,6 +153,7 @@ Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64
 | `core/engine.blood`, `app/runner.blood` | Command lines, event decoding, running a turn |
 | `core/telegram.blood`, `core/format.blood`, `core/media.blood`, `app/telegram.blood` | Bot API types, Markdown to Telegram HTML, what a file is, HTTP calls |
 | `core/plugin.blood`, `app/plugins.blood`, `sdk/` | Manifest, protocol, install and rollback |
+| `core/ready.blood`, `app/ready.blood` | The plugins that a release carries, their archives, where an installed version came from |
 | `core/turn.blood` | The per-chat turn state machine |
 | `core/release.blood`, `app/update.blood` | Versions, checksums, self-update |
 | `core/platform.blood` | What differs between Linux and macOS |

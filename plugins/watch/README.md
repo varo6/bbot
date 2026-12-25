@@ -37,10 +37,8 @@ The agent has five tools: `status`, `list`, `add`, `remove` and `mute`.
 
 ## Install
 
-From a copy of this repository, with Blood 0.0.23 and clang 16 or later:
-
 ```sh
-bbot plugin install plugins/watch
+bbot plugin install watch
 ```
 
 There are no settings.

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Installs a built bbot with install.sh and talks to it through a fake Bot API: python3 scripts/e2e.py BBOT
+"""Installs a built bbot with install.sh and talks to it through a fake Bot API: python3 scripts/e2e.py BBOT [DIR]
 
-A stand-in plays Claude Code. On macOS launchd runs the daemon, as it does for a user. Everything
+DIR has what scripts/pack-plugins.sh made, to install each by name. Without it, a stand-in plays remind.
+Another plays Claude Code. On macOS launchd runs the daemon, as it does for a user. Everything
 is in a temporary folder, and nothing leaves the machine.
 """
 import hashlib
+import io
 import json
 import os
 import re
@@ -12,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -21,7 +24,8 @@ from pathlib import Path
 OWNER, TOKEN = 42, "1:TEST"
 MAC = sys.platform == "darwin"
 MACHINE = os.uname().machine
-ASSET = "bbot-macos-arm64" if MAC else "bbot-linux-" + ("arm64" if MACHINE == "aarch64" else MACHINE)
+HOST = "macos-arm64" if MAC else "linux-" + ("arm64" if MACHINE == "aarch64" else MACHINE)
+ASSET = f"bbot-{HOST}"
 SERVICE = f"gui/{os.getuid()}/bbot"
 
 CLAUDE = r"""#!/usr/bin/env python3
@@ -77,14 +81,15 @@ def serve(world):
         def log_message(self, *_):
             pass
 
-        def answer(self, body):
-            self.send_response(200)
+        def answer(self, body, status=200):
+            self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
         def do_GET(self):
-            self.answer(world.files[self.path.strip("/")])
+            body = world.files.get(self.path.strip("/"))
+            self.answer(body or b"", 200 if body else 404)
 
         def do_POST(self):
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -109,12 +114,16 @@ def serve(world):
     return f"http://127.0.0.1:{server.server_address[1]}"
 
 
-def ask(world, text, expected, timeout=30):
-    """Sends `text` as the owner and waits for a message with `expected`."""
+def ask(world, text, expected, timeout=30, button=False):
+    """Sends `text` as the owner, or presses the button that carries it, and waits for a message with `expected`."""
     with world.seen:
         before = len(world.said)
         n = len(world.updates) + 1
-        world.updates.append({"update_id": n, "message": {"message_id": n, "chat": {"id": OWNER, "type": "private"}, "from": {"id": OWNER}, "text": text}})
+        message = {"message_id": n, "chat": {"id": OWNER, "type": "private"}, "from": {"id": OWNER}}
+        if button:
+            world.updates.append({"update_id": n, "callback_query": {"id": str(n), "from": {"id": OWNER}, "data": text, "message": message}})
+        else:
+            world.updates.append({"update_id": n, "message": {**message, "text": text}})
         world.seen.notify_all()
         found = world.seen.wait_for(lambda: any(expected in s for s in world.said[before:]), timeout)
         assert found, f"{text!r} was not answered with {expected!r} but with {world.said[before:]}"
@@ -147,6 +156,27 @@ def start_tree(world, root):
     return (root / "tree").read_text().split()
 
 
+def stand_in():
+    """An archive that says it is remind, for when the real ones were not built."""
+    manifest = json.loads(Path("plugins/remind/plugin.json").read_text())
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for name, text, mode in (("plugin.json", json.dumps(manifest), 0o644), ("remind", PLUGIN, 0o755)):
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(text.encode()), mode
+            tar.addfile(info, io.BytesIO(text.encode()))
+    return {f"plugin-remind-{HOST}.tar.gz": out.getvalue()}
+
+
+def install_by_name(bbot, env, name):
+    """A plugin may miss a program on this machine, and then says so. What it may not do is fail to run."""
+    done = subprocess.run([bbot, "plugin", "install", name], env=env, capture_output=True, text=True)
+    said = (done.stdout + done.stderr).strip()
+    refused = said.startswith("plugin check failed: ") and "crashed" not in said and "timed out" not in said
+    assert done.returncode == 0 or refused, said
+    print(f"ok: plugin install {name} -> {said}")
+
+
 def service_pid():
     shown = subprocess.run(["launchctl", "print", SERVICE], capture_output=True, text=True).stdout
     found = re.search(r"^\tpid = (\d+)", shown, re.M)
@@ -162,12 +192,16 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="bbot é & ")).resolve()
     home = root / ".bbot"
     world, daemon = World(), None
+    packed = {p.name: p.read_bytes() for p in Path(sys.argv[2]).glob("plugin-*.tar.gz")} if len(sys.argv) > 2 else stand_in()
+    sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in {ASSET: built, **packed}.items()).encode()
     url = serve(world)
     release = [{"name": n, "browser_download_url": f"{url}/{n}"} for n in (ASSET, "SHA256SUMS")]
     world.files = {
         "latest": json.dumps({"tag_name": f"v{version}", "assets": release}).encode(),
         ASSET: built,
-        "SHA256SUMS": f"{hashlib.sha256(built).hexdigest()}  {ASSET}\n".encode(),
+        "SHA256SUMS": sums,
+        f"releases/v{version}/SHA256SUMS": sums,
+        **{f"releases/v{version}/{name}": data for name, data in packed.items()},
     }
     env = {**os.environ, "HOME": str(root), "BBOT_HOME": str(home), "BBOT_API_URL": f"{url}/latest", "BBOT_TELEGRAM_API": url}
     env["PATH"] = f"{root}/.local/bin:{env['PATH']}"
@@ -189,6 +223,15 @@ def main():
         ask(world, "INSTALL", "LOUD HI")
         ask(world, "/echo again", "LOUD AGAIN")
         until("what the build left behind is gone", lambda: is_gone((root / "stray").read_text()))
+        ask(world, "/plugins", "Ready to install")
+        ask(world, "add:remind", "New plugin", button=True)
+        if len(sys.argv) > 2:
+            assert len(packed) == len(list(Path("plugins").iterdir())), sorted(packed)
+            ask(world, "/reminders", "remind")
+            for name in sorted(packed):
+                install_by_name(str(home / "bin/bbot"), env, name.removeprefix("plugin-").removesuffix(f"-{HOST}.tar.gz"))
+        else:
+            ask(world, "/reminders again", "LOUD AGAIN")
         tree = start_tree(world, root)
         ask(world, "/stop", "Stopped")
         until("/stop ended the agent and what it started", lambda: all(map(is_gone, tree)))

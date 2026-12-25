@@ -1,0 +1,109 @@
+/// The plugins of bbot's own repository, which every release carries built for each system. Pure.
+namespace core
+
+/// The releases of bbot, by tag.
+pub const RELEASES_URL: str = "https://github.com/varo6/bbot/releases/download"
+
+/// Several times the biggest plugin there is.
+pub const MAX_PLUGIN_ARCHIVE: u64 = 16_777_216
+priv const MAX_UNPACKED: u64 = 67_108_864
+priv const MAX_PACKED_FILES: u64 = 32
+
+/// The file in a version folder that says it came from a release. See [[release_record]].
+pub const RELEASE_RECORD: str = ".release"
+
+@derive(Eq, Show)
+pub struct ReadyPlugin { pub name: str, pub version: str, pub description: str }
+
+/// What the release of this very version carries, so bbot knows it without asking the network. A test
+/// compares it with `plugins/`.
+pub fn ready_plugins() -> Vec<ReadyPlugin> {
+    [
+        ReadyPlugin { name: "calendar", version: "0.2.0", description: "Reads your calendars and tells you before an event starts" }
+        ReadyPlugin { name: "mail", version: "0.1.0", description: "Read, search and send email over IMAP and SMTP" }
+        ReadyPlugin { name: "memory", version: "0.2.1", description: "Remembers facts about the owner and keeps their documents" }
+        ReadyPlugin { name: "remind", version: "0.2.0", description: "Reminders and scheduled work" }
+        ReadyPlugin { name: "video", version: "0.2.0", description: "Downloads a video from a link and sends it to you" }
+        ReadyPlugin { name: "voice", version: "0.2.0", description: "Understands voice notes, on this machine" }
+        ReadyPlugin { name: "watch", version: "0.2.0", description: "Watches this machine, its services and web addresses, and tells you when something goes wrong" }
+    ]
+}
+
+pub fn ready_plugin(name: str) -> Option<ReadyPlugin> {
+    for p in ready_plugins() { if p.name == name { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn ready_names() -> Vec<str> { ready_plugins().map { p => p.name.clone() } }
+
+/// Whether `ready` is a later version than `installed`. A version that is no version is never replaced.
+pub fn is_later(ready: str, installed: str) -> bool {
+    let new = (try SemVer.parse(ready)).ok() ?? return false
+    let old = (try SemVer.parse(installed)).ok() ?? return false
+    new.is_newer_than(old)
+}
+
+/// The file of a release with the plugin `name` for this system, or nothing if bbot has none for it.
+pub fn plugin_asset(name: str, os: std.os.Os, cpu: Option<std.os.CpuArch>) -> Option<str> {
+    let bbot = release_asset(os, cpu) ?? return .None
+    .Some("plugin-$name-${bbot.replace("bbot-", "")}.tar.gz")
+}
+
+@derive(Eq, Show)
+pub struct PackedFile { pub name: str, pub program: bool, pub data: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct UnpackError { pub message: str }
+
+/// Reads the archive of a plugin: some files side by side. There are no folders and no links in one, so
+/// nothing in it can point anywhere else.
+pub fn unpack_plugin(archive: [u8]) -> Vec<PackedFile> fails { UnpackError } {
+    let bytes = std.compress.gzip.decompress(archive, MAX_UNPACKED) catch { e => fail UnpackError { message: "$e" } }
+    let out: Vec<PackedFile> = []
+    try {
+        // Refuses the same name twice, also when only the case differs.
+        let r = tar.Reader.with_options(tar.Options { max_entry_bytes: MAX_UNPACKED, ..tar.Options.extract() })
+        r.push(bytes.view_of())
+        r.finish()
+        loop {
+            match r.next()? {
+                .Entry { header } => {
+                    if !(header.kind is .Regular) || !is_plain_file_name(header.path) { fail UnpackError { message: "'${header.path}' is not a plain file" } }
+                    if out.len() == MAX_PACKED_FILES { fail UnpackError { message: "more than $MAX_PACKED_FILES files" } }
+                    out.push(PackedFile { name: header.path.clone(), program: (header.mode & 0o100u32) != 0, data: [] })
+                }
+                .Data { at, len } => {
+                    if out.len() > 0 { out[out.len() - 1].data.push_bytes(r.buffer()[at..at + len]) }
+                }
+                .EntryEnd => {}
+                .End | .NeedMore => break
+            }
+        }
+        r.expect_end()?
+    } catch {
+        UnpackError { message } => fail UnpackError { message }
+        e => fail UnpackError { message: "$e" }
+    }
+    out
+}
+
+/// A name that is a file of the folder it is put in, and not one of bbot's own, which start with a dot.
+pub fn is_plain_file_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 100 || name.byte(0) == '.' { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// What bbot writes next to a plugin that it took from a release: the checksum of each of its files. It
+/// travels with the version, so going back brings back the right one, and it no longer matches once
+/// somebody changes, adds or removes a file.
+pub fn release_record(files: [PackedFile]) -> str {
+    let lines: Vec<str> = []
+    for f in files { lines.push("${f.name} ${sha256_hex(std.crypto.sha256(f.data.view_of()))}\n") }
+    lines.sort()
+    std.text.join(lines, "")
+}

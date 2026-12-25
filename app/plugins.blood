@@ -48,6 +48,7 @@ pub struct PluginStore {
     pub max_reply_bytes: u64 = core.PLUGIN_MAX_REPLY_BYTES
     /// Git repository the starters take the `sdk` package from, at the tag of this version of bbot.
     pub sdk_url: str = DEFAULT_SDK_GIT_URL
+    pub releases_url: str = core.RELEASES_URL
 }
 
 priv fn capture_host_env() -> Vec<str> needs { std.sys.Env } {
@@ -69,7 +70,8 @@ priv fn capture_host_env() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-/// Creates a `PluginStore` from `BBOT_HOME` (default `~/.bbot`), `BBOT_BIN` and `BBOT_SDK_GIT_URL`.
+/// Creates a `PluginStore` from `BBOT_HOME` (default `~/.bbot`), `BBOT_BIN` and `BBOT_SDK_GIT_URL`. When
+/// bbot is tried against a server on this machine, the ready plugins come from there too.
 pub fn PluginStore.from_env() -> PluginStore needs { std.sys.Env, std.sys.Process } {
     let home = match std.sys.Env.var("BBOT_HOME") {
         .Some(v) if !v.is_empty() => v
@@ -86,7 +88,11 @@ pub fn PluginStore.from_env() -> PluginStore needs { std.sys.Env, std.sys.Proces
         .Some(v) if !v.is_empty() => v
         _ => DEFAULT_SDK_GIT_URL
     }
-    PluginStore { home, bbot_bin, base_env: capture_host_env(), sdk_url }
+    let releases_url = match std.sys.Env.var("BBOT_TELEGRAM_API") {
+        .Some(api) => "$api/releases"
+        .None => core.RELEASES_URL
+    }
+    PluginStore { home, bbot_bin, base_env: capture_host_env(), sdk_url, releases_url }
 }
 
 /// Metadata for one installed and active plugin discovered under `<home>/plugins/`.
@@ -134,6 +140,10 @@ pub enum PluginError {
     Damaged { name: str, reason: str }
     Off { name: str }
     AlreadyExists { path: str }
+    NotReady { name: str }
+    Download { name: str, detail: str }
+    /// Something else took its place while it was on its way.
+    Overtaken { name: str }
     TimedOut { plugin: str, timeout_ms: u64 }
     Crashed { plugin: str, exit: str, stderr: str }
     OversizedReply { plugin: str, limit: u64 }
@@ -163,6 +173,9 @@ impl std.Show for PluginError {
             .Off { name } => out.push("plugin '${name}' is off. `bbot plugin rollback ${name}` turns it on again, and so does a button in /plugins")
             .Damaged { name, reason } => out.push("plugin '${name}' is damaged: ${reason}. Install it again, roll it back or remove it")
             .AlreadyExists { path } => out.push("path already exists: ${path}")
+            .NotReady { name } => out.push("there is no ready plugin '${name}'. There are: ${std.text.join(core.ready_names(), ", ")}. To install one of your own, give the path of its folder")
+            .Download { name, detail } => out.push("could not get '${name}' from the release v${core.VERSION}: ${detail}")
+            .Overtaken { name } => out.push("plugin '${name}' changed in the meantime, so it was left as it is")
             .TimedOut { plugin, timeout_ms } => out.push("plugin '${plugin}' timed out after ${timeout_ms}ms")
             .Crashed { plugin, exit, stderr } => {
                 out.push("plugin '${plugin}' crashed (${exit})")
@@ -357,7 +370,8 @@ priv fn is_inside_root(candidate: str, root: str) -> bool {
 priv struct SourceBudget { bytes: u64, entries: u64 }
 
 /// Recursively copies `src_dir`, which lies `depth` folders below `src_root`, into `dst_dir`. Skips
-/// `.git` and `.blood`, and refuses special files, links that leave the plugin and oversized sources.
+/// `.git`, `.blood` and the record of a release, which is not true of a copy. Refuses special files,
+/// links that leave the plugin and oversized sources.
 priv fn copy_source(src_root: str, src_dir: str, depth: u64, dst_dir: str, mut left: SourceBudget) needs { std.sys.Fs } fails { PluginError } {
     std.sys.Fs.make_dir_all(dst_dir) catch { e => fail io_err(e) }
     let found = std.sys.Fs.list_lossless(src_dir) catch { e => fail io_err(e) }
@@ -365,7 +379,7 @@ priv fn copy_source(src_root: str, src_dir: str, depth: u64, dst_dir: str, mut l
         fail .UnsafeSource { path: src_dir.clone(), reason: "a file name in it is not UTF-8" }
     }
     for entry in found.entries {
-        if entry.name == ".git" || entry.name == ".blood" { continue }
+        if entry.name == ".git" || entry.name == ".blood" || entry.name == core.RELEASE_RECORD { continue }
         let src_path = std.path.join(src_dir, entry.name)
         let dst_path = std.path.join(dst_dir, entry.name)
         if left.entries == 0 {
@@ -815,12 +829,23 @@ pub fn PluginStore.install(
     if manifest.name != source.name {
         fail .Manifest { detail: "the build renamed the plugin from '${source.name}' to '${manifest.name}'" }
     }
+    check_and_activate(store, manifest, staging, .Any)?
+}
+
+/// Sends `check` to the finished plugin in `staging` and, if it answers well, makes it the active version.
+priv fn check_and_activate(store: PluginStore, manifest: core.Manifest, staging: str, over: core.Over) -> InstalledPlugin
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { PluginError }
+{
+    let p_root = plugin_root(store, manifest.name)
+    let data_dir = plugin_data_dir(p_root)
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
     let reply = invoke_in_dir(
         manifest.name,
         manifest.run.view_of(),
         staging,
         store.base_env.view_of(),
-        cfg_path,
+        plugin_config_path(p_root),
         data_dir,
         store.bbot_bin,
         core.PluginRequest { kind: .Check },
@@ -839,6 +864,7 @@ pub fn PluginStore.install(
     let healthy: Vec<u64> = []
     for v in existing { if (try read_version(p_root, manifest.name, v)) is .Ok(_) { healthy.push(v) } }
     let current = read_link_version(std.path.join(p_root, "current"))
+    if !over.allows(current) { fail .Overtaken { name: manifest.name.clone() } }
     let previous = read_link_version(std.path.join(p_root, "previous"))
     let ops = core.plan_install_activation(
         core.next_version_number(existing.view_of()),

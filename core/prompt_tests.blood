@@ -62,3 +62,9 @@ test "a plugin's note is short, names its plugin and is left out when empty" {
     assert system_prompt("/h", "/b", "", "", note).ends_with(note)
     assert plugin_note("p", "ñ".repeat(5_000)).len() < MAX_PLUGIN_NOTE + 40
 }
+
+test "the prompt names the ready plugins that are not installed, and nothing when there are none" {
+    assert system_prompt("/h", "/b", "", "", "", ["mail", "voice"]).contains("does it, install a ready one with `/b plugin install NAME` (mail, voice) or write a plugin.")
+    assert system_prompt("/h", "/b", "").contains("does it, write a plugin.")
+    assert workspace_guide("/b").contains("tag `v$VERSION`")
+}

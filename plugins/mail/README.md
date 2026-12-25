@@ -8,10 +8,8 @@ Read, search and send email from bbot, over IMAP and SMTP.
 
 ## Install
 
-From a copy of this repository, with Blood 0.0.23 and clang 16 or later:
-
 ```sh
-bbot plugin install plugins/mail
+bbot plugin install mail
 ```
 
 Then set the account. Values are read from stdin. Reading the password like this keeps it out of the shell history:

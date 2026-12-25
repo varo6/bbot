@@ -16,10 +16,8 @@ There are two kinds. A **reminder** sends you a text. A **task** starts the agen
 
 ## Install
 
-From a copy of this repository, with Blood 0.0.23 and clang 16 or later:
-
 ```sh
-bbot plugin install plugins/remind
+bbot plugin install remind
 echo 'Europe/Madrid' | bbot plugin config remind set timezone
 ```
 

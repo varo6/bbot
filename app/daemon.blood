@@ -38,6 +38,8 @@ priv enum Event {
     Ticked { plugin: str, error: str }
     Checked { result: Result<app.update.UpdateCheck, app.update.UpdateError>, asked: Option<Place> }
     Updated { result: Result<app.update.UpdateResult, app.update.UpdateError>, at: Place }
+    /// A ready plugin was installed or updated, or could not be.
+    Added { name: str, result: Result<InstalledPlugin, PluginError>, at: Place }
     /// The system wants bbot to end now.
     Stop
 }
@@ -54,6 +56,10 @@ priv enum TaskJob {
     Tick { plugin: InstalledPlugin, chat: u64, at: Place }
     Check { asked: Option<Place> }
     Update { at: Place }
+    /// Installs a ready plugin that is not there.
+    Add { name: str, at: Place }
+    /// Updates the plugins that came from a release.
+    UpdatePlugins { at: Place }
 }
 
 /// Something the loop wants Telegram to have.
@@ -340,6 +346,20 @@ priv fn work_tasks(bot: Bot, store: PluginStore, bbot: str, jobs: std.sync.Chann
                 } catch { e => .Err(e) }
                 let _ = events.send(.Updated { result, at })
             }
+            .Add { name, at } => {
+                let result = try store.install_ready(name, .Only { active: .None })
+                let _ = events.send(.Added { name, result, at })
+                let _ = events.send(.Answered)
+            }
+            .UpdatePlugins { at } => {
+                let updates = find_offers((try store.survey()).ok() ?? PluginSurvey {}).updates
+                if updates.is_empty() { say(bot, at, "Your plugins are up to date.") }
+                for u in updates {
+                    let result = try store.install_ready(u.name, .Only { active: .Some(u.active) })
+                    let _ = events.send(.Added { name: u.name.clone(), result, at })
+                }
+                let _ = events.send(.Answered)
+            }
         }
     }
 }
@@ -386,7 +406,7 @@ priv fn Daemon.save(d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio 
 
 priv fn Daemon.start(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if d.state.version != core.VERSION {
-        if !d.state.version.is_empty() { d.say(d.owner_place(), "✅ bbot is now version ${core.VERSION}.") }
+        if !d.state.version.is_empty() { greet_version(mut d) }
         d.state.version = core.VERSION
         d.save()
     }
@@ -394,6 +414,19 @@ priv fn Daemon.start(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.S
     d.publish_commands()
     d.reschedule()
     log("bbot ${core.VERSION} is running")
+}
+
+/// Says that bbot was updated, and offers the later versions of plugins that came with it.
+priv fn greet_version(mut d: Daemon) needs { std.sys.Fs } {
+    let news = "✅ bbot is now version ${core.VERSION}."
+    let updates = find_offers((try d.store.survey()).ok() ?? PluginSurvey {}).updates
+    if updates.is_empty() { return d.say(d.owner_place(), news) }
+    let names = updates.map { u => "**${u.name}** ${u.version}" }
+    d.say(d.owner_place(), "$news\n\nIt brings later versions of your plugins: ${std.text.join(names, ", ")}.", [[update_plugins_button()]])
+}
+
+priv fn update_plugins_button() -> core.InlineButton {
+    core.InlineButton { text: "Update plugins", callback_data: "plugins:update" }
 }
 
 priv fn Daemon.publish_commands(mut d: Daemon) {
@@ -575,6 +608,20 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
             }
             .Err(e) => d.say(at, "⚠️ The update failed and nothing changed: ${e.describe()}")
         }
+        .Added { name, result, at } => {
+            d.refresh_plugins(at)
+            match result {
+                .Ok(p) => {
+                    let missing = missing_settings(d.store, p) ?? []
+                    if missing.is_empty() { return }
+                    d.say(at, "**$name** still needs its settings: ${std.text.join(missing, ", ")}. Set each in a terminal on the machine, and end the value with Ctrl-D:\n\n`bbot plugin config $name set ${missing[0]}`")
+                }
+                .Err(e) => {
+                    let what = if d.plugins.any({ p => p.name == name }) { "was not updated and works as before" } else { "was not installed" }
+                    d.say(at, "⚠️ **$name** $what: $e")
+                }
+            }
+        }
         .Stop => d.stop = true
     }
 }
@@ -637,7 +684,9 @@ priv fn Daemon.request(d: Daemon, chat: u64, prompt: str, session: str) -> core.
     let c = d.state.chats[chat]
     let at = d.place(chat)
     let to = if at.chat == d.config.owner && at.thread is .None { "" } else { "${at.chat}/${at.thread ?? 0}" }
-    let system = core.system_prompt(d.home, d.bbot, core.describe_tools(manifests), to, d.notes())
+    let ready = core.ready_names()
+    ready.retain { name => !d.plugins.any({ p => p.name == name }) }
+    let system = core.system_prompt(d.home, d.bbot, core.describe_tools(manifests), to, d.notes(), ready)
     let knows = session.is_empty() || c.told == core.prompt_mark(system)
     core.TurnRequest {
         engine: d.engine(chat)
@@ -767,6 +816,21 @@ priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
             d.say(at, "⏳ Downloading the update…")
             let _ = q.tasks.send(.Update { at })
         }
+        "plugins" => {
+            d.say(at, "⏳ Updating your plugins…")
+            d.calls += 1
+            let _ = q.tasks.send(.UpdatePlugins { at })
+        }
+        "add" => {
+            let name = parts.get_cloned(1) ?? ""
+            // The button may be old, and what is there by now is the owner's to decide about.
+            if !find_offers((try d.store.survey()).ok() ?? PluginSurvey {}).others.any({ p => p.name == name }) {
+                return d.say(at, "**$name** is already here. See /plugins.")
+            }
+            d.say(at, "⏳ Getting **$name**…")
+            d.calls += 1
+            let _ = q.tasks.send(.Add { name, at })
+        }
         "undo" => d.undo(at, parts.get_cloned(1) ?? "", parts.get_cloned(2) ?? "")
         _ => {}
     }
@@ -834,11 +898,14 @@ priv fn Daemon.set_folder(mut d: Daemon, q: Queues, chat: u64, at: Place, path: 
 priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.refresh_plugins(at)
     let seen = (try d.store.survey()).ok() ?? PluginSurvey {}
-    if d.plugins.is_empty() && seen.damaged.is_empty() && seen.off.is_empty() { return d.say(at, "No plugins yet. Ask for a feature and I will write one.") }
-    let text = "**Plugins**"
+    let offers = find_offers(seen)
+    let is_empty = d.plugins.is_empty() && seen.damaged.is_empty() && seen.off.is_empty()
+    let text = if is_empty { "No plugins yet. Ask for a feature and I will write one." } else { "**Plugins**" }
     let buttons: Vec<Vec<core.InlineButton>> = []
     for p in d.plugins {
-        text.push("\n- **${p.name}** ${p.manifest.version}: ${p.manifest.description}")
+        text.push("\n- **${p.name}** ${p.manifest.version}")
+        for u in offers.updates { if u.name == p.name { text.push(" (${u.version} is ready)") } }
+        text.push(": ${p.manifest.description}")
         if p.previous_version.is_some() {
             buttons.push([core.InlineButton { text: "Undo ${p.name} ${p.manifest.version}", callback_data: undo_button(p).callback_data }])
         }
@@ -851,6 +918,15 @@ priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std
         text.push("\n- ⚠️ **${p.name}** is damaged: ${p.reason}")
         buttons.push([repair_button(p.name)])
     }
+    if !offers.updates.is_empty() { buttons.push([update_plugins_button()]) }
+    if !offers.others.is_empty() { text.push("\n\n**Ready to install**") }
+    let row: Vec<core.InlineButton> = []
+    for p in offers.others {
+        text.push("\n- **${p.name}**: ${p.description}")
+        row.push(core.InlineButton { text: "Add ${p.name}", callback_data: "add:${p.name}" })
+        if row.len() == 3 { buttons.push(std.mem.take(mut row)) }
+    }
+    if !row.is_empty() { buttons.push(row) }
     d.say(at, text, buttons)
 }
 
