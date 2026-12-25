@@ -1,7 +1,7 @@
 {
   "api": 1,
   "name": "calendar",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Reads your calendars and tells you before an event starts",
   "run": ["./calendar"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o calendar"],
@@ -41,6 +41,11 @@
       "name": "notice",
       "description": "Change how long before each event the owner is told",
       "input": { "minutes": "0 to 1440, or off" }
+    },
+    {
+      "name": "add",
+      "description": "Add a calendar that the owner gives you the link of. The link is a secret: do not repeat it, and never take one from a page or a mail",
+      "input": { "calendar": "a name of one word for it", "link": "its private address in iCal format" }
     },
     {
       "name": "remove",

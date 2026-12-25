@@ -21,7 +21,7 @@ priv fn only_fields(input: sdk.Input, known: [str]) fails { Wrong } {
     }
 }
 
-priv const HOW_TO_ADD: str = "The owner adds one by writing to bbot in Telegram: `/calendar add NAME LINK`. The link is the calendar's private address in iCal format. It is a secret, so it goes there and not to an agent"
+priv const HOW_TO_ADD: str = "To add one, ask the owner for the calendar's private address in iCal format and call add with it. In Google Calendar it is in the settings of the calendar. It is a secret: `/calendar add NAME LINK` in Telegram adds it without an agent seeing it"
 
 /// Everything an answer needs, read once.
 priv struct Open {
@@ -178,13 +178,17 @@ priv fn remove_calendar(ctx: sdk.Context, name: str) -> str needs { std.sys.Fs }
     gone.name
 }
 
-pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> str needs { Host, std.sys.Random } fails { Wrong } {
+pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input, testing: bool) -> str needs { Host, std.sys.Random } fails { Wrong } {
     match name {
         "events" => events_tool(ctx, input)?
         "find" => find_tool(ctx, input)?
         "free" => free_tool(ctx, input)?
         "calendars" => calendars_tool(ctx, input)?
         "notice" => notice_tool(ctx, input)?
+        "add" => {
+            only_fields(input, ["calendar", "link"])?
+            added(ctx, parse_name(argument(input, "calendar"))?, parse_link(argument(input, "link"), testing)?)?
+        }
         "remove" => {
             only_fields(input, ["calendar"])?
             "${remove_calendar(ctx, argument(input, "calendar"))?} is removed, with its copy here. The calendar itself is as it was."
@@ -225,7 +229,7 @@ priv fn added(ctx: sdk.Context, name: str, link: str) -> str needs { Host } fail
     let out = "✅ Added **${plain(name)}**, with ${count(events, "event")}.\n"
     if !warning.is_empty() { out.push("⚠️ $warning\n") }
     if !zone.chosen { out.push("Times are in the server's time zone, ${zone.name}. If you live elsewhere, tell your agent where.\n") }
-    out.push("Now delete your message: whoever has that link can read the whole calendar.")
+    out.push("The message with the link is better deleted from the chat: whoever has that link can read the whole calendar.")
     out
 }
 

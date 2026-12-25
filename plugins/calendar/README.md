@@ -23,13 +23,13 @@ echo 'Europe/Madrid' | bbot plugin config calendar set timezone
 
 ## Add a calendar
 
-Get the calendar's private link and write to bbot in Telegram, with a short name of your choice:
+Get the calendar's private link and send it to bbot in your own words: "add my work calendar", and the link. The agent does the rest. Then delete your message. **Whoever has that link can read the whole calendar.**
+
+That way the link stays in the conversation and goes to the company that runs the model. With this command it does not, because no agent sees it:
 
 ```text
 /calendar add work https://calendar.google.com/calendar/ical/…/basic.ics
 ```
-
-Then delete your message. **Whoever has that link can read the whole calendar.** Do not give it to the agent: it would stay in the conversation and go to the company that runs the model.
 
 | Provider | Where the link is |
 |---|---|
@@ -60,13 +60,12 @@ You are told 15 minutes before each event. Ask the agent to change that, from 0 
 | `free` | The free time of a day, from 08:00 to 22:00 unless told otherwise |
 | `calendars` | Which calendars there are, and whether they can be read |
 | `notice` | How long before an event you are told |
+| `add` | Add a calendar by its link |
 | `remove` | Forget a calendar |
-
-No tool adds one, so that the link does not pass through an agent.
 
 ## What you can count on
 
-- **The link stays here.** It is in a file only your user can read. No answer, error, log line or program argument has it. Only the name of its server is shown. It is not in the settings of the plugin because those are single values with fixed names, and this is a list that is checked before it is saved.
+- **The link stays here.** It is in a file only your user can read. No answer, error or log line has it. When an agent adds it, the link is for a moment among the arguments of a program, where other users of the server could see it. Only the name of its server is shown. It is not in the settings of the plugin because those are single values with fixed names, and this is a list that is checked before it is saved.
 - **Your network is out of reach.** Only https, and never an address inside the server's network, not even through a redirect.
 - **What strangers write is data.** Anybody who sends you an invitation chooses its text. The agent gets it between markers that say so, and nothing in an event can start an agent.
 - **A notice is not lost.** It counts as sent only after Telegram has taken it. The price: when something dies in the moment between the two, it comes again, and says that you may have had it already. If the server was off, a notice comes up to 10 minutes after the start, and later than that not at all.

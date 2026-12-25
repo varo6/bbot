@@ -9,7 +9,7 @@ priv fn answer(ctx: sdk.Context, request: sdk.Request) -> sdk.Reply needs { Host
         match request.kind {
             .Check => sdk.Reply.ok()
             .Command => sdk.Reply.text(run_command(ctx, request.text, is_testing())?)
-            .Tool => sdk.Reply.text(run_tool(ctx, request.name, request.input)?)
+            .Tool => sdk.Reply.text(run_tool(ctx, request.name, request.input, is_testing())?)
             .Tick => {
                 tick(ctx)?
                 sdk.Reply.ok()

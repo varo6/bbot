@@ -2,6 +2,10 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- calendar 0.2.0: you can also add a calendar by asking for it, with its link. `/calendar add` still does it without the agent seeing the link.
+
 ## 0.1.7
 
 - bbot runs on Macs with Apple silicon and macOS 15 or later, and on Linux arm64, such as a Raspberry Pi 4 or 5 with a 64-bit system. The installer and the updates choose the right program.

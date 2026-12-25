@@ -9,7 +9,7 @@ const FILE: str = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\nSUMMARY:Dentista [x](ht
 priv fn context() -> sdk.Context { sdk.Context.for_test(r#"{"timezone":"UTC"}"#) }
 
 priv fn call(name: str, input: str) -> str needs { Host, std.sys.Random } {
-    try { run_tool(context(), name, sdk.Input.from_json(input)?)? } catch {
+    try { run_tool(context(), name, sdk.Input.from_json(input)?, false)? } catch {
         Wrong { message } => "ERROR $message"
         sdk.Error { message } => "ERROR $message"
     }
@@ -74,10 +74,12 @@ test "every mistake says what to do, and nothing shows the link" {
             ("events", r#"{"day":"today"}"#, "Use from, to"), ("events", r#"{"from":"soon"}"#, "2027-01-31"), ("events", r#"{"from":"tomorrow","to":"today"}"#, "before `from`"),
             ("events", r#"{"to":"2030-01-01"}"#, "more than a year"), ("find", r#"{"text":"¿?"}"#, "is missing"), ("free", r#"{"from":"9"}"#, "09:00"),
             ("free", r#"{"from":"20:00","to":"08:00"}"#, "not after"), ("notice", "{}", "0 to 1440"), ("notice", r#"{"minutes":-5}"#, "0 to 1440"), ("notice", r#"{"minutes":1441}"#, "0 to 1440"),
-            ("remove", "{}", "which calendar"), ("remove", r#"{"calendar":"home"}"#, "There are: work"), ("calendars", r#"{"a":1}"#, "takes none"), ("add", "{}", "no tool"),
+            ("remove", "{}", "which calendar"), ("remove", r#"{"calendar":"home"}"#, "There are: work"), ("calendars", r#"{"a":1}"#, "takes none"), ("join", "{}", "no tool"),
+            ("add", "{}", "one short word"), ("add", r#"{"calendar":"home"}"#, "not a link"), ("add", r#"{"calendar":"home","link":"http://example.com/SECRET"}"#, "https://"),
+            ("add", r#"{"calendar":"work","link":"https://example.com/SECRET"}"#, "called work already"),
         ] {
             let said = call(name, input)
-            assert said.starts_with("ERROR ") && said.contains(want)
+            assert said.starts_with("ERROR ") && said.contains(want) && !said.contains("SECRET")
         }
         for (text, want) in [
             ("help", "/calendar add NAME LINK"), ("add", "/calendar add NAME LINK"), ("add home", "/calendar add NAME LINK"), ("add home http://example.com/SECRET", "https://"),
