@@ -7,7 +7,7 @@ export function baseOptions(): BaseLayoutProps {
       title: (
         <>
           <img src="/icon.svg" alt="" width={26} height={26} />
-          <span className="font-display text-lg font-bold tracking-tight">{appName}</span>
+          <span className="text-lg font-bold">{appName}</span>
         </>
       ),
     },

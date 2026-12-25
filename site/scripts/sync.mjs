@@ -52,4 +52,4 @@ for (const file of readdirSync(join(out, 'plugins'))) {
 }
 
 mkdirSync(join(site, 'public'), { recursive: true });
-for (const name of ['bbot.svg', 'chat.svg', 'icon.svg']) copyFileSync(join(repo, 'docs/assets', name), join(site, 'public', name));
+for (const name of ['bbot.svg', 'icon.svg']) copyFileSync(join(repo, 'docs/assets', name), join(site, 'public', name));

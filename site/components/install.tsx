@@ -1,7 +1,7 @@
 'use client';
 import { useState } from 'react';
 
-const COMMAND = 'curl -fsSL https://raw.githubusercontent.com/varo6/bbot/main/install.sh | sh';
+const COMMAND = 'curl -fsSL https://bbot.ptylabs.dev/install.sh | sh';
 
 export function Install() {
   const [copied, setCopied] = useState(false);
@@ -13,12 +13,12 @@ export function Install() {
   }
 
   return (
-    <div className="flex items-center gap-2 rounded-xl border bg-fd-card p-1.5 ps-4">
-      <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap py-2 font-mono text-sm">{COMMAND}</code>
+    <div className="flex w-fit max-w-full items-stretch bg-[#1c0a10] text-white">
+      <code className="min-w-0 break-words px-4 py-3 font-mono text-[0.8rem] sm:text-[0.9rem]">{COMMAND}</code>
       <button
         type="button"
         onClick={copy}
-        className="shrink-0 rounded-lg bg-fd-secondary px-3 py-2 text-sm font-medium transition-colors hover:bg-fd-accent"
+        className="w-20 shrink-0 border-s border-white/20 text-sm font-medium hover:bg-white/10 active:bg-white/20"
       >
         <span aria-live="polite">{copied ? 'Copied' : 'Copy'}</span>
       </button>

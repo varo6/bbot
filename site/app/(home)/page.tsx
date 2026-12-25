@@ -1,166 +1,213 @@
 import Link from 'next/link';
 import type { ReactNode } from 'react';
+import { Eyes } from '@/components/eyes';
 import { Install } from '@/components/install';
-import { repoUrl } from '@/lib/shared';
-
-const SAID = [
-  ['“Put my new job in my CV and send it to me”', 'The PDF arrives in the chat. The old version is kept.'],
-  ['“What do I have tomorrow?”', 'It reads your calendars and tells you.'],
-  ['A voice note of five seconds', 'Turned into text on your own machine, then done.'],
-  ['“Use Opus for this, and think more”', 'Another model from now on, in this chat only.'],
-  ['“Warn me when the disk goes over 90 %”', 'It keeps an eye on it, without an agent running.'],
-];
+import { appName, repoUrl } from '@/lib/shared';
 
 const PLUGINS = [
-  ['⏰', 'remind', 'Reminders, and work for the agent at a set time'],
-  ['🧠', 'memory', 'Facts about you, and your documents with their versions'],
-  ['📅', 'calendar', 'Google, iCloud, Outlook and Nextcloud calendars'],
-  ['🖥️', 'watch', 'Disks, services and websites, with a warning in time'],
-  ['🎤', 'voice', 'Voice notes, understood on your own machine'],
-  ['🎬', 'video', 'The video of a link, sent to your chat'],
-  ['✉️', 'mail', 'Your mail over IMAP and SMTP'],
+  ['remind', 'Reminders, and work for the agent at a set time'],
+  ['memory', 'Facts about you, and your documents with all their versions'],
+  ['calendar', 'Reads Google, iCloud, Outlook and Nextcloud calendars'],
+  ['watch', 'Disks, services and websites'],
+  ['voice', 'Turns voice notes into text, on your machine'],
+  ['video', 'Downloads the video of a link and sends it to you'],
+  ['mail', 'Reads, searches and sends, over IMAP and SMTP'],
 ];
 
-const GROWS = [
-  ['You ask', '“Add a /disk command.” In your own words, in the same chat.'],
-  ['The agent writes it', 'A small program with its tests, in a folder of its own.'],
-  ['It has to pass', 'It must build, pass its tests and answer a check. If not, nothing changes.'],
-  ['You keep the last word', 'bbot says what is new, with an Undo button.'],
-];
+const link = 'underline decoration-1 underline-offset-4 hover:decoration-2';
 
-function Section({ title, lead, children }: { title: string; lead: string; children: ReactNode }) {
+function You({ children }: { children: ReactNode }) {
   return (
-    <section className="mx-auto w-full max-w-6xl px-6 py-14 md:py-20">
-      <h2 className="text-balance text-3xl font-bold md:text-4xl">{title}</h2>
-      <p className="mt-3 max-w-2xl text-pretty text-lg text-fd-muted-foreground">{lead}</p>
-      <div className="mt-9">{children}</div>
-    </section>
+    <p className="ms-auto w-fit max-w-[85%] rounded-2xl rounded-br-sm bg-blood px-4 py-2.5 text-white">{children}</p>
+  );
+}
+
+function Bot({ children }: { children: ReactNode }) {
+  return <div className="w-fit max-w-[85%] rounded-2xl rounded-bl-sm bg-fd-muted px-4 py-2.5">{children}</div>;
+}
+
+/** A piece of the chat, and beside it what happened on the machine. */
+function Exchange({ time, note, children }: { time: string; note: ReactNode; children: ReactNode }) {
+  return (
+    <div className="grid gap-x-16 gap-y-4 md:grid-cols-[27rem_minmax(0,1fr)]">
+      <div className="flex flex-col gap-2">
+        <time className="text-center text-sm text-fd-muted-foreground">{time}</time>
+        {children}
+      </div>
+      <p className="max-w-[34rem] text-pretty leading-relaxed text-fd-muted-foreground md:pt-9">{note}</p>
+    </div>
   );
 }
 
 export default function HomePage() {
   return (
-    <main className="flex-1">
-      <section className="mx-auto grid w-full max-w-6xl items-center gap-12 px-6 py-14 md:py-20 lg:grid-cols-[1.05fr_1fr]">
-        <div className="min-w-0">
-          <img src="/bbot.svg" alt="" width={104} height={104} className="-ms-3" />
-          <h1 className="mt-4 text-balance text-5xl font-extrabold leading-[1.02] md:text-6xl">
-            Your server, in a Telegram chat
-          </h1>
-          <p className="mt-5 max-w-xl text-pretty text-lg text-fd-muted-foreground">
-            bbot drives Claude Code, Codex and Antigravity on your own machine, with the subscriptions you already have.
-            When it cannot do something yet, it writes the plugin.
-          </p>
-          <div className="mt-8 max-w-xl">
-            <Install />
-          </div>
-          <div className="mt-5 flex flex-wrap items-center gap-3">
-            <Link
-              href="/docs/quick-start"
-              className="rounded-xl bg-blood px-5 py-2.5 font-medium text-white transition-colors hover:bg-[#b9152d]"
-            >
-              Quick start
+    <>
+      <div className="bg-blood text-white">
+        <header className="mx-auto flex max-w-5xl flex-wrap items-baseline justify-between gap-x-8 gap-y-2 px-6 py-6">
+          <span className="text-xl font-bold">{appName}</span>
+          <nav className="flex gap-6">
+            <Link href="/docs" className="hover:underline">
+              Docs
             </Link>
-            <a href={repoUrl} className="rounded-xl border px-5 py-2.5 font-medium transition-colors hover:bg-fd-accent">
-              Source on GitHub
+            <Link href="/docs/changelog" className="hover:underline">
+              Changelog
+            </Link>
+            <a href={repoUrl} className="hover:underline">
+              GitHub
             </a>
+          </nav>
+        </header>
+        <div className="mx-auto grid max-w-5xl gap-x-12 gap-y-10 px-6 pb-16 pt-8 md:grid-cols-[minmax(0,1fr)_21rem] md:pb-24 md:pt-16">
+          <Eyes className="w-52 md:order-last md:w-full" />
+          <div className="min-w-0">
+            <h1 className="text-balance text-[2rem] font-semibold leading-[1.15] md:text-[2.6rem]">
+              A Telegram bot that runs Claude Code, Codex or Antigravity on your computer
+            </h1>
+            <p className="mt-5 max-w-lg text-pretty text-lg leading-relaxed">
+              You write to it from your phone and it works on the machine at home, with the subscription you already pay
+              for.
+            </p>
+            <div className="mt-8">
+              <Install />
+            </div>
+            <p className="mt-4">
+              For Linux and macOS, and Windows through WSL 2.{' '}
+              <Link href="/docs/quick-start" className={link}>
+                How to set it up
+              </Link>
+            </p>
           </div>
-          <p className="mt-6 text-sm text-fd-muted-foreground">
-            One 2.6 MB program, 6 MB of memory while it waits. Linux, macOS, and Windows with WSL 2.
-          </p>
         </div>
-        <img
-          src="/chat.svg"
-          width={760}
-          height={582}
-          className="h-auto w-full"
-          alt="An example chat: a voice note becomes a reminder, bbot writes a plugin when asked, sends back an updated CV and warns that a service failed"
-        />
-      </section>
+      </div>
 
-      <div className="border-y bg-fd-card">
-        <Section title="Just say it" lead="In any language. There are commands too, but they are only shortcuts.">
-          <dl className="divide-y border-y">
-            {SAID.map(([said, done]) => (
-              <div key={said} className="grid gap-1 py-4 md:grid-cols-2 md:gap-8">
-                <dt className="font-medium">{said}</dt>
-                <dd className="text-fd-muted-foreground">{done}</dd>
+      <main className="mx-auto w-full max-w-5xl px-6 pb-20">
+        <section aria-label="An example day" className="flex flex-col gap-14 py-16 md:py-20">
+          <Exchange
+            time="9:12"
+            note={
+              <>
+                The voice note is turned into text on your machine, by whisper.cpp. At 18:00 the reminder comes from a
+                small program, so no agent has to start for it.
+              </>
+            }
+          >
+            <You>
+              <span className="flex items-center gap-3">
+                <svg viewBox="0 0 84 20" className="h-5 w-[5.25rem]" fill="currentColor" role="img" aria-label="Voice note">
+                  {[6, 10, 16, 9, 13, 20, 14, 7, 11, 18, 12, 5, 9, 15, 8, 4].map((h, i) => (
+                    <rect key={i} x={i * 5.3} y={(20 - h) / 2} width="2.6" height={h} />
+                  ))}
+                </svg>
+                <span className="text-sm">0:05</span>
+              </span>
+            </You>
+            <Bot>I will remind you at 18:00 to take the laundry out.</Bot>
+          </Exchange>
+
+          <Exchange
+            time="11:40"
+            note={
+              <>
+                There was no such command, so the agent wrote a plugin with its own tests. bbot turns a plugin on only if
+                it builds, passes those tests and answers a trial request. The button takes it out again.
+              </>
+            }
+          >
+            <You>Add a /disk command, and warn me over 90{"\u00a0"}%</You>
+            <Bot>
+              New plugin <b>disk</b> 0.1.0: How full the disks are
+              <br />
+              /disk Free space on each disk
+              <span className="-mx-1.5 mb-0.5 mt-2.5 block rounded-lg bg-fd-background py-1.5 text-center text-sm font-medium">
+                Undo
+              </span>
+            </Bot>
+          </Exchange>
+
+          <Exchange
+            time="16:05"
+            note={
+              <>
+                The memory plugin keeps your documents, and what you have told it about yourself. Both are still there
+                after you start a new conversation or change from Claude to Codex.
+              </>
+            }
+          >
+            <You>Put my new job in my CV and send it to me</You>
+            <Bot>
+              <span className="font-medium">CV.pdf</span>
+              <br />
+              Your CV, version 2. The old one is still there.
+            </Bot>
+          </Exchange>
+
+          <Exchange
+            time="3:27"
+            note={
+              <>
+                This one you did not ask for. The watch plugin looks at your disks, services and websites all day without
+                using the agent, so it spends nothing from your subscription.
+              </>
+            }
+          >
+            <Bot>nginx.service has failed (exit-code)</Bot>
+          </Exchange>
+        </section>
+
+        <section className="grid gap-x-16 gap-y-6 border-t py-14 md:grid-cols-[17rem_minmax(0,1fr)]">
+          <div className="min-w-0">
+            <h2 className="text-2xl font-semibold">Plugins</h2>
+            <p className="mt-3 text-pretty leading-relaxed text-fd-muted-foreground">
+              bbot itself only does the chat. These seven are ready to install from Telegram with /plugins. For anything
+              else, ask the agent or{' '}
+              <Link href="/docs/write-a-plugin" className={`text-fd-foreground ${link}`}>
+                write your own
+              </Link>{' '}
+              in any language.
+            </p>
+          </div>
+          <dl className="flex flex-col gap-3.5 md:pt-1">
+            {PLUGINS.map(([name, text]) => (
+              <div key={name} className="grid sm:grid-cols-[7rem_minmax(0,1fr)]">
+                <dt>
+                  <Link href={`/docs/plugins/${name}`} className={`font-medium ${link}`}>
+                    {name}
+                  </Link>
+                </dt>
+                <dd className="text-fd-muted-foreground">{text}</dd>
               </div>
             ))}
           </dl>
-        </Section>
-      </div>
+        </section>
 
-      <Section
-        title="It grows when you ask"
-        lead="Everything beyond the chat is a plugin, so an update of bbot never touches what you added."
-      >
-        <ol className="grid gap-x-8 gap-y-7 sm:grid-cols-2 lg:grid-cols-4">
-          {GROWS.map(([step, text], i) => (
-            <li key={step} className="border-t-2 border-blood pt-4">
-              <h3 className="font-semibold">
-                {i + 1}. {step}
-              </h3>
-              <p className="mt-1.5 text-pretty text-fd-muted-foreground">{text}</p>
-            </li>
-          ))}
-        </ol>
-      </Section>
-
-      <div className="border-y bg-fd-card">
-        <Section title="Seven plugins, ready to use" lead="Send /plugins and press the ones you want. They take seconds.">
-          <ul className="grid gap-x-10 sm:grid-cols-2">
-            {PLUGINS.map(([icon, name, text]) => (
-              <li key={name} className="border-t">
-                <Link href={`/docs/plugins/${name}`} className="group flex gap-4 py-4">
-                  <span aria-hidden className="text-2xl leading-7">
-                    {icon}
-                  </span>
-                  <span>
-                    <span className="font-semibold group-hover:text-fd-primary group-hover:underline">{name}</span>
-                    <span className="block text-fd-muted-foreground">{text}</span>
-                  </span>
-                </Link>
-              </li>
-            ))}
-            <li className="border-t">
-              <Link href="/docs/write-a-plugin" className="group flex gap-4 py-4">
-                <span aria-hidden className="text-2xl leading-7">
-                  🩸
-                </span>
-                <span>
-                  <span className="font-semibold group-hover:text-fd-primary group-hover:underline">yours</span>
-                  <span className="block text-fd-muted-foreground">In any language, by you or by the agent</span>
-                </span>
+        <section className="grid gap-x-16 gap-y-6 border-t py-14 md:grid-cols-[17rem_minmax(0,1fr)]">
+          <h2 className="text-2xl font-semibold">Before you install it</h2>
+          <div className="flex max-w-[38rem] flex-col gap-4 text-pretty leading-relaxed md:pt-1">
+            <p>
+              The agents run as your user and never stop to ask for permission. Anyone who gets into your Telegram
+              account, or finds the token of the bot, can do whatever you can do on that computer. Turn on two-step
+              verification in Telegram, and give bbot a user of its own if the machine matters.{' '}
+              <Link href="/docs/security" className={link}>
+                More on security
               </Link>
-            </li>
-          </ul>
-        </Section>
-      </div>
-
-      <Section
-        title="Know what you are trusting"
-        lead="Its agents have full control of your user account and ask for no permission. Whoever controls your Telegram account controls the machine."
-      >
-        <p className="flex flex-wrap gap-x-6 gap-y-2 font-medium">
-          <Link href="/docs/security" className="text-fd-primary underline underline-offset-4">
-            How to keep the damage small
-          </Link>
-          <Link href="/docs/architecture" className="text-fd-primary underline underline-offset-4">
-            How it works inside
-          </Link>
-        </p>
-      </Section>
-
-      <footer className="border-t">
-        <p className="mx-auto max-w-6xl px-6 py-8 text-sm text-fd-muted-foreground">
-          MIT license. Written in{' '}
-          <a href="https://github.com/anomalyco/blood" className="underline underline-offset-4">
-            Blood
-          </a>
-          .
-        </p>
-      </footer>
-    </main>
+            </p>
+            <p>
+              It is one program of 2.6 MB or less that uses under 10 MB of memory while it waits. The agents are the
+              official ones, which you install and sign in to yourself.
+            </p>
+            <p>
+              bbot is written in{' '}
+              <a href="https://github.com/anomalyco/blood" className={link}>
+                Blood
+              </a>
+              , under the MIT license.{' '}
+              <Link href="/docs/architecture" className={link}>
+                How it works inside
+              </Link>
+            </p>
+          </div>
+        </section>
+      </main>
+    </>
   );
 }

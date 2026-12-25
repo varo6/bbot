@@ -1,12 +1,11 @@
 import type { Metadata } from 'next';
-import { Bricolage_Grotesque, Geist, Geist_Mono } from 'next/font/google';
+import { Red_Hat_Mono, Schibsted_Grotesk } from 'next/font/google';
 import { appName, siteUrl, tagline } from '@/lib/shared';
 import { Provider } from '@/components/provider';
 import './global.css';
 
-const body = Geist({ subsets: ['latin'], variable: '--font-body' });
-const title = Bricolage_Grotesque({ subsets: ['latin'], variable: '--font-title' });
-const code = Geist_Mono({ subsets: ['latin'], variable: '--font-code' });
+const body = Schibsted_Grotesk({ subsets: ['latin'], variable: '--font-body' });
+const code = Red_Hat_Mono({ subsets: ['latin'], variable: '--font-code' });
 
 export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
@@ -22,7 +21,7 @@ export default function Layout({ children }: LayoutProps<'/'>) {
   return (
     <html
       lang="en"
-      className={`${body.variable} ${title.variable} ${code.variable}`}
+      className={`${body.variable} ${code.variable}`}
       suppressHydrationWarning
     >
       <body className="flex min-h-screen flex-col font-sans">
