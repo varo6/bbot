@@ -159,7 +159,7 @@ priv fn Live.show(mut l: Live, bot: Bot, parts: Vec<str>) needs { http.Client, s
         i += 1
     }
     while l.shown.len() > i {
-        let extra = l.shown.pop() catch { _ => return }
+        let extra = l.shown.pop() catch { NotFound {} => return }
         let _ = try bot.delete_message(l.at.chat, extra.id)
     }
 }

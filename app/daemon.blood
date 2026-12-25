@@ -696,7 +696,7 @@ priv fn Daemon.set_folder(mut d: Daemon, q: Queues, chat: u64, at: Place, path: 
         let found: Option<str> = try {
             let real = std.sys.Fs.resolve(full)?
             if std.sys.Fs.stat(real)?.kind is .Dir { .Some(real) } else { .None }
-        } catch { _ => .None }
+        } catch { std.sys.IoError { .. } => .None }
         let .Some(real) = found else { return d.say(at, "⚠️ There is no folder `$full`.") }
         target = real
     }

@@ -91,7 +91,7 @@ priv fn run_turn_bounded(
         }
         drain_stderr_nonblock(mut child, mut err_chunk, mut stderr_tail)
         if exit is .None {
-            exit = child.try_wait() catch { _ => .Some(.Unknown) }
+            exit = child.try_wait() catch { std.sys.IoError { .. } => .Some(.Unknown) }
             exited_at = std.sys.Clock.now()
         } else if std.sys.Clock.now() - exited_at > LINGER_NS { break }
 
@@ -108,7 +108,7 @@ priv fn run_turn_bounded(
                 }
             }
         } else if exit is .Some(_) { break } else {
-            let waited = child.wait_within(READ_POLL_SLICE_NS) catch { _ => .Some(.Unknown) }
+            let waited = child.wait_within(READ_POLL_SLICE_NS) catch { std.sys.IoError { .. } => .Some(.Unknown) }
             quiet = waited is .None
         }
         if quiet {
