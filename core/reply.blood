@@ -12,6 +12,8 @@ pub struct Reply {
     priv failure: str = ""
 }
 
+pub fn Reply.new() -> Reply { Reply {} }
+
 pub fn Reply.apply(mut r: Reply, event: EngineEvent) {
     match event {
         .Delta { text } => r.partial.push(text)

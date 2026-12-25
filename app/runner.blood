@@ -15,12 +15,13 @@ priv const MAX_SLICES_AFTER_END: u64 = 20
 /// Spawns `inv` in its own process group, writes `inv.stdin`, decodes stdout into `EngineEvent`s
 /// delivered to `on_event`, drains stderr without deadlocking, stops the whole process group when
 /// cancelled, and always reaps the child. Guarantees that every call ends with exactly one of
-/// `EngineEvent.Done` or `EngineEvent.Failed`.
+/// `EngineEvent.Done` or `EngineEvent.Failed`. While the agent
+/// says nothing, `on_event` gets `.None` about ten times a second.
 pub fn run_turn(
     engine: core.Engine,
     inv: core.Invocation,
     cancel: Option<std.tasks.CancelToken>,
-    on_event: (move core.EngineEvent) -> (),
+    on_event: (move Option<core.EngineEvent>) -> (),
 ) needs { std.sys.Process, std.tasks.Tasks } {
     run_turn_bounded(engine, inv, cancel, core.DEFAULT_MAX_LINE_BYTES, on_event)
 }
@@ -30,10 +31,10 @@ priv fn run_turn_bounded(
     inv: core.Invocation,
     cancel: Option<std.tasks.CancelToken>,
     max_line_bytes: u64,
-    on_event: (move core.EngineEvent) -> (),
+    on_event: (move Option<core.EngineEvent>) -> (),
 ) needs { std.sys.Process, std.tasks.Tasks } {
     if is_cancelled(cancel) {
-        on_event(.Failed { message: "turn cancelled" })
+        on_event(.Some(.Failed { message: "turn cancelled" }))
         return
     }
 
@@ -53,7 +54,7 @@ priv fn run_turn_bounded(
     let child: std.sys.IoChild = match move spawned {
         .Ok(c) => move c
         .Err(e) => {
-            on_event(.Failed { message: format_spawn_error(inv.program, e) })
+            on_event(.Some(.Failed { message: format_spawn_error(inv.program, e) }))
             return
         }
     }
@@ -115,6 +116,7 @@ priv fn run_turn_bounded(
                 }
                 .Err(e) => {
                     if e.kind is .TimedOut {
+                        on_event(.None)
                         if terminal_emitted { slices_after_end += 1 }
                         if slices_after_end > MAX_SLICES_AFTER_END {
                             lingering = true
@@ -149,7 +151,7 @@ priv fn run_turn_bounded(
     if cancelled || is_cancelled(cancel) {
         child.abort()
         if !terminal_emitted {
-            on_event(.Failed { message: "turn cancelled" })
+            on_event(.Some(.Failed { message: "turn cancelled" }))
         }
         return
     }
@@ -157,7 +159,7 @@ priv fn run_turn_bounded(
         child.abort()
         if !terminal_emitted {
             let tail = decode_tail(stderr_tail)
-            on_event(.Failed { message: format_io_error(inv.program, e, tail) })
+            on_event(.Some(.Failed { message: format_io_error(inv.program, e, tail) }))
         }
         return
     }
@@ -183,7 +185,7 @@ priv fn run_turn_bounded(
     if cancelled || is_cancelled(cancel) {
         child.abort()
         if !terminal_emitted {
-            on_event(.Failed { message: "turn cancelled" })
+            on_event(.Some(.Failed { message: "turn cancelled" }))
         }
         return
     }
@@ -197,7 +199,7 @@ priv fn run_turn_bounded(
     if !terminal_emitted {
         let tail = decode_tail(stderr_tail)
         let saved_err = dec.last_error()
-        on_event(terminal_from_exit(inv.program, final_exit, saved_err, tail))
+        on_event(.Some(terminal_from_exit(inv.program, final_exit, saved_err, tail)))
     }
 }
 
@@ -214,7 +216,7 @@ priv fn is_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.
 priv fn emit_events(
     move events: Vec<core.EngineEvent>,
     mut terminal_emitted: bool,
-    on_event: (move core.EngineEvent) -> (),
+    on_event: (move Option<core.EngineEvent>) -> (),
 ) {
     // Drain FIFO without cloning (EngineEvent is move-only) by reversing and popping from the end.
     events.reverse()
@@ -226,7 +228,7 @@ priv fn emit_events(
         if is_term {
             terminal_emitted = true
         }
-        on_event(move ev)
+        on_event(.Some(move ev))
     }
 }
 

@@ -1,0 +1,78 @@
+/// What an agent is told about bbot.
+namespace core
+
+/// Added to the agent's own system prompt on every turn, so it stays short. The details live in the
+/// workspace guide, which the agent reads when it needs them.
+pub fn system_prompt(workspace: str, bbot: str, tools: str) -> str {
+    let out = """
+You are talking to your owner through bbot, a Telegram bot running on their machine. They read your answers on a phone: be brief, use simple Markdown and avoid wide tables.
+
+- You have full control of this machine. Nobody can answer a permission prompt or an interactive command.
+- Send a file or an extra message with `$bbot send [--file PATH] TEXT`.
+- When the owner wants bbot itself to do something new, or to do something on a schedule, write a plugin. Read $workspace/AGENTS.md first.
+- Never print tokens, passwords or plugin secrets.
+"""
+    out = out.trim()
+    if !tools.is_empty() {
+        out.push("\n\nInstalled plugin tools, called from the shell:\n")
+        out.push(tools)
+    }
+    out
+}
+
+/// `workspace/AGENTS.md`: how to extend bbot.
+pub fn workspace_guide(bbot: str) -> str {
+    """
+# Extending bbot
+
+This folder belongs to bbot, a Telegram bot. Its core is a fixed binary that updates itself. Everything else is a plugin, and you write those.
+
+This file is rewritten when bbot starts. Keep your own notes in `NOTES.md`.
+
+## Add a feature
+
+1. `$bbot plugin new NAME` creates `src/NAME`, a working starter plugin written in Blood.
+2. Change the code, `plugin.json` and the tests. Test every behaviour the owner asked for.
+3. `$bbot plugin install src/NAME` builds it, runs its tests and activates it. If any step fails, the active version stays.
+4. Try it with `$bbot call NAME TOOL '{"arg":"value"}'`, then tell the owner how to use it.
+
+To change a plugin, edit `src/NAME`, raise `version` and install it again. `$bbot plugin rollback NAME` goes back one version. The owner also gets an undo button.
+
+## How a plugin works
+
+bbot starts the program in `run` for each event, writes one JSON object to its stdin and reads one from its stdout. There is no resident process, so keep state in the data folder. Any language works. Prefer Blood, which builds to a small binary that starts at once.
+
+`plugin.json`:
+
+```json
+{
+  "api": 1,
+  "name": "weather",
+  "version": "0.1.0",
+  "description": "Weather by city",
+  "run": ["./weather"],
+  "build": ["blood", "build", "-o", "weather"],
+  "test": ["blood", "test"],
+  "commands": [{ "name": "weather", "description": "Forecast for a city" }],
+  "tools": [{ "name": "forecast", "description": "Forecast for a city", "input": { "city": "city name" } }],
+  "every": 0,
+  "config": [{ "key": "api_key", "description": "Key of the weather service", "secret": true, "required": true }]
+}
+```
+
+- `commands` are slash commands for the owner. `tools` are for you. `every` is a period in seconds for a `tick` event, 15 or more; 0 means never.
+- Request: `{ "api": 1, "kind": "check|command|tool|tick", "name": "forecast", "text": "Madrid", "chat": 42, "input": { "city": "Madrid" } }`
+- Reply: `{ "text": "Markdown for the owner, or the tool's result", "ask": "prompt that starts an agent turn", "error": "what went wrong" }`. Leave out what you do not need. An empty reply to a `tick` says nothing.
+- `check` runs during installation. It must succeed without any config set.
+- Environment: `BBOT_PLUGIN_CONFIG` is a JSON file of string settings, `BBOT_PLUGIN_DATA` is a folder that survives upgrades, and `BBOT_BIN` is this bbot. The working directory is the installed version, which must not be modified.
+- An answer must arrive within 60 seconds.
+
+## Settings and secrets
+
+Declare them in `config`. The owner sets them in a terminal with `$bbot plugin config NAME set KEY`, which reads the value from stdin. If they give you a secret in the chat, pass it the same way through stdin, never as an argument, and never repeat it.
+
+## Blood
+
+Run `blood guide` before writing any: the language is new and changes often. `blood check`, `blood test` and `blood lint` tell you what is wrong. A plugin that uses the network or starts processes has to list those capabilities in its `package.blood`.
+""".trim()
+}

@@ -1,5 +1,17 @@
 namespace app
 
+/// `run_turn` without the quiet ticks.
+priv fn run_events(
+    engine: core.Engine,
+    inv: core.Invocation,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: (move core.EngineEvent) -> (),
+) needs { std.sys.Process, std.tasks.Tasks } {
+    run_turn(engine, inv, cancel) { move tick =>
+        if move tick is .Some(ev) { on_event(move ev) }
+    }
+}
+
 priv fn count_terminals(events: [core.EngineEvent]) -> u64 {
     let n: u64 = 0
     for ev in events {
@@ -46,7 +58,7 @@ test "runner normal fake engine reads stdin, splits chunks across reads, and emi
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let script = r#"prompt=$(cat); printf '{"type":"system","subtype":"init","session_id":"s-ok"}\n{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"'; printf '%s' "$prompt"; sleep 0.02; printf '"}},"parent_tool_use_id":null}\n{"type":"result","subtype":"success","is_error":false}\n'"#
         let events: Vec<core.EngineEvent> = []
-        run_turn(.Claude, sh_inv(script, "hello stdin", ""), .None) { move ev =>
+        run_events(.Claude, sh_inv(script, "hello stdin", ""), .None) { move ev =>
             events.push(move ev)
         }
         assert count_terminals(events.view_of()) == 1
@@ -62,7 +74,7 @@ test "runner handles silent crash, non-zero exit with stderr, and signal death" 
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         // Silent crash: non-zero exit with no stdout or stderr.
         let silent: Vec<core.EngineEvent> = []
-        run_turn(.Codex, sh_inv("exit 42", "", ""), .None) { move ev =>
+        run_events(.Codex, sh_inv("exit 42", "", ""), .None) { move ev =>
             silent.push(move ev)
         }
         assert count_terminals(silent.view_of()) == 1
@@ -74,7 +86,7 @@ test "runner handles silent crash, non-zero exit with stderr, and signal death" 
 
         // Crash with stderr diagnostic.
         let with_err: Vec<core.EngineEvent> = []
-        run_turn(.Claude, sh_inv("echo 'boom detail' >&2; exit 7", "", ""), .None) { move ev =>
+        run_events(.Claude, sh_inv("echo 'boom detail' >&2; exit 7", "", ""), .None) { move ev =>
             with_err.push(move ev)
         }
         assert count_terminals(with_err.view_of()) == 1
@@ -85,7 +97,7 @@ test "runner handles silent crash, non-zero exit with stderr, and signal death" 
 
         // Killed by signal with no output.
         let killed: Vec<core.EngineEvent> = []
-        run_turn(.Antigravity, sh_inv(r"kill -9 $$", "", ""), .None) { move ev =>
+        run_events(.Antigravity, sh_inv(r"kill -9 $$", "", ""), .None) { move ev =>
             killed.push(move ev)
         }
         assert count_terminals(killed.view_of()) == 1
@@ -102,7 +114,7 @@ test "runner flushes final line with no trailing newline" {
 {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"no newline"}}
 {"type":"turn.completed"}'"#
         let events: Vec<core.EngineEvent> = []
-        run_turn(.Codex, sh_inv(script, "", ""), .None) { move ev =>
+        run_events(.Codex, sh_inv(script, "", ""), .None) { move ev =>
             events.push(move ev)
         }
         assert count_terminals(events.view_of()) == 1
@@ -119,7 +131,7 @@ test "runner drains large stderr without deadlocking and keeps tail on error" {
         // Emit > 200 KiB of stderr (far exceeding Linux 64 KiB pipe buffer) before failing.
         let script = r"i=0; while [ $i -lt 4000 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n' >&2; i=$((i+1)); done; printf 'FINAL_STDERR_MARKER\n' >&2; exit 3"
         let events: Vec<core.EngineEvent> = []
-        run_turn(.Codex, sh_inv(script, "", ""), .None) { move ev =>
+        run_events(.Codex, sh_inv(script, "", ""), .None) { move ev =>
             events.push(move ev)
         }
         assert count_terminals(events.view_of()) == 1
@@ -134,7 +146,7 @@ test "runner drains large stderr without deadlocking and keeps tail on error" {
         // Large stderr alongside normal stdout still succeeds without deadlocking.
         let ok_script = r#"i=0; while [ $i -lt 3000 ]; do printf 'noise_line_0123456789abcdef0123456789abcdef0123456789abcdef\n' >&2; i=$((i+1)); done; printf '{"type":"turn.completed"}\n'"#
         let ok_events: Vec<core.EngineEvent> = []
-        run_turn(.Codex, sh_inv(ok_script, "", ""), .None) { move ev =>
+        run_events(.Codex, sh_inv(ok_script, "", ""), .None) { move ev =>
             ok_events.push(move ev)
         }
         assert ok_events == [.Done]
@@ -157,7 +169,7 @@ test "runner stops the whole process group when cancelled via CancelToken" {
         let src = std.tasks.CancelSource.new()
         let events: Vec<core.EngineEvent> = []
         let cancelled_after_session = false
-        run_turn(.Codex, inv, .Some(src.token())) { move ev =>
+        run_events(.Codex, inv, .Some(src.token())) { move ev =>
             let is_session = ev is .Session { .. }
             events.push(move ev)
             if is_session && !cancelled_after_session {
@@ -192,7 +204,7 @@ test "runner stops child promptly when enclosing task scope is cancelled" {
             }
             let got: Vec<core.EngineEvent> = []
             let script = r#"printf '{"type":"thread.started","thread_id":"t-scope"}\n'; sleep 30"#
-            run_turn(.Codex, sh_inv(script, "", ""), .None) { move ev =>
+            run_events(.Codex, sh_inv(script, "", ""), .None) { move ev =>
                 let is_session = ev is .Session { .. }
                 got.push(move ev)
                 if is_session {
@@ -219,7 +231,7 @@ test "runner reports clear Failed event for missing binary" {
             cwd: "",
         }
         let events: Vec<core.EngineEvent> = []
-        run_turn(.Claude, inv, .None) { move ev =>
+        run_events(.Claude, inv, .None) { move ev =>
             events.push(move ev)
         }
         assert count_terminals(events.view_of()) == 1
@@ -239,7 +251,7 @@ test "runner bounds line length and still decodes subsequent lines" {
         let script = r#"printf '{"type":"item.completed","item":{"id":"big","type":"agent_message","text":"'; i=0; while [ $i -lt 50 ]; do printf '0123456789'; i=$((i+1)); done; printf '"}}\n{"type":"turn.completed"}\n'"#
         let events: Vec<core.EngineEvent> = []
         run_turn_bounded(.Codex, sh_inv(script, "", ""), .None, 128) { move ev =>
-            events.push(move ev)
+            if move ev is .Some(e) { events.push(move e) }
         }
         assert events == [.Done]
     }
@@ -252,7 +264,7 @@ test "runner honors cwd and decodes on-disk core/testdata fixtures" {
         let cwd_path = tmp.path().clone()
         let cwd_script = r#"printf '{"type":"item.completed","item":{"id":"c","type":"agent_message","text":"%s"}}\n{"type":"turn.completed"}\n' "$(pwd)""#
         let cwd_events: Vec<core.EngineEvent> = []
-        run_turn(.Codex, sh_inv(cwd_script, "", cwd_path), .None) { move ev =>
+        run_events(.Codex, sh_inv(cwd_script, "", cwd_path), .None) { move ev =>
             cwd_events.push(move ev)
         }
         assert cwd_events == [
@@ -263,7 +275,7 @@ test "runner honors cwd and decodes on-disk core/testdata fixtures" {
         // Replay each committed fixture file in core/testdata/ through run_turn.
         let claude_text = std.sys.Fs.read_text("core/testdata/claude.jsonl")?
         let claude_evs: Vec<core.EngineEvent> = []
-        run_turn(.Claude, core.Invocation { program: "/bin/cat", args: [], stdin: claude_text, cwd: "" }, .None) { move ev =>
+        run_events(.Claude, core.Invocation { program: "/bin/cat", args: [], stdin: claude_text, cwd: "" }, .None) { move ev =>
             claude_evs.push(move ev)
         }
         assert claude_evs == [
@@ -277,7 +289,7 @@ test "runner honors cwd and decodes on-disk core/testdata fixtures" {
 
         let sub_text = std.sys.Fs.read_text("core/testdata/claude_subagent.jsonl")?
         let sub_evs: Vec<core.EngineEvent> = []
-        run_turn(.Claude, core.Invocation { program: "/bin/cat", args: [], stdin: sub_text, cwd: "" }, .None) { move ev =>
+        run_events(.Claude, core.Invocation { program: "/bin/cat", args: [], stdin: sub_text, cwd: "" }, .None) { move ev =>
             sub_evs.push(move ev)
         }
         assert sub_evs == [
@@ -290,7 +302,7 @@ test "runner honors cwd and decodes on-disk core/testdata fixtures" {
 
         let claude_err_text = std.sys.Fs.read_text("core/testdata/claude_error.jsonl")?
         let claude_err_evs: Vec<core.EngineEvent> = []
-        run_turn(.Claude, core.Invocation { program: "/bin/cat", args: [], stdin: claude_err_text, cwd: "" }, .None) { move ev =>
+        run_events(.Claude, core.Invocation { program: "/bin/cat", args: [], stdin: claude_err_text, cwd: "" }, .None) { move ev =>
             claude_err_evs.push(move ev)
         }
         assert claude_err_evs == [
@@ -300,7 +312,7 @@ test "runner honors cwd and decodes on-disk core/testdata fixtures" {
 
         let codex_text = std.sys.Fs.read_text("core/testdata/codex.jsonl")?
         let codex_evs: Vec<core.EngineEvent> = []
-        run_turn(.Codex, core.Invocation { program: "/bin/cat", args: [], stdin: codex_text, cwd: "" }, .None) { move ev =>
+        run_events(.Codex, core.Invocation { program: "/bin/cat", args: [], stdin: codex_text, cwd: "" }, .None) { move ev =>
             codex_evs.push(move ev)
         }
         assert codex_evs == [
@@ -313,7 +325,7 @@ test "runner honors cwd and decodes on-disk core/testdata fixtures" {
 
         let codex_err_text = std.sys.Fs.read_text("core/testdata/codex_error.jsonl")?
         let codex_err_evs: Vec<core.EngineEvent> = []
-        run_turn(.Codex, core.Invocation { program: "/bin/cat", args: [], stdin: codex_err_text, cwd: "" }, .None) { move ev =>
+        run_events(.Codex, core.Invocation { program: "/bin/cat", args: [], stdin: codex_err_text, cwd: "" }, .None) { move ev =>
             codex_err_evs.push(move ev)
         }
         assert codex_err_evs == [
@@ -323,7 +335,7 @@ test "runner honors cwd and decodes on-disk core/testdata fixtures" {
 
         let agy_text = std.sys.Fs.read_text("core/testdata/agy.jsonl")?
         let agy_evs: Vec<core.EngineEvent> = []
-        run_turn(.Antigravity, core.Invocation { program: "/bin/cat", args: [], stdin: agy_text, cwd: "" }, .None) { move ev =>
+        run_events(.Antigravity, core.Invocation { program: "/bin/cat", args: [], stdin: agy_text, cwd: "" }, .None) { move ev =>
             agy_evs.push(move ev)
         }
         assert agy_evs == [
@@ -336,7 +348,7 @@ test "runner honors cwd and decodes on-disk core/testdata fixtures" {
 
         let agy_err_text = std.sys.Fs.read_text("core/testdata/agy_error.jsonl")?
         let agy_err_evs: Vec<core.EngineEvent> = []
-        run_turn(.Antigravity, core.Invocation { program: "/bin/cat", args: [], stdin: agy_err_text, cwd: "" }, .None) { move ev =>
+        run_events(.Antigravity, core.Invocation { program: "/bin/cat", args: [], stdin: agy_err_text, cwd: "" }, .None) { move ev =>
             agy_err_evs.push(move ev)
         }
         assert agy_err_evs == [
@@ -352,7 +364,7 @@ test "a process the agent left behind does not hold the turn open" {
             let script = "sleep 60 $redirect & printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}\\n'"
             let ends: u64 = 0
             let started = std.sys.Clock.now()
-            run_turn(.Claude, sh_inv(script, "", ""), .None) { move ev =>
+            run_events(.Claude, sh_inv(script, "", ""), .None) { move ev =>
                 if ev is .Done { ends += 1 }
             }
             assert ends == 1
