@@ -176,7 +176,7 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
         // systemd ends everything a service started. launchd ends only the group of bbot, and agents
         // have groups of their own.
         if std.os.target() is .MacOs { workers.push(fork { await_stop(events) }) }
-        d.start()
+        start(mut d)
         resume_asked(mut d, q)
         d.post(posts)
         // The poll has a scope of its own, because cancelling a task cancels all of its scope.
@@ -444,9 +444,10 @@ priv fn Daemon.save(d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio 
     if saved is .Err(e) { log("could not save state.json: $e") }
 }
 
-priv fn Daemon.start(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn start(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let is_first = d.state.version.is_empty()
     if d.state.version != core.VERSION {
-        if !d.state.version.is_empty() { greet_version(mut d) }
+        if !is_first { greet_version(mut d) }
         d.state.version = core.VERSION
         d.save()
     }
@@ -454,7 +455,33 @@ priv fn Daemon.start(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.S
     d.next_refresh = std.u64.saturating_add(std.sys.Clock.now(), WAKE_NS)
     d.publish_commands()
     d.reschedule()
+    if is_first && d.plugins.is_empty() { d.welcome(d.owner_place()) }
     log("bbot ${core.VERSION} is running")
+}
+
+priv fn Daemon.welcome(mut d: Daemon, at: Place) {
+    d.say(at, """
+Hi! Write to me in any language, and the agent on this machine gets to work.
+
+I start small: everything beyond this chat is a plugin. **Do you want me to recommend a few to start with?** Or describe what you would like me to do, and we will build your own.
+""".trim(), [[core.InlineButton { text: "Recommend plugins", callback_data: "recommend" }]])
+}
+
+priv fn Daemon.recommend(mut d: Daemon, at: Place) needs { std.sys.Fs } {
+    let others = find_offers((try d.store.survey()).ok() ?? PluginSurvey {}).others
+    let text = ""
+    let buttons: Vec<Vec<core.InlineButton>> = []
+    for p in core.starter_plugins() {
+        if !others.any({ o => o.name == p.name }) { continue }
+        text.push("\n- **${p.name}**: ${p.description}")
+        buttons.push([add_button(p.name)])
+    }
+    if text.is_empty() { return d.say(at, "You already have the ones I would start with. /plugins shows the rest.") }
+    d.say(at, "**Good ones to start with**$text\n\n/plugins shows all of them. For anything else, tell me what you need.", buttons)
+}
+
+priv fn add_button(name: str) -> core.InlineButton {
+    core.InlineButton { text: "Add $name", callback_data: "add:$name" }
 }
 
 /// Says that bbot was updated, and offers the later versions of plugins that came with it.
@@ -807,7 +834,8 @@ priv fn Daemon.request(d: Daemon, chat: u64, prompt: str, session: str) -> core.
     let to = if at.chat == d.config.owner && at.thread is .None { "" } else { "${at.chat}/${at.thread ?? 0}" }
     let ready = core.ready_names()
     ready.retain { name => !d.plugins.any({ p => p.name == name }) }
-    let system = core.system_prompt(d.home, d.bbot, core.describe_tools(manifests), to, d.notes(), ready)
+    let notes = if d.plugins.is_empty() { core.starter_note() } else { d.notes() }
+    let system = core.system_prompt(d.home, d.bbot, core.describe_tools(manifests), to, notes, ready)
     let knows = session.is_empty() || c.told == core.prompt_mark(system)
     core.TurnRequest {
         engine: d.engine(chat)
@@ -901,6 +929,7 @@ priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, comman
             let _ = q.tasks.send(.Check { asked: .Some(at) })
         }
         "status" => d.say(at, d.status(chat))
+        "start" if d.plugins.is_empty() => d.welcome(at)
         "help" | "start" => d.say(at, d.help())
         name => {
             // It may have been installed a moment ago from a terminal.
@@ -943,6 +972,7 @@ priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
             d.calls += 1
             let _ = q.tasks.send(.Add { name, at })
         }
+        "recommend" => d.recommend(at)
         "undo" => d.undo(at, parts.get_cloned(1) ?? "", parts.get_cloned(2) ?? "")
         _ => {}
     }
@@ -1069,7 +1099,7 @@ priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std
     let row: Vec<core.InlineButton> = []
     for p in offers.others {
         text.push("\n- **${p.name}**: ${p.description}")
-        row.push(core.InlineButton { text: "Add ${p.name}", callback_data: "add:${p.name}" })
+        row.push(add_button(p.name))
         if row.len() == 3 { buttons.push(std.mem.take(mut row)) }
     }
     if !row.is_empty() { buttons.push(row) }

@@ -29,6 +29,13 @@ pub fn ready_plugins() -> Vec<ReadyPlugin> {
     ]
 }
 
+/// What to recommend to an owner who has none, most useful first. All of them work without an account.
+pub fn starter_plugins() -> Vec<ReadyPlugin> {
+    let out: Vec<ReadyPlugin> = []
+    for name in ["remind", "memory", "voice", "watch"] { if ready_plugin(name) is .Some(p) { out.push(p) } }
+    out
+}
+
 pub fn ready_plugin(name: str) -> Option<ReadyPlugin> {
     for p in ready_plugins() { if p.name == name { return .Some(p.clone()) } }
     .None

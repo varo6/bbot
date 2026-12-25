@@ -38,6 +38,13 @@ pub fn plugin_note(plugin: str, text: str) -> str {
     if shown.is_empty() { "" } else { "\n\nFrom the plugin $plugin:\n$shown" }
 }
 
+/// Takes the place of the notes of plugins while there is none. The agent did not see bbot's first
+/// message, so without this a plain "yes" to it would mean nothing.
+pub fn starter_note() -> str {
+    let names = std.text.join(starter_plugins().map { p => p.name.clone() }, ", ")
+    "\n\nNo plugin is installed yet. The first message of bbot asked the owner whether to recommend some, or what they would like it to do. If they want suggestions, recommend $names with a few words on each, and install the ones they choose. If they describe something, use a ready one that does it, or else build the plugin."
+}
+
 /// Stands for a system prompt in the saved state.
 pub fn prompt_mark(system: str) -> str { sha256_hex(std.crypto.sha256(std.bytes.of_str(system).view_of())) }
 

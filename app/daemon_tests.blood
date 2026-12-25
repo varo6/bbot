@@ -756,6 +756,37 @@ test "/plugins offers the ready ones, and only the buttons that still make sense
     }
 }
 
+test "the first start offers to recommend plugins or build one, and only the first" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        start(mut r.d)
+        assert r.sent().contains("recommend a few to start with?") && r.sent().contains("[recommend]")
+        r.d.outbox.clear()
+        start(mut r.d)
+        assert !r.sent().contains("[recommend]")
+        r.message(1, "/start")
+        assert r.sent().contains("[recommend]")
+        r.d.outbox.clear()
+        r.press(2, "recommend")
+        assert r.sent().contains("[add:remind] [add:memory] [add:voice] [add:watch]")
+        // A plain "yes" goes to the agent, which has to know what was asked.
+        r.message(3, "yes please")
+        assert r.next_turn() is .Some(j) && j.request.system.ends_with(core.starter_note())
+
+        let placed = try place_old(r.d.store)
+        assert placed is .Ok(_)
+        r.d.outbox.clear()
+        r.press(4, "recommend")
+        assert !r.sent().contains("[add:remind]") && r.sent().contains("[add:memory]")
+        r.message(5, "/plugins")
+        r.message(6, "/start")
+        assert !r.sent().contains("[recommend]")
+        r.close()
+    }
+}
+
 test "after bbot was updated the owner gets one button for the plugins it has later versions of" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
