@@ -2,12 +2,14 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
-## Next
+## 0.1.10
 
-- Lower memory use during long Claude Code turns: large tool outputs are skipped as they stream instead of buffered in memory.
-- More resilient when Telegram is unreachable or rate-limiting: plugin ticks and commands no longer stall behind failed sends, rate limits with a zero wait no longer spin, and streaming turns back off typing and edits together.
-- Very long answers that end with a tool status or an error containing emoji stay within Telegram's message limit instead of being rejected.
-- mail 0.1.1: saves its inbox progress atomically and readable only by the owner, so a power cut or full disk cannot corrupt it.
+- Uses about half the memory after turns in which Claude Code reads very large files or outputs.
+- A Telegram outage no longer holds up plugins: their messages wait in line and arrive in order once it is back.
+- When Telegram asks bbot to slow down, it does so for everything it shows in that chat, and never tries again without a pause.
+- A very long answer that ends with an error is no longer lost.
+- Work left for after a restart stays with its own chat, and `/stop` drops it.
+- mail 0.1.1: a power cut or a full disk can no longer damage its record of which mail you have seen.
 
 ## 0.1.9
 
