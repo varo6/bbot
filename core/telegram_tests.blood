@@ -1,0 +1,194 @@
+namespace core
+
+test "decode text message with thread and reply" {
+    let body: str = r#"{"ok":true,"result":[{"update_id":101,"message":{"message_id":55,"message_thread_id":7,"from":{"id":42},"chat":{"id":-100123,"type":"supergroup"},"text":"hello world","reply_to_message":{"text":"earlier note"}}}]}"#
+    let updates = decode_updates(body)?
+    assert updates.len() == 1u64
+    let u = updates[0]
+    assert u.update_id == 101i64
+    assert u.kind == .Message
+    assert u.chat_id == -100123i64
+    assert u.chat_type == "supergroup"
+    assert u.thread_id == .Some(7i64)
+    assert u.sender_id == .Some(42i64)
+    assert u.message_id == .Some(55i64)
+    assert u.text == "hello world"
+    assert u.reply_to_text == "earlier note"
+    assert u.attachment == .None
+}
+
+test "decode attachments: largest photo, document, voice, audio, video" {
+    let body: str = r#"{"ok":true,"result":[
+        {"update_id":1,"message":{"message_id":10,"chat":{"id":1,"type":"private"},"caption":"pic","photo":[
+            {"file_id":"small","width":90,"height":90,"file_size":1000},
+            {"file_id":"large","width":1280,"height":960,"file_size":45000},
+            {"file_id":"medium","width":320,"height":240,"file_size":8000}
+        ]}},
+        {"update_id":2,"message":{"message_id":11,"chat":{"id":1,"type":"private"},"document":{"file_id":"doc1","file_name":"report.pdf","file_size":2048}}},
+        {"update_id":3,"message":{"message_id":12,"chat":{"id":1,"type":"private"},"voice":{"file_id":"voc1","file_size":512}}},
+        {"update_id":4,"message":{"message_id":13,"chat":{"id":1,"type":"private"},"audio":{"file_id":"aud1","file_name":"track.mp3","file_size":9999}}},
+        {"update_id":5,"message":{"message_id":14,"chat":{"id":1,"type":"private"},"video":{"file_id":"vid1","file_name":"clip.mp4","file_size":77777}}}
+    ]}"#
+    let updates = decode_updates(body)?
+    assert updates.len() == 5u64
+    assert updates[0].text == "pic"
+    assert updates[0].attachment == .Some(Attachment { kind: .Photo, file_id: "large", file_name: "", file_size: 45000u64 })
+    assert updates[1].attachment == .Some(Attachment { kind: .Document, file_id: "doc1", file_name: "report.pdf", file_size: 2048u64 })
+    assert updates[2].attachment == .Some(Attachment { kind: .Voice, file_id: "voc1", file_name: "", file_size: 512u64 })
+    assert updates[3].attachment == .Some(Attachment { kind: .Audio, file_id: "aud1", file_name: "track.mp3", file_size: 9999u64 })
+    assert updates[4].attachment == .Some(Attachment { kind: .Video, file_id: "vid1", file_name: "clip.mp4", file_size: 77777u64 })
+}
+
+test "decode photo picks largest dimensions when file_size missing" {
+    let body: str = r#"{"ok":true,"result":[{"update_id":9,"message":{"chat":{"id":1,"type":"private"},"photo":[{"file_id":"a","width":100,"height":100},{"file_id":"b","width":800,"height":600}]}}]}"#
+    let updates = decode_updates(body)?
+    assert updates[0].attachment == .Some(Attachment { kind: .Photo, file_id: "b", file_name: "", file_size: 0u64 })
+}
+
+test "decode callback query" {
+    let body: str = r#"{"ok":true,"result":[{"update_id":202,"callback_query":{"id":"cb-9","from":{"id":42},"data":"engine:codex","message":{"message_id":88,"message_thread_id":3,"chat":{"id":42,"type":"private"},"text":"Pick engine"}}}]}"#
+    let updates = decode_updates(body)?
+    assert updates.len() == 1u64
+    let u = updates[0]
+    assert u.update_id == 202i64
+    assert u.kind == .Callback
+    assert u.callback_id == "cb-9"
+    assert u.callback_data == "engine:codex"
+    assert u.sender_id == .Some(42i64)
+    assert u.chat_id == 42i64
+    assert u.chat_type == "private"
+    assert u.thread_id == .Some(3i64)
+    assert u.message_id == .Some(88i64)
+    assert u.text == "Pick engine"
+}
+
+test "unknown or malformed updates become Other and keep update_id" {
+    let body: str = r#"{"ok":true,"result":[
+        {"update_id":301,"edited_message":{"message_id":1,"chat":{"id":5,"type":"private"},"text":"edit"}},
+        {"update_id":302,"my_chat_member":{"chat":{"id":5,"type":"private"}}},
+        {"update_id":303,"message":"not an object"},
+        {"update_id":304,"callback_query":{"from":{"id":1}}}
+    ]}"#
+    let updates = decode_updates(body)?
+    assert updates.len() == 4u64
+    for i in 0u64..4u64 {
+        assert updates[i].kind == .Other
+        assert updates[i].update_id == 301i64 + i.to_i64()
+    }
+}
+
+test "decode api errors: 429, not modified, bad html, 401, generic" {
+    let e429 = decode_api_error(429u16, r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 12","parameters":{"retry_after":12}}"#)
+    assert e429 == .RateLimited { retry_after: 12u64, description: "Too Many Requests: retry after 12" }
+    assert e429.retry_after() == .Some(12u64)
+
+    let e_not_mod = decode_api_error(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified: specified new message content and reply markup are exactly the same"}"#)
+    assert e_not_mod == .NotModified
+    assert e_not_mod.is_not_modified()
+
+    let e_html = decode_api_error(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: Can't find end tag corresponding to start tag \"b\""}"#)
+    assert e_html.is_bad_html()
+
+    let e401 = decode_api_error(401u16, r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#)
+    assert e401 == .Unauthorized { description: "Unauthorized" }
+
+    let e500 = decode_api_error(500u16, r#"{"ok":false,"error_code":500,"description":"Internal Server Error"}"#)
+    assert e500 == .Api { code: 500u16, description: "Internal Server Error" }
+
+    let e_plain = decode_api_error(502u16, "<html>502 Bad Gateway</html>")
+    assert e_plain == .Api { code: 502u16, description: "<html>502 Bad Gateway</html>" }
+}
+
+test "decode_updates surfaces ok:false as typed TelegramError" {
+    let res = try decode_updates(r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#)
+    assert res == .Err(.Unauthorized { description: "Unauthorized" })
+}
+
+test "decode getMe, message_id, and getFile" {
+    let me = decode_bot_user(r#"{"ok":true,"result":{"id":777,"is_bot":true,"first_name":"bbot","username":"my_bbot"}}"#)?
+    assert me == BotUser { id: 777i64, username: "my_bbot", first_name: "bbot" }
+
+    let mid = decode_message_id(r#"{"ok":true,"result":{"message_id":987}}"#)?
+    assert mid == 987i64
+
+    let fi = decode_file_info(r#"{"ok":true,"result":{"file_id":"f1","file_path":"documents/a.txt","file_size":1234}}"#)?
+    assert fi == FileInfo { file_id: "f1", file_path: "documents/a.txt", file_size: 1234u64 }
+}
+
+test "build request bodies round-trip as valid JSON" {
+    let kb: Vec<Vec<InlineButton>> = [[
+        InlineButton { text: "Undo", callback_data: "undo:1" }
+        InlineButton { text: "Keep", callback_data: "keep:1" }
+    ]]
+    let sm = build_send_message(42i64, "<b>hi</b>", .Some("HTML"), .Some(9i64), kb)
+    let sm_v = std.json.Value.parse(sm)?
+    assert sm_v.get_view("chat_id") is .Some(v) && v.as_i64() == .Some(42i64)
+    assert sm_v.get_view("text") is .Some(v) && v.as_str() == .Some("<b>hi</b>")
+    assert sm_v.get_view("parse_mode") is .Some(v) && v.as_str() == .Some("HTML")
+    assert sm_v.get_view("message_thread_id") is .Some(v) && v.as_i64() == .Some(9i64)
+    let .Some(rm) = sm_v.get_view("reply_markup") else { fail std.NotFound {} }
+    let .Some(rows) = rm.get_view("inline_keyboard") else { fail std.NotFound {} }
+    assert rows.len() == 1u64
+    assert rows.at_view(0u64) is .Some(row0) && row0.len() == 2u64
+
+    let plain = build_send_message(42i64, "plain", .None)
+    let plain_v = std.json.Value.parse(plain)?
+    assert plain_v.get_view("parse_mode").is_none()
+    assert plain_v.get_view("message_thread_id").is_none()
+    assert plain_v.get_view("reply_markup").is_none()
+
+    let ed = build_edit_message_text(42i64, 10i64, "updated", .Some("HTML"), kb)
+    let ed_v = std.json.Value.parse(ed)?
+    assert ed_v.get_view("message_id") is .Some(v) && v.as_i64() == .Some(10i64)
+    assert ed_v.get_view("reply_markup").is_some()
+
+    let ac = build_answer_callback_query("cb1", "Done")
+    let ac_v = std.json.Value.parse(ac)?
+    assert ac_v.get_view("callback_query_id") is .Some(v) && v.as_str() == .Some("cb1")
+    assert ac_v.get_view("text") is .Some(v) && v.as_str() == .Some("Done")
+
+    let cmds = build_set_my_commands([BotCommand { command: "new", description: "Start new session" }])
+    let cmds_v = std.json.Value.parse(cmds)?
+    assert cmds_v.get_view("commands") is .Some(v) && v.len() == 1u64
+
+    let ca = build_send_chat_action(42i64, "typing", .Some(5i64))
+    let ca_v = std.json.Value.parse(ca)?
+    assert ca_v.get_view("action") is .Some(v) && v.as_str() == .Some("typing")
+    assert ca_v.get_view("message_thread_id") is .Some(v) && v.as_i64() == .Some(5i64)
+
+    let gf = build_get_file("file-abc")
+    let gf_v = std.json.Value.parse(gf)?
+    assert gf_v.get_view("file_id") is .Some(v) && v.as_str() == .Some("file-abc")
+
+    let dm = build_delete_message(42i64, 99i64)
+    let dm_v = std.json.Value.parse(dm)?
+    assert dm_v.get_view("message_id") is .Some(v) && v.as_i64() == .Some(99i64)
+
+    let gu = build_get_updates(50i64, 25u64)
+    let gu_v = std.json.Value.parse(gu)?
+    assert gu_v.get_view("offset") is .Some(v) && v.as_i64() == .Some(50i64)
+    assert gu_v.get_view("timeout") is .Some(v) && v.as_u64() == .Some(25u64)
+    assert gu_v.get_view("allowed_updates") is .Some(v) && v.len() == 2u64
+}
+
+test "redact_token removes every occurrence" {
+    let tok: str = "12345:SECRET_ABC"
+    let s: str = "POST https://api.telegram.org/bot12345:SECRET_ABC/sendMessage failed for 12345:SECRET_ABC"
+    let cleaned: str = redact_token(s, tok)
+    assert !cleaned.contains(tok)
+    assert cleaned.contains("[REDACTED]")
+}
+
+test "property: arbitrary bytes never trap update or error decoders" {
+    verify.property(verify.TrialOptions { seed: 42u64, trials: 300u64, name: "telegram_arbitrary_bytes" }) { mut t =>
+        let raw: Vec<u8> = t.bytes(256u64)
+        let slice: [u8] = raw.view_of()
+        let _ = try decode_updates(slice)
+        let _ = try decode_bot_user(slice)
+        let _ = try decode_message_id(slice)
+        let _ = try decode_file_info(slice)
+        let status: u16 = t.uint_span(100u64, 599u64).to_u16()
+        let _ = decode_api_error(status, slice)
+        true
+    }
+}

@@ -1,0 +1,666 @@
+/// Pure Telegram Bot API types, update/response decoders, request builders, and error decoding.
+namespace core
+
+/// Maximum file size Telegram allows bots to download (20 MiB).
+pub const TELEGRAM_MAX_FILE_BYTES: u64 = 20u64 * 1024u64 * 1024u64
+
+/// Kind of incoming Telegram update.
+@derive(Copy, Eq, Show)
+pub enum UpdateKind {
+    Message
+    Callback
+    Other
+}
+
+/// Kind of file attached to a Telegram message.
+@derive(Copy, Eq, Show)
+pub enum AttachmentKind {
+    Photo
+    Document
+    Voice
+    Audio
+    Video
+}
+
+/// Compact metadata for a file attached to a Telegram message.
+@derive(Eq, Show)
+pub struct Attachment {
+    pub kind: AttachmentKind
+    pub file_id: str
+    pub file_name: str = ""
+    pub file_size: u64 = 0u64
+}
+
+/// Compact decoded Telegram update. Unrecognized updates become `UpdateKind.Other`
+/// while preserving `update_id` so the polling offset always advances.
+@derive(Eq, Show)
+pub struct Update {
+    pub update_id: i64
+    pub kind: UpdateKind = .Other
+    pub chat_id: i64 = 0i64
+    pub chat_type: str = ""
+    pub thread_id: Option<i64> = .None
+    pub sender_id: Option<i64> = .None
+    pub message_id: Option<i64> = .None
+    pub text: str = ""
+    pub attachment: Option<Attachment> = .None
+    pub reply_to_text: str = ""
+    pub callback_id: str = ""
+    pub callback_data: str = ""
+}
+
+/// One inline keyboard button carrying callback data.
+@derive(Eq, Show)
+pub struct InlineButton {
+    pub text: str
+    pub callback_data: str
+}
+
+/// One slash command entry for `setMyCommands`.
+@derive(Eq, Show)
+pub struct BotCommand {
+    pub command: str
+    pub description: str
+}
+
+/// Identity returned by `getMe`.
+@derive(Eq, Show)
+pub struct BotUser {
+    pub id: i64
+    pub username: str = ""
+    pub first_name: str = ""
+}
+
+/// File metadata returned by `getFile`.
+@derive(Eq, Show)
+pub struct FileInfo {
+    pub file_id: str
+    pub file_path: str = ""
+    pub file_size: u64 = 0u64
+}
+
+/// Typed Telegram API and client error. Never embeds the bot token.
+@derive(Eq, Show)
+pub enum TelegramError {
+    /// HTTP 429 Too Many Requests with `retry_after` in seconds.
+    RateLimited { retry_after: u64, description: str }
+    /// Telegram 400 "message is not modified".
+    NotModified
+    /// Telegram 400 "can't parse entities".
+    BadHtml { description: str }
+    /// HTTP 401 Unauthorized (invalid token).
+    Unauthorized { description: str }
+    /// Any other Telegram API error.
+    Api { code: u16, description: str }
+    /// Invalid or unexpected JSON/UTF-8 response payload.
+    Decode { detail: str }
+    /// Sanitized network/transport/timeout failure.
+    Transport { detail: str, retryable: bool }
+    /// File exceeds Telegram's 20 MiB download limit.
+    FileTooLarge { size: u64, limit: u64 }
+    /// Local filesystem error during download or upload.
+    Io { detail: str }
+}
+
+/// Returns `retry_after` in seconds for `RateLimited`, or `None`.
+pub fn TelegramError.retry_after(err: TelegramError) -> Option<u64> {
+    match err {
+        .RateLimited { retry_after, .. } => .Some(retry_after)
+        _ => .None
+    }
+}
+
+/// Whether `err` is Telegram's "message is not modified" response.
+pub fn TelegramError.is_not_modified(err: TelegramError) -> bool {
+    err is .NotModified
+}
+
+/// Whether `err` is Telegram's "can't parse entities" response.
+pub fn TelegramError.is_bad_html(err: TelegramError) -> bool {
+    err is .BadHtml { .. }
+}
+
+/// Human-readable description of `err`.
+pub fn TelegramError.describe(err: TelegramError) -> str {
+    match err {
+        .RateLimited { retry_after, description } =>
+            if description.is_empty() { "rate limited: retry after ${retry_after}s" }
+            else { "rate limited (${retry_after}s): $description" }
+        .NotModified => "message is not modified"
+        .BadHtml { description } =>
+            if description.is_empty() { "can't parse entities" } else { description.clone() }
+        .Unauthorized { description } =>
+            if description.is_empty() { "unauthorized (401)" } else { "unauthorized (401): $description" }
+        .Api { code, description } =>
+            if description.is_empty() { "telegram API error $code" } else { "telegram API error $code: $description" }
+        .Decode { detail } => "telegram decode error: $detail"
+        .Transport { detail, .. } => "telegram transport error: $detail"
+        .FileTooLarge { size, limit } => "telegram file too large: $size bytes (limit $limit)"
+        .Io { detail } => "telegram I/O error: $detail"
+    }
+}
+
+/// Replaces every occurrence of `token` in `text` with `[REDACTED]`.
+pub fn redact_token(text: str, token: str) -> str {
+    if token.is_empty() || text.is_empty() {
+        return text.clone()
+    }
+    text.replace(token, "[REDACTED]")
+}
+
+priv fn ascii_contains_ci(haystack: str, needle_lower: str) -> bool {
+    let h: [u8] = haystack
+    let n: [u8] = needle_lower
+    if n.len() == 0u64 { return true }
+    if n.len() > h.len() { return false }
+    let last: u64 = h.len() - n.len()
+    for i in 0u64..=last {
+        let matched: bool = for j in 0u64..n.len() {
+            let hb: u8 = h[i + j]
+            let low: u8 = if hb >= 'A' && hb <= 'Z' { hb + 32u8 } else { hb }
+            if low != n[j] { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn json_field_str(obj: view std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn json_field_i64(obj: view std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_i64()
+        .None => .None
+    }
+}
+
+priv fn json_field_u64(obj: view std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+}
+
+priv fn json_message_text(msg: view std.json.Value) -> str {
+    match msg.get_view("text") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => return s
+            .None => ()
+        }
+        .None => ()
+    }
+    json_field_str(msg, "caption")
+}
+
+priv fn decode_largest_photo(photos: view std.json.Value) -> Option<Attachment> {
+    if !photos.is_array() || photos.len() == 0u64 {
+        return .None
+    }
+    let found: bool = false
+    let best_id: str = ""
+    let best_size: u64 = 0u64
+    let best_area: u64 = 0u64
+    for i in 0u64..photos.len() {
+        let .Some(item) = photos.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let fid: str = json_field_str(item, "file_id")
+        if fid.is_empty() { continue }
+        let fsize: u64 = json_field_u64(item, "file_size") ?? 0u64
+        let w: u64 = json_field_u64(item, "width") ?? 0u64
+        let h: u64 = json_field_u64(item, "height") ?? 0u64
+        let area: u64 = std.u64.saturating_mul(w, h)
+        let better: bool = if !found {
+            true
+        } else if fsize != best_size {
+            fsize > best_size
+        } else {
+            area >= best_area
+        }
+        if better {
+            found = true
+            best_id = fid
+            best_size = fsize
+            best_area = area
+        }
+    }
+    if !found { return .None }
+    .Some(Attachment {
+        kind: .Photo
+        file_id: best_id
+        file_name: ""
+        file_size: best_size
+    })
+}
+
+priv fn decode_media_object(msg: view std.json.Value, key: str, kind: AttachmentKind, has_name: bool) -> Option<Attachment> {
+    let .Some(media) = msg.get_view(key) else { return .None }
+    if !media.is_object() { return .None }
+    let fid: str = json_field_str(media, "file_id")
+    if fid.is_empty() { return .None }
+    let fname: str = if has_name { json_field_str(media, "file_name") } else { "" }
+    let fsize: u64 = json_field_u64(media, "file_size") ?? 0u64
+    .Some(Attachment {
+        kind
+        file_id: fid
+        file_name: fname
+        file_size: fsize
+    })
+}
+
+priv fn decode_attachment(msg: view std.json.Value) -> Option<Attachment> {
+    if msg.get_view("photo") is .Some(photos) {
+        if decode_largest_photo(photos) is .Some(att) {
+            return .Some(att)
+        }
+    }
+    if decode_media_object(msg, "document", .Document, true) is .Some(att) { return .Some(att) }
+    if decode_media_object(msg, "voice", .Voice, false) is .Some(att) { return .Some(att) }
+    if decode_media_object(msg, "audio", .Audio, true) is .Some(att) { return .Some(att) }
+    if decode_media_object(msg, "video", .Video, true) is .Some(att) { return .Some(att) }
+    .None
+}
+
+priv fn decode_reply_to_text(msg: view std.json.Value) -> str {
+    let .Some(reply) = msg.get_view("reply_to_message") else { return "" }
+    if !reply.is_object() { return "" }
+    json_message_text(reply)
+}
+
+priv fn decode_message_update(update_id: i64, msg: view std.json.Value) -> Update {
+    if !msg.is_object() {
+        return Update { update_id }
+    }
+    let .Some(chat) = msg.get_view("chat") else { return Update { update_id } }
+    if !chat.is_object() {
+        return Update { update_id }
+    }
+    let .Some(chat_id) = json_field_i64(chat, "id") else { return Update { update_id } }
+    let chat_type: str = json_field_str(chat, "type")
+    let thread_id: Option<i64> = json_field_i64(msg, "message_thread_id")
+    let sender_id: Option<i64> = match msg.get_view("from") {
+        .Some(from_v) => if from_v.is_object() { json_field_i64(from_v, "id") } else { .None }
+        .None => .None
+    }
+    let message_id: Option<i64> = json_field_i64(msg, "message_id")
+    let text: str = json_message_text(msg)
+    let attachment: Option<Attachment> = decode_attachment(msg)
+    let reply_to_text: str = decode_reply_to_text(msg)
+    Update {
+        update_id
+        kind: .Message
+        chat_id
+        chat_type
+        thread_id
+        sender_id
+        message_id
+        text
+        attachment
+        reply_to_text
+    }
+}
+
+priv fn decode_callback_update(update_id: i64, cq: view std.json.Value) -> Update {
+    if !cq.is_object() {
+        return Update { update_id }
+    }
+    let callback_id: str = json_field_str(cq, "id")
+    if callback_id.is_empty() {
+        return Update { update_id }
+    }
+    let callback_data: str = json_field_str(cq, "data")
+    let sender_id: Option<i64> = match cq.get_view("from") {
+        .Some(from_v) => if from_v.is_object() { json_field_i64(from_v, "id") } else { .None }
+        .None => .None
+    }
+    let chat_id: i64 = 0i64
+    let chat_type: str = ""
+    let thread_id: Option<i64> = .None
+    let message_id: Option<i64> = .None
+    let text: str = ""
+    let reply_to_text: str = ""
+    if cq.get_view("message") is .Some(msg) {
+        if msg.is_object() {
+            if msg.get_view("chat") is .Some(chat) {
+                if chat.is_object() {
+                    chat_id = json_field_i64(chat, "id") ?? 0i64
+                    chat_type = json_field_str(chat, "type")
+                }
+            }
+            thread_id = json_field_i64(msg, "message_thread_id")
+            message_id = json_field_i64(msg, "message_id")
+            text = json_message_text(msg)
+            reply_to_text = decode_reply_to_text(msg)
+        }
+    }
+    Update {
+        update_id
+        kind: .Callback
+        chat_id
+        chat_type
+        thread_id
+        sender_id
+        message_id
+        text
+        attachment: .None
+        reply_to_text
+        callback_id
+        callback_data
+    }
+}
+
+priv fn decode_single_update(item: view std.json.Value) -> Option<Update> {
+    if !item.is_object() { return .None }
+    let .Some(update_id) = json_field_i64(item, "update_id") else { return .None }
+    if item.get_view("message") is .Some(msg) {
+        return .Some(decode_message_update(update_id, msg))
+    }
+    if item.get_view("callback_query") is .Some(cq) {
+        return .Some(decode_callback_update(update_id, cq))
+    }
+    .Some(Update { update_id })
+}
+
+priv fn parse_json_envelope(body: [u8]) -> std.json.Value fails { TelegramError } {
+    let val: std.json.Value = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { at, .. } => fail .Decode { detail: "invalid JSON at byte $at" }
+    }
+    if !val.is_object() {
+        fail .Decode { detail: "expected JSON object" }
+    }
+    let .Some(ok_v) = val.get_view("ok") else {
+        fail .Decode { detail: "missing 'ok' field" }
+    }
+    let .Some(ok) = ok_v.as_bool() else {
+        fail .Decode { detail: "'ok' is not a boolean" }
+    }
+    if !ok {
+        fail decode_api_error_value(200u16, val)
+    }
+    val
+}
+
+priv fn decode_api_error_value(http_status: u16, val: view std.json.Value) -> TelegramError {
+    let code: u16 = match json_field_u64(val, "error_code") {
+        .Some(c) if c > 0u64 && c <= 999u64 => c.to_u16()
+        _ => http_status
+    }
+    let description: str = json_field_str(val, "description")
+    let retry_after: Option<u64> = match val.get_view("parameters") {
+        .Some(params) => if params.is_object() { json_field_u64(params, "retry_after") } else { .None }
+        .None => .None
+    }
+    classify_api_error(code, move description, retry_after)
+}
+
+priv fn classify_api_error(code: u16, move description: str, retry_after: Option<u64>) -> TelegramError {
+    if code == 429u16 {
+        return .RateLimited { retry_after: retry_after ?? 1u64, description }
+    }
+    if code == 401u16 {
+        return .Unauthorized { description }
+    }
+    if ascii_contains_ci(description, "message is not modified") {
+        return .NotModified
+    }
+    if ascii_contains_ci(description, "can't parse entities") {
+        return .BadHtml { description }
+    }
+    .Api { code, description }
+}
+
+/// Decodes a Telegram API error from an HTTP status code and raw response body.
+/// Never traps on arbitrary bytes.
+pub fn decode_api_error(status: u16, body: [u8]) -> TelegramError {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse_bytes(body)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(val) {
+        if val.is_object() {
+            return decode_api_error_value(status, val)
+        }
+    }
+    let fallback: str = try {
+        let s: str = std.text.from_utf8_slice(body)?
+        if s.len() > 256u64 {
+            let cut: u64 = s.floor_char_boundary(256u64)
+            let prefix: view str = s[0u64..cut]
+            prefix.to_owned()
+        } else {
+            s
+        }
+    } catch {
+        std.Malformed { .. } => "HTTP $status"
+    }
+    let trimmed: str = fallback.trim()
+    classify_api_error(status, move trimmed, .None)
+}
+
+/// Decodes a `getUpdates` response body into compact `Update` values.
+/// Never traps on arbitrary bytes.
+pub fn decode_updates(body: [u8]) -> Vec<Update> fails { TelegramError } {
+    let root: std.json.Value = parse_json_envelope(body)?
+    let .Some(res) = root.get_view("result") else {
+        fail .Decode { detail: "missing 'result' field" }
+    }
+    if !res.is_array() {
+        fail .Decode { detail: "'result' is not an array" }
+    }
+    let out: Vec<Update> = []
+    for i in 0u64..res.len() {
+        let .Some(item) = res.at_view(i) else { continue }
+        if decode_single_update(item) is .Some(upd) {
+            out.push(move upd)
+        }
+    }
+    out
+}
+
+/// Decodes a `getMe` response body.
+pub fn decode_bot_user(body: [u8]) -> BotUser fails { TelegramError } {
+    let root: std.json.Value = parse_json_envelope(body)?
+    let .Some(res) = root.get_view("result") else {
+        fail .Decode { detail: "missing 'result' field" }
+    }
+    if !res.is_object() {
+        fail .Decode { detail: "'result' is not an object" }
+    }
+    let .Some(id) = json_field_i64(res, "id") else {
+        fail .Decode { detail: "missing user 'id'" }
+    }
+    BotUser {
+        id
+        username: json_field_str(res, "username")
+        first_name: json_field_str(res, "first_name")
+    }
+}
+
+/// Decodes a `sendMessage` or `sendDocument` response body, returning its `message_id`.
+pub fn decode_message_id(body: [u8]) -> i64 fails { TelegramError } {
+    let root: std.json.Value = parse_json_envelope(body)?
+    let .Some(res) = root.get_view("result") else {
+        fail .Decode { detail: "missing 'result' field" }
+    }
+    if !res.is_object() {
+        fail .Decode { detail: "'result' is not an object" }
+    }
+    let .Some(mid) = json_field_i64(res, "message_id") else {
+        fail .Decode { detail: "missing 'message_id'" }
+    }
+    mid
+}
+
+/// Decodes a `getFile` response body.
+pub fn decode_file_info(body: [u8]) -> FileInfo fails { TelegramError } {
+    let root: std.json.Value = parse_json_envelope(body)?
+    let .Some(res) = root.get_view("result") else {
+        fail .Decode { detail: "missing 'result' field" }
+    }
+    if !res.is_object() {
+        fail .Decode { detail: "'result' is not an object" }
+    }
+    let file_id: str = json_field_str(res, "file_id")
+    if file_id.is_empty() {
+        fail .Decode { detail: "missing 'file_id'" }
+    }
+    FileInfo {
+        file_id
+        file_path: json_field_str(res, "file_path")
+        file_size: json_field_u64(res, "file_size") ?? 0u64
+    }
+}
+
+/// Verifies an `ok: true` response envelope for methods whose result value is ignored.
+pub fn decode_ok(body: [u8]) fails { TelegramError } {
+    let _ = parse_json_envelope(body)?
+}
+
+priv fn write_inline_keyboard(mut w: std.json.Writer, keyboard: Vec<Vec<InlineButton>>) {
+    if keyboard.is_empty() { return }
+    w.field_object("reply_markup") { mut w =>
+        w.field_array("inline_keyboard") { mut w =>
+            for row in keyboard {
+                w.array { mut w =>
+                    for btn in row {
+                        w.object { mut w =>
+                            w.field_str("text", btn.text)
+                            w.field_str("callback_data", btn.callback_data)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Builds the JSON request body for `getUpdates`.
+pub fn build_get_updates(offset: i64, timeout_s: u64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("offset", offset)
+        w.field_u64("timeout", timeout_s)
+        w.field_array("allowed_updates") { mut w =>
+            w.str("message")
+            w.str("callback_query")
+        }
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `sendMessage`.
+pub fn build_send_message(
+    chat_id: i64,
+    text: str,
+    parse_mode: Option<str> = .Some("HTML"),
+    thread_id: Option<i64> = .None,
+    keyboard: Vec<Vec<InlineButton>> = [],
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_str("text", text)
+        if parse_mode is .Some(mode) {
+            if !mode.is_empty() {
+                w.field_str("parse_mode", mode)
+            }
+        }
+        if thread_id is .Some(tid) {
+            w.field_i64("message_thread_id", tid)
+        }
+        write_inline_keyboard(mut w, keyboard)
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `editMessageText`.
+pub fn build_edit_message_text(
+    chat_id: i64,
+    message_id: i64,
+    text: str,
+    parse_mode: Option<str> = .Some("HTML"),
+    keyboard: Vec<Vec<InlineButton>> = [],
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_i64("message_id", message_id)
+        w.field_str("text", text)
+        if parse_mode is .Some(mode) {
+            if !mode.is_empty() {
+                w.field_str("parse_mode", mode)
+            }
+        }
+        write_inline_keyboard(mut w, keyboard)
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `answerCallbackQuery`.
+pub fn build_answer_callback_query(callback_query_id: str, text: str = "") -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("callback_query_id", callback_query_id)
+        if !text.is_empty() {
+            w.field_str("text", text)
+        }
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `setMyCommands`.
+pub fn build_set_my_commands(commands: Vec<BotCommand>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_array("commands") { mut w =>
+            for cmd in commands {
+                w.object { mut w =>
+                    w.field_str("command", cmd.command)
+                    w.field_str("description", cmd.description)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `sendChatAction`.
+pub fn build_send_chat_action(chat_id: i64, action: str, thread_id: Option<i64> = .None) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_str("action", action)
+        if thread_id is .Some(tid) {
+            w.field_i64("message_thread_id", tid)
+        }
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `getFile`.
+pub fn build_get_file(file_id: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("file_id", file_id)
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `deleteMessage`.
+pub fn build_delete_message(chat_id: i64, message_id: i64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_i64("message_id", message_id)
+    }
+    w.finish()
+}
