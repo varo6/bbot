@@ -1,0 +1,226 @@
+/// The facts and what was deleted from them, and every change to both. Nothing here touches the disk.
+///
+/// A change is a list of pages to write, in order. Each page is replaced whole or not at all, and a
+/// lock keeps other changes out, but the plugin can be killed between two pages. So a page that
+/// receives something always comes before the page that loses it: what a kill leaves behind may be
+/// in two places and is never in none. The model in the tests checks that.
+namespace memory
+
+/// How long something deleted can be brought back.
+pub const DAYS_KEPT: i64 = 30
+
+/// Texts that share this much are probably the same fact.
+priv const ALIKE: f64 = 0.75
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Shelf { Facts, Forgotten }
+
+/// One file: everything about one topic.
+@derive(Eq, Hash, Show)
+pub struct Page {
+    pub topic: str
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, Hash, Show)
+pub struct Write {
+    pub shelf: Shelf
+    pub page: Page
+}
+
+@derive(Eq, Hash, Show)
+pub struct Book {
+    pub facts: Vec<Page> = []
+    /// Lines that start with the day on which they were deleted.
+    pub forgotten: Vec<Page> = []
+}
+
+@derive(Eq, Show)
+pub struct Found {
+    pub topic: str
+    pub entry: Entry
+}
+
+/// What a new entry does to one that is there.
+@derive(Eq, Show)
+pub enum Change {
+    Nothing
+    /// It was true and no longer is: it stays, as history.
+    Past { id: str }
+    /// It was wrong, or badly said: it goes.
+    Wrong { id: str }
+}
+
+@derive(Eq, Show)
+pub enum Saved {
+    /// `known` when the text was there already. `old` is what it made past or replaced.
+    Stored { entry: Found, known: bool, old: Vec<Found> }
+    /// Nothing was saved: these say nearly the same.
+    Alike { entries: Vec<Found> }
+    NoSuch { id: str }
+}
+
+/// A book being changed, and the pages to write, in order.
+pub struct Draft {
+    pub book: Book
+    priv touched: Vec<(Shelf, str)> = []
+}
+
+priv fn Book.pages(b: Book, shelf: Shelf) -> [Page] from { b } {
+    match shelf { .Facts => b.facts.view_of(), .Forgotten => b.forgotten.view_of() }
+}
+
+priv fn find_page(pages: [Page], topic: str) -> Option<u64> { pages.find_index { page => page.topic == topic } }
+
+priv fn Draft.put(mut d: Draft, shelf: Shelf, topic: str, move bytes: Vec<u8>) {
+    let page = Page { topic: topic.clone(), bytes }
+    let at = find_page(d.book.pages(shelf), topic)
+    match shelf {
+        .Facts => if at is .Some(i) { d.book.facts[i] = page } else { d.book.facts.push(page) }
+        .Forgotten => if at is .Some(i) { d.book.forgotten[i] = page } else { d.book.forgotten.push(page) }
+    }
+    let place = (shelf, topic.clone())
+    if !d.touched.contains(place) { d.touched.push(place) }
+}
+
+pub fn Draft.writes(d: Draft) -> Vec<Write> {
+    let out: Vec<Write> = []
+    for (shelf, topic) in d.touched {
+        for page in d.book.pages(shelf) { if page.topic == topic { out.push(Write { shelf, page: page.clone() }) } }
+    }
+    out
+}
+
+/// Adds a line at the end of a page, unless it is there: a change that was killed half way is done
+/// again from the start.
+priv fn Draft.add(mut d: Draft, shelf: Shelf, topic: str, line: str) {
+    let bytes = std.bytes.Bytes.new()
+    if find_page(d.book.pages(shelf), topic) is .Some(i) { bytes.push_bytes(d.book.pages(shelf)[i].bytes) }
+    for old in read_lines(bytes) { if old.entry.format() == line { return } }
+    if bytes.is_empty() { bytes.push_str("# $topic\n\n") }
+    if !bytes.view_of().ends_with(b"\n") { bytes.push_byte('\n') }
+    bytes.push_str("- $line\n")
+    d.put(shelf, topic, std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Rewrites the lines `change` has an answer for, and leaves every other byte alone. An empty answer
+/// takes the line out.
+priv fn Draft.edit(mut d: Draft, shelf: Shelf, change: Entry -> Option<str>) {
+    let edited: Vec<Page> = []
+    for page in d.book.pages(shelf) {
+        let bytes = std.bytes.Bytes.with_capacity(page.bytes.len())
+        let at: u64 = 0
+        for line in read_lines(page.bytes) {
+            let .Some(now) = change(line.entry) else { continue }
+            bytes.push_bytes(page.bytes[at..line.from])
+            if !now.is_empty() { bytes.push_str("- $now\n") }
+            at = line.to
+        }
+        if at == 0 { continue }
+        bytes.push_bytes(page.bytes[at..])
+        edited.push(Page { topic: page.topic.clone(), bytes: std.bytes.Bytes.into_vec(move bytes) })
+    }
+    for page in edited { d.put(shelf, page.topic, page.bytes.clone()) }
+}
+
+/// Every fact, page by page.
+pub fn Book.entries(b: Book) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for page in b.facts {
+        for line in read_lines(page.bytes) { out.push(Found { topic: page.topic.clone(), entry: line.entry.clone() }) }
+    }
+    out
+}
+
+/// A deleted entry and the day it was deleted on.
+@derive(Eq, Show)
+pub struct Gone {
+    pub day: i64
+    pub found: Found
+}
+
+priv fn deleted_entry(line: Entry) -> Option<(i64, Entry)> {
+    let .Some(day) = line.since else { return .None }
+    match Entry.parse(line.text) { .Some(entry) => .Some((day, entry)), .None => .None }
+}
+
+pub fn is_expired(day: i64, today: i64) -> bool { day.saturating_add(DAYS_KEPT) < today }
+
+/// What can still be brought back.
+pub fn Book.deleted(b: Book, today: i64) -> Vec<Gone> {
+    let out: Vec<Gone> = []
+    for page in b.forgotten {
+        for line in read_lines(page.bytes) {
+            if deleted_entry(line.entry) is .Some((day, entry)) && !is_expired(day, today) {
+                out.push(Gone { day, found: Found { topic: page.topic.clone(), entry } })
+            }
+        }
+    }
+    out
+}
+
+/// Saves `text` as true from today on.
+pub fn Draft.save(mut d: Draft, topic: str, text: str, change: Change, distinct: bool, today: i64) -> Saved {
+    let target = match change { .Nothing => "", .Past { id } | .Wrong { id } => id.clone() }
+    let asked = words(text)
+    let about = topics_of(text)
+    let known: Option<Found> = .None
+    let old: Vec<Found> = []
+    let alike: Vec<Found> = []
+    for found in d.book.entries() {
+        if found.entry.until is .Some(_) && !(change is .Wrong { .. }) { continue }
+        if found.entry.id() == target {
+            old.push(found.clone())
+        } else if found.entry.until is .None {
+            if words(found.entry.text) == asked { known = .Some(found.clone()) }
+            else if likeness(about, topics_of(found.entry.text)) >= ALIKE { alike.push(found.clone()) }
+        }
+    }
+    if !target.is_empty() && old.is_empty() { return .NoSuch { id: target } }
+    if target.is_empty() && known is .None && !distinct && !alike.is_empty() { return .Alike { entries: alike } }
+    if change is .Past { .. } { for found in mut old { found.entry.until = .Some(today) } }
+    if change is .Wrong { .. } { for found in old { d.add(.Forgotten, found.topic, "${show_day(today)} ${found.entry.format()}") } }
+    let entry = Entry { text: text.clone(), since: .Some(today) }
+    let is_known = known.is_some()
+    let stored = known ?? Found { topic: topic.clone(), entry }
+    if !is_known { d.add(.Facts, stored.topic, stored.entry.format()) }
+    if !target.is_empty() {
+        let there: Vec<str> = []
+        for found in d.book.entries() { there.push(found.entry.format()) }
+        d.edit(.Facts) { entry: Entry =>
+            if entry.id() != target || entry == stored.entry { return .None }
+            if change is .Wrong { .. } { return .Some("") }
+            let past = Entry { text: entry.text.clone(), since: entry.since, until: .Some(today) }.format()
+            // It can become past twice in one day.
+            .Some(if there.contains(past) { "" } else { past })
+        }
+    }
+    .Stored { entry: stored, known: is_known, old }
+}
+
+/// Deletes the entries with these ids. Returns them.
+pub fn Draft.forget(mut d: Draft, ids: Vec<str>, today: i64) -> Vec<Found> {
+    let gone: Vec<Found> = []
+    for found in d.book.entries() { if ids.contains(found.entry.id()) { gone.push(found.clone()) } }
+    for found in gone { d.add(.Forgotten, found.topic, "${show_day(today)} ${found.entry.format()}") }
+    if !gone.is_empty() { d.edit(.Facts) { entry: Entry => if ids.contains(entry.id()) { .Some("") } else { .None } } }
+    gone
+}
+
+/// Brings deleted entries back. Returns them.
+pub fn Draft.restore(mut d: Draft, ids: Vec<str>, today: i64) -> Vec<Found> {
+    let back: Vec<Found> = []
+    for gone in d.book.deleted(today) { if ids.contains(gone.found.entry.id()) { back.push(gone.found.clone()) } }
+    for found in back { d.add(.Facts, found.topic, found.entry.format()) }
+    if !back.is_empty() {
+        d.edit(.Forgotten) { line: Entry =>
+            match deleted_entry(line) { .Some((_, entry)) => if ids.contains(entry.id()) { .Some("") } else { .None }, .None => .None }
+        }
+    }
+    back
+}
+
+/// Drops what was deleted long ago.
+pub fn Draft.expire(mut d: Draft, today: i64) {
+    d.edit(.Forgotten) { line: Entry => if line.since is .Some(day) && is_expired(day, today) { .Some("") } else { .None } }
+}

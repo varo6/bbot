@@ -1,0 +1,82 @@
+namespace memory
+
+const TODAY: i64 = 20_812
+
+priv fn page(topic: str, text: str) -> Page { Page { topic: topic.clone(), bytes: std.bytes.of_str(text) } }
+
+priv fn text_of(d: Draft, shelf: Shelf, topic: str) -> str {
+    for write in d.writes() { if write.shelf == shelf && write.page.topic == topic { return std.text.from_utf8_lossy(write.page.bytes) } }
+    ""
+}
+
+test "the first fact of a topic starts its page" {
+    let d = Draft { book: Book {} }
+    assert d.save("work", "Trabaja en Acme", .Nothing, false, TODAY) is .Stored { known: false, .. }
+    assert text_of(d, .Facts, "work") == "# work\n\n- ${show_day(TODAY)} Trabaja en Acme\n"
+}
+
+test "the same words are not saved twice, and nearly the same ones ask" {
+    let d = Draft { book: Book { facts: [page("health", "- Es alérgico a los frutos secos\n")] } }
+    assert d.save("health", "es alergico a los frutos secos.", .Nothing, false, TODAY) is .Stored { known: true, .. }
+    assert d.writes().is_empty()
+    assert d.save("health", "No es alérgico a frutos secos", .Nothing, false, TODAY) is .Alike { .. }
+    assert d.writes().is_empty()
+    assert d.save("health", "No es alérgico a frutos secos", .Nothing, true, TODAY) is .Stored { known: false, .. }
+}
+
+test "a fact that is past stays with its dates, in its place" {
+    let d = Draft { book: Book { facts: [page("work", "# Work\n- 2024-03-01 Trabaja en Beta\nnote by hand\n")] } }
+    let id = make_id("Trabaja en Beta")
+    assert d.save("work", "Trabaja en Acme", .Past { id }, false, TODAY) is .Stored { .. }
+    let now = show_day(TODAY)
+    assert text_of(d, .Facts, "work") == "# Work\n- 2024-03-01..$now Trabaja en Beta\nnote by hand\n- $now Trabaja en Acme\n"
+    // Going back to it is a new fact, and the history stays.
+    assert d.save("work", "Trabaja en Beta", .Past { id: make_id("Trabaja en Acme") }, false, TODAY + 1) is .Stored { known: false, .. }
+    assert d.book.entries().len() == 4
+    assert d.save("work", "x y", .Past { id: "nope00" }, false, TODAY) == .NoSuch { id: "nope00" }
+}
+
+test "a wrong entry goes and can come back" {
+    let d = Draft { book: Book { facts: [page("people", "- 2024-03-01 Ana vive en Roma\n")] } }
+    assert d.save("home", "Ana vive en Lisboa", .Wrong { id: make_id("Ana vive en Roma") }, false, TODAY) is .Stored { .. }
+    let writes = d.writes()
+    assert writes.len() == 3 && writes[0].shelf is .Forgotten && writes[1].page.topic == "home" && writes[2].page.topic == "people"
+    assert d.book.entries().len() == 1
+    assert d.book.deleted(TODAY).len() == 1
+    assert d.restore([make_id("Ana vive en Roma")], TODAY).len() == 1
+    assert d.book.entries().len() == 2 && d.book.deleted(TODAY).is_empty()
+}
+
+test "the same words under another topic move the entry" {
+    let d = Draft { book: Book { facts: [page("notes", "- 2024-03-01 Habla francés\n")] } }
+    assert d.save("languages", "Habla francés", .Wrong { id: make_id("Habla francés") }, false, TODAY) is .Stored { known: false, .. }
+    let left = d.book.entries()
+    assert left.len() == 1 && left[0].topic == "languages"
+}
+
+test "what was deleted long ago is dropped, and the rest is not" {
+    let old = show_day(TODAY - DAYS_KEPT - 1)
+    let recent = show_day(TODAY - DAYS_KEPT)
+    let d = Draft { book: Book { forgotten: [page("work", "- $old 2020-01-01 one\n- $recent two\n")] } }
+    assert d.book.deleted(TODAY).len() == 1
+    d.expire(TODAY)
+    assert text_of(d, .Forgotten, "work") == "- $recent two\n"
+}
+
+test "changes keep every byte that is not theirs, whatever the page holds" {
+    verify.property(seed: 5, trials: 300) { mut t =>
+        let before = t.bytes(120)
+        if !before.is_empty() { before.push('\n') }
+        let after = t.bytes(120)
+        let target = "- 2024-03-01 zzz target\n"
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(before)
+        bytes.push_str(target)
+        bytes.push_bytes(after)
+        let d = Draft { book: Book { facts: [Page { topic: "t", bytes: std.bytes.Bytes.into_vec(move bytes) }] } }
+        let gone = d.forget([make_id("zzz target")], TODAY)
+        let expected = before.clone()
+        expected.append_copy(after)
+        gone.len() == 1 && d.book.facts[0].bytes == expected
+    }
+}

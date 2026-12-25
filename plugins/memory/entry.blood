@@ -1,0 +1,126 @@
+/// One line of a topic's file is one entry: `- 2026-12-25 text`, or `- 2024-03-01..2026-12-25 text`
+/// once it is past. The owner may write lines by hand, so the dash and the date are optional, and
+/// only blank lines and headings are not entries.
+namespace memory
+
+@derive(Eq, Hash, Show)
+pub struct Entry {
+    pub text: str
+    /// Days are counted from 1970. Nothing when the owner wrote the line without a date.
+    pub since: Option<i64> = .None
+    /// The day on which it stopped being true.
+    pub until: Option<i64> = .None
+}
+
+/// An entry and the bytes of its page that hold it, line end included.
+@derive(Eq, Show)
+pub struct Line {
+    pub from: u64
+    pub to: u64
+    pub entry: Entry
+}
+
+pub fn show_day(day: i64) -> str { std.time.format_date(std.time.civil_from_days(day)) }
+
+/// Reads `YYYY-MM-DD` and nothing else.
+pub fn read_day(text: str) -> Option<i64> {
+    if text.len() != 10 { return .None }
+    match (try std.time.parse_date(text)).ok() {
+        .Some(date) => {
+            let day = std.time.days_from_civil(date)
+            if show_day(day) == text { .Some(day) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Text on one line, without characters that a reader would not see. They could hide words from the
+/// owner that an agent does read.
+pub fn clean(text: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in text.chars() {
+        let blank = c <= ' ' || c == 0x85 || c == 0xA0 || c == 0x2028 || c == 0x2029
+        if blank {
+            gap = true
+            continue
+        }
+        let hidden = (c >= 0x7F && c < 0xA0) || c == 0xAD || c == 0x200B || c == 0x200E || c == 0x200F
+            || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xE0000 && c < 0xE0080)
+        if hidden { continue }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// The first word of `line` as dates, if it is that.
+priv fn read_dates(word: str) -> Option<(Option<i64>, Option<i64>)> {
+    if read_day(word) is .Some(since) { return .Some((.Some(since), .None)) }
+    let parts = std.text.split_once(word, "..") catch { NotFound => return .None }
+    let .Some(until) = read_day(parts.after) else { return .None }
+    if parts.before.is_empty() { return .Some((.None, .Some(until))) }
+    let .Some(since) = read_day(parts.before) else { return .None }
+    .Some((.Some(since), .Some(until)))
+}
+
+pub fn Entry.parse(line: str) -> Option<Entry> {
+    let text = clean(line)
+    if text.starts_with("#") { return .None }
+    if text.starts_with("- ") || text.starts_with("* ") { text = text[2..].clone() }
+    let entry = Entry { text: text.clone() }
+    if (try std.text.split_once(text, " ")) is .Ok(parts) && read_dates(parts.before) is .Some(dates) {
+        entry = Entry { text: parts.after.clone(), since: dates.0, until: dates.1 }
+    }
+    if words(entry.text).is_empty() { return .None }
+    .Some(entry)
+}
+
+/// The entry as a line of its page, without the dash.
+pub fn Entry.format(e: Entry) -> str {
+    let since = match e.since { .Some(day) => show_day(day), .None => "" }
+    match e.until {
+        .Some(day) => "$since..${show_day(day)} ${e.text}"
+        .None => if since.is_empty() { e.text.clone() } else { "$since ${e.text}" }
+    }
+}
+
+/// The entries of a page. Bytes that are not UTF-8 spoil their own line at most.
+pub fn read_lines(page: [u8]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let from: u64 = 0
+    while from < page.len() {
+        let end = page.find_byte(from, page.len(), '\n')
+        let to = std.num.min<u64>(end + 1, page.len())
+        if Entry.parse(std.text.from_utf8_lossy(page[from..end])) is .Some(entry) { out.push(Line { from, to, entry }) }
+        from = to
+    }
+    out
+}
+
+priv const FIRST: [u8; 22] = b"abcdefghjkmnpqrstvwxyz"
+priv const REST: [u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz"
+
+/// Six characters that are easy to type on a phone. They come from the content, so the owner never
+/// sees them in the files, and an entry somebody has changed since cannot be deleted by mistake.
+/// The first one is a letter: an agent would write a number without quotes.
+pub fn make_id(content: str) -> str {
+    let rest = std.hash.xxh64(content, 0)
+    let out = std.bytes.Bytes.with_capacity(6)
+    out.push_byte(FIRST[rest % 22])
+    rest /= 22
+    for _ in 0..5 {
+        out.push_byte(REST[rest % 32])
+        rest /= 32
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn Entry.id(e: Entry) -> str {
+    match e.until {
+        // A job somebody goes back to is there twice, once as past.
+        .Some(day) => make_id("$day ${e.text}")
+        .None => make_id(e.text)
+    }
+}

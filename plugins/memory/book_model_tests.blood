@@ -1,0 +1,172 @@
+/// Every order in which two copies of the plugin can save, correct, delete and restore, with a kill
+/// possible after any page. The steps are the ones the plugin takes: `Draft` makes the pages, and
+/// the world only writes them one by one.
+namespace memory
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Mistake {
+    None
+    /// The two copies do not wait for each other.
+    NoLock
+    /// The page that loses a line is written before the one that gets it.
+    LoseFirst
+}
+
+/// Entries are `red fox` and `blue whale`, by number.
+@derive(Copy, Eq, Hash, Show)
+priv enum Op { Save { text: u8 }, Past, Wrong, Forget { text: u8 }, Restore { text: u8 } }
+
+@derive(Eq, Hash, Show)
+priv struct Run {
+    pub op: Op
+    pub left: Vec<Write>
+}
+
+@derive(Eq, Hash, Show)
+priv struct Disk {
+    pub book: Book
+    pub runs: Vec<Option<Run>>
+    /// How many changes may still start.
+    pub budget: u8
+    /// Texts that were ever a fact.
+    pub seen: [bool; 2] = [false; 2]
+    /// A change that ended without what it promised.
+    pub broken: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act { Start { who: u8, op: Op }, Next { who: u8 }, Kill { who: u8 } }
+
+@derive(Copy)
+priv struct BookModel { priv mistake: Mistake }
+
+priv fn name_of(text: u8) -> str { if text == 0 { "red fox" } else { "blue whale" } }
+
+/// The topics differ, so that a correction has two pages of facts to write.
+priv fn topic_of(text: u8) -> str { if text == 0 { "a" } else { "b" } }
+
+/// Whether `text` is a fact, now or as history.
+priv fn is_fact(book: Book, text: u8, current: bool) -> bool {
+    for found in book.entries() {
+        if found.entry.text == name_of(text) && (found.entry.until is .None || !current) { return true }
+    }
+    false
+}
+
+priv fn is_deleted(book: Book, text: u8) -> bool {
+    for gone in book.deleted(TODAY) { if gone.found.entry.text == name_of(text) { return true } }
+    false
+}
+
+priv fn plan(book: Book, op: Op) -> Vec<Write> {
+    let d = Draft { book: book.clone() }
+    match op {
+        .Save { text } => { let _ = d.save(topic_of(text), name_of(text), .Nothing, false, TODAY) }
+        .Past => { let _ = d.save("b", name_of(1), .Past { id: make_id(name_of(0)) }, false, TODAY) }
+        .Wrong => { let _ = d.save("b", name_of(1), .Wrong { id: make_id(name_of(0)) }, false, TODAY) }
+        .Forget { text } => { let _ = d.forget([make_id(name_of(text))], TODAY) }
+        .Restore { text } => { let _ = d.restore([make_id(name_of(text))], TODAY) }
+    }
+    d.writes()
+}
+
+/// What the owner is told when a change ends, given that it had something to do.
+priv fn kept_promise(book: Book, op: Op) -> bool {
+    match op {
+        .Save { text } | .Restore { text } => is_fact(book, text, false)
+        .Past => is_fact(book, 1, true) && !is_fact(book, 0, true) && is_fact(book, 0, false)
+        .Wrong => is_fact(book, 1, true) && !is_fact(book, 0, true) && is_deleted(book, 0)
+        .Forget { text } => !is_fact(book, text, true) && is_deleted(book, text)
+    }
+}
+
+priv fn write_one(mut book: Book, write: Write) {
+    let pages = if write.shelf is .Facts { book.facts.clone() } else { book.forgotten.clone() }
+    let at = pages.find_index { page => page.topic == write.page.topic }
+    if at is .Some(i) { pages[i] = write.page.clone() } else { pages.push(write.page.clone()) }
+    pages.sort_by { a, b => std.text.cmp(a.topic, b.topic) }
+    if write.shelf is .Facts { book.facts = pages } else { book.forgotten = pages }
+}
+
+impl verify.Model<Disk, Act> for BookModel {
+    fn init(_m: Self, mut out: Vec<Disk>) { out.push(Disk { book: Book {}, runs: [.None, .None], budget: 4 }) }
+
+    fn actions(_m: Self, d: Disk, mut out: Vec<Act>) {
+        for who in 0..2 {
+            let n = who.to_u8()
+            if d.runs[who] is .Some(_) {
+                out.push(.Next { who: n })
+                out.push(.Kill { who: n })
+            } else if d.budget > 0 {
+                for op in [Op.Save { text: 0 }, .Save { text: 1 }, .Past, .Wrong, .Forget { text: 0 }, .Forget { text: 1 }, .Restore { text: 0 }] {
+                    out.push(.Start { who: n, op })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, d: Disk, a: Act) -> Option<Disk> {
+        let next = d.clone()
+        match a {
+            .Start { who, op } => {
+                if d.runs[1 - who.to_u64()] is .Some(_) && !(m.mistake is .NoLock) { return .None }
+                let left = plan(d.book, op)
+                if m.mistake is .LoseFirst { left.reverse() }
+                if left.is_empty() { return .None }
+                next.budget -= 1
+                next.runs[who.to_u64()] = .Some(Run { op, left })
+            }
+            .Kill { who } => next.runs[who.to_u64()] = .None
+            .Next { who } => {
+                let .Some(run) = d.runs[who.to_u64()].clone() else { return .None }
+                write_one(mut next.book, run.left.remove(0) catch { NotFound => return .None })
+                if run.left.is_empty() {
+                    next.broken = !kept_promise(next.book, run.op)
+                    next.runs[who.to_u64()] = .None
+                } else {
+                    next.runs[who.to_u64()] = .Some(run)
+                }
+            }
+        }
+        for text in 0..2 { if is_fact(next.book, text.to_u8(), false) { next.seen[text] = true } }
+        .Some(next)
+    }
+
+    fn check(_m: Self, d: Disk, mut out: Vec<verify.FailureId>) {
+        if d.broken { out.push(verify.FailureId.invariant("book", .Custom("promise"))) }
+        for text in 0..2 {
+            let n = text.to_u8()
+            if d.seen[text] && !is_fact(d.book, n, false) && !is_deleted(d.book, n) {
+                out.push(verify.FailureId.invariant("book", .Custom("lost")))
+            }
+        }
+        for page in d.book.facts {
+            let lines: Vec<str> = []
+            for line in read_lines(page.bytes) {
+                if lines.contains(line.entry.format()) { out.push(verify.FailureId.invariant("book", .Custom("twice"))) }
+                lines.push(line.entry.format())
+            }
+        }
+    }
+}
+
+impl verify.Named<Act> for BookModel {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a { .Start { .. } => "start", .Next { .. } => "next", .Kill { .. } => "kill" }
+    }
+}
+
+priv fn book_proof(mistake: Mistake) -> verify.Proof<Act> {
+    verify.spec<BookModel, Disk, Act>(BookModel { mistake }).try_explore(.{ name: "memory_book" }).verdict
+}
+
+test "exhaustive model: nothing is lost or doubled, whoever writes and whenever it is killed" {
+    book_proof(.None).assert_proved()
+}
+
+test "the model catches a missing lock and pages written in the wrong order" {
+    verify.assert_all_break([
+        verify.breaks("no_lock", book_proof(.NoLock), .{}),
+        verify.breaks("lose_first", book_proof(.LoseFirst), .{ kind: .Some(.Custom("lost")) }),
+    ])
+}
