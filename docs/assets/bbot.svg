@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>bbot</title>
+  <style>
+    @media (prefers-reduced-motion: no-preference) {
+      .blink { transform-box: fill-box; transform-origin: center; }
+      @keyframes blink {
+        0%, 41%, 45%, 88%, 92%, 100% { transform: scaleY(1); }
+        43%, 90% { transform: scaleY(.1); }
+      }
+      @keyframes glance {
+        0%, 14%, 39%, 63%, 100% { transform: translate(0, 0); }
+        20%, 31% { transform: translate(-7px, 2px); }
+        70%, 82% { transform: translate(1px, -4px); }
+      }
+      .blink { animation: blink 8s ease-in-out infinite; }
+      .gaze { animation: glance 8s ease-in-out infinite; }
+    }
+  </style>
+  <g transform="translate(256 256) scale(1.18) translate(-196 -251)">
+    <path fill="#dc1f3a" d="M205 73c-13 42-51 73-86 115-38 44-58 83-58 128 0 72 56 121 132 121 88 0 146-53 146-121 0-56-30-92-64-135-30-38-48-74-53-106-2-12-13-13-17-2Z"/>
+    <g class="blink" fill="#fff5ec">
+      <ellipse cx="148" cy="300" rx="42" ry="51"/>
+      <ellipse cx="245" cy="290" rx="47" ry="58"/>
+      <g class="gaze" fill="#321021">
+        <ellipse cx="154" cy="299" rx="25" ry="33"/>
+        <ellipse cx="252" cy="289" rx="29" ry="37"/>
+        <circle cx="162" cy="284" r="8" fill="#fff5ec"/>
+        <circle cx="261" cy="273" r="9" fill="#fff5ec"/>
+      </g>
+    </g>
+  </g>
+</svg>

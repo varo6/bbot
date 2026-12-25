@@ -1,13 +1,25 @@
+<div align="center">
+
+<img src="docs/assets/bbot.svg" alt="bbot, a small red drop with big eyes" width="180">
+
 # bbot
 
-A very small Telegram assistant that works through the coding agents already on your machine: **Claude Code**, **Codex** and **Antigravity**. It runs the vendors' own programs with the subscriptions you are signed in to. There are no API keys and no agent loop of its own.
+**A tiny Telegram assistant that lives on your server and writes its own plugins.**
 
-It is written in [Blood](https://github.com/anomalyco/blood): one binary of about 3 MB that uses less than 10 MB of memory while it waits.
+[![CI](https://github.com/varo6/bbot/actions/workflows/ci.yml/badge.svg)](https://github.com/varo6/bbot/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/varo6/bbot?color=dc1f3a)](https://github.com/varo6/bbot/releases) [![Written in Blood](https://img.shields.io/badge/written%20in-Blood-dc1f3a)](https://github.com/anomalyco/blood) [![MIT](https://img.shields.io/badge/license-MIT-dc1f3a)](LICENSE)
 
-- **Talk to your machine.** Send a message or a file, and watch the answer being written. Each chat and each topic is its own conversation.
-- **It extends itself.** Ask for a feature. The agent writes a plugin, tests it and installs it, and you get an Undo button.
-- **The core stays small.** Everything beyond chat is a plugin, so updating the core never breaks what you added.
-- **Nothing resident.** An agent or a plugin runs only while it has something to do.
+[Install](#install) · [Plugins](#plugins) · [Write a plugin](docs/plugins.md) · [How it works](docs/architecture.md) · [Changelog](CHANGELOG.md)
+
+<img src="docs/assets/chat.svg" alt="An example chat: a voice note becomes a reminder, bbot writes a plugin when asked, sends back an updated CV and warns that a service failed" width="640">
+
+</div>
+
+bbot works through the coding agents that you already have: **Claude Code**, **Codex** and **Antigravity**. It runs the vendors' own programs with the subscriptions you are signed in to. There are no API keys and no agent loop of its own.
+
+- **🩸 Tiny.** One program of 2.3 MB, written in [Blood](https://github.com/anomalyco/blood), that uses about 6 MB of memory while it waits. Agents and plugins run only when they have something to do.
+- **🧩 It extends itself.** Ask for a feature. The agent writes a plugin, tests it and installs it, and you get an Undo button.
+- **💬 Talk to your machine.** Send text, files or, with a plugin, voice notes, and watch the answer being written. Each chat and each topic is its own conversation.
+- **🔄 It stays up to date.** Everything beyond chat is a plugin, so updating the core leaves what you added alone. An update is one button.
 
 ## Before you install
 
@@ -56,11 +68,11 @@ These are in this repository, and each has a README. None is part of the core:
 
 | Plugin | What it does |
 |---|---|
-| [remind](plugins/remind/README.md) | Reminders, and work that the agent does at a time or every so often |
-| [memory](plugins/memory/README.md) | Remembers facts about you across conversations, and keeps documents such as your CV with their versions |
-| [watch](plugins/watch/README.md) | Says how the machine is, and warns you when a disk fills up, a service fails or a website goes down |
-| [voice](plugins/voice/README.md) | Understands your voice notes, turned into text on your own machine |
-| [mail](plugins/mail/README.md) | Reads and sends mail over IMAP and SMTP |
+| ⏰ [remind](plugins/remind/README.md) | Reminders, and work that the agent does at a time or every so often |
+| 🧠 [memory](plugins/memory/README.md) | Remembers facts about you across conversations, and keeps documents such as your CV with their versions |
+| 🖥️ [watch](plugins/watch/README.md) | Says how the machine is, and warns you when a disk fills up, a service fails or a website goes down |
+| 🎤 [voice](plugins/voice/README.md) | Understands your voice notes, turned into text on your own machine |
+| ✉️ [mail](plugins/mail/README.md) | Reads and sends mail over IMAP and SMTP |
 
 From a copy of this repository, `bbot plugin install plugins/remind` installs one.
 

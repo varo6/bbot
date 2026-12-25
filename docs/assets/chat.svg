@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 582" font-family="-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="16">
+<title>A chat with bbot</title>
+<style>@media (prefers-reduced-motion:no-preference){.m{animation:in .45s ease-out both}@keyframes in{from{opacity:0;transform:translateY(10px)}}}</style>
+<symbol id="face" viewBox="0 0 512 512"><g transform="translate(256 256) scale(1.18) translate(-196 -251)"><path fill="#dc1f3a" d="M205 73c-13 42-51 73-86 115-38 44-58 83-58 128 0 72 56 121 132 121 88 0 146-53 146-121 0-56-30-92-64-135-30-38-48-74-53-106-2-12-13-13-17-2Z"/><g class="blink" fill="#fff5ec"><ellipse cx="148" cy="300" rx="42" ry="51"/><ellipse cx="245" cy="290" rx="47" ry="58"/><g class="gaze" fill="#321021"><ellipse cx="154" cy="299" rx="25" ry="33"/><ellipse cx="252" cy="289" rx="29" ry="37"/><circle cx="162" cy="284" r="8" fill="#fff5ec"/><circle cx="261" cy="273" r="9" fill="#fff5ec"/></g></g></g></symbol>
+<rect width="760" height="582" rx="20" fill="#0d1117"/><rect x=".5" y=".5" width="759" height="581" rx="19.5" fill="none" stroke="#30363d"/>
+<use href="#face" x="22" y="14" width="40" height="40"/><text x="74" y="32" fill="#fff" font-weight="600">bbot</text><text x="74" y="50" fill="#7d8794" font-size="13">bot</text><path d="M1 64h758" stroke="#30363d"/>
+<g class="m" style="animation-delay:0.4s">
+<rect x="636" y="78" width="96" height="44" rx="16" fill="#dc1f3a"/>
+<text x="654" y="105" fill="#fff">🎤  0:05</text>
+</g>
+<g class="m" style="animation-delay:1.1s">
+<use href="#face" x="24" y="144" width="36" height="36"/>
+<rect x="72" y="136" width="491" height="44" rx="16" fill="#1c2430"/>
+<text x="90" y="163" fill="#fff">⏰ I will remind you at 18:00 to take the laundry out.</text>
+</g>
+<g class="m" style="animation-delay:1.8s">
+<rect x="327" y="194" width="405" height="44" rx="16" fill="#dc1f3a"/>
+<text x="345" y="221" fill="#fff">Add a /disk command, and warn me over 90 %.</text>
+</g>
+<g class="m" style="animation-delay:2.5s">
+<use href="#face" x="24" y="284" width="36" height="36"/>
+<rect x="72" y="252" width="440" height="68" rx="16" fill="#1c2430"/>
+<text x="90" y="279" fill="#fff">🧩 New plugin disk 0.1.0: How full the disks are</text>
+<text x="90" y="303" fill="#aab4c0">/disk  Free space on each disk</text>
+<rect x="72" y="326" width="440" height="34" rx="12" fill="#2a3442"/><text x="292.0" y="348" fill="#fff" text-anchor="middle">Undo</text>
+</g>
+<g class="m" style="animation-delay:3.2s">
+<rect x="335" y="374" width="397" height="44" rx="16" fill="#dc1f3a"/>
+<text x="353" y="401" fill="#fff">Put my new job in my CV and send it to me.</text>
+</g>
+<g class="m" style="animation-delay:3.9s">
+<use href="#face" x="24" y="464" width="36" height="36"/>
+<rect x="72" y="432" width="440" height="68" rx="16" fill="#1c2430"/>
+<text x="90" y="459" fill="#fff">📄 CV.pdf</text>
+<text x="90" y="483" fill="#aab4c0">Your CV, version 2. The old one is still there.</text>
+</g>
+<g class="m" style="animation-delay:4.6s">
+<use href="#face" x="24" y="522" width="36" height="36"/>
+<rect x="72" y="514" width="362" height="44" rx="16" fill="#1c2430"/>
+<text x="90" y="541" fill="#fff">🔴 nginx.service has failed (exit-code)</text>
+</g>
+</svg>
