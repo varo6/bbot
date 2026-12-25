@@ -583,11 +583,28 @@ priv fn Daemon.folder(d: Daemon, chat: u64) -> str {
     std.path.join(d.home, "workspace")
 }
 
-priv fn Daemon.request(d: Daemon, chat: u64, prompt: str, session: str) -> core.TurnRequest {
+/// What the plugins keep in `prompt.md` of their data folders.
+priv fn Daemon.notes(d: Daemon) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let out = ""
+    for p in d.plugins {
+        let text = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(p.data_dir, "prompt.md"), 65_536) catch {
+            e => {
+                if !(e.kind is .NotFound) { log("could not read the note of ${p.name}: ${e.kind}") }
+                continue
+            }
+        }
+        out.push(core.plugin_note(p.name, std.text.from_utf8_lossy(text)))
+    }
+    out
+}
+
+priv fn Daemon.request(d: Daemon, chat: u64, prompt: str, session: str) -> core.TurnRequest needs { std.sys.Fs, std.sys.Stdio } {
     let manifests: Vec<core.Manifest> = []
     for p in d.plugins { manifests.push(p.manifest.clone()) }
     let c = d.state.chats[chat]
-    let system = core.system_prompt(d.home, d.bbot, core.describe_tools(manifests))
+    let at = d.place(chat)
+    let to = if at.chat == d.config.owner && at.thread is .None { "" } else { "${at.chat}/${at.thread ?? 0}" }
+    let system = core.system_prompt(d.home, d.bbot, core.describe_tools(manifests), to, d.notes())
     let knows = session.is_empty() || c.told == core.prompt_mark(system)
     core.TurnRequest {
         engine: d.engine(chat)

@@ -141,6 +141,15 @@ priv fn call_tool(store: PluginStore, plugin: str, tool: str, input: str)
     print(reply.text)
 }
 
+/// Reads `CHAT/TOPIC`. Only a chat in which the owner has talked to bbot is a place to send to.
+priv fn known_chat(home: str, to: str) -> (i64, Option<i64>) needs { std.sys.Fs } fails { Failure } {
+    let state = load_state(home) catch { e => fail Failure { message: e.describe() } }
+    for c in state.chats {
+        if "${c.chat}/${c.thread}" == to { return (c.chat, if c.thread == 0 { .None } else { .Some(c.thread) }) }
+    }
+    fail Failure { message: "bbot has no chat $to. Leave out --to to write to the owner" }
+}
+
 priv fn send_owner(home: str, args: Vec<str>, telegram_api: str)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { Failure }
@@ -148,9 +157,16 @@ priv fn send_owner(home: str, args: Vec<str>, telegram_api: str)
     let config = open_config(home)?
     if config.owner == 0 { fail Failure { message: "no owner yet. Run `bbot setup`" } }
     let bot = Bot.new(config.token, telegram_api)
-    let file = if arg(args, 1) == "--file" { arg(args, 2) } else { "" }
+    let file = ""
+    let to = ""
+    let next: u64 = 1
+    while arg(args, next) == "--file" || arg(args, next) == "--to" {
+        if arg(args, next) == "--file" { file = arg(args, next + 1) } else { to = arg(args, next + 1) }
+        next += 2
+    }
+    let (chat, thread) = if to.is_empty() { (config.owner, Option<i64>.None) } else { known_chat(home, to)? }
     let words: Vec<str> = []
-    for i in (if file.is_empty() { 1u64 } else { 3u64 })..args.len() { words.push(arg(args, i)) }
+    for i in next..args.len() { words.push(arg(args, i)) }
     let text = std.text.join(words, " ")
     if text.is_empty() && file.is_empty() { text = read_stdin()? }
     let messages: Vec<str> = if text.trim().is_empty() { [] } else { core.split_message(text) }
@@ -158,10 +174,10 @@ priv fn send_owner(home: str, args: Vec<str>, telegram_api: str)
         if !file.is_empty() {
             // A longer text follows the file as a message of its own.
             let fits = messages.len() == 1 && core.telegram_html_len(messages[0]) <= core.TELEGRAM_MAX_CAPTION_LEN
-            let _ = bot.send_file(config.owner, file, if fits { messages[0].clone() } else { "" })?
+            let _ = bot.send_file(chat, file, if fits { messages[0].clone() } else { "" }, .Some("HTML"), thread)?
             if fits { messages.clear() }
         }
-        for html in messages { let _ = bot.send(config.owner, html)? }
+        for html in messages { let _ = bot.send(chat, html, .Some("HTML"), thread)? }
     }
     if sent is .Err(e) { fail Failure { message: e.describe() } }
 }

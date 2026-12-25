@@ -49,3 +49,16 @@ test "only a voice note gets the name of one" {
         }
     }
 }
+
+test "the prompt says where to send in a topic, and nothing about it in the private chat" {
+    assert system_prompt("/h", "/b", "").contains("`/b send [--file PATH] TEXT`")
+    assert system_prompt("/h", "/b", "", "-100/7").contains("`/b send --to -100/7 [--file PATH] TEXT`")
+}
+
+test "a plugin's note is short, names its plugin and is left out when empty" {
+    assert plugin_note("memory", " \n ") == ""
+    let note = plugin_note("memory", "No emojis\n")
+    assert note == "\n\nFrom the plugin memory:\nNo emojis"
+    assert system_prompt("/h", "/b", "", "", note).ends_with(note)
+    assert plugin_note("p", "ñ".repeat(5_000)).len() < MAX_PLUGIN_NOTE + 40
+}

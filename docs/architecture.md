@@ -110,7 +110,8 @@ bbot setup                     write the config and pair the owner
 bbot doctor                    check config, engines, plugins and network
 bbot update [--check]          install the latest release; bbot rollback undoes it
 bbot call PLUGIN TOOL [JSON]   call a plugin tool
-bbot send [--file PATH] TEXT   message the owner; MP4 and MP3 arrive as videos and songs
+bbot send [--to CHAT/TOPIC] [--file PATH] TEXT
+                               message the owner; MP4 and MP3 arrive as videos and songs
 bbot plugin new|install|list|remove|rollback|config
 ```
 
