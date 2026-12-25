@@ -44,6 +44,8 @@ pub enum Repeat {
     Weekdays { mask: u8 }
     /// Shorter months use their last day.
     Monthly { day: i64 }
+    /// 29 February is the 28th in most years.
+    Yearly { month: std.time.Month, day: i64 }
 }
 
 /// When it starts, as the agent wrote it.
@@ -115,6 +117,11 @@ priv fn Repeat.next_day(r: Repeat, day: i64) -> i64 {
             let next = std.time.add_months(std.time.Date { year: date.year, month: date.month, day: 1 }, 1)
             day_in_month(next.year, next.month, wanted)
         }
+        .Yearly { month, day: wanted } => {
+            let year = std.time.civil_from_days(day).year
+            let here = day_in_month(year, month, wanted)
+            if here > day { here } else { day_in_month(year + 1, month, wanted) }
+        }
     }
 }
 
@@ -171,7 +178,7 @@ pub fn first_time(start: Start, repeat: Repeat, zone: Zone, now: i64) -> Moment 
         .Minutes { .. } => {}
         // "In 3 days, on weekdays" is about days, and so is what the agent gets back.
         .Days { .. } => first = .OnWall(match first { .Instant { unix } => zone.wall(unix), .OnWall { wall } => wall })
-        .Weekdays { .. } | .Monthly { .. } => {
+        .Weekdays { .. } | .Monthly { .. } | .Yearly { .. } => {
             let wall = match first { .Instant { unix } => zone.wall(unix), .OnWall { wall: same } => same }
             first = .OnWall(Wall { day: repeat.next_day(wall.day - 1), minute: wall.minute })
         }

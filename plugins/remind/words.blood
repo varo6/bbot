@@ -3,7 +3,7 @@
 namespace remind
 
 pub const WHEN_HELP: str = "Write it in the owner's local time, without a zone: \"09:00\", \"tomorrow 09:00\", \"fri 09:00\" or \"2027-01-31 09:00\". Or as a wait: \"in 20 minutes\", \"in 2 hours\", \"in 3 days\""
-pub const REPEAT_HELP: str = "Use \"30 minutes\", \"2 hours\", \"3 days\", \"2 weeks\", \"daily\", \"weekdays\", \"mon,wed,fri\" or \"monthly 15\". Leave it out for something that happens once"
+pub const REPEAT_HELP: str = "Use \"30 minutes\", \"2 hours\", \"3 days\", \"2 weeks\", \"daily\", \"weekdays\", \"mon,wed,fri\", \"monthly 15\" or \"yearly 03-15\". Leave it out for something that happens once"
 
 /// Keeps every sum far from overflow. The longest is a thousand weeks.
 priv const MAX_COUNT: u64 = 1_000
@@ -132,6 +132,11 @@ priv fn read_repeat(words: [str]) -> Option<Repeat> {
         let day = small_number(rest[1], 2)?
         return if day >= 1 && day <= 31 { .Some(.Monthly(day)) } else { .None }
     }
+    if rest.len() == 2 && rest[0] == "yearly" {
+        // Read in a leap year, so that 29 February is a day.
+        let date = std.time.civil_from_days(read_date("2028-${rest[1]}")?)
+        return .Some(.Yearly { month: date.month, day: date.day.to_i64() })
+    }
     if rest.len() == 1 {
         match rest[0] {
             "once" | "none" => return .Some(.Once)
@@ -183,6 +188,7 @@ pub fn write_repeat(repeat: Repeat) -> str {
         .Days { n } => if n % 7 == 0 { "${n / 7} weeks" } else { "$n days" }
         .Weekdays { mask } => day_list(mask, ",")
         .Monthly { day } => "monthly $day"
+        .Yearly { month, day } => "yearly ${two_digits(month.to_i64())}-${two_digits(day)}"
     }
 }
 
@@ -198,6 +204,7 @@ pub fn say_repeat(repeat: Repeat) -> str {
         .Once => "once"
         .Weekdays { mask } => "every ${day_list(mask, ", ")}"
         .Monthly { day } => if day > 28 { "monthly on day $day, or the last day of a shorter month" } else { "monthly on day $day" }
+        .Yearly { month, day } => "every year on $day ${MONTHS[month.to_u64() - 1]}"
         _ => {
             let text = write_repeat(repeat)
             // "1 days" reads badly, and it is the most common one.

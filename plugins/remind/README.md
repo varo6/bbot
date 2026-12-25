@@ -6,6 +6,7 @@ Reminders and scheduled work for bbot. Say it in your own words, in any language
 - "Recuérdame cada lunes y jueves a las 20:00 que saque la basura."
 - "In 20 minutes, tell me to take the pizza out."
 - "Every weekday at 8, summarise my unread mail."
+- "Laura's birthday is on 15 March, remind me every year."
 - "What do I have pending?" and "Move the call to ten."
 
 There are two kinds. A **reminder** sends you a text. A **task** starts the agent with your instruction, and you get the result. The agent answers with the exact time it set, such as "Fri 1 Jan 2027, 09:00 CET, in 7 days".
@@ -38,13 +39,13 @@ Many servers run in UTC, so set it. Without it every answer says which zone was 
 | `09:00` (the next one) | nothing: once |
 | `tomorrow 09:00`, `fri 09:00` | `30 minutes`, `2 hours`, `3 days`, `2 weeks` |
 | `2027-01-31 09:00` | `daily`, `weekdays`, `mon,wed,fri` |
-| `in 20 minutes`, `in 3 days` | `monthly 15` |
+| `in 20 minutes`, `in 3 days` | `monthly 15`, `yearly 03-15` |
 
 ## How it counts
 
 - **Clock changes.** 09:00 stays at 09:00. A time that does not exist that day comes as much later as the clocks moved: 02:30 becomes 03:30. A time that happens twice counts the first time.
 - **Minutes and hours** are time that passes, so "every 12 hours" moves by an hour on the clock when the clocks change. Use `daily` to stay on the clock.
-- **`monthly 31`** comes on the last day of a shorter month.
+- **`monthly 31`** comes on the last day of a shorter month, and `yearly 02-29` on 28 February when there is no 29.
 - **After the server was off**, what was missed still comes, marked as late. All the missed times of something that repeats come as one.
 
 ## What you can count on
@@ -59,5 +60,5 @@ Many servers run in UTC, so set it. Without it every answer says which zone was 
 - One task starts per tick. When several are due, the others start on the next ticks.
 - A task goes to your private chat with bbot and joins the conversation there. If an agent is working, it waits for its turn. `/stop` and `/new` drop what is waiting. bbot takes 16 waiting messages and refuses more, tasks included, and says so.
 - 200 pending at most, 2,000 bytes of text each. A task repeats every 5 minutes at the most often.
-- No yearly repetition and no end date.
+- No end date.
 - The server needs time zone data (`tzdata`) for any zone but UTC.

@@ -5,16 +5,16 @@ test "what agents may write" {
         ("30 minutes", "30 minutes"), ("every 90m", "90 minutes"), ("120 min", "2 hours"), ("every hour", "1 hours")
         ("every day", "1 days"), ("daily", "1 days"), ("weekly", "1 weeks"), ("every 2 weeks", "2 weeks")
         ("weekdays", "Mon,Tue,Wed,Thu,Fri"), ("Mon, Wed and Friday", "Mon,Wed,Fri"), ("every sunday", "Sun"), ("sat sun", "Sat,Sun")
-        ("monthly 31", "monthly 31"), ("Monthly on 1", "monthly 1"), ("once", ""), ("", "")
+        ("monthly 31", "monthly 31"), ("Monthly on 1", "monthly 1"), ("every yearly 03-15", "yearly 03-15"), ("yearly 02-29", "yearly 02-29"), ("once", ""), ("", "")
     ] {
         std.test.assert_eq(text, write_repeat(parse_repeat(text)?), want)
     }
 }
 
 test "what is refused says what to write" {
-    for text in ["monthly", "monthly 32", "0 minutes", "1001 days", "every", "yearly", "mo", "* * * * *", "2 months", "99999999999999999999 days"] {
+    for text in ["monthly", "monthly 32", "0 minutes", "1001 days", "every", "yearly", "yearly 02-30", "yearly 13-01", "yearly 3-15", "yearly 2027-03-15", "mo", "* * * * *", "2 months", "99999999999999999999 days"] {
         let read = try parse_repeat(text)
-        assert read is .Err(e) && e.message.contains("monthly 15")
+        assert read is .Err(e) && e.message.contains("yearly 03-15")
     }
     for text in ["9am", "24:00", "09:60", "9:5", "tomorrow", "2027-02-30 09:00", "09:00 fri", "2027-01-31 09:00 CET", "2027-01-31T09:00:00Z", "in 0 minutes", "-1:00", "1969-12-31 09:00"] {
         let read = try parse_start(text)
@@ -25,7 +25,7 @@ test "what is refused says what to write" {
 test "a repetition in words" {
     for (text, want) in [
         ("daily", "every day"), ("1 hour", "every hour"), ("90 minutes", "every 90 minutes"), ("2 weeks", "every 2 weeks")
-        ("mon,fri", "every Mon, Fri"), ("monthly 3", "monthly on day 3"), ("monthly 30", "monthly on day 30, or the last day of a shorter month")
+        ("mon,fri", "every Mon, Fri"), ("yearly 03-05", "every year on 5 Mar"), ("yearly 02-29", "every year on 29 Feb"), ("monthly 3", "monthly on day 3"), ("monthly 30", "monthly on day 30, or the last day of a shorter month")
     ] {
         std.test.assert_eq(text, say_repeat(parse_repeat(text)?), want)
     }
@@ -44,10 +44,10 @@ test "what is saved reads back" {
 }
 
 test "no reader traps on arbitrary bytes" {
-    let words = ["in", "every", "mon", "monthly", "20", "minutes", "2027-01-31", "09:00", ":", "t", "-", "@", "é"]
+    let words = ["in", "every", "mon", "monthly", "yearly", "02-29", "20", "minutes", "2027-01-31", "09:00", ":", "t", "-", "@", "é"]
     verify.property(seed: 32, trials: 1_000) { mut t =>
         let text = std.text.from_utf8_lossy(t.bytes(40))
-        for _ in 0..t.pick(4) { text = "$text ${words[t.pick(13)]}" }
+        for _ in 0..t.pick(4) { text = "$text ${words[t.pick(15)]}" }
         let _ = try parse_start(text)
         let _ = try parse_start(text.trim())
         let _ = try parse_repeat(text)
