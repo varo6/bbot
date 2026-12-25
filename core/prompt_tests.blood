@@ -80,3 +80,7 @@ test "the rest of a turn is recognized as one" {
     // Also with what waited after it.
     assert is_rest_prompt("${rest_prompt("x")}\n\nand the news") && !is_rest_prompt("look at my mail")
 }
+
+test "an agent without plugins knows what each ready one does" {
+    for p in ready_plugins() { assert starter_note().contains("\n- ${p.name}: ${p.description}") }
+}

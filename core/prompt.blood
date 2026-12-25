@@ -39,10 +39,12 @@ pub fn plugin_note(plugin: str, text: str) -> str {
 }
 
 /// Takes the place of the notes of plugins while there is none. The agent did not see bbot's first
-/// message, so without this a plain "yes" to it would mean nothing.
+/// message, so without this a plain "yes" to it would mean nothing. By their names alone it would
+/// promise what the ready plugins do not do.
 pub fn starter_note() -> str {
-    let names = std.text.join(starter_plugins().map { p => p.name.clone() }, ", ")
-    "\n\nNo plugin is installed yet. The first message of bbot asked the owner whether to recommend some, or what they would like it to do. If they want suggestions, recommend $names with a few words on each, and install the ones they choose. If they describe something, use a ready one that does it, or else build the plugin."
+    let out = "\n\nNo plugin is installed yet. The first message of bbot asked the owner whether to recommend some, or what they would like it to do. If they want suggestions, recommend ${std.text.join(starter_plugins().map { p => p.name.clone() }, ", ")} and install the ones they choose. If they describe something, use a ready one only if it does just that, or else build the plugin. The ready ones do this and no more:"
+    for p in ready_plugins() { out.push("\n- ${p.name}: ${p.description}") }
+    out
 }
 
 /// Stands for a system prompt in the saved state.
