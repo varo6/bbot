@@ -2,7 +2,7 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
-## Next
+## 0.1.5
 
 - Videos and songs that the agent or a plugin sends play in the chat. Before, they arrived as files.
 - A short text sent with a file is its caption, and big files get more time to upload.
