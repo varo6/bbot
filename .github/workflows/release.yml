@@ -123,6 +123,7 @@ jobs:
       - name: Check, test, and lint
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood check
           blood test
           blood lint
