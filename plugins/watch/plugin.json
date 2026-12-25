@@ -1,7 +1,7 @@
 {
   "api": 1,
   "name": "watch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Watches this machine, its services and web addresses, and tells you when something goes wrong",
   "run": ["./watch"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o watch"],

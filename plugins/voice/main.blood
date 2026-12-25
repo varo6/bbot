@@ -5,9 +5,10 @@ namespace voice
 priv const WAIT_S: i64 = 10
 
 priv fn check_programs(limit: Limit) needs { std.sys.Process, std.sys.Clock } fails { sdk.Error } {
-    for (program, flag) in [("ffmpeg", "-version"), ("curl", "--version"), ("tar", "--version")] {
+    let last = if on_mac() { "whisper-cli" } else { "tar" }
+    for (program, flag) in [("ffmpeg", "-version"), ("curl", "--version"), (last, "--version")] {
         if !(run(limit, FFMPEG_MEMORY, program, [flag.clone()])? is .Ok) {
-            fail wrong("this plugin needs $program. On Ubuntu: sudo apt install $program")
+            fail wrong("this plugin needs $program. ${if on_mac() { "With Homebrew: brew install ffmpeg whisper.cpp" } else { "On Ubuntu: sudo apt install $program" }}")
         }
     }
 }

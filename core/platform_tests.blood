@@ -1,0 +1,33 @@
+namespace core
+
+test "each system asks for its own file, under names that do not change" {
+    // Every bbot up to 0.1.6 asks for this one.
+    assert release_asset(.Linux, .Some(.X86_64)) == .Some("bbot-linux-x86_64")
+    assert release_asset(.Linux, .Some(.Aarch64)) == .Some("bbot-linux-arm64")
+    assert release_asset(.MacOs, .Some(.Aarch64)) == .Some("bbot-macos-arm64")
+    for (os, cpu) in [(std.os.Os.MacOs, Option<std.os.CpuArch>.Some(.X86_64)), (.Linux, .None), (.Wasm, .Some(.X86_64))] {
+        assert release_asset(os, cpu) is .None
+    }
+}
+
+test "the commands are those of the system" {
+    assert start_command(.Linux) == "systemctl --user enable --now bbot"
+    assert restart_command(.Linux).starts_with("systemctl ")
+    assert start_command(.MacOs).starts_with("launchctl ") && restart_command(.MacOs).starts_with("launchctl ")
+}
+
+test "processes are found by the folder they work in" {
+    let listing = "p150\nfcwd\nn/\np7\nfcwd\nn/a/b\np8\nfcwd\nn/a/b/in side/café\np9\nfcwd\nn/a/bc\npx\nfcwd\nn/a/b\np10\nfcwd\n"
+    assert processes_in(listing, "/a/b") == [7, 8]
+    assert processes_in(listing, "/a/b/in side") == [8]
+    assert processes_in("", "/a").is_empty()
+}
+
+test "property: a listing of anything never traps, and only names processes that are in it" {
+    verify.property(seed: 31, trials: 500) { mut t =>
+        let text = std.text.from_utf8_lossy(t.bytes(200).view_of())
+        let found = processes_in("$text\np5\nn/r/x\n$text", "/r")
+        let _ = processes_in(text, text)
+        found.contains(5)
+    }
+}

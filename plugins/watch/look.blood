@@ -1,4 +1,5 @@
-/// Looks at the machine: `/proc`, `/sys`, `df`, `systemctl`, and the web addresses.
+/// Looks at the machine: `/proc`, `/sys`, `df`, `systemctl`, and the web addresses. On macOS the
+/// commands of `mac.blood` say what the first two say on Linux.
 namespace watch
 
 bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
@@ -11,8 +12,25 @@ priv fn read_line(path: str) -> str needs { std.sys.Fs } {
     text.trim()
 }
 
-pub fn read_boot(now: i64) -> Boot needs { std.sys.Fs } {
-    Boot { id: read_line("/proc/sys/kernel/random/boot_id"), at: now - (parse_uptime(read_line("/proc/uptime")) ?? 0) }
+priv fn on_mac() -> bool { std.os.target() is .MacOs }
+
+priv fn ask_mac(script: str) -> Job { Job { argv: ["sh", "-c", script.clone()], seconds: COMMAND_SECONDS } }
+
+priv fn read_vitals() -> Vitals needs { Host } {
+    if on_mac() { return parse_mac(run_all([ask_mac(MAC_VITALS)])[0].out, unix_now()) }
+    Vitals {
+        name: read_line("/proc/sys/kernel/hostname")
+        boot: read_line("/proc/sys/kernel/random/boot_id")
+        uptime: parse_uptime(read_line("/proc/uptime"))
+        memory: parse_memory(read_line("/proc/meminfo"))
+        load: parse_load(read_line("/proc/loadavg"))
+        cpus: count_cpus(read_line("/proc/stat"))
+    }
+}
+
+pub fn read_boot(now: i64) -> Boot needs { Host } {
+    let vitals = read_vitals()
+    Boot { id: vitals.boot, at: now - (vitals.uptime ?? 0) }
 }
 
 /// Whether systemd runs the machine, or the services of this user.
@@ -47,11 +65,12 @@ pub fn look(watches: [Watch]) -> Found needs { Host } {
     for w in watches {
         match w.target {
             // Only the machine's own disks: asking about one on the network can hang.
-            .Disks | .Disk => if !parts.any({ p => p.0 is .Disks }) { parts.push((.Disks, Job { argv: ["df", "-l", "-P", "-k", "-T"], seconds: COMMAND_SECONDS })) }
-            .Memory => found.memory = parse_memory(read_line("/proc/meminfo"))
+            .Disks | .Disk => if !parts.any({ p => p.0 is .Disks }) { parts.push((.Disks, if on_mac() { ask_mac(MAC_DISKS) } else { Job { argv: ["df", "-l", "-P", "-k", "-T"], seconds: COMMAND_SECONDS } })) }
+            .Memory => found.memory = read_vitals().memory
             .Load => {
-                found.load = parse_load(read_line("/proc/loadavg"))
-                found.cpus = count_cpus(read_line("/proc/stat"))
+                let vitals = read_vitals()
+                found.load = vitals.load
+                found.cpus = vitals.cpus
             }
             .Units => for user in [false, true] {
                 if has_manager(user) { parts.push((.Failed { user }, systemctl(user, ["--state=failed", "*"]))) }
@@ -87,7 +106,7 @@ priv fn page_job(q: Question) -> Job needs { std.sys.Process } {
 priv fn Found.take(mut f: Found, part: Part, done: Done) {
     match part {
         .Disks => {
-            let disks = parse_disks(done.out)
+            let disks = if on_mac() { parse_mac_disks(done.out) } else { parse_disks(done.out) }
             // One mount nobody may look at makes `df` fail after it told of all the others.
             f.disks = if !disks.is_empty() { .Ok(disks) } else { .Err(if done.fault.is_empty() { "df lists none" } else { done.fault.clone() }) }
         }
@@ -134,22 +153,25 @@ pub fn look_around() -> Machine needs { Host } {
     std.time.sleep(std.time.nanos(std.u64.saturating_sub(1_000_000_000, std.sys.Clock.now() - started)))
     let after = read_processes()
     let hundredths = (std.sys.Clock.now() - started) / 10_000_000
+    let vitals = read_vitals()
     Machine {
-        name: read_line("/proc/sys/kernel/hostname")
-        uptime: parse_uptime(read_line("/proc/uptime"))
+        name: vitals.name
+        uptime: vitals.uptime
         found
         temperature: read_temperature()
         usage: usage(before, after, hundredths)
     }
 }
 
-priv fn read_processes() -> Map<str, Process> needs { std.sys.Fs } {
+priv fn read_processes() -> Map<str, Process> needs { Host } {
+    if on_mac() { return parse_mac_processes(run_all([ask_mac(MAC_PROCESSES)])[0].out) }
+    let page_size = parse_page_size(read_bytes("/proc/self/smaps"))
     let out: Map<str, Process> = Map.new()
     for entry in (try std.sys.Fs.list("/proc")).ok() ?? [] {
         let first: [u8] = entry.name
         if first.len() == 0 || !std.text.is_ascii_digit(first[0]) { continue }
         // It may have ended meanwhile.
-        if parse_process(read_bytes("/proc/${entry.name}/stat")) is .Some(p) { let _ = out.insert(entry.name.clone(), p) }
+        if parse_process(read_bytes("/proc/${entry.name}/stat"), page_size) is .Some(p) { let _ = out.insert(entry.name.clone(), p) }
     }
     out
 }

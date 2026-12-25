@@ -56,17 +56,25 @@ priv fn fetch(name: str, max: u64) -> Vec<u8> needs { http.Client } fails { Wron
     answer.body
 }
 
+/// The program of a release that runs on this system, whose processor `uname -m` calls `machine`.
+pub fn engine_asset(os: std.os.Os, machine: str) -> Option<str> {
+    match (os, machine) {
+        (.Linux, "x86_64") => .Some("yt-dlp_linux")
+        (.Linux, "aarch64") | (.Linux, "arm64") => .Some("yt-dlp_linux_aarch64")
+        // One for both kinds of processor.
+        (.MacOs, _) => .Some("yt-dlp_macos")
+        _ => .None
+    }
+}
+
 /// Compares the copy with the latest release, and replaces it if there is a newer one that runs on
 /// this machine. Says whether it did. Only the worker calls this, so there is one at a time.
 pub fn refresh_engine(ctx: sdk.Context) -> bool needs { Host, http.Client } fails { Wrong } {
     let path = engine_path(ctx)?
     let notes = data_path(ctx, "yt-dlp.json")?
     let old = current_engine(ctx)?
-    let asset = match read_machine(ctx)? {
-        "x86_64" => "yt-dlp_linux"
-        "aarch64" | "arm64" => "yt-dlp_linux_aarch64"
-        other => fail wrong("there is no yt-dlp for this machine ($other)")
-    }
+    let machine = read_machine(ctx)?
+    let asset = engine_asset(std.os.target(), machine) ?? fail wrong("there is no yt-dlp for this machine ($machine)")
     let sha = find_sum(std.text.from_utf8_lossy(fetch(SUMS, MAX_SUMS)?), asset) ?? fail wrong("the latest release of yt-dlp has no checksum for $asset")
     if old is .Some(engine) && engine.sha == sha {
         save(notes, std.json.encode(Engine { checked: unix_now(), ..engine.clone() }))?

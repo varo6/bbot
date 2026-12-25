@@ -1,0 +1,9 @@
+namespace voice
+
+test "each processor gets its own engine" {
+    let .Some(pc) = engine(.Some(.X86_64)) else { assert false; return }
+    let .Some(arm) = engine(.Some(.Aarch64)) else { assert false; return }
+    assert pc.url.ends_with("ubuntu-x64.tar.gz") && arm.url.ends_with("ubuntu-arm64.tar.gz")
+    assert pc.sha256 != arm.sha256 && pc.file == arm.file
+    assert engine(.None) is .None
+}

@@ -22,9 +22,11 @@ priv fn install_fake_bin(path: str, script: Vec<u8>) needs { std.sys.Fs } fails 
     if w is .Err(e) { fail e }
 }
 
+priv fn own_file() -> str { own_asset() ?? "" }
+
 priv fn make_release_json(tag: str, notes: str, bin_url: str, sums_url: str) -> Vec<u8> {
     std.bytes.of_str(
-        "{\"tag_name\":\"${tag}\",\"body\":\"${notes}\",\"assets\":[{\"name\":\"bbot-linux-x86_64\",\"browser_download_url\":\"${bin_url}\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"${sums_url}\"}]}"
+        "{\"tag_name\":\"${tag}\",\"body\":\"${notes}\",\"assets\":[{\"name\":\"${own_file()}\",\"browser_download_url\":\"${bin_url}\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"${sums_url}\"}]}"
     )
 }
 
@@ -70,7 +72,7 @@ test "apply follows cross-host redirects, verifies sha256 and version, swaps and
 
         let v2_script = fake_bin_script("bbot 0.2.0")
         let v2_sha = core.sha256_hex(std.crypto.sha256(v2_script.view_of()))
-        let sums_body = std.bytes.of_str("${v2_sha}  bbot-linux-x86_64\n")
+        let sums_body = std.bytes.of_str("${v2_sha}  ${own_file()}\n")
 
         let gh_bin_url = "https://github.com/varo6/bbot/releases/download/v0.2.0/bbot-linux-x86_64"
         let cdn_bin_url = "https://objects.githubusercontent.com/github-production-release-asset/bbot-linux-x86_64"
@@ -142,7 +144,7 @@ test "apply failure on bad checksum leaves installed binary working" {
 
         let v2_script = fake_bin_script("bbot 0.2.0")
         let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
-        let sums_body = std.bytes.of_str("${wrong_sha}  bbot-linux-x86_64\n")
+        let sums_body = std.bytes.of_str("${wrong_sha}  ${own_file()}\n")
 
         let bin_url = "https://example.test/bbot-linux-x86_64"
         let sums_url = "https://example.test/SHA256SUMS"
@@ -178,7 +180,7 @@ test "apply failure on version mismatch or crashing binary leaves installed bina
         // Case 1: binary reports wrong version.
         let wrong_ver = fake_bin_script("bbot 0.9.9")
         let wrong_sha = core.sha256_hex(std.crypto.sha256(wrong_ver.view_of()))
-        let sums1 = std.bytes.of_str("${wrong_sha}  bbot-linux-x86_64\n")
+        let sums1 = std.bytes.of_str("${wrong_sha}  ${own_file()}\n")
         let bin_url = "https://example.test/bbot-linux-x86_64"
         let sums_url = "https://example.test/SHA256SUMS"
         let rel_json = make_release_json("v0.2.0", "", bin_url, sums_url)
@@ -198,7 +200,7 @@ test "apply failure on version mismatch or crashing binary leaves installed bina
         // Case 2: binary exits non-zero on `version`.
         let crash_bin = failing_bin_script()
         let crash_sha = core.sha256_hex(std.crypto.sha256(crash_bin.view_of()))
-        let sums2 = std.bytes.of_str("${crash_sha}  bbot-linux-x86_64\n")
+        let sums2 = std.bytes.of_str("${crash_sha}  ${own_file()}\n")
         let cfg2 = http.ClientStubConfig {
             routes: [
                 http.StubRoute { method: .Some(.Get), matcher: .Url { url: sums_url }, reply: .Ok { status: 200u16, body: sums2 } },
@@ -265,13 +267,13 @@ test "apply failure on HTTP error leaves installed binary working" {
 priv fn stub_release(tag: str, move script: Vec<u8>) -> (core.Release, http.ClientStubConfig) {
     let bin_url = "https://example.test/bbot-linux-x86_64"
     let sums_url = "https://example.test/SHA256SUMS"
-    let sums = std.bytes.of_str("${core.sha256_hex(std.crypto.sha256(script.view_of()))}  bbot-linux-x86_64\n")
+    let sums = std.bytes.of_str("${core.sha256_hex(std.crypto.sha256(script.view_of()))}  ${own_file()}\n")
     let release = core.Release {
         tag: tag.clone(),
         version: core.SemVer.parse(tag) ?? core.SemVer { major: 0, minor: 0, patch: 0 },
         notes: "",
         assets: [
-            core.ReleaseAsset { name: core.RELEASE_BINARY_ASSET, url: bin_url.clone() },
+            core.ReleaseAsset { name: own_file(), url: bin_url.clone() },
             core.ReleaseAsset { name: core.RELEASE_CHECKSUMS_ASSET, url: sums_url.clone() },
         ],
     }

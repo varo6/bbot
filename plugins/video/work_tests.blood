@@ -1,0 +1,5 @@
+namespace video
+
+test "the free space of a disk is read" {
+    provide { std.sys.Host } { assert free_space("/") < std.u64.MAX }
+}

@@ -705,13 +705,16 @@ test "a build that spoils its manifest is not installed" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let store = test_store(tmp.join("home")?)
         let _ = install_version(store, tmp, "demo", "v1")?
-        for spoil in ["rm plugin.json", "echo { > plugin.json", "sed -i s/demo/other/ plugin.json"] {
+        for spoil in ["rm plugin.json", "echo { > plugin.json", "sed -i.old s/demo/other/ plugin.json"] {
             let tried = try install_version(store, tmp, "demo", "v-${spoil.len()}", .{ build_json: "[\"sh\",\"-c\",\"${spoil}\"]" })
             assert tried is .Err(.Manifest { .. })
             assert ask(store, "demo")? == "v1"
         }
     }
 }
+
+/// Runs a program outside of the process group. macOS has no `setsid` and no `flock`, but it has Perl.
+priv const NEW_SESSION: str = "perl -MPOSIX -e 'setsid; exec @ARGV'"
 
 test "processes a build leaves behind are killed and do not hold up the install" {
     provide { std.sys.Host } {
@@ -721,10 +724,10 @@ test "processes a build leaves behind are killed and do not hold up the install"
         let held = tmp.join("held")?
         // Both hold the lock until they are gone. One stays in the process group and keeps the output
         // open, the other leaves the group.
-        let build = "exec 9>${held}; flock 9; sleep 60 & setsid sleep 60 & sleep 0.1"
+        let build = "exec 9>${held}; perl -e 'flock(STDIN, 2)' <&9; sleep 60 & ${NEW_SESSION} sleep 60 & sleep 0.1"
         let started = std.sys.Clock.now()
         let _ = install_version(store, tmp, "demo", "v1", .{ build_json: "[\"sh\",\"-c\",\"${build}\"]" })?
-        run_ok(["flock", "-w", "20", held, "true"])?
+        run_ok(["perl", "-e", "alarm 20; open(F, '>', shift) && flock(F, 2) or exit 1", held])?
         assert std.sys.Clock.now() - started < 20_000_000_000
     }
 }
@@ -753,7 +756,7 @@ test "an answer counts as soon as the plugin exits, whatever it leaves running o
         store.invoke_timeout_ns = 10_000_000_000
         let odd: Vec<(str, str)> = [
             ("background", "sleep 60 &"),
-            ("daemon", "setsid sleep 2 &"),
+            ("daemon", "${NEW_SESSION} sleep 2 &"),
             ("loud", "head -c 80000000 /dev/zero >&2"),
             ("deaf", "trap '' TERM; exec <&-"),
         ]
@@ -794,7 +797,7 @@ test "undo, settings and removal do not wait for a build" {
         scope {
             let t = fork { try builder.install(slow) }
             let failed: Option<str> = try {
-                run_ok(["timeout", "20", "cat", started])?
+                run_ok(["perl", "-e", "alarm 20; exec @ARGV", "cat", started])?
                 let _ = store.rollback("demo")?
                 store.config_set("demo", "k", "v")?
                 store.remove("gone")?
@@ -840,5 +843,25 @@ test "plugin builds do not see the owner's Blood store" {
     let vars = std.sys.EnvMap.from([("BLOOD_DB", "/somewhere"), ("LANG", "C")])?
     provide { std.sys.Env.Fixed(move vars) } {
         assert capture_host_env() == ["LANG=C"]
+    }
+}
+
+test "on Linux arm64 plugins are built for every processor, unless the owner chose one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-plug-cpu-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = test_store(tmp.join("home")?)
+        let is_arm = std.os.target() is .Linux && std.os.host_arch_raw() is .Some(.Aarch64)
+        let cases: Vec<(Vec<str>, str)> = [
+            (["PATH=/usr/bin:/bin"], if is_arm { "generic" } else { "" }),
+            (["PATH=/usr/bin:/bin", "BLOOD_CPU=own"], "own"),
+        ]
+        for (env, cpu) in cases {
+            store.base_env = env.clone()
+            match try install_version(store, tmp, "demo", "v1", .{ build_json: "[\"sh\",\"-c\",\"echo cpu=$$BLOOD_CPU.; exit 3\"]" }) {
+                .Err(.BuildFailed { output }) => assert output.ends_with("cpu=$cpu.")
+                other => std.test.fail_msg("expected BuildFailed, got ${other}")
+            }
+        }
     }
 }

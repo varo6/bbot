@@ -8,6 +8,8 @@ namespace video
 
 bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
 
+priv const LSOF_NS: u64 = 10_000_000_000
+
 pub fn trouble(path: str, e: std.sys.IoError) -> Wrong { wrong("$path could not be used: ${e.kind}") }
 
 pub fn data_path(ctx: sdk.Context, name: str) -> str fails { Wrong } {
@@ -72,6 +74,39 @@ pub fn job_folders(ctx: sdk.Context) -> Vec<u64> needs { std.sys.Fs } fails { Wr
     out
 }
 
+/// The processes that work in `root` or below it, in what `lsof -d cwd -Fpn` prints: a line `p` and
+/// the process, and lines with `n` and its folder.
+pub fn processes_in(listing: str, root: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let pid: Option<u64> = .None
+    for line in listing.lines() {
+        if line.starts_with("p") {
+            pid = (try std.num.parse_u64(line[1..])).ok()
+        } else if (line == "n$root" || line.starts_with("n$root/")) && pid is .Some(found) { out.push(found) }
+    }
+    out
+}
+
+priv fn find_workers(root: str) -> Vec<u64> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        // There is no /proc, and lsof is part of the system. It ends with 1 when it could not look at
+        // the processes of others. Without the variable it does not print names beyond ASCII as they are.
+        let ask = std.sys.command("/usr/sbin/lsof")
+        for word in ["-w", "-a", "-d", "cwd", "-Fpn"] { std.sys.arg(mut ask, word) }
+        std.sys.timeout(mut ask, LSOF_NS)
+        ask.env = .Some(["LC_ALL=en_US.UTF-8"])
+        let listed = (try std.sys.Process.run_status(ask)).ok()
+        return match listed { .Some(out) => processes_in(out.stdout, root), .None => [] }
+    }
+    let out: Vec<u64> = []
+    for entry in (try std.sys.Fs.list("/proc")).ok() ?? [] {
+        let pid = (try std.num.parse_u64(entry.name)).ok() ?? continue
+        let cwd = (try std.sys.Fs.read_link("/proc/$pid/cwd")).ok() ?? continue
+        if cwd == root || cwd.starts_with("$root/") { out.push(pid) }
+    }
+    out
+}
+
 /// Removes the folder of a job, after killing whatever still works in it: when a worker is killed,
 /// yt-dlp and ffmpeg go on without it.
 pub fn clear_folder(folder: str) needs { std.sys.Fs, std.sys.Process } {
@@ -79,10 +114,7 @@ pub fn clear_folder(folder: str) needs { std.sys.Fs, std.sys.Process } {
     // One can start another one while they are being listed, so look again until none is left.
     for _ in 0u64..5u64 {
         let found = false
-        for entry in (try std.sys.Fs.list("/proc")).ok() ?? [] {
-            let pid = (try std.num.parse_u64(entry.name)).ok() ?? continue
-            let cwd = (try std.sys.Fs.read_link("/proc/$pid/cwd")).ok() ?? continue
-            if cwd != root && !cwd.starts_with("$root/") { continue }
+        for pid in find_workers(root) {
             if (try std.sys.Process.kill(pid, std.sys.SIGKILL)) is .Ok(_) { found = true }
         }
         if !found { break }

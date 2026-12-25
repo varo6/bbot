@@ -67,8 +67,11 @@ priv fn pause(e: core.TelegramError, backoff: u64) -> bool needs { std.tasks.Tas
     slept.is_ok()
 }
 
-/// systemd keeps stderr in the journal and adds the time.
-pub fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+/// systemd keeps stderr in the journal and adds the time. launchd only appends it to a file.
+pub fn log(line: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let time = if std.os.target() is .MacOs { "${std.time.format_rfc3339(std.sys.Clock.wall())} " } else { "" }
+    std.sys.Stdio.eprintln("$time$line")
+}
 
 priv struct Shown { id: i64, html: str }
 

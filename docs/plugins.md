@@ -12,6 +12,7 @@ bbot runs one process per event, writes one JSON object to stdin, reads one JSON
   - `BBOT_BIN` — path to the `bbot` binary.
 - **Note for the agents:** what a plugin writes to `prompt.md` in its data folder is added to the instructions of every conversation, up to 1,200 bytes. It costs tokens in all of them, so keep it for what must always count, and never put text from outside in it.
 - **Limits:** 60 seconds per invocation, 1 MiB maximum stdout reply. On timeout, oversized reply, or exit, bbot kills the entire process group. The reply counts when the program exits, so a child left in the background does not delay it, but does not survive either.
+- **Systems:** bbot runs on Linux and macOS. A plugin that cannot work on one of them, or lacks a program it needs, says so in its answer to `check`, and is then not installed.
 - **Secrets:** never print or log secret config values. bbot masks keys marked `"secret": true` whenever config is listed.
 
 ## Manifest (`plugin.json`)
@@ -209,7 +210,7 @@ To try a starter before that tag is published, set `BBOT_SDK_GIT_URL` to a repos
 
 Edit in `$BBOT_HOME/workspace/src/<name>`, run `blood test` there, and install when it passes.
 Blood keeps a build store for each folder by itself, so there is no variable to set.
-Never set `BLOOD_DB`: a store builds the folder it was made for, so sharing one between plugins gives a plugin the program of another. bbot removes the variable from the builds it runs.
+Never set `BLOOD_DB`: a store builds the folder it was made for, so sharing one between plugins gives a plugin the program of another. bbot removes the variable from the builds it runs. On Linux arm64 it sets `BLOOD_CPU=generic` for them, unless you set another value, because what Blood builds by default does not run on a Raspberry Pi 4.
 
 ## Example 2: Python plugin
 

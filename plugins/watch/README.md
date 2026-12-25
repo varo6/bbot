@@ -54,6 +54,15 @@ There are no settings.
 - **It costs little.** With ten watches, a check every minute takes about 20 ms of CPU time.
 - **It never starts an agent**, and what a web page says is not shown to anybody.
 
+## On a Mac
+
+It watches disks, memory, load, restarts and web addresses, and `/server` shows the busiest processes. There are differences:
+
+- **Services are not watched.** Those of launchd do not say clearly whether they failed. A watch for a unit is refused, and `list` says that `units` is not being watched.
+- **There is no temperature.** macOS only tells it to root.
+- The disk of the system counts as `/`, with the use of the volume that holds your data. External disks are watched too, and images that cannot be written to are not.
+- Used memory is what Activity Monitor calls used. Swap is not shown, because it grows when needed.
+
 ## Limits
 
 - It cannot tell you that the machine is off, that bbot is not running or that the network is down until that is over. For that you need something outside this machine.

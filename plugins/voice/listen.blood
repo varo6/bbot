@@ -89,7 +89,7 @@ priv fn listen(places: Places, settings: Settings, dir: str, sound: str, known: 
     let language = if known.language.is_empty() { settings.language.clone() } else { known.language.clone() }
     let had = limit.left()
     // One candidate instead of five: a quarter faster, and no more mistakes in Spanish or English.
-    let ran = run(limit, WHISPER_MEMORY, std.path.join(places.engine(), "whisper-cli"), [
+    let ran = run(limit, WHISPER_MEMORY, places.whisper(), [
         "-m", places.file(settings.model), "-l", language, "-t", "4", "-bs", "1", "-bo", "1", "-np", "-oj", "-of", output.clone(), "-f", input,
     ])?
     match ran {

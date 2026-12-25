@@ -10,16 +10,21 @@ pub struct Asset {
     pub sha256: str
 }
 
-/// The programs that the whisper.cpp project built from release v1.9.5, commit
-/// d1be6fde11ac6e0407606b4e42fe72d34add8037. They choose the fastest code for the processor by
-/// themselves, and nothing has to be compiled on a small server.
-pub fn engine() -> Asset {
-    Asset {
-        file: "whisper-1.9.5.tar.gz",
-        url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-ubuntu-x64.tar.gz",
-        size: 10_364_195,
-        sha256: "a72becf15d7917f990f6313867a52638b82b7f9ef237fb0c980dac56a135781c",
+/// The programs that the whisper.cpp project built for Linux from release v1.9.5, commit
+/// d1be6fde11ac6e0407606b4e42fe72d34add8037, so nothing has to be compiled on a small server. The
+/// project builds none for macOS. There Homebrew has them.
+pub fn engine(cpu: Option<std.os.CpuArch>) -> Option<Asset> {
+    let (name, size, sha256) = match cpu {
+        .Some(.X86_64) => ("x64", 10_364_195u64, "a72becf15d7917f990f6313867a52638b82b7f9ef237fb0c980dac56a135781c")
+        .Some(.Aarch64) => ("arm64", 4_608_377u64, "6b95ebfc60447df48e70ef00a73bdc3f41679ed2d01ef465827206a2ff325149")
+        .None => return .None
     }
+    .Some(Asset {
+        file: "whisper-1.9.5.tar.gz",
+        url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-ubuntu-$name.tar.gz",
+        size,
+        sha256: sha256.clone(),
+    })
 }
 
 priv fn model_asset(file: str, size: u64, sha256: str) -> Asset {

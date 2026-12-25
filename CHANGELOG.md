@@ -4,6 +4,11 @@ Each section is published as the notes of its GitHub release and in the updates 
 
 ## Next
 
+- bbot runs on Macs with Apple silicon and macOS 15 or later, and on Linux arm64, such as a Raspberry Pi 4 or 5 with a 64-bit system. The installer and the updates choose the right program.
+- On a Mac, launchd keeps it running while you are logged in, and its log is in `~/.bbot/bbot.log`.
+- watch 0.2.0: disks, memory, load, processes, restarts and web pages on a Mac. Services are only watched on Linux. The memory of programs is right on arm64 systems with bigger pages.
+- voice 0.2.0: works on Linux arm64, and on a Mac with the whisper.cpp of Homebrew.
+- video 0.2.0: works on a Mac, and says before a download that the disk is full.
 - New plugin calendar: ask about your events and free time, see today and tomorrow with /calendar, and get a notice before each event. It is read-only and uses each calendar's private link.
 - memory 0.2.1: finds much more, because the agent now also looks for words that mean the same. A document found by its title shows the piece that answers.
 

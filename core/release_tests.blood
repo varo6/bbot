@@ -89,7 +89,7 @@ test "github latest release JSON decodes tag, notes, and assets" {
     assert rel.tag == "v0.2.0"
     assert rel.version == SemVer { major: 0, minor: 2, patch: 0, pre: "" }
     assert rel.notes == "## 0.2.0\n- Added self-update"
-    assert rel.asset_url(RELEASE_BINARY_ASSET) == .Some("https://github.com/varo6/bbot/releases/download/v0.2.0/bbot-linux-x86_64")
+    assert rel.asset_url("bbot-linux-x86_64") == .Some("https://github.com/varo6/bbot/releases/download/v0.2.0/bbot-linux-x86_64")
     assert rel.asset_url(RELEASE_CHECKSUMS_ASSET) == .Some("https://github.com/varo6/bbot/releases/download/v0.2.0/SHA256SUMS")
     assert rel.asset_url("missing") == .None
 

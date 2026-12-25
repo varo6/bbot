@@ -26,8 +26,9 @@ priv fn environment(folder: str) -> Vec<str> needs { std.sys.Env } {
 
 /// Fails when a program that every download needs is not there.
 pub fn check_programs() needs { std.sys.Env, std.sys.Fs } fails { Wrong } {
+    let how = if std.os.target() is .MacOs { "`brew install ffmpeg`" } else { "`sudo apt install ffmpeg`, or as your system does," }
     for program in ["ffmpeg", "ffprobe"] {
-        if std.sys.which(program, .AllowScripts) is .None { fail wrong("$program is missing on this machine. Install it with `sudo apt install ffmpeg`, or as your system does, and try again") }
+        if std.sys.which(program, .AllowScripts) is .None { fail wrong("$program is missing on this machine. Install it with $how and try again") }
     }
 }
 

@@ -81,7 +81,9 @@ loginctl enable-linger
 <summary><b>What you need</b></summary>
 <br>
 
-- Linux x86-64 with glibc 2.35 or later and a processor with AVX2.
+- One of these:
+  - Linux on x86-64 or arm64, with glibc 2.35 or later. On x86-64, a processor with AVX2.
+  - A Mac with Apple silicon and macOS 15 or later. The service is a launchd agent there: instead of step 3, use the command that the installer and `bbot setup` print.
 - At least one of `claude`, `codex` or `agy`, installed and signed in.
 - A bot token from [@BotFather](https://t.me/BotFather).
 - For the plugins below, and to let it write its own in Blood: [Blood](https://github.com/anomalyco/blood) 0.0.23 and clang 16 or later, both on your `PATH` when you run the installer. Plugins in other languages do not need them.
@@ -175,7 +177,8 @@ If you give `bbot setup --channel ID` a channel where the bot is an administrato
 
 ## Limits
 
-- Linux x86-64 only.
+- Linux and Macs with Apple silicon only.
+- On a Mac, bbot runs only while you are logged in and the Mac is awake.
 - Antigravity is supported from its documented output format, but has not been tried with a signed-in account yet.
 - HTTPS uses Blood's own TLS, which has not had an independent audit.
 - One owner per bot.

@@ -41,7 +41,7 @@ pub fn setup(home: str, bbot: str, args: Vec<str>, telegram_api: str)
 
     save_config(home, config) catch { e => fail Failure { message: "$e" } }
     prepare_workspace(home, bbot) catch { e => fail Failure { message: "$e" } }
-    print("Saved. Start bbot with `systemctl --user enable --now bbot`, or `bbot run` to try it in this terminal.")
+    print("Saved. Start bbot with `${core.start_command(std.os.target())}`, or `bbot run` to try it in this terminal.")
 }
 
 /// Waits for the person at this terminal to send a code from their Telegram account. Only they can
@@ -74,9 +74,17 @@ priv fn pair(bot: Bot, username: str) -> i64
     fail Failure { message: "nobody pressed Start. Run `bbot setup` again" }
 }
 
+/// Whether `tool` can be used. A Mac has a clang on PATH that only offers to install the real one.
+priv fn has_tool(tool: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.which(tool, .AllowScripts) is .None { return false }
+    if tool != "clang" || !(std.os.target() is .MacOs) { return true }
+    let asked = (try std.sys.Process.run_status(std.sys.argv_command(["xcode-select", "-p"]))).ok()
+    asked is .Some(out) && out.status is .Code { code: 0 }
+}
+
 /// Prints one line per check and fails if any of them did.
 pub fn doctor(store: PluginStore, telegram_api: str)
-    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Failure }
 {
     let bad: u64 = 0
@@ -112,7 +120,7 @@ pub fn doctor(store: PluginStore, telegram_api: str)
         bad += 1
     }
     for tool in ["blood", "clang"] {
-        if std.sys.which(tool, .AllowScripts) is .None { print("- $tool is not on PATH: plugins written in Blood cannot be built") }
+        if !has_tool(tool) { print("- $tool is not on PATH: plugins written in Blood cannot be built") }
     }
     let plugins = try store.survey()
     match plugins {

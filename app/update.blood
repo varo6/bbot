@@ -143,6 +143,11 @@ priv fn has_sha(path: str, sha: str) -> bool needs { std.sys.Fs } {
     core.sha256_hex(std.crypto.sha256(bytes.view_of())) == sha
 }
 
+/// The file of a release that runs on this machine.
+priv fn own_asset() -> str fails { UpdateError } {
+    core.release_asset(std.os.target(), std.os.host_arch_raw()) ?? fail .MissingAsset { name: "program for this kind of machine" }
+}
+
 /// Checks GitHub for the latest `bbot` release and compares it with `current_version`.
 pub fn check(
     current_version: str = core.VERSION,
@@ -162,8 +167,9 @@ pub fn check(
 /// Downloads, SHA-256 verifies, version-checks, and atomically installs `release` over `installed_path`.
 /// Keeps the prior binary at `<installed_path>.previous`. Any failure leaves `installed_path` untouched.
 pub fn apply(installed_path: str, release: core.Release) -> UpdateResult needs { http.Client, std.sys.Fs, std.sys.Process } fails { UpdateError } {
-    let .Some(bin_url) = release.asset_url(core.RELEASE_BINARY_ASSET) else {
-        fail .MissingAsset { name: core.RELEASE_BINARY_ASSET }
+    let asset = own_asset()?
+    let .Some(bin_url) = release.asset_url(asset) else {
+        fail .MissingAsset { name: asset }
     }
     let .Some(sums_url) = release.asset_url(core.RELEASE_CHECKSUMS_ASSET) else {
         fail .MissingAsset { name: core.RELEASE_CHECKSUMS_ASSET }
@@ -173,8 +179,8 @@ pub fn apply(installed_path: str, release: core.Release) -> UpdateResult needs {
     let entries = try { core.parse_checksums(sums_bytes.view_of())? } catch {
         e => fail .Parse { detail: describe_release_error(e) }
     }
-    let .Some(expected_sha) = core.lookup_checksum(entries, core.RELEASE_BINARY_ASSET) else {
-        fail .MissingAsset { name: core.RELEASE_BINARY_ASSET }
+    let .Some(expected_sha) = core.lookup_checksum(entries, asset) else {
+        fail .MissingAsset { name: asset }
     }
 
     let bin_bytes = fetch_bytes(bin_url, MAX_BINARY_BYTES, "")?

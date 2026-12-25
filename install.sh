@@ -1,7 +1,8 @@
 #!/bin/sh
-# POSIX installer for bbot on Linux x86-64 (no root required).
+# POSIX installer for bbot on Linux and macOS (no root required).
 # Downloads the latest GitHub release, verifies SHA256SUMS, installs to
-# ~/.bbot/bin/bbot, links ~/.local/bin/bbot, and writes the systemd user unit.
+# ~/.bbot/bin/bbot, links ~/.local/bin/bbot, and writes the systemd user unit
+# or the launchd user agent.
 set -eu
 
 say() { printf '%s\n' "$*"; }
@@ -16,8 +17,10 @@ fi
 
 platform=$(uname -sm) || die "failed to detect platform"
 case "$platform" in
-  "Linux x86_64") ;;
-  *) die "unsupported platform '$platform' (bbot requires Linux x86_64)" ;;
+  "Linux x86_64") ASSET_NAME="bbot-linux-x86_64" ;;
+  "Linux aarch64") ASSET_NAME="bbot-linux-arm64" ;;
+  "Darwin arm64") ASSET_NAME="bbot-macos-arm64" ;;
+  *) die "unsupported platform '$platform' (bbot runs on Linux x86_64 and aarch64, and on macOS arm64)" ;;
 esac
 
 command -v curl >/dev/null 2>&1 || die "curl is required"
@@ -33,13 +36,15 @@ BBOT_REPO=${BBOT_REPO:-varo6/bbot}
 BBOT_API_URL=${BBOT_API_URL:-"https://api.github.com/repos/${BBOT_REPO}/releases/latest"}
 BBOT_HOME=${BBOT_HOME:-"$HOME/.bbot"}
 LOCAL_BIN="$HOME/.local/bin"
-UNIT_DIR="$HOME/.config/systemd/user"
-ASSET_NAME="bbot-linux-x86_64"
+case "$platform" in
+  Darwin*) SERVICE_FILE="$HOME/Library/LaunchAgents/bbot.plist" ;;
+  *) SERVICE_FILE="$HOME/.config/systemd/user/bbot.service" ;;
+esac
 SUMS_NAME="SHA256SUMS"
 
 stage_bin="$BBOT_HOME/bin/bbot.new.$$"
 stage_link="$LOCAL_BIN/bbot.new.$$"
-stage_unit="$UNIT_DIR/bbot.service.new.$$"
+stage_unit="$SERVICE_FILE.new.$$"
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bbot-install.XXXXXX") || die "failed to create temp directory"
 cleanup() {
@@ -164,7 +169,7 @@ if [ "$actual_sha" != "$expected_sha" ]; then
 fi
 say "Verified SHA-256: $actual_sha"
 
-mkdir -p "$BBOT_HOME/bin" "$LOCAL_BIN" "$UNIT_DIR"
+mkdir -p "$BBOT_HOME/bin" "$LOCAL_BIN" "${SERVICE_FILE%/*}"
 # Conversations and settings are the owner's alone.
 chmod 700 "$BBOT_HOME"
 
@@ -189,18 +194,19 @@ rm -f "$stage_link"
 ln -s "$BBOT_HOME/bin/bbot" "$stage_link"
 mv -f "$stage_link" "$LOCAL_BIN/bbot"
 
-# Write the systemd user unit without starting or enabling it yet (setup writes config first).
-if [ "$BBOT_HOME" = "$HOME/.bbot" ]; then
-  unit_home="%h/.bbot"
-else
-  unit_home="$BBOT_HOME"
-fi
+# The service is written but not started yet: setup writes the config first. It does not read the
+# shell's startup files, so it gets the PATH of this moment: agents may live wherever npm, nvm and
+# others put them.
+write_systemd_unit() {
+  if [ "$BBOT_HOME" = "$HOME/.bbot" ]; then
+    unit_home="%h/.bbot"
+  else
+    unit_home="$BBOT_HOME"
+  fi
 
-# The service does not read the shell's startup files, so it gets the PATH of this moment: agents
-# may live wherever npm, nvm and others put them.
-unit_path=$(printf '%s' "${PATH:-}" | sed 's/[\\"]/\\&/g; s/%/%%/g')
+  unit_path=$(printf '%s' "${PATH:-}" | sed 's/[\\"]/\\&/g; s/%/%%/g')
 
-cat > "$stage_unit" <<EOF
+  cat > "$stage_unit" <<EOF
 [Unit]
 Description=bbot Telegram coding agent daemon
 After=network-online.target
@@ -217,13 +223,60 @@ Environment="PATH=%h/.local/bin:%h/.bun/bin:%h/.blood/bin:/usr/local/bin:/usr/bi
 [Install]
 WantedBy=default.target
 EOF
-mv -f "$stage_unit" "$UNIT_DIR/bbot.service"
+}
+
+xml_text() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
+
+write_launch_agent() {
+  agent_home=$(xml_text "$BBOT_HOME")
+  agent_path=$(xml_text "$HOME/.local/bin:$HOME/.bun/bin:$HOME/.blood/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}")
+  # launchd only appends to the log, and bbot keeps it short. It is made here to be private.
+  (umask 077 && : >> "$BBOT_HOME/bbot.log")
+
+  cat > "$stage_unit" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>bbot</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${agent_home}/bin/bbot</string>
+    <string>run</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BBOT_HOME</key>
+    <string>${agent_home}</string>
+    <key>PATH</key>
+    <string>${agent_path}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>3</integer>
+  <key>StandardErrorPath</key>
+  <string>${agent_home}/bbot.log</string>
+</dict>
+</plist>
+EOF
+  plutil -lint -s "$stage_unit" || die "could not write the launchd agent"
+}
+
+case "$platform" in
+  Darwin*) write_launch_agent ;;
+  *) write_systemd_unit ;;
+esac
+mv -f "$stage_unit" "$SERVICE_FILE"
 
 say ""
 say "Installed bbot $tag"
 say "  binary:  $BBOT_HOME/bin/bbot"
 say "  symlink: $LOCAL_BIN/bbot"
-say "  service: $UNIT_DIR/bbot.service"
+say "  service: $SERVICE_FILE"
 say ""
 say "Next steps:"
 n=1
@@ -237,7 +290,20 @@ case ":${PATH:-}:" in
 esac
 step "Pair your Telegram account:  bbot setup"
 step "Check that all is well:      bbot doctor"
-step "Start it, also after a restart and when you log out:"
-say "     systemctl --user daemon-reload"
-say "     systemctl --user enable --now bbot"
-say "     loginctl enable-linger"
+case "$platform" in
+  Darwin*)
+    if launchctl print "gui/$(id -u)/bbot" >/dev/null 2>&1; then
+      step "It is running. Start this version of it:"
+      say "     launchctl bootout gui/\$(id -u)/bbot"
+    else
+      step "Start it, now and each time you log in:"
+    fi
+    say "     launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/bbot.plist"
+    ;;
+  *)
+    step "Start it, also after a restart and when you log out:"
+    say "     systemctl --user daemon-reload"
+    say "     systemctl --user enable --now bbot"
+    say "     loginctl enable-linger"
+    ;;
+esac

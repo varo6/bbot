@@ -9,6 +9,8 @@ pub struct Places {
 }
 
 pub fn Places.engine(p: Places) -> str { std.path.join(p.data, "whisper-1.9.5") }
+/// The program that turns speech into text.
+pub fn Places.whisper(p: Places) -> str { if on_mac() { "whisper-cli" } else { std.path.join(p.engine(), "whisper-cli") } }
 pub fn Places.file(p: Places, asset: Asset) -> str { std.path.join(p.data, asset.file) }
 priv fn Places.part(p: Places, asset: Asset) -> str { "${p.file(asset)}.part" }
 
@@ -87,12 +89,16 @@ priv fn unpack(places: Places, archive: str, limit: Limit) needs { Machine } fai
             remove(archive)?
         }
         .TimedOut => {}
-        .Failed { reason, .. } => fail wrong("the speech engine does not start here: $reason. It needs a 64-bit PC with Linux, and on Ubuntu: sudo apt install libstdc++6 libgomp1")
+        .Failed { reason, .. } => fail wrong("the speech engine does not start here: $reason. On Ubuntu: sudo apt install libstdc++6 libgomp1")
     }
 }
 
 pub fn prepare(places: Places, model: Asset, limit: Limit) -> Prepared needs { Machine } fails { sdk.Error } {
-    let archive = engine()
+    if on_mac() {
+        // [check_programs] has seen the engine.
+        return if fetch(places, model, limit)? { .Ready } else { .Unfinished { done: size_of(places.part(model)), total: model.size } }
+    }
+    let archive = engine(std.os.host_arch_raw()) ?? fail wrong("the speech engine does not exist for the processor of this machine. There is one for x86-64 and one for arm64")
     if !exists(places.engine())? && fetch(places, archive, limit)? { unpack(places, places.file(archive), limit)? }
     let engine_ready = exists(places.engine())?
     if engine_ready && fetch(places, model, limit)? { return .Ready }

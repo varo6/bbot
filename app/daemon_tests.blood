@@ -284,6 +284,30 @@ test "the inbox forgets old files and leaves folders and new files" {
     }
 }
 
+test "a log that grew too long is emptied in place and the old lines are kept once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-log-")?
+        defer dir.close() ?? ()
+        let path = std.path.join(dir.path(), "bbot.log")
+        // Without one, as on Linux, nothing happens.
+        trim_log(path)
+        assert !std.sys.Fs.exists(path)?
+        std.sys.write_text(path, "short\n")?
+        // As launchd does, the file stays open to append to it.
+        let writer = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move writer)
+        trim_log(path)
+        assert std.sys.Fs.read_text(path)? == "short\n" && !std.sys.Fs.exists("$path.old")?
+        for _ in 0..2u64 {
+            std.sys.Fs.write_all(writer, "x".repeat(MAX_LOG_BYTES))?
+            trim_log(path)
+            assert std.sys.Fs.stat(path)?.len == 0 && std.sys.Fs.stat("$path.old")?.len >= MAX_LOG_BYTES
+            std.sys.Fs.write_all(writer, "new\n")?
+            assert std.sys.Fs.read_text(path)? == "new\n"
+        }
+    }
+}
+
 test "a slow Telegram does not hold up the agent" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
@@ -325,6 +349,8 @@ test "a turn whose conversation is gone goes on in a new one" {
     }
 }
 
+priv fn own_file() -> str { core.release_asset(std.os.target(), std.os.host_arch_raw()) ?? "" }
+
 /// A home with a config, and version 9 ready to install.
 priv fn ready_to_update(home: str) needs { http.ClientStubCtrl, std.sys.Fs } fails { std.sys.IoError } {
     save_config(home, Config { token: "1:T", owner: 42 })?
@@ -332,10 +358,10 @@ priv fn ready_to_update(home: str) needs { http.ClientStubCtrl, std.sys.Fs } fai
     let base = "https://github.com/varo6/bbot"
     http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
     http.ClientStubCtrl.on_get("/repos/varo6/bbot/releases/latest", 200, """
-{"tag_name":"v9.0.0","body":"","assets":[{"name":"bbot-linux-x86_64","browser_download_url":"$base/bin"},{"name":"SHA256SUMS","browser_download_url":"$base/sums"}]}
+{"tag_name":"v9.0.0","body":"","assets":[{"name":"${own_file()}","browser_download_url":"$base/bin"},{"name":"SHA256SUMS","browser_download_url":"$base/sums"}]}
 """)
     http.ClientStubCtrl.on_get("/varo6/bbot/bin", 200, script)
-    http.ClientStubCtrl.on_get("/varo6/bbot/sums", 200, "${core.sha256_hex(std.crypto.sha256(script))}  bbot-linux-x86_64\n")
+    http.ClientStubCtrl.on_get("/varo6/bbot/sums", 200, "${core.sha256_hex(std.crypto.sha256(script))}  ${own_file()}\n")
 }
 
 test "an old update button does not install what is not newer" {
@@ -343,7 +369,7 @@ test "an old update button does not install what is not newer" {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
         defer dir.close() ?? ()
         http.ClientStubCtrl.on_get("/repos/varo6/bbot/releases/latest", 200, """
-{"tag_name":"v${core.VERSION}","body":"","assets":[{"name":"bbot-linux-x86_64","browser_download_url":"https://github.com/varo6/bbot/bin"},{"name":"SHA256SUMS","browser_download_url":"https://github.com/varo6/bbot/sums"}]}
+{"tag_name":"v${core.VERSION}","body":"","assets":[{"name":"${own_file()}","browser_download_url":"https://github.com/varo6/bbot/bin"},{"name":"SHA256SUMS","browser_download_url":"https://github.com/varo6/bbot/sums"}]}
 """)
         let jobs = std.sync.Channel.unbounded<TaskJob>()
         let events = std.sync.Channel.unbounded<Event>()

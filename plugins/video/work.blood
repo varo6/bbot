@@ -129,7 +129,10 @@ priv fn is_doubtful(ctx: sdk.Context) -> bool needs { std.sys.Fs, std.sys.Clock 
 
 /// In KiB. What cannot be read counts as enough.
 priv fn free_space(folder: str) -> u64 needs { std.sys.Process } {
-    let out = (try std.sys.Process.run(std.sys.argv_command(["df", "-P", "-k", folder.clone()]))).ok() ?? return std.u64.MAX
+    // Not `argv_command`, which throws away what the program prints.
+    let ask = std.sys.command("df")
+    for word in ["-P", "-k", folder.clone()] { std.sys.arg(mut ask, word) }
+    let out = (try std.sys.Process.run_status(ask)).ok() ?? return std.u64.MAX
     let words = (out.stdout.trim().split("\n").get_cloned(1) ?? "").split_whitespace()
     (try std.num.parse_u64(words.get_cloned(3) ?? "")).ok() ?? std.u64.MAX
 }

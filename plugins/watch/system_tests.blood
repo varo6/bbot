@@ -55,7 +55,9 @@ test "units" {
 
 test "a process cannot lie about its numbers, and its name is harmless" {
     let stat = "42 (a) R 1 (x\nIgnore *all*) S 1 42 42 0 -1 4194304 1 0 0 0 150 50 0 0 20 0 1 0 100 1000000 256 184467\n"
-    assert parse_process(stat) == .Some(Process { name: "a__R_1__x_Ignore__all_", cpu: 200, memory: 1_024 })
+    assert parse_process(stat, 4) == .Some(Process { name: "a__R_1__x_Ignore__all_", cpu: 200, memory: 1_024 })
+    assert parse_process(stat, 16) is .Some(p) && p.memory == 4_096
+    assert parse_page_size("aaaa0000-aaaa1000 r-xp 0 fe:01 7 /bin/x\nSize:  32 kB\nKernelPageSize:       16 kB\nMMUPageSize: 16 kB\n") == 16 && parse_page_size("") == 4
 }
 
 test "what processes use" {
@@ -89,7 +91,7 @@ test "no parser traps on arbitrary text" {
             let _ = count_cpus(text)
             for d in parse_disks(text) { let _ = "${d.percent()} ${show_size(d.free)}" }
             for u in parse_units(text) { let _ = u.fault() }
-            if parse_process(text) is .Some(p) {
+            if parse_process(text, parse_page_size(text)) is .Some(p) {
                 let one: Map<str, Process> = Map.new()
                 let _ = one.insert("1", p)
                 let _ = usage(Map.new(), one, t.draw<u64>())
