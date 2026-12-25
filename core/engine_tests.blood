@@ -393,6 +393,7 @@ test "property: arbitrary bytes never trap any engine decoder" {
 test "property: chunk boundaries never change decoded events" {
     let claude_stream = std.bytes.of_str(std.text.join([
         "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}",
+        "  {\"type\":\"user\",\"tool_use_result\":\"huge payload split across chunks\"}",
         "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"file_path\":\"/a/café.txt\"}}]},\"parent_tool_use_id\":null}\r",
         "not valid json at all",
         "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"¡Hola!\"}},\"parent_tool_use_id\":null}",
