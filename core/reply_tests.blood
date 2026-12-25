@@ -114,3 +114,9 @@ test "command parsing never traps" {
         true
     }
 }
+
+test "an empty code block is not an answer" {
+    let r = Reply.new()
+    r.apply(.Message { text: "```\n```" })
+    assert r.parts(false) == ["<i>Done, with nothing to say.</i>"]
+}
