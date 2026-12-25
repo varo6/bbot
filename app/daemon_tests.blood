@@ -284,6 +284,26 @@ priv fn ready_to_update(home: str) needs { http.ClientStubCtrl, std.sys.Fs } fai
     http.ClientStubCtrl.on_get("/varo6/bbot/sums", 200, "${core.sha256_hex(std.crypto.sha256(script))}  bbot-linux-x86_64\n")
 }
 
+test "an old update button does not install what is not newer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        http.ClientStubCtrl.on_get("/repos/varo6/bbot/releases/latest", 200, """
+{"tag_name":"v${core.VERSION}","body":"","assets":[{"name":"bbot-linux-x86_64","browser_download_url":"https://github.com/varo6/bbot/bin"},{"name":"SHA256SUMS","browser_download_url":"https://github.com/varo6/bbot/sums"}]}
+""")
+        let jobs = std.sync.Channel.unbounded<TaskJob>()
+        let events = std.sync.Channel.unbounded<Event>()
+        let _ = jobs.send(.Update { at: Place { chat: 42, thread: .None } })
+        jobs.close()
+        work_tasks(Bot.new("1:T").quick(), PluginStore { home: dir.path() }, std.path.join(dir.path(), "bbot"), jobs, events)
+        let got = events.try_recv()
+        assert got is .Ok(.Checked { asked: .Some(_), .. })
+        assert http.ClientStubCtrl.request_count() == 1
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move events)
+    }
+}
+
 test "a restart waits for the plugins at work and starts no more" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?

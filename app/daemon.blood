@@ -305,9 +305,14 @@ priv fn work_tasks(bot: Bot, store: PluginStore, bbot: str, jobs: std.sync.Chann
                 let _ = events.send(.Checked { result, asked })
             }
             .Update { at } => {
+                let found = try app.update.check()
+                if found is .Ok(c) && !c.available {
+                    // The button of an old message, which must not bring an old version back.
+                    let _ = events.send(.Checked { result: found, asked: .Some(at) })
+                    continue
+                }
                 let result: Result<app.update.UpdateResult, app.update.UpdateError> = try {
-                    let found = app.update.check()?
-                    .Ok(app.update.apply(bbot, found.latest)?)
+                    .Ok(app.update.apply(bbot, found?.latest)?)
                 } catch { e => .Err(e) }
                 let _ = events.send(.Updated { result, at })
             }
