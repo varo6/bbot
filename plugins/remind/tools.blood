@@ -49,7 +49,7 @@ priv fn add_tool(ctx: sdk.Context, task: bool, input: sdk.Input) -> str needs { 
     let now = now_seconds()
     let start = parse_start(argument(input, "when")) catch { e => fail Wrong { message: "${e.message}. Now it is ${say_time(zone, now)}" } }
     if task && repeat is .Minutes { n } && n < SHORTEST_TASK {
-        fail Wrong { message: "a task can repeat every $SHORTEST_TASK minutes at most, because each time starts an agent" }
+        fail Wrong { message: "a task cannot repeat more often than every $SHORTEST_TASK minutes, because each time starts an agent" }
     }
     let at = first_time(start, repeat, zone, now)?
     let entry = change_book(ctx) { mut book => book.add(task, text, at, repeat)? }?
@@ -70,10 +70,7 @@ pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> str needs { st
     match name {
         "add_reminder" => add_tool(ctx, false, input)?
         "add_task" => add_tool(ctx, true, input)?
-        "list" => {
-            only_fields(input, [])?
-            list_for_agent(current_book(ctx)?, find_zone(ctx)?, now_seconds())
-        }
+        "list" => list_for_agent(current_book(ctx)?, find_zone(ctx)?, now_seconds())
         "remove" => {
             only_fields(input, ["id"])?
             remove_entry(ctx, read_id(argument(input, "id"))?)?
