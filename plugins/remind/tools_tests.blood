@@ -112,3 +112,31 @@ test "what the owner and the agent get when the time comes" {
     assert task_prompt(entry, job, madrid, NOW) == "[Scheduled task 7, which I set for Fri 25 Dec 2026, 10:31 CET. Do it now and give me the result.]\n\nResume mi correo"
     assert task_prompt(entry, job, madrid, NOW + 7_200).contains(" It is late: now it is Fri 25 Dec 2026, 12:31 CET. Do it now")
 }
+
+priv fn write_program(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o700u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(script).view_of())?
+}
+
+test "a reminder reaches bbot without passing through the list of processes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("remind-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let bbot = dir.join("bbot")?
+        let ctx = sdk.Context { bbot_bin: bbot.clone(), ..context() }
+        for (script, want) in [
+            ("#!/bin/sh\necho \"$$*\" > \"$$0.args\"\ncat > \"$$0.text\"\n", ""),
+            ("#!/bin/sh\necho 'no owner yet' >&2\nexit 1\n", "no owner yet"),
+            ("#!/bin/sh\ncat > /dev/null\nyes | head -c 300000\necho late >&2\nexit 3\n", "late"),
+        ] {
+            write_program(bbot, script)?
+            let said = try { send_message(ctx, "⏰ call the doctor")?; "" } catch { e => e.message }
+            assert said == want
+        }
+        assert std.sys.Fs.read_text("$bbot.args")?.trim() == "send"
+        assert std.sys.Fs.read_text("$bbot.text")? == "⏰ call the doctor"
+        std.sys.Fs.remove(bbot)?
+        assert (try send_message(ctx, "x")) is .Err(_)
+    }
+}

@@ -106,14 +106,24 @@ priv fn server_zone() -> Zone needs { std.sys.Fs } fails { Wrong } {
     Zone { name, rules, chosen: false }
 }
 
-/// Gives the owner a message and says whether Telegram took it.
+/// Gives the owner a message and says whether Telegram took it. The text goes through stdin: every user
+/// of the machine can read the arguments of a program.
 pub fn send_message(ctx: sdk.Context, text: str) needs { std.sys.Process } fails { Wrong } {
-    let cmd = std.sys.command(ctx.bbot_bin)
-    std.sys.arg(mut cmd, "send")
-    std.sys.arg(mut cmd, text)
-    cmd.timeout_ns = SEND_NS
-    try { let _ = std.sys.Process.run(cmd)? } catch {
-        std.sys.IoError { kind, .. } => fail Wrong { message: "${ctx.bbot_bin}: $kind" }
-        std.sys.Nonzero { output } => fail Wrong { message: clip(output.stderr.trim(), 200) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    // bbot kills the group of a plugin that takes too long, and this must not outlive it.
+    options.own_group = false
+    let bbot = std.sys.spawn_io(std.sys.argv_command([ctx.bbot_bin.clone(), "send"]), options) catch {
+        e => fail Wrong { message: "${ctx.bbot_bin}: ${e.kind}" }
     }
+    // A text is far smaller than a pipe, so this does not wait. If bbot ended first, it says why below.
+    let asked = try bbot.write_all(std.bytes.of_str(text).view_of())
+    bbot.close_stdin()
+    if !((try bbot.wait_within(SEND_NS)) is .Ok(.Some(_))) {
+        bbot.abort()
+        fail Wrong { message: "${ctx.bbot_bin} did not end in time" }
+    }
+    let output = bbot.close() catch { e => fail Wrong { message: "${ctx.bbot_bin}: ${e.kind}" } }
+    if !(output.status is .Code { code: 0 }) { fail Wrong { message: clip(output.stderr.trim(), 200) } }
+    if asked is .Err(e) { fail Wrong { message: "${ctx.bbot_bin} did not take the text: ${e.kind}" } }
 }
