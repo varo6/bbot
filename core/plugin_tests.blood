@@ -187,6 +187,16 @@ test "describe_tools emits one deterministic bbot call line per tool" {
     assert describe_tools([]) == ""
 }
 
+test "the tools always fit in one argument of a command line" {
+    let many = ""
+    for i in 0..300 { many.push("${if i == 0 { "" } else { "," }}{\"name\":\"t$i\",\"description\":\"a\\u0000b ${"\\\"".repeat(400)}\"}") }
+    let m = parse_manifest("{\"api\":1,\"name\":\"fat\",\"version\":\"1\",\"run\":[\"x\"],\"tools\":[$many]}")?
+    let block = describe_tools([m])
+    assert block.contains("bbot call fat t0 ") && block.contains("more tools do not fit here")
+    let inv = invocation(TurnRequest { engine: .Codex, prompt: "", system: system_prompt("/w", "/b", block), cwd: "" })
+    for a in inv.args { assert a.len() < 131_072 && !a.contains("\0") }
+}
+
 test "mask_config_entries masks secrets and undeclared keys" {
     let m = parse_manifest("""
 {"api":1,"name":"weather","version":"1","run":["./w"],"config":[
