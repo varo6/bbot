@@ -198,7 +198,8 @@ priv fn poll(bot: Bot, owner: i64, start: i64, inbox: str, events: std.sync.Chan
             .Ok(updates) => {
                 backoff = 1
                 for update in move updates {
-                    if update.update_id >= offset { offset = std.i64.saturating_add(update.update_id, 1) }
+                    // Also when it goes down: Telegram may count from another number after a quiet week.
+                    offset = std.i64.saturating_add(update.update_id, 1)
                     if update.sender_id != .Some(owner) { continue }
                     let file = fetch_attachment(bot, inbox, update)
                     let _ = events.send(.Incoming { update, file })
