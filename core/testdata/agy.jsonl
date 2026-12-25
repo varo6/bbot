@@ -1,0 +1,8 @@
+{"event":"init","init":{"conversation_id":"conv-agy-001","model":"gemini-4"}}
+{"event":"step_update","step_update":{"step_index":0,"step_type":"USER_INPUT","state":"DONE","text":"say hi"}}
+{"event":"step_update","step_update":{"step_index":1,"step_type":"THINKING","state":"DONE","text":"internal reasoning"}}
+{"event":"step_update","step_update":{"step_index":2,"step_type":"TOOL","state":"ACTIVE","tool_info":{"id":"call-1","name":"run_command","parameters":{"CommandLine":"echo hi"}}}}
+{"event":"step_update","step_update":{"step_index":2,"step_type":"TOOL","state":"DONE","tool_info":{"id":"call-1","name":"run_command","parameters":{"CommandLine":"echo hi"},"output":"hi\n"}}}
+{"event":"step_update","step_update":{"step_index":3,"step_type":"AGENT_RESPONSE","state":"ACTIVE","text_delta":"Hel"}}
+{"event":"step_update","step_update":{"step_index":3,"step_type":"AGENT_RESPONSE","state":"ACTIVE","text_delta":"lo"}}
+{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":50,"output_tokens":5}}}

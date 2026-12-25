@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"thread-codex-err"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata warning"}}
+{"type":"turn.started"}
+{"type":"error","message":"Model is not supported"}
+{"type":"turn.failed","error":{"message":"Model is not supported"}}

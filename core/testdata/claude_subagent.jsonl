@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","session_id":"sess-claude-sub"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu-parent","name":"Task","input":{"description":"Explore repo"}}]},"parent_tool_use_id":null,"session_id":"sess-claude-sub"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"SECRET SUBAGENT DELTA"}},"session_id":"sess-claude-sub","parent_tool_use_id":"toolu-parent"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu-child","name":"Read","input":{"file_path":"/workspace/secret.txt"}},{"type":"text","text":"SECRET SUBAGENT MESSAGE"}]},"parent_tool_use_id":"toolu-parent","session_id":"sess-claude-sub"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Top-level answer"}},"session_id":"sess-claude-sub","parent_tool_use_id":null}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Top-level answer"}]},"parent_tool_use_id":null,"session_id":"sess-claude-sub"}
+{"type":"result","subtype":"success","is_error":false,"session_id":"sess-claude-sub","result":"Top-level answer"}

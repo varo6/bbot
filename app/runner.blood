@@ -1,0 +1,357 @@
+/// Runs one agent turn as a child process in its own process group, streaming stdout lines into
+/// `core.Decoder` while draining stderr and enforcing cancellation and clean reaping.
+namespace app
+
+/// Maximum bytes kept from the tail of stderr for failure diagnostics.
+pub const STDERR_TAIL_BYTES: u64 = 4096
+
+/// Poll slice for checking external `CancelToken`s and flushing buffered stderr.
+priv const READ_POLL_SLICE_NS: u64 = 10_000_000
+
+/// Spawns `inv` in its own process group, writes `inv.stdin`, decodes stdout into `EngineEvent`s
+/// delivered to `on_event`, drains stderr without deadlocking, stops the whole process group when
+/// cancelled, and always reaps the child. Guarantees that every call ends with exactly one of
+/// `EngineEvent.Done` or `EngineEvent.Failed`.
+pub fn run_turn(
+    engine: core.Engine,
+    inv: core.Invocation,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: (move core.EngineEvent) -> (),
+) needs { std.sys.Process, std.tasks.Tasks } {
+    run_turn_bounded(engine, inv, cancel, core.DEFAULT_MAX_LINE_BYTES, on_event)
+}
+
+priv fn run_turn_bounded(
+    engine: core.Engine,
+    inv: core.Invocation,
+    cancel: Option<std.tasks.CancelToken>,
+    max_line_bytes: u64,
+    on_event: (move core.EngineEvent) -> (),
+) needs { std.sys.Process, std.tasks.Tasks } {
+    if is_cancelled(cancel) {
+        on_event(.Failed { message: "turn cancelled" })
+        return
+    }
+
+    let cmd = std.sys.command(inv.program)
+    for a in inv.args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !inv.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, inv.cwd)
+    }
+
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        e => .Err(e)
+    }
+    let child: std.sys.IoChild = match move spawned {
+        .Ok(c) => move c
+        .Err(e) => {
+            on_event(.Failed { message: format_spawn_error(inv.program, e) })
+            return
+        }
+    }
+
+    let dec = core.Decoder.with_max_line(engine, max_line_bytes)
+    let terminal_emitted = false
+    let cancelled = false
+    let io_err: Option<std.sys.IoError> = .None
+    let stderr_tail = std.bytes.Bytes.new()
+    let out_chunk = std.bytes.Bytes.new()
+    let err_chunk = std.bytes.Bytes.new()
+
+    // Write stdin, then close it so the agent sees EOF and starts responding.
+    // A child that exits early closes stdin and causes BrokenPipe; keep going so we still read
+    // its stdout/stderr and exit status for a useful error message.
+    if !inv.stdin.is_empty() {
+        let stdin_bytes = std.bytes.of_str(inv.stdin)
+        let write_res: Option<std.sys.IoError> = try {
+            child.write_all(stdin_bytes.view_of())?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        if write_res is .Some(e) {
+            if e.is_interrupted() && is_cancelled(cancel) {
+                cancelled = true
+            } else if !(e.kind is .BrokenPipe) {
+                io_err = .Some(e)
+            }
+        }
+    }
+    child.close_stdin()
+
+    // Stream stdout and drain stderr concurrently until stdout reaches EOF, cancellation, or error.
+    if !cancelled && io_err is .None {
+        loop {
+            if is_cancelled(cancel) {
+                cancelled = true
+                break
+            }
+            drain_stderr_nonblock(mut child, mut err_chunk, mut stderr_tail)
+            out_chunk.clear()
+            let step: Result<u64, std.sys.IoError> = try {
+                .Ok(child.read_stdout_within(mut out_chunk, READ_POLL_SLICE_NS)?)
+            } catch {
+                e => .Err(e)
+            }
+            match step {
+                .Ok(0) => break
+                .Ok(_) => {
+                    let evs = dec.decode_bytes(out_chunk.view_of())
+                    emit_events(move evs, mut terminal_emitted, on_event)
+                    if is_cancelled(cancel) {
+                        cancelled = true
+                        break
+                    }
+                }
+                .Err(e) => {
+                    if e.kind is .TimedOut {
+                        continue
+                    }
+                    if e.is_interrupted() && is_cancelled(cancel) {
+                        cancelled = true
+                        break
+                    }
+                    io_err = .Some(std.sys.io(e.kind, e.path.clone()))
+                    break
+                }
+            }
+        }
+    }
+
+    // Flush any final line without a trailing newline and finish draining stderr.
+    if !cancelled && io_err is .None {
+        let tail_evs = dec.finish_bytes()
+        emit_events(move tail_evs, mut terminal_emitted, on_event)
+        drain_stderr_until_eof(mut child, cancel, mut cancelled, mut err_chunk, mut stderr_tail)
+    }
+
+    // Always consume the linear IoChild: abort kills the entire process group and reaps.
+    if cancelled || is_cancelled(cancel) {
+        child.abort()
+        if !terminal_emitted {
+            on_event(.Failed { message: "turn cancelled" })
+        }
+        return
+    }
+    if io_err is .Some(e) {
+        child.abort()
+        if !terminal_emitted {
+            let tail = decode_tail(stderr_tail)
+            on_event(.Failed { message: format_io_error(inv.program, e, tail) })
+        }
+        return
+    }
+
+    // Wait for exit while remaining responsive to cancellation, then consume `child`.
+    let exit_opt: Option<std.sys.Exit> = loop {
+        if is_cancelled(cancel) {
+            cancelled = true
+            break .None
+        }
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            .Ok(child.wait_within(READ_POLL_SLICE_NS)?)
+        } catch {
+            e => .Err(e)
+        }
+        match waited {
+            .Ok(.Some(ex)) => break .Some(ex)
+            .Ok(.None) => continue
+            .Err(_) => break .None
+        }
+    }
+
+    if cancelled || is_cancelled(cancel) {
+        child.abort()
+        if !terminal_emitted {
+            on_event(.Failed { message: "turn cancelled" })
+        }
+        return
+    }
+
+    let final_exit: std.sys.Exit = try {
+        child.close_exit()?
+    } catch {
+        std.sys.IoError { .. } => exit_opt ?? .Unknown
+    }
+
+    if !terminal_emitted {
+        let tail = decode_tail(stderr_tail)
+        let saved_err = dec.last_error()
+        on_event(terminal_from_exit(inv.program, final_exit, saved_err, tail))
+    }
+}
+
+priv fn is_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() {
+        return true
+    }
+    if cancel is .Some(tok) {
+        return tok.is_cancelled()
+    }
+    false
+}
+
+priv fn emit_events(
+    move events: Vec<core.EngineEvent>,
+    mut terminal_emitted: bool,
+    on_event: (move core.EngineEvent) -> (),
+) {
+    // Drain FIFO without cloning (EngineEvent is move-only) by reversing and popping from the end.
+    events.reverse()
+    while (try events.pop()).ok() is .Some(ev) {
+        let is_term = ev is .Done | .Failed { .. }
+        if terminal_emitted && is_term {
+            continue
+        }
+        if is_term {
+            terminal_emitted = true
+        }
+        on_event(move ev)
+    }
+}
+
+priv fn drain_stderr_nonblock(
+    mut child: std.sys.IoChild,
+    mut scratch: std.bytes.Bytes,
+    mut tail: std.bytes.Bytes,
+) {
+    // Bounded burst so continuous stderr cannot starve stdout or exceed IoChild's capture limit.
+    for _ in 0u64..16u64 {
+        scratch.clear()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stderr_within(mut scratch, 0)?)
+        } catch {
+            e => .Err(e)
+        }
+        match step {
+            .Ok(0) => break
+            .Ok(_) => append_tail(mut tail, scratch.view_of(), STDERR_TAIL_BYTES)
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn drain_stderr_until_eof(
+    mut child: std.sys.IoChild,
+    cancel: Option<std.tasks.CancelToken>,
+    mut cancelled: bool,
+    mut scratch: std.bytes.Bytes,
+    mut tail: std.bytes.Bytes,
+) needs { std.tasks.Tasks } {
+    loop {
+        if is_cancelled(cancel) {
+            cancelled = true
+            break
+        }
+        scratch.clear()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stderr_within(mut scratch, READ_POLL_SLICE_NS)?)
+        } catch {
+            e => .Err(e)
+        }
+        match step {
+            .Ok(0) => break
+            .Ok(_) => append_tail(mut tail, scratch.view_of(), STDERR_TAIL_BYTES)
+            .Err(e) => {
+                if e.kind is .TimedOut {
+                    continue
+                }
+                if e.is_interrupted() && is_cancelled(cancel) {
+                    cancelled = true
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn append_tail(mut tail: std.bytes.Bytes, chunk: [u8], max_bytes: u64) {
+    if chunk.len == 0 || max_bytes == 0 {
+        return
+    }
+    if chunk.len >= max_bytes {
+        tail.clear()
+        tail.push_bytes(chunk[chunk.len - max_bytes..chunk.len])
+        return
+    }
+    let cur = tail.len()
+    if cur > max_bytes - chunk.len {
+        let keep = max_bytes - chunk.len
+        let drop = cur - keep
+        let prev = tail.view_of()
+        let next = std.bytes.Bytes.with_capacity(max_bytes)
+        next.push_bytes(prev[drop..cur])
+        next.push_bytes(chunk)
+        tail = move next
+    } else {
+        tail.push_bytes(chunk)
+    }
+}
+
+priv fn decode_tail(tail: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(tail.view_of()).trim()
+}
+
+priv fn format_spawn_error(program: str, err: std.sys.IoError) -> str {
+    match err.kind {
+        .NotFound => "binary not found: $program"
+        .Denied => "permission denied running $program"
+        _ => "failed to start $program: ${err.kind.message()}"
+    }
+}
+
+priv fn format_io_error(program: str, err: std.sys.IoError, stderr_tail: str) -> str {
+    if !stderr_tail.is_empty() {
+        "$program i/o error (${err.kind.message()}): $stderr_tail"
+    } else {
+        "$program i/o error: ${err.kind.message()}"
+    }
+}
+
+priv fn terminal_from_exit(
+    program: str,
+    exit: std.sys.Exit,
+    saved_error: str,
+    stderr_tail: str,
+) -> core.EngineEvent {
+    match exit {
+        .Code { code: 0 } => {
+            if !saved_error.is_empty() {
+                .Failed { message: saved_error.clone() }
+            } else {
+                .Done
+            }
+        }
+        .Code { code } => {
+            if !saved_error.is_empty() {
+                .Failed { message: saved_error.clone() }
+            } else if !stderr_tail.is_empty() {
+                .Failed { message: "$program exited with status $code: $stderr_tail" }
+            } else {
+                .Failed { message: "$program exited with status $code" }
+            }
+        }
+        .Signal { number } => {
+            if !saved_error.is_empty() {
+                .Failed { message: saved_error.clone() }
+            } else if !stderr_tail.is_empty() {
+                .Failed { message: "$program killed by signal $number: $stderr_tail" }
+            } else {
+                .Failed { message: "$program killed by signal $number" }
+            }
+        }
+        .Unknown => {
+            if !saved_error.is_empty() {
+                .Failed { message: saved_error.clone() }
+            } else if !stderr_tail.is_empty() {
+                .Failed { message: "$program exited unexpectedly: $stderr_tail" }
+            } else {
+                .Failed { message: "$program exited unexpectedly" }
+            }
+        }
+    }
+}
