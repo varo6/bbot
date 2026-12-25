@@ -1,0 +1,34 @@
+/// One look at everything that is watched, and the message about it.
+namespace watch
+
+/// What is left of the 60 seconds of a tick, with room to write down how it went.
+priv const SEND_SECONDS: u64 = 30
+
+/// Fails only when it cannot work at all. bbot tells the owner that once.
+pub fn tick(ctx: sdk.Context) needs { Host } fails { Wrong, sdk.Error } {
+    // The last one is still at it.
+    let .Some(lock) = try_tick_lock(ctx)? else { return }
+    defer lock.release()
+    let before = load_book(ctx)?.open()?
+    let found = look(before)
+    let now = unix_now()
+    // The owner may have changed something while a slow address was asked.
+    let book = load_book(ctx)?
+    let watches = book.open()?
+    let looked: Vec<Watch> = []
+    for w in watches { if before.contains(w) { looked.push(w.clone()) } }
+
+    let state = load_state(ctx)?
+    state.advance(now, read_boot(now), watches, book, found, judge(looked, found, now))
+    state.seen = now
+    let text = state.message(now, watches, book)
+    if text.is_empty() { return save_state(ctx, state)? }
+    // The order of these steps is what keeps a message from being lost: see `alarm_model_tests.blood`.
+    state.trying(now, watches, book)
+    save_state(ctx, state)?
+    let sent = run_all([Job { argv: [ctx.bbot_bin.clone(), "send"], input: text, seconds: SEND_SECONDS }])
+    if sent[0].fault.is_empty() { state.heard(now, watches, book) } else { state.unsent = sent[0].fault.clone() }
+    save_state(ctx, state)?
+}
+
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }

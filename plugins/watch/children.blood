@@ -1,0 +1,90 @@
+/// Runs several programs at once, each with a time of its own.
+namespace watch
+
+pub struct Job {
+    pub argv: Vec<str>
+    pub input: str = ""
+    pub seconds: u64
+}
+
+/// What a program wrote, and how it ended.
+@derive(Eq, Show)
+pub struct Done {
+    pub out: str
+    /// Why the output may not be whole. Empty when the program ended well.
+    pub fault: str
+    /// Its time ran out.
+    pub late: bool = false
+}
+
+priv linear struct Child { process: std.sys.IoChild }
+
+priv const MAX_OUTPUT: u64 = 1_048_576
+priv const SECOND: u64 = 1_000_000_000
+/// For a program whose time ran out while others were waited for: what it wrote is still read.
+priv const LAST_LOOK: u64 = 20_000_000
+
+/// The results are in the order of the jobs. Those with the least time go first: a program that
+/// writes much stops until somebody reads it.
+pub fn run_all(jobs: [Job]) -> Vec<Done> needs { std.sys.Process, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let children: Vec<Result<Child, str>> = Vec.new_linear<Result<Child, str>>()
+    for job in jobs {
+        let options = std.sys.SpawnOptions.piped()
+        options.stderr = .Null
+        // The daemon kills the group of a plugin, and these must not outlive it.
+        options.own_group = false
+        match move try std.sys.spawn_io(std.sys.argv_command(job.argv), options) {
+            .Ok(process) => {
+                // What is asked is far smaller than a pipe, so this does not wait.
+                let asked = try process.write_all(std.bytes.of_str(job.input).view_of())
+                process.close_stdin()
+                if asked is .Err(e) {
+                    process.abort()
+                    children.push_linear(.Err("${job.argv[0]} did not listen: ${e.kind}"))
+                } else {
+                    children.push_linear(.Ok(Child { process }))
+                }
+            }
+            .Err(e) => children.push_linear(.Err(if e.kind is .NotFound { "${job.argv[0]} is not installed" } else { "${job.argv[0]} did not start: ${e.kind}" }))
+        }
+    }
+    let out: Vec<Done> = []
+    let i: u64 = 0
+    children.drain_with { move child =>
+        match move child {
+            .Ok(Child { process }) => {
+                out.push(finish(mut process, jobs[i], started))
+                process.abort()
+            }
+            .Err(why) => out.push(Done { out: "", fault: why })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn finish(mut child: std.sys.IoChild, job: Job, started: u64) -> Done needs { std.sys.Clock } {
+    let name = job.argv[0].clone()
+    let end = std.num.max<u64>(started + job.seconds * SECOND, std.sys.Clock.now() + LAST_LOOK)
+    let out = std.bytes.Bytes.new()
+    let late = false
+    let fault: str = loop {
+        let now = std.sys.Clock.now()
+        if now >= end {
+            late = true
+            break "$name did not answer in ${job.seconds} s"
+        }
+        if out.len() > MAX_OUTPUT { break "$name wrote too much" }
+        match try child.read_stdout_within(mut out, end - now) {
+            .Ok(0) => match try child.wait_within(end - now) {
+                .Ok(.Some(exit)) => break if exit == (.Code { code: 0 }) { "" } else { "$name failed" }
+                .Ok(.None) => {}
+                .Err(e) => break "$name failed: ${e.kind}"
+            }
+            .Ok(_) => {}
+            .Err(e) => if !(e.kind is .TimedOut) { break "$name failed: ${e.kind}" }
+        }
+    }
+    Done { out: std.text.from_utf8_lossy(out.view_of()), fault, late }
+}

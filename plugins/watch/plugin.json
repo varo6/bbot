@@ -1,0 +1,50 @@
+{
+  "api": 1,
+  "name": "watch",
+  "version": "0.1.0",
+  "description": "Watches this machine, its services and web addresses, and tells you when something goes wrong",
+  "run": ["./watch"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o watch"],
+  "test": ["blood", "test"],
+  "commands": [
+    { "name": "server", "description": "How the server is doing" }
+  ],
+  "tools": [
+    {
+      "name": "status",
+      "description": "How this machine is now (load, memory, disks, temperature, failed units, busiest processes) and what is wrong",
+      "input": {}
+    },
+    {
+      "name": "list",
+      "description": "What is being watched, with the names that remove and mute take",
+      "input": {}
+    },
+    {
+      "name": "add",
+      "description": "Tell the owner by itself when something goes wrong and when it is fine again. Leave out what the owner did not ask for. To change a watch, add it again with all its inputs",
+      "input": {
+        "what": "a web address (example.com), a systemd unit (nginx.service), one disk (disk:/data), or one of: disk, memory, load, units, reboot",
+        "limit": "alert from this on: percent for disk and memory, load average for load",
+        "status": "web only: the HTTP status to expect, when it is an error or a redirect",
+        "text": "web only: text the page must contain",
+        "minutes": "alert only when it lasts this long"
+      }
+    },
+    {
+      "name": "remove",
+      "description": "Stop watching something",
+      "input": { "what": "its name in list" }
+    },
+    {
+      "name": "mute",
+      "description": "Send no alerts for a time, for example during maintenance or before a planned reboot",
+      "input": {
+        "for": "how long: 30m, 2h, 1d, or 0 to end it now",
+        "what": "its name in list or status (default: everything)"
+      }
+    }
+  ],
+  "every": 60,
+  "config": []
+}
