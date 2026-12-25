@@ -16,6 +16,8 @@ test "lines the plugin writes and lines the owner writes" {
 
 test "text is cleaned of what cannot be seen" {
     assert clean(" a\n\tb\u{200b}c\u{202e} \u{e0041}d ") == "a bc d"
+    // Any text can be written in these, one for each byte.
+    assert clean("tea\u{e0100}\u{e0154}\u{e01ef}\u{e0fff}") == "tea"
     assert clean("👨\u{200d}👩") == "👨\u{200d}👩"
 }
 

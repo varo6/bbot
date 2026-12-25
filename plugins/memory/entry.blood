@@ -46,7 +46,7 @@ pub fn clean(text: str) -> str {
             continue
         }
         let hidden = (c >= 0x7F && c < 0xA0) || c == 0xAD || c == 0x200B || c == 0x200E || c == 0x200F
-            || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xE0000 && c < 0xE0080)
+            || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xE0000 && c <= 0xE0FFF)
         if hidden { continue }
         if gap && !out.is_empty() { out.push(" ") }
         gap = false
