@@ -68,3 +68,15 @@ test "the prompt names the ready plugins that are not installed, and nothing whe
     assert system_prompt("/h", "/b", "").contains("does it, write a plugin.")
     assert workspace_guide("/b").contains("tag `v$VERSION`")
 }
+
+test "the prompt and the guide name every command for the chat" {
+    let prompt = system_prompt("/h", "/b/bbot", "")
+    let guide = chat_guide("/b/bbot")
+    for name in CHAT_ASKS { assert prompt.contains("chat $name") && guide.contains("\n  $name ") }
+}
+
+test "the rest of a turn is recognized as one" {
+    assert is_rest_prompt(rest_prompt("x")) && rest_prompt("look at my mail").ends_with("\n\nlook at my mail")
+    // Also with what waited after it.
+    assert is_rest_prompt("${rest_prompt("x")}\n\nand the news") && !is_rest_prompt("look at my mail")
+}

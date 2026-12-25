@@ -148,6 +148,8 @@ The installer checks the download against its SHA-256, puts the program in `~/.b
 | `/update` | Update bbot |
 | `/status`, `/help` | What it is doing, and what it can do |
 
+You can also just ask, in your own words and language: "use Opus for this", "work in ~/code/web", "start over and look at my mail", "update yourself", or only "stop" while it works.
+
 Any other slash command goes to the agent, so Claude Code's own commands work.
 
 Plugins add their own.

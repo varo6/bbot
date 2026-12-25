@@ -26,6 +26,8 @@ priv const MAX_LOG_BYTES: u64 = 1_048_576
 /// How long a restart may wait for the last messages to leave.
 priv const FAREWELL_NS: u64 = 10_000_000_000
 
+priv const NEW_CONVERSATION: str = "🆕 New conversation."
+
 priv const EFFORTS: [str; 4] = ["low", "medium", "high", "xhigh"]
 
 priv enum Event {
@@ -49,6 +51,11 @@ priv struct TurnJob {
     turn: u64
     at: Place
     request: core.TurnRequest
+    /// Where the agent leaves what the owner asks about the chat.
+    folder: str
+    /// The folder of the turn this one is the rest of. It goes when this one begins, so that a daemon
+    /// killed before that begins it after its restart.
+    rest_of: str = ""
 }
 
 priv enum TaskJob {
@@ -68,6 +75,9 @@ priv enum Post {
     Menu { commands: Vec<core.BotCommand> }
     /// Stops the spinner on a button.
     Pressed { callback: str }
+    /// Not for Telegram: a turn that begins once everything before it is in the chat. Its answer would
+    /// otherwise stand above the change it was waiting for.
+    Start { job: TurnJob }
 }
 
 @derive(Copy, Eq)
@@ -81,15 +91,29 @@ priv linear struct Queues {
     stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>
 }
 
+/// What a command did to the conversation of its chat.
+@derive(Copy)
+priv enum Change {
+    /// Nothing changed, and the owner knows why.
+    Refused
+    Kept
+    /// It cannot go on, and the caller has to end it.
+    Ended
+}
+
 priv struct Schedule { plugin: str, due: u64, busy: bool, error: str }
 
 priv struct Daemon {
     home: str
     bbot: str
     user_home: str
+    /// When this daemon started. It keeps its turns apart from those of the one before.
+    born: i64 = 0
     config: Config
     state: State
     store: PluginStore
+    /// For the `rest_of` of the turn about to be started.
+    rest_of: str = ""
     /// In the order it was said. The loop passes it on after every step.
     outbox: Vec<Post> = []
     /// One per entry of `state.chats`, in the same order.
@@ -133,21 +157,22 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
     let stopped = std.sync.Shared.new_mutex(no_turns())
     let q = Queues { turns: turns.sink(), tasks: tasks.sink(), stopped: stopped.share() }
     let user_home = std.sys.Env.var("HOME") ?? "/"
-    let d = Daemon { home: home.clone(), bbot: bbot.clone(), user_home, config, state, store: store.clone() }
+    let d = Daemon { home: home.clone(), bbot: bbot.clone(), user_home, born: std.sys.Clock.wall().ns, config, state, store: store.clone() }
     for _ in d.state.chats { d.turns.push(core.ChatState.new()) }
     for i in 0..d.turns.len() { d.turns[i].session = d.state.chats[i].session.clone() }
 
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = [fork {
-            send_posts(quick, posts)
+            send_posts(quick, posts, turns)
             posted.notify_all()
         }]
-        for _ in 0..TURN_WORKERS { workers.push(fork { work_turns(quick, turns, events, stopped) }) }
+        for _ in 0..TURN_WORKERS { workers.push(fork { work_turns(quick, store.base_env, turns, events, stopped) }) }
         for _ in 0..TASK_WORKERS { workers.push(fork { work_tasks(quick, store, bbot, tasks, events) }) }
         // systemd ends everything a service started. launchd ends only the group of bbot, and agents
         // have groups of their own.
         if std.os.target() is .MacOs { workers.push(fork { await_stop(events) }) }
         d.start()
+        resume_asked(mut d, q)
         d.post(posts)
         // The poll has a scope of its own, because cancelling a task cancels all of its scope.
         scope {
@@ -200,7 +225,7 @@ pub fn prepare_workspace(home: str, bbot: str) needs { std.sys.Fs } fails { std.
 }
 
 /// Sends what the loop says, in order, until the channel closes.
-priv fn send_posts(bot: Bot, posts: std.sync.Channel<Post>) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn send_posts(bot: Bot, posts: std.sync.Channel<Post>, turns: std.sync.Channel<TurnJob>) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while (try posts.recv()).ok() is .Some(post) {
         match post {
             .Say { at, text, keyboard } => say(bot, at, text, keyboard)
@@ -209,6 +234,7 @@ priv fn send_posts(bot: Bot, posts: std.sync.Channel<Post>) needs { http.Client,
                 if sent is .Err(e) { log("could not publish the commands: ${e.describe()}") }
             }
             .Pressed { callback } => { let _ = try bot.answer_callback(callback) }
+            .Start { job } => { let _ = turns.send(job) }
         }
     }
 }
@@ -262,10 +288,13 @@ priv fn fetch_attachment(bot: Bot, inbox: str, update: core.Update) -> str
     ""
 }
 
-priv fn work_turns(bot: Bot, jobs: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
-    needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+priv fn work_turns(bot: Bot, env: Vec<str>, jobs: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
-    while (try jobs.recv()).ok() is .Some(job) { take_turn(bot, job, core.invocation, events, stopped) }
+    while (try jobs.recv()).ok() is .Some(job) {
+        if !job.rest_of.is_empty() { discard_tree(job.rest_of) }
+        take_turn(bot, job, { req => core.Invocation { env: turn_env(env, job.folder), ..core.invocation(req) } }, events, stopped)
+    }
 }
 
 priv fn take_turn(bot: Bot, job: TurnJob, command: (core.TurnRequest) -> core.Invocation, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
@@ -567,7 +596,7 @@ priv fn turn_on_button(name: str) -> core.InlineButton {
 }
 
 priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     match move event {
         .Incoming { update, file } => {
@@ -592,7 +621,8 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
             // Not in the worker, which may be done with the agent before the owner sends `/stop`.
             q.forget(TurnKey { chat, turn })
             d.refresh_plugins(d.place(chat))
-            d.feed(q, chat, .Ended { id: turn })
+            let (anew, rest) = d.carry_out(q, chat, close_turn(turn_path(d, chat, turn)))
+            d.feed(q, chat, .Ended { id: turn, anew, rest })
         }
         .Ask { chat, prompt } => d.feed(q, chat, .Message { text: prompt })
         .Answered => d.calls -= 1
@@ -634,10 +664,14 @@ priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput)
         match effect {
             .StartTurn { id, prompt, session } => {
                 let request = d.request(chat, prompt, session)
+                let folder = turn_path(d, chat, id)
+                // Without it the agent works as always, and only `bbot chat` fails.
+                open_turn(folder, !core.is_rest_prompt(prompt)) catch { e => log("could not make ${e.path}: ${e.kind}") }
                 d.active += 1
-                let _ = q.turns.send(TurnJob { chat, turn: id, at: d.place(chat), request })
+                let job = TurnJob { chat, turn: id, at: d.place(chat), request, folder, rest_of: std.mem.take(mut d.rest_of) }
+                if d.outbox.is_empty() { let _ = q.turns.send(job) } else { d.outbox.push(.Start { job }) }
             }
-            .CancelTurn { id } => q.stop(TurnKey { chat, turn: id })
+            .CancelTurn { id } => d.cancel(q, chat, id)
             .SaveSession { session } => {
                 d.state.chats[chat].session = session.clone()
                 d.save()
@@ -645,23 +679,83 @@ priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput)
             .Tell { key } => d.say(d.place(chat), match key {
                 .QueueFull => "⚠️ Too many messages are waiting. This one was not added."
                 .NothingRunning => "Nothing is running."
-                .NewSession => "🆕 New conversation."
+                .NewSession => NEW_CONVERSATION
             })
         }
     }
 }
 
-priv fn Daemon.engine(d: Daemon, chat: u64) -> core.Engine {
-    core.Engine.parse(d.state.chats[chat].engine) ?? core.Engine.parse(d.config.engine) ?? .Claude
+priv fn turn_path(d: Daemon, chat: u64, turn: u64) -> str {
+    let c = d.state.chats[chat]
+    std.path.join(turns_dir(d.home), core.turn_folder(c.chat, c.thread, turn, d.born))
 }
 
-/// Where the agent works: the chat's folder, else the configured one, else the workspace.
-priv fn Daemon.folder(d: Daemon, chat: u64) -> str {
-    let own = d.state.chats[chat].cwd
-    if !own.is_empty() { return own.clone() }
-    if !d.config.cwd.is_empty() { return d.config.cwd.clone() }
-    std.path.join(d.home, "workspace")
+/// Stops a turn. What its agent asked for goes with it: the owner may since have said something else.
+priv fn Daemon.cancel(mut d: Daemon, q: Queues, chat: u64, turn: u64) needs { std.sys.Fs } {
+    q.stop(TurnKey { chat, turn })
+    let asked = close_turn(turn_path(d, chat, turn))
+    asked.discard()
+    for ask in asked.asks {
+        d.say(d.place(chat), "Not done, because you stopped the agent: ${"${ask.name} ${ask.value}".trim()}")
+    }
 }
+
+/// Does what the agent of a finished turn asked for, as the commands do. Returns whether that ends the
+/// conversation, and what is left to do. A daemon killed before the folder is gone does it again, which
+/// changes nothing. Only the rest must not happen twice.
+priv fn Daemon.carry_out(mut d: Daemon, q: Queues, chat: u64, asked: Asked) -> (bool, str)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let at = d.place(chat)
+    let anew = false
+    let refused = false
+    let rests: Vec<str> = []
+    for ask in asked.asks {
+        let change: Change = match ask.name {
+            "engine" => d.set_engine(chat, at, ask.value)
+            "model" => d.set_model(chat, at, ask.value)
+            "effort" => d.set_effort(chat, at, ask.value)
+            "cd" => d.set_folder(chat, at, ask.value)
+            "new" => {
+                d.state.chats[chat].session = ""
+                d.save()
+                d.say(at, NEW_CONVERSATION)
+                .Ended
+            }
+            _ => .Kept
+        }
+        if change is .Ended { anew = true }
+        if change is .Refused { refused = true }
+        // An agent that asks for two things may add the same work to both.
+        if !ask.rest.is_empty() && !rests.contains(ask.rest) { rests.push(ask.rest.clone()) }
+    }
+    let rest = std.text.join(rests, "\n\n")
+    if rest.is_empty() || refused { asked.discard() } else { d.rest_of = asked.folder.clone() }
+    if asked.asks.any({ a => a.name == "update" }) { d.update(q, at) }
+    if rest.is_empty() { return (anew, "") }
+    if refused {
+        // It was meant for another agent or folder than the ones it would get.
+        d.say(at, "Not done because of that: ${core.clip(rest, 300)}")
+        return (anew, "")
+    }
+    d.say(at, "▶️ ${core.clip(rest, 300)}")
+    (anew, core.rest_prompt(rest))
+}
+
+/// Does what was asked for in turns that ended with the daemon before this one.
+priv fn resume_asked(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    for entry in (try std.sys.Fs.list(turns_dir(d.home))).ok() ?? [] {
+        let (chat_id, thread) = core.turn_folder_chat(entry.name) ?? continue
+        let chat = d.chat_at(Place { chat: chat_id, thread: if thread == 0 { .None } else { .Some(thread) } })
+        let (anew, rest) = d.carry_out(q, chat, close_turn(std.path.join(turns_dir(d.home), entry.name)))
+        if anew { d.forget(q, chat) }
+        if !rest.is_empty() { d.feed(q, chat, .Message { text: rest }) }
+    }
+}
+
+priv fn Daemon.engine(d: Daemon, chat: u64) -> core.Engine { engine_of(d.config, d.state.chats[chat]) }
+
+priv fn Daemon.folder(d: Daemon, chat: u64) -> str { folder_of(d.home, d.config, d.state.chats[chat]) }
 
 /// What the plugins keep in `prompt.md` of their data folders.
 priv fn Daemon.notes(d: Daemon) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -702,7 +796,7 @@ priv fn Daemon.request(d: Daemon, chat: u64, prompt: str, session: str) -> core.
 /// Ends the conversation without a message, because the caller has a better one.
 priv fn Daemon.forget(mut d: Daemon, q: Queues, chat: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     for effect in core.step(mut d.turns[chat], .New) {
-        if effect is .CancelTurn { id } { q.stop(TurnKey { chat, turn: id }) }
+        if effect is .CancelTurn { id } { d.cancel(q, chat, id) }
     }
     d.state.chats[chat].session = ""
     d.save()
@@ -746,10 +840,13 @@ priv fn Daemon.on_checked(mut d: Daemon, result: Result<app.update.UpdateCheck, 
 }
 
 priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     let at = Place { chat: update.chat_id, thread: update.thread_id }
     let chat = d.chat_at(at)
+    // It would wait behind the very work it is meant to stop.
+    let is_plain = update.attachment is .None && !update.forwarded
+    if is_plain && d.turns[chat].is_running() && core.is_stop_word(update.text) { return d.feed(q, chat, .Stop) }
     // A command somebody else wrote is not the owner's.
     if core.Command.parse(update.text) is .Some(command) && file.is_empty() && !update.forwarded {
         if d.on_command(q, chat, at, command) { return }
@@ -762,25 +859,16 @@ priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: s
 /// Runs a command. Returns false if neither bbot nor a plugin has it: the agents have slash commands
 /// of their own.
 priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, command: core.Command) -> bool
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     let args = command.args
     match command.name {
         "new" => d.feed(q, chat, .New)
         "stop" => d.feed(q, chat, .Stop)
-        "engine" => d.set_engine(q, chat, at, args)
-        "model" => {
-            if args.is_empty() {
-                let now = d.state.chats[chat].model
-                d.say(at, "Model: **${if now.is_empty() { "the agent's default" } else { now.clone() }}**\n\n`/model NAME` changes it and `/model default` goes back.")
-            } else {
-                d.state.chats[chat].model = if args == "default" { "" } else { args.clone() }
-                d.save()
-                d.say(at, "Model: **$args**, from the next message on.")
-            }
-        }
-        "effort" => d.set_effort(chat, at, args)
-        "cd" => d.set_folder(q, chat, at, args)
+        "engine" => if d.set_engine(chat, at, args) is .Ended { d.forget(q, chat) }
+        "model" => { let _ = d.set_model(chat, at, args) }
+        "effort" => { let _ = d.set_effort(chat, at, args) }
+        "cd" => if d.set_folder(chat, at, args) is .Ended { d.forget(q, chat) }
         "plugins" => d.list_plugins(at)
         "update" => {
             let _ = q.tasks.send(.Check { asked: .Some(at) })
@@ -803,19 +891,16 @@ priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, comman
 }
 
 priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     d.outbox.push(.Pressed { callback: update.callback_id.clone() })
     let at = Place { chat: update.chat_id, thread: update.thread_id }
     let chat = d.chat_at(at)
     let parts = update.callback_data.split(":")
     match parts.get_cloned(0) ?? "" {
-        "engine" => d.set_engine(q, chat, at, parts.get_cloned(1) ?? "")
-        "effort" => d.set_effort(chat, at, parts.get_cloned(1) ?? "")
-        "update" => {
-            d.say(at, "⏳ Downloading the update…")
-            let _ = q.tasks.send(.Update { at })
-        }
+        "engine" => if d.set_engine(chat, at, parts.get_cloned(1) ?? "") is .Ended { d.forget(q, chat) }
+        "effort" => { let _ = d.set_effort(chat, at, parts.get_cloned(1) ?? "") }
+        "update" => d.update(q, at)
         "plugins" => {
             d.say(at, "⏳ Updating your plugins…")
             d.calls += 1
@@ -836,63 +921,97 @@ priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
     }
 }
 
-priv fn Daemon.set_engine(mut d: Daemon, q: Queues, chat: u64, at: Place, name: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+/// Installs the latest release. The restart waits for the agents and plugins at work.
+priv fn Daemon.update(mut d: Daemon, q: Queues, at: Place) {
+    d.say(at, "⏳ Downloading the update…")
+    let _ = q.tasks.send(.Update { at })
+}
+
+/// The value to keep for a setting, or nothing if the owner was told why not. It replaces what the
+/// agent at work may have asked for before.
+priv fn Daemon.accept(mut d: Daemon, chat: u64, at: Place, name: str, value: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let kept = check_setting(name, value, d.folder(chat), d.user_home) catch {
+        Refused { why } => {
+            d.say(at, "⚠️ $why")
+            return .None
+        }
+    }
+    if d.turns[chat].running_id() is .Some(turn) { withdraw(turn_path(d, chat, turn), name) }
+    .Some(kept)
+}
+
+priv fn Daemon.set_engine(mut d: Daemon, chat: u64, at: Place, name: str) -> Change
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
-    let now = d.engine(chat)
-    let .Some(engine) = core.Engine.parse(name) else {
+    let now = d.engine(chat).name()
+    if core.Engine.parse(name) is .None {
         let row: Vec<core.InlineButton> = []
         for e in [core.Engine.Claude, core.Engine.Codex, core.Engine.Antigravity] {
             row.push(core.InlineButton { text: e.name(), callback_data: "engine:${e.name()}" })
         }
-        return d.say(at, "Agent: **${now.name()}**", [row])
+        d.say(at, "Agent: **$now**", [row])
+        return .Refused
     }
-    if engine == now { return d.say(at, "Already using **${now.name()}**.") }
+    let engine = d.accept(chat, at, "engine", name) ?? return .Refused
+    if engine == now {
+        d.say(at, "Already using **$now**.")
+        return .Kept
+    }
     // Conversations, models and effort levels belong to one agent.
-    d.forget(q, chat)
-    d.state.chats[chat].engine = engine.name()
-    d.state.chats[chat].model = ""
-    d.state.chats[chat].effort = ""
+    let c = d.state.chats[chat]
+    d.state.chats[chat] = Chat { chat: c.chat, thread: c.thread, engine: engine.clone(), told: c.told.clone(), cwd: c.cwd.clone() }
     d.save()
-    d.say(at, "Now using **${engine.name()}**, in a new conversation.")
+    d.say(at, "Now using **$engine**, in a new conversation.")
+    .Ended
 }
 
-priv fn Daemon.set_effort(mut d: Daemon, chat: u64, at: Place, level: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+priv fn Daemon.set_model(mut d: Daemon, chat: u64, at: Place, name: str) -> Change
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    if name.is_empty() {
+        let now = d.state.chats[chat].model
+        d.say(at, "Model: **${if now.is_empty() { "the agent's default" } else { now.clone() }}**\n\n`/model NAME` changes it and `/model default` goes back.")
+        return .Kept
+    }
+    let model = d.accept(chat, at, "model", name) ?? return .Refused
+    d.state.chats[chat].model = if model == "default" { "" } else { model.clone() }
+    d.save()
+    d.say(at, "Model: **$model**, from the next message on.")
+    .Kept
+}
+
+priv fn Daemon.set_effort(mut d: Daemon, chat: u64, at: Place, level: str) -> Change
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     if level.is_empty() {
         let now = d.state.chats[chat].effort
         let row: Vec<core.InlineButton> = []
         for e in EFFORTS { row.push(core.InlineButton { text: e.clone(), callback_data: "effort:$e" }) }
         let rows: Vec<Vec<core.InlineButton>> = [row, [core.InlineButton { text: "default", callback_data: "effort:default" }]]
-        return d.say(at, "Effort: **${if now.is_empty() { "the agent's default" } else { now.clone() }}**", rows)
+        d.say(at, "Effort: **${if now.is_empty() { "the agent's default" } else { now.clone() }}**", rows)
+        return .Kept
     }
-    d.state.chats[chat].effort = if level == "default" { "" } else { level.clone() }
+    let effort = d.accept(chat, at, "effort", level) ?? return .Refused
+    d.state.chats[chat].effort = if effort == "default" { "" } else { effort.clone() }
     d.save()
-    d.say(at, "Effort: **$level**, from the next message on.")
+    d.say(at, "Effort: **$effort**, from the next message on.")
+    .Kept
 }
 
-priv fn Daemon.set_folder(mut d: Daemon, q: Queues, chat: u64, at: Place, path: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+priv fn Daemon.set_folder(mut d: Daemon, chat: u64, at: Place, path: str) -> Change
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     if path.is_empty() {
-        return d.say(at, "Folder: `${d.folder(chat)}`\n\n`/cd PATH` changes it and `/cd default` goes back.")
+        d.say(at, "Folder: `${d.folder(chat)}`\n\n`/cd PATH` changes it and `/cd default` goes back.")
+        return .Kept
     }
-    let target = ""
-    if path != "default" {
-        let full = if path.starts_with("~") { "${d.user_home}${path[1..path.len()]}" } else { std.path.join(d.folder(chat), path) }
-        let found: Option<str> = try {
-            let real = std.sys.Fs.resolve(full)?
-            if std.sys.Fs.stat(real)?.kind is .Dir { .Some(real) } else { .None }
-        } catch { std.sys.IoError { .. } => .None }
-        let .Some(real) = found else { return d.say(at, "⚠️ There is no folder `$full`.") }
-        target = real
-    }
+    let folder = d.accept(chat, at, "cd", path) ?? return .Refused
     // Agents file their conversations by folder, so the current one cannot follow.
-    d.forget(q, chat)
-    d.state.chats[chat].cwd = target
+    d.state.chats[chat].cwd = if folder == "default" { "" } else { folder }
+    d.state.chats[chat].session = ""
     d.save()
     d.say(at, "Working in `${d.folder(chat)}`, in a new conversation.")
+    .Ended
 }
 
 priv fn Daemon.list_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -956,18 +1075,9 @@ priv fn Daemon.undo(mut d: Daemon, at: Place, name: str, version: str)
 }
 
 priv fn Daemon.status(d: Daemon, chat: u64) -> str {
-    let c = d.state.chats[chat]
     let turn = d.turns[chat]
     let work = if turn.is_running() { "working, ${turn.queue.len()} waiting" } else { "idle" }
-    """
-**bbot ${core.VERSION}**
-- Agent: ${d.engine(chat).name()}, $work
-- Model: ${if c.model.is_empty() { "default" } else { c.model.clone() }}
-- Effort: ${if c.effort.is_empty() { "default" } else { c.effort.clone() }}
-- Folder: `${d.folder(chat)}`
-- Plugins: ${d.plugins.len()}
-- Agents working in all chats: ${d.active}
-""".trim()
+    status_text(d.home, d.config, d.state.chats[chat], work, d.plugins.len(), d.active)
 }
 
 priv fn Daemon.help(d: Daemon) -> str {

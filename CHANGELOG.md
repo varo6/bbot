@@ -2,6 +2,12 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- What the commands do now also works when you just ask for it, in your own words and language: another model, more thinking, another agent or folder, a new conversation, an update. "Start over and look at my mail" does both. Each change shows in the chat.
+- "stop", "para", "cancel" and the like, alone in a message, stop the agent at work. Before, they waited until it was done.
+- `/engine` says when an agent is not installed. Before, the next message failed.
+
 ## 0.1.8
 
 - Plugins come ready to use. Send `/plugins` and press one, ask for it, or run `bbot plugin install remind`. It takes seconds and needs neither Blood nor clang nor a copy of the repository.

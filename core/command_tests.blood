@@ -1,0 +1,51 @@
+namespace core
+
+test "a word that stops an agent has to stand alone" {
+    for text in ["para", "Para!", " STOP ", "¡PÁRATE!", "Arrête.", "cancela…"] { assert is_stop_word(text) }
+    for text in [
+        "para mañana recuérdame la cita", "Para qué sirve esto", "para?", "no pares", "stop the music", "cancela la cita de las 5"
+        "parada", "/stop", "", "!", "para\nmañana", "cancel my order", "basta con dos", "halt.exe"
+    ] { assert !is_stop_word(text) }
+    verify.property(seed: 5, trials: 300) { mut t =>
+        // Whatever stands beside the word, it is a sentence.
+        let word = STOP_WORDS[t.pick(STOP_WORDS.len)]
+        !is_stop_word("$word ${t.utf8(12)}x") && !is_stop_word("x${t.utf8(12)} $word")
+    }
+}
+
+test "what an agent asks for is one command, its value and the rest" {
+    assert ChatAsk.parse(["model", "opus"]) == .Some(ChatAsk { name: "model", value: "opus", rest: "" })
+    assert ChatAsk.parse(["cd", "~/my", "notes", "--then", "read", "todo.md"]) == .Some(ChatAsk { name: "cd", value: "~/my notes", rest: "read todo.md" })
+    assert ChatAsk.parse(["new", "--then", "a\nb --then c"]) == .Some(ChatAsk { name: "new", value: "", rest: "a\nb --then c" })
+    let wrong: Vec<Vec<str>> = [
+        [], [""], ["model"], ["model", " "], ["model", "--then", "x"], ["new", "x"], ["new", "--then"], ["new", "--then", " "], ["update", "now"]
+        ["model", "--effort"], ["model", "a\nb"], ["stop"], ["../model", "x"], ["undo", "watch"], ["new", "--then", "x".repeat(MAX_ASK_BYTES + 1)]
+    ]
+    for args in wrong { assert ChatAsk.parse(args.view_of()) == .None }
+}
+
+test "what is asked for survives its file, and anything else in the file is refused or harmless" {
+    verify.property(seed: 6, trials: 500) { mut t =>
+        let args: Vec<str> = [if t.pick(8) == 0 { t.utf8(6) } else { CHAT_ASKS[t.pick(CHAT_ASKS.len)].clone() }]
+        for _ in 0..t.pick(4) { args.push(if t.pick(3) == 0 { "--then" } else { t.utf8(20) }) }
+        if ChatAsk.parse(args.view_of()) is .Some(ask) {
+            if ChatAsk.decode(ask.name, std.bytes.of_str(ask.encode()).view_of()) != .Some(ask) { return false }
+        }
+        let name = CHAT_ASKS[t.pick(CHAT_ASKS.len)]
+        let bytes = t.bytes(60)
+        if t.pick(2) == 0 { bytes.push('\n') }
+        let .Some(read) = ChatAsk.decode(name, bytes.view_of()) else { return true }
+        // A value ends up on a command line.
+        !read.value.starts_with("-") && !read.value.contains("\n") && (read.name != "new" || read.value.is_empty())
+    }
+}
+
+test "the folder of a turn names its chat, whatever else it is called" {
+    assert turn_folder_chat("-100_7_3_99_over") == .Some((-100, 7))
+    for name in ["", "42", "42_0", "x_0_1_2", "42__1_2", ".DS_Store", "9999999999999999999999_0_1_2"] { assert turn_folder_chat(name) == .None }
+    verify.property(seed: 7, trials: 300) { mut t =>
+        let _ = turn_folder_chat(t.utf8(40))
+        let (chat, thread) = (t.draw<i64>(), t.draw<i64>())
+        turn_folder_chat(turn_folder(chat, thread, t.draw<u64>(), t.draw<i64>())) == .Some((chat, thread))
+    }
+}

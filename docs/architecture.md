@@ -25,6 +25,33 @@ Set `BBOT_TELEGRAM_API` to try the daemon against a fake Bot API on the same mac
 
 Anything that can be a pure function lives in `core`, where it is covered by property tests and, for state machines, by exhaustive model checking with `verify`.
 
+### Commands in the owner's own words
+
+What a slash command does also works when the owner asks an agent for it. The daemon alone owns the state, and the agent is a process of a turn that is running, so a request goes like this:
+
+1. For every turn the daemon makes a private folder, `turns/CHAT_TOPIC_TURN_START`, and names it to the agent in `BBOT_TURN`. That says which chat it is: the agent cannot get it wrong.
+2. `bbot chat COMMAND` checks the value with the code of the slash command, so an unknown agent, one that is not installed or a missing folder is refused at once. Then it writes the file `COMMAND` in that folder, under a temporary name first.
+3. When the turn ends, after its answer is in the chat, the daemon renames the folder, which closes it, and does what it finds with the functions of the slash commands. Each says in the chat what it changed. An agent of a turn that is over finds no folder and is told that nothing was changed.
+4. `--then TEXT` is the rest of what the owner wanted. It starts the next turn, in front of the messages that waited, and is shown in the chat. That turn begins once the notices about the change are sent, or its answer could stand above them. A turn that is such a rest cannot leave another one, so agents cannot keep themselves going.
+
+A folder is deleted once its settings are saved, and one with a rest when the turn of that rest begins. A daemon that was killed finds the folders that are left when it starts and does what they say. Doing a setting twice changes nothing, and a rest that has begun is not begun again, like any message.
+
+`/stop`, `/new` and a change of agent or folder drop what the turn had asked for, and the owner is told. `/model` and `/effort` replace the same request.
+
+A message that is only a word such as "stop" or "para" counts as `/stop` while an agent works in that chat. It would wait behind the very work it is meant to stop.
+
+| Command | In words |
+|---|---|
+| `/new`, `/engine`, `/model`, `/effort`, `/cd` | `bbot chat new`, `engine`, `model`, `effort`, `cd` |
+| `/update` | `bbot chat update`, which is the button. `bbot update` does the same inside a turn. `bbot update --check` only looks |
+| `/status` | `bbot chat status`, which answers at once |
+| `/stop` | One of the words above. Agents have no command for it |
+| `/plugins` and its undo button | `bbot plugin list`, and `bbot plugin rollback NAME`, which the owner sees with an undo of its own |
+| `/help` | The agent knows from its instructions and `bbot chat` |
+| Settings of a plugin | `bbot plugin config NAME` |
+
+This gives an agent that was misled by a page or a mail no power over the machine that it did not have: it could already change these files or replace bbot. New is an easy way to leave a lasting change in its chat, such as another model or a folder whose instructions the next agent will read, and to start one more turn. Each of them shows in the chat.
+
 ## Files on disk
 
 `BBOT_HOME` defaults to `~/.bbot`.
@@ -35,6 +62,7 @@ state.json                  per-chat session, engine, model; Telegram offset
 bin/bbot                    the running binary; bin/bbot.previous after an update
 bbot.log                    0600, macOS only: what the daemon printed; bbot.log.old before that
 workspace/                  where agents run: AGENTS.md, CLAUDE.md, src/<plugin>/
+turns/<turn>/               0700: what the agent of a running turn asked of bbot, one file per command
 inbox/                      files sent by the owner, deleted after 30 days
 plugins/.build/             where plugins are built, one at a time
 plugins/.fetched/           where a ready plugin is unpacked and checked
@@ -119,6 +147,7 @@ bbot run                       start the daemon
 bbot setup                     write the config and pair the owner
 bbot doctor                    check config, engines, plugins and network
 bbot update [--check]          install the latest release; bbot rollback undoes it
+bbot chat [COMMAND]            for an agent: change the chat it answers in
 bbot call PLUGIN TOOL [JSON]   call a plugin tool
 bbot send [--to CHAT/TOPIC] [--file PATH] TEXT
                                message the owner; MP4 and MP3 arrive as videos and songs
@@ -160,4 +189,5 @@ Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64
 | `core/reply.blood`, `core/command.blood`, `core/prompt.blood` | The answer being written, slash commands, what agents are told |
 | `app/config.blood` | Config and saved state |
 | `app/daemon.blood`, `app/live.blood` | The daemon loop and its workers, a running turn's messages |
+| `app/chat.blood` | `bbot chat`, and the folders in which it leaves requests for the daemon |
 | `app/main.blood`, `app/setup.blood` | The command line, pairing and `doctor` |
