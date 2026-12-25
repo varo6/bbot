@@ -30,7 +30,6 @@ pub enum TurnInput {
     Ended { id: u64 }
     Stop
     New
-    Restarted
 }
 
 /// Stable user-facing message keys emitted via `TurnEffect.Tell`.
@@ -135,11 +134,6 @@ pub fn step(mut state: ChatState, input: TurnInput) -> Vec<TurnEffect> {
             state.session = ""
             effects.push(.SaveSession { session: "" })
             effects.push(.Tell { key: .NewSession })
-        }
-        .Restarted => {
-            // A restarted daemon has no live child processes or volatile queue, but keeps its saved session.
-            state.phase = .Idle
-            state.queue.clear()
         }
     }
     effects

@@ -111,29 +111,6 @@ test "stopping a turn keeps the conversation it had begun" {
     assert step(mut s, .Message { text: "two" }) == [.StartTurn { id: 2, prompt: "two", session: "saved" }]
 }
 
-test "restarted leaves chat idle, keeps session, and stays usable" {
-    let s = ChatState.new()
-    let _ = step(mut s, .Message { text: "one" })
-    let _ = step(mut s, .Began { id: 1, session: "persisted" })
-    let _ = step(mut s, .Ended { id: 1 })
-    let _ = step(mut s, .Message { text: "two" })
-    let _ = step(mut s, .Message { text: "queued" })
-
-    assert step(mut s, .Restarted) == []
-    assert s.phase == .Idle
-    assert s.queue.is_empty()
-    assert s.session == "persisted"
-
-    // Stale completion from before restart is ignored.
-    assert step(mut s, .Began { id: 2, session: "stale" }) == []
-    assert s.session == "persisted"
-
-    // Chat is immediately usable.
-    let fx = step(mut s, .Message { text: "after restart" })
-    assert s.phase == .Running { id: 3 }
-    assert fx == [.StartTurn { id: 3, prompt: "after restart", session: "persisted" }]
-}
-
 test "turn id allocation wraps past u64 max without trapping" {
     let s = ChatState { next_turn: std.u64.MAX }
     let fx1 = step(mut s, .Message { text: "max" })
@@ -149,7 +126,7 @@ test "random event traces preserve turn invariants" {
         let s = ChatState.new(limit)
         let steps = t.pick(32)
         for _ in 0..steps {
-            let op = t.pick(7)
+            let op = t.pick(6)
             let cur_id = s.running_id() ?? 0
             let prev_sess = s.session.clone()
             let input: TurnInput = match op {
@@ -158,8 +135,7 @@ test "random event traces preserve turn invariants" {
                 2 => .Began { id: cur_id + 99, session: "stale" }
                 3 => .Ended { id: cur_id }
                 4 => .Stop
-                5 => .New
-                _ => .Restarted
+                _ => .New
             }
             let fx = step(mut s, input)
             if s.queue.len() > limit { return false }

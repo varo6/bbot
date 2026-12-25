@@ -41,7 +41,7 @@ priv fn tool_result_line(bytes: u64) -> str {
 
 priv fn started_claude() -> Decoder {
     let d = Decoder.new(.Claude)
-    let _ = d.decode_line("{\"type\":\"system\",\"session_id\":\"s\"}")
+    let _ = d.decode_bytes(std.bytes.of_str("{\"type\":\"system\",\"session_id\":\"s\"}\n"))
     d
 }
 

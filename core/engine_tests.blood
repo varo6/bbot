@@ -1,5 +1,7 @@
 namespace core
 
+priv fn decode_line(mut d: Decoder, line: str) -> Vec<EngineEvent> { d.decode_bytes(std.bytes.of_str("$line\n")) }
+
 priv fn decode_all_bytes(engine: Engine, bytes: [u8]) -> Vec<EngineEvent> {
     let dec = Decoder.new(engine)
     let out = dec.decode_bytes(bytes)
@@ -198,7 +200,7 @@ test "claude decoder handles normal stream, tools, deltas, message, and done" {
     let dec = Decoder.new(.Claude)
     let got: Vec<EngineEvent> = []
     for line in lines {
-        let evs = dec.decode_line(line)
+        let evs = decode_line(mut dec, line)
         got.append_move(move evs)
     }
     assert got == [
@@ -209,7 +211,6 @@ test "claude decoder handles normal stream, tools, deltas, message, and done" {
         .Message { text: "Done" },
         .Done,
     ]
-    assert dec.is_finished()
 }
 
 test "claude decoder drops subagent messages with non-null parent_tool_use_id" {
@@ -224,7 +225,7 @@ test "claude decoder drops subagent messages with non-null parent_tool_use_id" {
     let dec = Decoder.new(.Claude)
     let got: Vec<EngineEvent> = []
     for line in lines {
-        let evs = dec.decode_line(line)
+        let evs = decode_line(mut dec, line)
         got.append_move(move evs)
     }
     assert got == [
@@ -242,13 +243,13 @@ test "claude decoder reports errors from is_error result and errors array" {
         "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Bad model\"}]},\"parent_tool_use_id\":null,\"is_api_error_message\":true}",
         "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Bad model\"}",
     ] {
-        let evs = dec1.decode_line(line)
+        let evs = decode_line(mut dec1, line)
         got1.append_move(move evs)
     }
     assert got1 == [.Failed { message: "Bad model" }]
 
     let dec2 = Decoder.new(.Claude)
-    let got2 = dec2.decode_line(
+    let got2 = decode_line(mut dec2, 
         "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"No conversation found\"]}",
     )
     assert got2 == [.Failed { message: "No conversation found" }]
@@ -267,7 +268,7 @@ test "codex decoder handles session, messages, deduplicated tools, and errors" {
         "{\"type\":\"item.completed\",\"item\":{\"id\":\"i3\",\"type\":\"agent_message\",\"text\":\"done\",\"phase\":\"final_answer\"}}",
         "{\"type\":\"turn.completed\"}",
     ] {
-        let evs = dec.decode_line(line)
+        let evs = decode_line(mut dec, line)
         got.append_move(move evs)
     }
     assert got == [
@@ -287,7 +288,7 @@ test "codex decoder handles session, messages, deduplicated tools, and errors" {
         "{\"type\":\"error\",\"message\":\"Unsupported model\"}",
         "{\"type\":\"turn.failed\",\"error\":{\"message\":\"Unsupported model\"}}",
     ] {
-        let evs = err_dec.decode_line(line)
+        let evs = decode_line(mut err_dec, line)
         err_got.append_move(move evs)
     }
     assert err_got == [
@@ -309,7 +310,7 @@ test "antigravity decoder handles nested event schema, flat fallback, and error 
         "{\"event\":\"step_update\",\"step_update\":{\"step_index\":3,\"step_type\":\"AGENT_RESPONSE\",\"text_delta\":\"there\"}}",
         "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\"}}",
     ] {
-        let evs = dec.decode_line(line)
+        let evs = decode_line(mut dec, line)
         got.append_move(move evs)
     }
     assert got == [
@@ -321,7 +322,7 @@ test "antigravity decoder handles nested event schema, flat fallback, and error 
     ]
 
     let err_dec = Decoder.new(.Antigravity)
-    let err_got = err_dec.decode_line(
+    let err_got = decode_line(mut err_dec, 
         "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"finished_reason\":\"print_timeout\",\"error\":{\"message\":\"Timed out\"}}}",
     )
     assert err_got == [.Failed { message: "Timed out" }]
@@ -333,7 +334,7 @@ test "antigravity decoder handles nested event schema, flat fallback, and error 
         "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"All set\"}",
         "{\"type\":\"result\",\"status\":\"SUCCESS\"}",
     ] {
-        let evs = flat_dec.decode_line(line)
+        let evs = decode_line(mut flat_dec, line)
         flat_got.append_move(move evs)
     }
     assert flat_got == [

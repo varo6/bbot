@@ -707,7 +707,6 @@ priv fn execute_fs_ops(p_root: str, staging_dir: str, ops: [core.FsOp]) needs { 
             .LinkCurrent { target } => switch_symlink_atomic(std.path.join(p_root, "current"), "versions/${target}")?
             // The new version is active by now. An old one that stays is no reason to call that a failure.
             .RemoveVersion { version } => discard_tree(std.path.join(vdir, "${version}"))
-            .CleanStaging | .StageCopy | .StageBuild | .StageTest | .StageCheck => {}
         }
     }
 }

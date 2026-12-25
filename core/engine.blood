@@ -175,23 +175,7 @@ pub fn Decoder.with_max_line(engine: Engine, max_line_bytes: u64) -> Decoder {
     }
 }
 
-pub fn Decoder.is_finished(d: Decoder) -> bool { d.finished }
-
 pub fn Decoder.last_error(d: Decoder) -> str { d.last_error.clone() }
-
-/// Decodes a single output line into zero or more `EngineEvent`s.
-/// Unknown event types, invalid JSON, and oversized lines are ignored without trapping.
-pub fn Decoder.decode_line(mut d: Decoder, line: str) -> Vec<EngineEvent> {
-    let out: Vec<EngineEvent> = []
-    let owned = std.bytes.of_str(line)
-    let raw: [u8] = owned.view_of()
-    let end = strip_line_end(raw)
-    if end == 0 || end > d.max_line_bytes {
-        return out
-    }
-    decode_line_bytes(mut d, raw[0..end], mut out)
-    out
-}
 
 /// Feeds an arbitrary chunk of stdout bytes, splitting lines across chunk boundaries and bounding
 /// line length to `max_line_bytes`. Lines exceeding the bound are discarded until the next `\n`.

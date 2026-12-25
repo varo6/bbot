@@ -147,17 +147,15 @@ test "duplicate command checks catch core and cross-plugin collisions" {
     let m2 = parse_manifest(r#"{"api":1,"name":"beta","version":"1","run":["./b"],"commands":[{"name":"weather"}]}"#)?
     let m_core = parse_manifest(r#"{"api":1,"name":"hijack","version":"1","run":["./h"],"commands":[{"name":"help"}]}"#)?
 
-    let all_conflicts = check_command_conflicts([m1.clone(), m2.clone(), m_core.clone()])
-    assert all_conflicts.len() == 2
-    assert all_conflicts[0] == CommandConflict { command: "weather", plugin: "beta", existing: "plugin 'alpha'" }
-    assert all_conflicts[1] == CommandConflict { command: "help", plugin: "hijack", existing: "core" }
-
     // Reinstalling the same plugin with the same command is allowed.
     let m1_v2 = parse_manifest(r#"{"api":1,"name":"alpha","version":"2","run":["./a"],"commands":[{"name":"weather"}]}"#)?
     check_plugin_commands(m1_v2, [m1.clone()])?
 
     // Installing beta when alpha owns /weather is rejected.
-    assert (try check_plugin_commands(m2, [m1])).is_err()
+    let taken = try check_plugin_commands(m2, [m1])
+    assert taken is .Err(e) && e == CommandConflict { command: "weather", plugin: "beta", existing: "plugin 'alpha'" }
+    let reserved = try check_plugin_commands(m_core, [])
+    assert reserved is .Err(e) && e == CommandConflict { command: "help", plugin: "hijack", existing: "core" }
 
     // Every core command from docs/architecture.md is protected.
     for core_cmd in CORE_COMMANDS {
@@ -215,9 +213,6 @@ test "mask_config_entries masks secrets and undeclared keys" {
     assert views[1].key == "api_key" && views[1].value == SECRET_MASK && views[1].secret && views[1].is_set
     assert !views[1].value.contains("super-secret-value")
     assert views[2].key == "extra" && views[2].value == SECRET_MASK && views[2].secret
-
-    let empty_cfg: Map<str, str> = Map.new()
-    assert missing_required_config(m, empty_cfg) == ["api_key"]
 }
 
 test "tail_output handles multi-byte utf8 without trapping" {
