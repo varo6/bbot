@@ -62,4 +62,5 @@ Many servers run in UTC, so set it. Without it every answer says which zone was 
 - A task goes to your private chat with bbot and joins the conversation there. If an agent is working, it waits for its turn. `/stop` and `/new` drop what is waiting. bbot takes 16 waiting messages and refuses more, tasks included, and says so.
 - 200 pending at most, 2,000 bytes of text each. A task repeats every 5 minutes at the most often.
 - No end date.
+- Version 0.1.0 cannot read `yearly`. Before you go back to it, remove what repeats every year, or it does nothing and says that its file is damaged. Nothing is lost: 0.2.0 reads it again.
 - The server needs time zone data (`tzdata`) for any zone but UTC.
