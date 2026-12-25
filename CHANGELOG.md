@@ -2,6 +2,14 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- bbot runs on Macs with Apple silicon and macOS 15 or later, and on Linux arm64, such as a Raspberry Pi 4 or 5 with a 64-bit system. The installer and the updates choose the right program.
+- On a Mac, launchd keeps it running while you are logged in, and its log is in `~/.bbot/bbot.log`.
+- watch 0.2.0: disks, memory, load, processes, restarts and web pages on a Mac. Services are only watched on Linux. The memory of programs is right on arm64 systems with bigger pages.
+- voice 0.2.0: works on Linux arm64, and on a Mac with the whisper.cpp of Homebrew.
+- video 0.2.0: works on a Mac.
+
 ## 0.1.6
 
 - The agent finds the files you sent it, also in a new conversation and in scheduled work. Before, it could look in the wrong folder.
