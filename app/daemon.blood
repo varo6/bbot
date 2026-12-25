@@ -230,10 +230,10 @@ priv fn fetch_attachment(bot: Bot, inbox: str, update: core.Update) -> str
 priv fn work_turns(bot: Bot, jobs: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
     needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
-    while (try jobs.recv()).ok() is .Some(job) { take_turn(bot, job, core.invocation(job.request), events, stopped) }
+    while (try jobs.recv()).ok() is .Some(job) { take_turn(bot, job, core.invocation, events, stopped) }
 }
 
-priv fn take_turn(bot: Bot, job: TurnJob, inv: core.Invocation, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
+priv fn take_turn(bot: Bot, job: TurnJob, command: (core.TurnRequest) -> core.Invocation, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
     needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     let key = TurnKey { chat: job.chat, turn: job.turn }
@@ -243,14 +243,22 @@ priv fn take_turn(bot: Bot, job: TurnJob, inv: core.Invocation, events: std.sync
     let over = std.sync.WaitFlag.new()
     scope {
         let showing = fork { show_turn(bot, job.at, draft, over) }
-        run_turn(job.request.engine, inv, .Some(cancel.token())) { move tick =>
-            if tick is .Some(event) {
-                if event is .Session { id } {
-                    let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone() })
+        // Agents delete old conversations, and that must not leave the chat unable to go on.
+        for session in [job.request.session.clone(), ""] {
+            let lost = false
+            let inv = command(core.TurnRequest { session: session.clone(), ..job.request.clone() })
+            run_turn(job.request.engine, inv, .Some(cancel.token())) { move tick =>
+                if tick is .Some(event) {
+                    if event is .Session { id } {
+                        let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone() })
+                    }
+                    if event is .Failed { message } && !session.is_empty() && core.is_lost_session(message, session) { lost = true }
+                    let shown = if lost { core.EngineEvent.Message { text: "🆕 The agent no longer has the previous conversation, so this is a new one." } } else { event }
+                    draft.with { mut d => d.apply(shown) }
                 }
-                draft.with { mut d => d.apply(event) }
+                if is_stopped(stopped, key) { cancel.cancel() }
             }
-            if is_stopped(stopped, key) { cancel.cancel() }
+            if !lost { break }
         }
         over.notify_all()
         showing.join_ok()

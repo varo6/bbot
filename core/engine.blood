@@ -125,6 +125,13 @@ priv fn agy_invocation(req: TurnRequest) -> Invocation {
     }
 }
 
+/// Whether `failure` is the agent saying that it does not have the conversation `session`.
+pub fn is_lost_session(failure: str, session: str) -> bool {
+    failure.contains("No conversation found with session ID: $session")
+        || failure.contains("no rollout found for thread id $session")
+        || failure.contains("conversation \"$session\" not found")
+}
+
 /// Encodes `s` as a TOML 1.0 basic string. RFC 8259 JSON strings with DEL (0x7f) escaped are
 /// valid TOML basic strings for every UTF-8 input.
 priv fn toml_string(s: str) -> str {

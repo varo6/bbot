@@ -425,3 +425,18 @@ test "property: chunk boundaries never change decoded events" {
             && decode_chunked(.Antigravity, agy_stream.view_of(), sview) == agy_want
     }
 }
+
+test "a conversation the agent no longer has is told apart from other failures" {
+    // What Claude Code 2.1.358, Codex 0.177.3 and Antigravity 1.6.4 say.
+    let claude = Decoder.new(.Claude)
+    let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s-1","errors":["No conversation found with session ID: s-1"]}"#
+    let events = claude.decode_bytes(std.bytes.of_str("$line\n"))
+    assert events.len() == 2 && events[1] is .Failed { message } && is_lost_session(message, "s-1")
+    let agy = Decoder.new(.Antigravity)
+    let line = r#"{"event":"result","result":{"conversation_id":"s-1","status":"ERROR","response":"","error":"conversation \"s-1\" not found","finished_reason":"error"}}"#
+    let events = agy.decode_bytes(std.bytes.of_str("$line\n"))
+    assert events.len() == 2 && events[1] is .Failed { message } && is_lost_session(message, "s-1")
+    assert is_lost_session("codex exited with status 1: Error: thread/resume: thread/resume failed: no rollout found for thread id s-1 (code -32600)", "s-1")
+    assert !is_lost_session("No conversation found with session ID: s-2", "s-1")
+    assert !is_lost_session("model not found", "s-1")
+}

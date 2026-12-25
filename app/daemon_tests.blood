@@ -226,12 +226,32 @@ test "a slow Telegram does not hold up the agent" {
         let inv = sh_inv(r#"printf '{"type":"system","subtype":"init","session_id":"s"}\n'"#, "", "")
         provide { Slow } {
             scope {
-                let turn = fork { take_turn(Bot.new("1:T").quick(), job, inv, events, stopped) }
+                let turn = fork { take_turn(Bot.new("1:T").quick(), job, { _ => inv.clone() }, events, stopped) }
                 let first = events.recv_timeout(700_000_000)
                 turn.join_ok()
                 assert first is .Ok(.Began { session: "s", .. })
             }
         }
+        std.sync.Shared.release_mutex(move stopped)
+        std.sync.Channel.release(move events)
+    }
+}
+
+test "a turn whose conversation is gone goes on in a new one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(stub_ok_json(200, OK_MESSAGE)))
+        let events = std.sync.Channel.unbounded<Event>()
+        let stopped = std.sync.Shared.new_mutex(no_turns())
+        let request = core.TurnRequest { engine: .Codex, prompt: "", system: "", cwd: "", session: "old" }
+        let job = TurnJob { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, request }
+        take_turn(Bot.new("1:T").quick(), job, { req => sh_inv(if req.session == "old" { "echo 'no rollout found for thread id old' >&2; exit 1" } else {
+            r#"printf '{"type":"thread.started","thread_id":"new"}\n{"type":"item.completed","item":{"type":"agent_message","text":"hello"}}\n{"type":"turn.completed"}\n'"#
+        }, "", "") }, events, stopped)
+        let first = events.try_recv()
+        assert first is .Ok(.Began { session: "new", .. })
+        let shown = ""
+        for req in http.ClientStubCtrl.requests() { shown = request_body_text(req) }
+        assert shown.contains("this is a new one") && shown.contains("hello")
         std.sync.Shared.release_mutex(move stopped)
         std.sync.Channel.release(move events)
     }
