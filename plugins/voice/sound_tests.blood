@@ -1,0 +1,53 @@
+namespace voice
+
+/// Sound at one loudness, with a pause of 400 ms around `quiet`.
+priv fn speech_with_pause(samples: u64, quiet: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(samples * SAMPLE_BYTES)
+    for i in 0..samples {
+        let near = i + 3_200 > quiet && i < quiet + 3_200
+        out.push_u16_le(if near { 0 } else if i % 2 == 0 { 3_000 } else { 62_536 })
+    }
+    out
+}
+
+test "a piece ends in the pause" {
+    let quiet = 23 * RATE
+    let cut = piece_length(speech_with_pause(MAX_PIECE, quiet), 100 * RATE)
+    assert cut > quiet - 3_200 && cut < quiet + 3_200
+}
+
+test "a short rest is one piece" {
+    assert piece_length([], 0) == 0
+    assert piece_length([], 5) == 5
+    assert piece_length([], MAX_PIECE) == MAX_PIECE
+}
+
+test "pieces fit in Whisper's window and the last one is never very short" {
+    verify.property(seed: 21, trials: 60) { mut t =>
+        let rest = t.uint_span(1, 70 * RATE)
+        let held = std.num.min<u64>(rest, MAX_PIECE)
+        // A repeated scrap of any bytes is sound of any shape, at a price a test can pay.
+        let scrap = t.bytes(64)
+        let pcm: Vec<u8> = Vec.with_capacity(held * SAMPLE_BYTES)
+        for i in 0..held * SAMPLE_BYTES { pcm.push(if scrap.is_empty() { 0 } else { scrap[i % scrap.len()] }) }
+        let cut = piece_length(pcm, rest)
+        cut > 0 && cut <= MAX_PIECE && cut <= rest && (cut == rest || rest - cut >= 5 * RATE)
+    }
+}
+
+test "silence is told from sound" {
+    assert is_silent([])
+    assert is_silent([0, 0, 63, 0, 0xC1, 0xFF])
+    assert !is_silent([0, 0, 64, 0])
+    assert !is_silent([0x00, 0x80])
+}
+
+test "the WAV header says how much sound follows" {
+    let file = wav([1, 2, 3, 4])
+    let b = file.view_of()
+    assert b.len() == 48
+    assert b[0..4] == b"RIFF" && b[8..16] == b"WAVEfmt "
+    assert b[4] == 40 && b[40] == 4
+    assert b[24..28] == [0x80, 0x3E, 0, 0]
+    assert b[44..48] == [1, 2, 3, 4]
+}

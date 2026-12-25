@@ -1,0 +1,20 @@
+{
+  "api": 1,
+  "name": "voice",
+  "version": "0.1.0",
+  "description": "Understands voice notes, on this machine",
+  "run": ["./voice"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o voice"],
+  "test": ["blood", "test"],
+  "tools": [
+    {
+      "name": "transcribe",
+      "description": "Speech to text, on this machine. When the owner sends a voice note (a file ending in voice.ogg), call this first and then do what it says, as if they had typed it. Also takes audio and video files. If the answer says it is not finished, make the same call again",
+      "input": { "path": "full path of the file" }
+    }
+  ],
+  "config": [
+    { "key": "model", "description": "small, or base: about three times faster, with about twice the mistakes (default: small)", "secret": false, "required": false },
+    { "key": "language", "description": "auto, or the code of the only language you speak, such as es or en, which saves a few seconds (default: auto)", "secret": false, "required": false }
+  ]
+}

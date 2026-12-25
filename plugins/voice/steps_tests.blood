@@ -1,0 +1,233 @@
+namespace voice
+
+/// How many bytes a file has in the first model, and pieces a recording in the second.
+priv const SIZE: u64 = 3
+
+/// What the network and the disk can do to a download. The process chooses with `next_fetch`.
+@derive(Copy, Eq, Hash, Show)
+priv enum FetchAct { Good, Damaged, TooMuch, Go, Die }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Disk {
+    pub part: u64 = 0
+    /// Some byte of the unfinished file is wrong.
+    pub damaged: bool = false
+    pub ready: bool = false
+    pub ready_is_right: bool = true
+    /// In memory: the checksum was right and the rename comes next.
+    pub checked: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FetchOrder {
+    CheckThenName
+    /// The right size is taken for the right file.
+    SizeIsEnough
+    /// curl writes to the final name.
+    NameFirst
+}
+
+@derive(Copy)
+priv struct FetchModel { priv order: FetchOrder }
+
+/// One step of the process, when the network gives good bytes.
+priv fn fetch_step(d: Disk) -> Disk {
+    let next = d
+    match next_fetch(d.ready, d.part, SIZE) {
+        .Ready => {}
+        .Download => next.part += 1
+        .Discard => next = Disk {}
+        .Check => next = if d.damaged { Disk {} } else if d.checked { Disk { ready: true } } else { Disk { checked: true, ..d } }
+    }
+    next
+}
+
+impl verify.Model<Disk, FetchAct> for FetchModel {
+    fn init(_m: Self, mut out: Vec<Disk>) { out.push(Disk {}) }
+
+    fn actions(_m: Self, d: Disk, mut out: Vec<FetchAct>) {
+        match next_fetch(d.ready, d.part, SIZE) {
+            .Download => for act in [FetchAct.Good, FetchAct.Damaged, FetchAct.TooMuch] { out.push(act) }
+            .Check | .Discard => out.push(.Go)
+            .Ready => {}
+        }
+        out.push(.Die)
+    }
+
+    fn step(m: Self, d: Disk, a: FetchAct) -> Option<Disk> {
+        let next = d
+        match a {
+            .Good => next.part += 1
+            .Damaged => {
+                next.part += 1
+                next.damaged = true
+            }
+            .TooMuch => next.part = SIZE + 1
+            .Die => next.checked = false
+            .Go => next = if m.order is .SizeIsEnough && d.part == SIZE {
+                Disk { ready: true, ready_is_right: !d.damaged }
+            } else { fetch_step(d) }
+        }
+        if m.order is .NameFirst && next.part > 0 { next = Disk { ready: true, ready_is_right: next.part == SIZE && !next.damaged } }
+        .Some(next)
+    }
+
+    fn check(_m: Self, d: Disk, mut broken: Vec<verify.FailureId>) {
+        if d.ready && !d.ready_is_right { broken.push(verify.FailureId.invariant("fetch", .Custom("half_file"))) }
+        let later = d
+        for _ in 0..12 { later = fetch_step(later) }
+        if !later.ready { broken.push(verify.FailureId.invariant("fetch", .Custom("stuck"))) }
+    }
+}
+
+impl verify.Named<FetchAct> for FetchModel {
+    fn action_name(_m: Self, a: FetchAct) -> str { "$a" }
+}
+
+priv fn fetch_proof(order: FetchOrder) -> verify.Proof<FetchAct> {
+    verify.spec<FetchModel, Disk, FetchAct>(FetchModel { order }).try_explore(.{ name: "voice_fetch" }).verdict
+}
+
+test "exhaustive model: a file has its final name only when it is whole and right" {
+    fetch_proof(.CheckThenName).assert_proved()
+    verify.assert_all_break([
+        verify.breaks("size_is_enough", fetch_proof(.SizeIsEnough), .{ kind: .Some(.Custom("half_file")) }),
+        verify.breaks("name_first", fetch_proof(.NameFirst), .{ kind: .Some(.Custom("half_file")) }),
+    ])
+}
+
+/// The words of a recording with three pieces are "1 2 3". A number holds them: 123.
+priv fn words(n: u64) -> str {
+    let out = ""
+    for digit in [n / 100, n / 10 % 10, n % 10] {
+        if digit > 0 {
+            if !out.is_empty() { out.push(" ") }
+            std.text.push_u64(mut out, digit)
+        }
+    }
+    out
+}
+
+priv fn number(text: str) -> u64 { std.num.parse_u64(text.replace(" ", "")) ?? 0 }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Known {
+    pub any: bool = false
+    pub total: u8 = 0
+    pub done: u8 = 0
+    pub text: u8 = 0
+}
+
+priv fn Known.read(k: Known) -> Option<Progress> {
+    if !k.any { return .None }
+    .Some(Progress { total: k.total.to_u64(), done: k.done.to_u64(), language: if k.text > 0 { "es" } else { "" }, text: words(k.text.to_u64()) })
+}
+
+priv fn known(p: Progress) -> Known { Known { any: true, total: p.total.to_u8(), done: p.done.to_u8(), text: number(p.text).to_u8() } }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Call {
+    /// On the disk.
+    pub saved: Known = Known {}
+    pub sound: u64 = 0
+    /// In the memory of the running call.
+    pub running: bool = false
+    pub memory: Known = Known {}
+    /// Half of a save, in the orders that save twice.
+    pub half: bool = false
+    /// What the agent was told, zero before.
+    pub told: u8 = 0
+}
+
+/// `Die` is also a call that ends because its time is over. `Lose` is somebody who empties the
+/// data folder, or a disk that lost the sound.
+@derive(Copy, Eq, Hash, Show)
+priv enum CallAct { Go, Die, Lose }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SaveOrder { Together, PositionFirst, WordsFirst }
+
+@derive(Copy)
+priv struct CallModel { priv order: SaveOrder }
+
+priv fn call_step(order: SaveOrder, c: Call) -> Call {
+    let next = c
+    if !c.running {
+        next.running = true
+        next.memory = c.saved
+        return next
+    }
+    let now = c.memory.read()
+    match next_work(now, c.sound) {
+        .Decode => {
+            next.sound = SIZE
+            next.memory = known(after_decode(now, SIZE))
+            next.saved = next.memory
+        }
+        .Listen => {
+            let before = now ?? Progress {}
+            let after = known(before.add(1, Heard { language: "es", text: "${before.done + 1}" }))
+            if order is .Together || c.half {
+                next.saved = after
+                next.memory = after
+                next.half = false
+            } else {
+                next.saved = if order is .PositionFirst { Known { text: c.memory.text, ..after } } else { Known { done: c.memory.done, ..after } }
+                next.half = true
+            }
+        }
+        .Finished => {
+            next.told = c.memory.text
+            next.sound = 0
+            next.running = false
+        }
+    }
+    next
+}
+
+impl verify.Model<Call, CallAct> for CallModel {
+    fn init(_m: Self, mut out: Vec<Call>) { out.push(Call {}) }
+
+    fn actions(_m: Self, _c: Call, mut out: Vec<CallAct>) {
+        for act in [CallAct.Go, CallAct.Die, CallAct.Lose] { out.push(act) }
+    }
+
+    fn step(m: Self, c: Call, a: CallAct) -> Option<Call> {
+        match a {
+            .Go => .Some(call_step(m.order, c))
+            .Die => .Some(Call { running: false, memory: Known {}, half: false, ..c })
+            // Under the lock nobody touches the folder of a running call.
+            .Lose => if c.running { .None } else { .Some(Call { sound: 0, ..c }) }
+        }
+    }
+
+    fn check(m: Self, c: Call, mut broken: Vec<verify.FailureId>) {
+        if c.told != 0 && c.told != 123 { broken.push(verify.FailureId.invariant("call", .Custom("wrong_text"))) }
+        let later = c
+        for _ in 0..12 { later = call_step(m.order, later) }
+        if later.told == 0 { broken.push(verify.FailureId.invariant("call", .Custom("stuck"))) }
+    }
+}
+
+impl verify.Named<CallAct> for CallModel {
+    fn action_name(_m: Self, a: CallAct) -> str { "$a" }
+}
+
+priv fn call_proof(order: SaveOrder) -> verify.Proof<CallAct> {
+    verify.spec<CallModel, Call, CallAct>(CallModel { order }).try_explore(.{ name: "voice_call" }).verdict
+}
+
+test "exhaustive model: every piece is in the text once and in order, whenever a call dies" {
+    call_proof(.Together).assert_proved()
+    verify.assert_all_break([
+        verify.breaks("position_first", call_proof(.PositionFirst), .{ kind: .Some(.Custom("wrong_text")) }),
+        verify.breaks("words_first", call_proof(.WordsFirst), .{ kind: .Some(.Custom("wrong_text")) }),
+    ])
+}
+
+test "a progress file of another recording is not continued" {
+    let old = Progress { total: 5, done: 3, text: "a" }
+    assert after_decode(.Some(old.clone()), 5) == old
+    assert after_decode(.Some(old.clone()), 6) == Progress { total: 6 }
+    assert next_work(.Some(Progress {}), 0) is .Decode
+}

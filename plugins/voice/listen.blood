@@ -1,0 +1,160 @@
+/// One recording, from the file to its text, in as many calls as it takes.
+namespace voice
+
+pub enum Outcome {
+    Done { known: Progress, text_file: str }
+    Unfinished { known: Progress }
+}
+
+/// Sound past this is refused. An hour takes about twenty calls on a small server.
+priv const MAX_SECONDS: u64 = 3600
+priv const MAX_FILE: u64 = 2_000_000_000
+
+/// Whisper with the small model stays under 500 MB. These limits are on addresses, of which every
+/// program reserves more than it uses.
+priv const WHISPER_MEMORY: u64 = 2_048 * MEBIBYTE
+priv const FFMPEG_MEMORY: u64 = 1_024 * MEBIBYTE
+
+/// The first piece of a call does not start with less time than this, because it would be stopped
+/// halfway. The next ones need half as much again as the slowest before them.
+priv const LEAST_NS: u64 = 15 * SECOND
+/// A piece that had this long and was not ready says that the machine is too slow.
+priv const ENOUGH_NS: u64 = 40 * SECOND
+
+priv const KEEP_NS: i64 = 7 * 86_400 * 1_000_000_000
+
+/// What decides the text: the recording, as it is now, and the settings.
+priv fn recording_id(path: str, stat: std.sys.Stat, settings: Settings) -> str {
+    let hash = std.crypto.sha256("$path\n${stat.len}\n${stat.modified.ns}\n${settings.model.file}\n${settings.language}")
+    let name = std.enc.hex_str(hash)
+    name[..16].clone()
+}
+
+/// Removes the recordings nobody asked about for a week, with their text.
+priv fn forget_old(all: str) needs { std.sys.Fs, std.sys.Clock } fails { sdk.Error } {
+    let oldest = std.sys.Clock.wall().ns.saturating_sub(KEEP_NS)
+    let entries = std.sys.Fs.list(all) catch { e => fail disk_fault(e) }
+    for entry in entries {
+        let dir = std.path.join(all, entry.name)
+        if (try std.sys.Fs.stat(dir)) is .Ok(stat) && stat.modified.ns < oldest { remove(dir)? }
+    }
+}
+
+priv fn read_progress(path: str) -> Option<Progress> needs { std.sys.Fs } {
+    // Without a file that can be read the work starts again, which only costs time.
+    let text = (try std.sys.Fs.read_text(path)).ok()?
+    (try sdk.decode_data<Progress>(text)).ok()
+}
+
+priv fn save(path: str, content: str) needs { std.sys.Fs } fails { sdk.Error } {
+    std.sys.Fs.write(path, std.bytes.of_str(content)) catch { e => fail disk_fault(e) }
+}
+
+/// Turns the recording into plain samples. The file can come from anyone, so ffmpeg opens nothing
+/// but that file: no network, and none of the formats that are lists of other files. The loudness
+/// is levelled, because Whisper skips a quiet voice next to a loud one.
+priv fn decode(source: str, sound: str, limit: Limit) needs { Machine } fails { sdk.Error } {
+    let part = "$sound.part"
+    let ran = run(limit, FFMPEG_MEMORY, "ffmpeg", [
+        "-nostdin", "-v", "error", "-y", "-threads", "1", "-protocol_whitelist", "file",
+        "-format_whitelist", "ogg,mov,mp4,m4a,mp3,wav,flac,matroska,webm,aac,amr,aiff,asf,caf,avi,mpeg,mpegts",
+        "-i", "file:$source", "-map", "0:a:0", "-t", "${MAX_SECONDS + 1}",
+        "-af", "aformat=sample_rates=$RATE:channel_layouts=mono,dynaudnorm=maxgain=50:gausssize=15",
+        "-ac", "1", "-ar", "$RATE", "-f", "s16le", "file:$part",
+    ])?
+    match ran {
+        .Ok => {}
+        .TimedOut => fail wrong("reading the sound took too long. The machine is busy, or the file is damaged. Make the same call again")
+        .Failed { reason, .. } => fail wrong("there is no sound that can be read in this file: $reason")
+    }
+    let samples = size_of(part) / SAMPLE_BYTES
+    if samples == 0 { fail wrong("there is no sound in this file") }
+    if samples > MAX_SECONDS * RATE {
+        remove(part)?
+        fail wrong("this recording is longer than ${MAX_SECONDS / 60} minutes. Cut it into shorter files with ffmpeg and transcribe each one")
+    }
+    publish(part, sound)?
+}
+
+/// Listens to the piece that starts at `known.done`. Nothing when the time was over.
+priv fn listen(places: Places, settings: Settings, dir: str, sound: str, known: Progress, limit: Limit) -> Option<Progress> needs { Machine } fails { sdk.Error } {
+    let rest = known.total - known.done
+    let pcm = read_samples(sound, known.done, std.num.min<u64>(rest, MAX_PIECE))?
+    let samples = piece_length(pcm, rest)
+    let piece = pcm.view_of()[..samples * SAMPLE_BYTES]
+    if is_silent(piece) { return .Some(known.add(samples, Heard {})) }
+    let input = std.path.join(dir, "piece.wav")
+    let output = std.path.join(dir, "piece")
+    std.sys.Fs.write_atomic(input, wav(piece)) catch { e => fail disk_fault(e) }
+    let language = if known.language.is_empty() { settings.language.clone() } else { known.language.clone() }
+    let had = limit.left()
+    // One candidate instead of five: a quarter faster, and no more mistakes in Spanish or English.
+    let ran = run(limit, WHISPER_MEMORY, std.path.join(places.engine(), "whisper-cli"), [
+        "-m", places.file(settings.model), "-l", language, "-t", "4", "-bs", "1", "-bo", "1", "-np", "-oj", "-of", output.clone(), "-f", input,
+    ])?
+    match ran {
+        .Ok => {}
+        .TimedOut => {
+            if had < ENOUGH_NS { return .None }
+            fail wrong("this machine is too slow or too busy: ${had / SECOND} seconds were not enough for ${samples / RATE} seconds of sound. Try again later, or use the faster model: echo base | bbot plugin config voice set model")
+        }
+        .Failed { reason, .. } => fail wrong("the speech engine failed: $reason")
+    }
+    let json = std.sys.Fs.read("$output.json") catch { e => fail disk_fault(e) }
+    .Some(known.add(samples, read_heard(json)?))
+}
+
+priv fn read_samples(sound: str, from: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { sdk.Error } {
+    try {
+        let fd = std.sys.Fs.open(sound, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, from * SAMPLE_BYTES, count * SAMPLE_BYTES)?
+    } catch { e => fail disk_fault(e) }
+}
+
+pub fn transcribe(places: Places, settings: Settings, path: str, limit: Limit) -> Outcome needs { Machine } fails { sdk.Error } {
+    if !path.starts_with("/") { fail wrong("path must be the full path of the file, starting with /") }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        e => fail wrong("$path cannot be read: ${e.kind.message()}")
+    }
+    if !(stat.kind is .File) { fail wrong("$path is not a file") }
+    if stat.len > MAX_FILE { fail wrong("$path is bigger than ${MAX_FILE / 1_000_000_000} GB. Take the sound out of it with ffmpeg and transcribe that") }
+
+    let all = std.path.join(places.data, "recordings")
+    let dir = std.path.join(all, recording_id(path, stat, settings))
+    let sound = std.path.join(dir, "sound.pcm")
+    let progress_file = std.path.join(dir, "progress.json")
+    let text_file = std.path.join(dir, "transcript.txt")
+    make_dir(all)?
+    forget_old(all)?
+    make_dir(dir)?
+
+    let known = read_progress(progress_file)
+    let slowest: u64 = 0
+    let needed = LEAST_NS
+    while true {
+        match next_work(known, size_of(sound) / SAMPLE_BYTES) {
+            .Finished => break
+            .Decode => {
+                decode(path, sound, limit)?
+                let ready = after_decode(known, size_of(sound) / SAMPLE_BYTES)
+                save(progress_file, sdk.encode_data(ready))?
+                known = .Some(ready)
+            }
+            .Listen => {
+                let now = known ?? Progress {}
+                if limit.left() < needed { return .Unfinished { known: now } }
+                let started = std.sys.Clock.now()
+                let .Some(next) = listen(places, settings, dir, sound, now, limit)? else { return .Unfinished { known: now } }
+                save(progress_file, sdk.encode_data(next))?
+                known = .Some(next)
+                slowest = std.num.max<u64>(slowest, std.sys.Clock.now().saturating_sub(started))
+                needed = slowest / 2 * 3
+            }
+        }
+    }
+    let done = known ?? Progress {}
+    save(text_file, done.text)?
+    for name in ["sound.pcm", "piece.wav", "piece.json"] { remove(std.path.join(dir, name))? }
+    .Done { known: done, text_file }
+}

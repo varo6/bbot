@@ -1,0 +1,91 @@
+namespace voice
+
+/// One download or transcription at a time. A second call waits this long for the first, and still
+/// has the time for its own work then.
+priv const WAIT_S: i64 = 10
+
+priv fn check_programs(limit: Limit) needs { std.sys.Process, std.sys.Clock } fails { sdk.Error } {
+    for (program, flag) in [("ffmpeg", "-version"), ("curl", "--version"), ("tar", "--version")] {
+        if !(run(limit, FFMPEG_MEMORY, program, [flag.clone()])? is .Ok) {
+            fail wrong("this plugin needs $program. On Ubuntu: sudo apt install $program")
+        }
+    }
+}
+
+/// Installing already starts the download, so that the first voice note does not have to wait. If
+/// it fails or takes too long, the first call goes on with it and says what is wrong.
+priv fn check(ctx: sdk.Context, limit: Limit) needs { Machine, std.sys.Stdio } fails { sdk.Error } {
+    check_programs(limit)?
+    let .Ok(settings) = try read_settings(ctx) else { return }
+    let work = ctx.data_path("work")?
+    // Somebody who holds the lock is already downloading, or has everything.
+    let .Ok(lock) = move try std.sys.Fs.lock_path_within(work, std.time.seconds(0)) else { return }
+    defer std.sys.Fs.Lock.release(move lock)
+    match try prepare(Places { data: ctx.data_dir.clone() }, settings.model, limit) {
+        .Ok(_) => {}
+        .Err(e) => std.sys.Stdio.eprintln("voice: ${e.message}")
+    }
+}
+
+priv fn transcribe_tool(ctx: sdk.Context, input: sdk.Input, limit: Limit) -> str needs { Machine } fails { sdk.Error } {
+    let path = (input.get_str("path") ?? "").trim()
+    if path.is_empty() { fail wrong("path is missing: give the full path of the voice note, audio or video file") }
+    let settings = read_settings(ctx)?
+    let places = Places { data: ctx.data_dir.clone() }
+    let work = ctx.data_path("work")?
+    let lock = std.sys.Fs.lock_path_within(work, std.time.seconds(WAIT_S)) catch {
+        e => {
+            if e.kind is .TimedOut { return show_busy() }
+            fail disk_fault(e)
+        }
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if prepare(places, settings.model, limit)? is .Unfinished { done, total } { return show_download(done, total) }
+    match transcribe(places, settings, path, limit)? {
+        .Done { known, text_file } => show_transcript(path, known, text_file)
+        .Unfinished { known } => show_unfinished(known)
+    }
+}
+
+priv fn answer(ctx: sdk.Context, request: sdk.Request, limit: Limit) -> sdk.Reply needs { Machine, std.sys.Stdio } {
+    try {
+        match request.kind {
+            .Check => {
+                check(ctx, limit)?
+                sdk.Reply.ok()
+            }
+            .Tool if request.name == "transcribe" => sdk.Reply.text(transcribe_tool(ctx, request.input, limit)?)
+            _ => sdk.Reply.err("this plugin only has the tool transcribe")
+        }
+    } catch { e => sdk.Reply.err(e.message) }
+}
+
+priv fn serve() -> str needs { Machine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let limit = Limit.start()
+    let config_path = std.sys.Env.var("BBOT_PLUGIN_CONFIG") ?? ""
+    let ctx = sdk.Context {
+        config_json: (try std.sys.Fs.read_text(config_path)).ok() ?? "{}",
+        config_path,
+        data_dir: std.sys.Env.var("BBOT_PLUGIN_DATA") ?? "",
+    }
+    let raw = std.sys.Stdio.read_all_bytes(sdk.MAX_REQUEST_BYTES)?
+    let reply = match try sdk.decode_request_bytes(raw) {
+        .Ok(request) => answer(ctx, request, limit)
+        .Err(e) => sdk.Reply.err(e.message)
+    }
+    "${sdk.encode_reply(reply)}\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            std.sys.Stdio.write_out(serve()?)?
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("voice: $kind")
+                1
+            }
+        }
+    }
+}

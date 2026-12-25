@@ -1,0 +1,56 @@
+/// Reading what Whisper heard in one piece.
+namespace voice
+
+/// A language code and the words. Without words there was no speech, and the language means nothing.
+@derive(Eq, Show)
+pub struct Heard {
+    pub language: str = ""
+    pub text: str = ""
+}
+
+/// Whisper describes sounds as `(wind blowing)`, `[MÚSICA]`, `*sighs*` or `♪ ♪`. Nobody said that.
+priv fn is_description(text: str) -> bool {
+    (text.starts_with("(") && text.ends_with(")"))
+        || (text.starts_with("[") && text.ends_with("]"))
+        || (text.starts_with("*") && text.ends_with("*"))
+        || (text.starts_with("♪") && text.ends_with("♪"))
+}
+
+/// The words of `text` on one line, without control characters.
+priv fn one_line(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let blank = true
+    for c in text.chars() {
+        if c <= ' ' || c == 0x7F {
+            if !blank { out.push_byte(' ') }
+            blank = true
+        } else {
+            out.push_scalar(c)
+            blank = false
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+/// Reads the JSON that whisper-cli writes. A letter cut in half between two segments is not valid
+/// UTF-8, and that must not lose the rest.
+pub fn read_heard(json: [u8]) -> Heard fails { sdk.Error } {
+    let root = std.json.Value.parse(std.text.from_utf8_lossy(json)) catch {
+        _ => fail sdk.Error { message: "the speech engine gave an answer that could not be read" }
+    }
+    let .Some(segments) = root.get_view("transcription") else {
+        fail sdk.Error { message: "the speech engine gave an answer without a transcription" }
+    }
+    let parts: Vec<str> = []
+    for i in 0..segments.len() {
+        let .Some(segment) = segments.at_view(i) else { break }
+        let .Some(said) = segment.get_view("text") else { continue }
+        let text = one_line(said.as_str() ?? "")
+        if !text.is_empty() && !is_description(text) { parts.push(text) }
+    }
+    let language = match root.get_view("result") {
+        .Some(result) => match result.get_view("language") { .Some(code) => one_line(code.as_str() ?? ""), .None => "" }
+        .None => ""
+    }
+    Heard { language, text: std.text.join(parts, " ") }
+}
