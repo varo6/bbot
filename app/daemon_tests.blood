@@ -102,6 +102,19 @@ test "stop reaches the worker, and unknown commands go to the agent" {
     }
 }
 
+test "a forwarded command is not obeyed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 1, kind: .Message, chat_id: 42, sender_id: .Some(42), text: "/model evil", forwarded: true }, file: "" })
+        assert r.d.state.chats[0].model == ""
+        let job = r.turns.try_recv()
+        assert job is .Ok(j) && j.request.prompt.contains("> /model evil")
+        r.close()
+    }
+}
+
 test "a stop that comes as the turn ends leaves nothing behind" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?

@@ -598,7 +598,8 @@ priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: s
 {
     let at = Place { chat: update.chat_id, thread: update.thread_id }
     let chat = d.chat_at(at)
-    if core.Command.parse(update.text) is .Some(command) && file.is_empty() {
+    // A command somebody else wrote is not the owner's.
+    if core.Command.parse(update.text) is .Some(command) && file.is_empty() && !update.forwarded {
         if d.on_command(q, chat, at, command) { return }
     }
     let prompt = core.owner_prompt(update, file)

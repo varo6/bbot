@@ -45,6 +45,8 @@ pub struct Update {
     pub text: str = ""
     pub attachment: Option<Attachment> = .None
     pub reply_to_text: str = ""
+    /// The owner sent it, but did not write it.
+    pub forwarded: bool = false
     pub callback_id: str = ""
     pub callback_data: str = ""
 }
@@ -312,6 +314,7 @@ priv fn decode_message_update(update_id: i64, msg: view std.json.Value) -> Updat
         text
         attachment
         reply_to_text
+        forwarded: msg.get_view("forward_origin").is_some()
     }
 }
 
