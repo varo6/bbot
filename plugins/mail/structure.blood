@@ -1,0 +1,121 @@
+/// What a message is made of, as the server describes it in BODYSTRUCTURE. Knowing it first is
+/// what lets the plugin ask for one part and leave the rest on the server.
+namespace mail
+
+priv const MAX_PARTS: u64 = 200
+
+/// One part of a message that is not a container.
+@derive(Eq, Show)
+pub struct Part {
+    /// What the server calls it: `1`, `2.1`.
+    pub section: str
+    /// `text/plain`, in lower case.
+    pub kind: str
+    pub charset: str
+    pub transfer: Transfer
+    /// Its size on the wire, as the server gives it. It may be wrong.
+    pub size: u64
+    pub name: str
+    pub attached: bool
+}
+
+@derive(Eq, Show)
+pub struct Structure {
+    pub parts: Vec<Part>
+    /// Indexes in `parts` of the text a person would read, in order.
+    pub text: Vec<u64>
+}
+
+/// The files of a message: every part that is not text to read in place.
+pub fn Structure.files(s: Structure) -> Vec<Part> {
+    let files: Vec<Part> = []
+    for p in s.parts {
+        if p.attached || !p.name.is_empty() || !p.kind.starts_with("text/") { files.push(p.clone()) }
+    }
+    files
+}
+
+pub fn read_structure(item: Item) -> Option<Structure> {
+    let .List { items } = item else { return .None }
+    let parts: Vec<Part> = []
+    let text = walk_structure(items, "", 0, mut parts)
+    if parts.is_empty() { .None } else { .Some(Structure { parts, text }) }
+}
+
+priv fn read_params(item: Option<Item>) -> Vec<Param> {
+    let params: Vec<Param> = []
+    if item is .Some(.List { items }) {
+        let i: u64 = 0
+        while i + 1 < items.len() {
+            params.push(Param { name: items[i].text(), value: items[i + 1].text() })
+            i += 2
+        }
+    }
+    params
+}
+
+/// Adds the parts under `items` and returns the ones to read as the text of the message.
+priv fn walk_structure(items: [Item], path: str, depth: u64, mut parts: Vec<Part>) -> Vec<u64> {
+    if items.len() == 0 || depth > MAX_DEPTH || parts.len() >= MAX_PARTS { return [] }
+    if !(items[0] is .List { .. }) {
+        return read_leaf(items, if path.is_empty() { "1" } else { path }, mut parts)
+    }
+    let choices: Vec<Vec<u64>> = []
+    let count: u64 = 0
+    let subtype: str = ""
+    for item in items {
+        let .List { items: child } = item else {
+            subtype = std.text.ascii_lower_str(item.text())
+            break
+        }
+        count += 1
+        choices.push(walk_structure(child, if path.is_empty() { "$count" } else { "$path.$count" }, depth + 1, mut parts))
+    }
+    if subtype != "alternative" {
+        let all: Vec<u64> = []
+        for choice in choices { for index in choice { all.push(index) } }
+        return all
+    }
+    // The same text in several forms: the plain one says it best, unless it is empty.
+    let best: Vec<u64> = []
+    for choice in choices {
+        if choice.is_empty() { continue }
+        let plain = false
+        for index in choice {
+            if parts[index].kind == "text/plain" && parts[index].size > 4 { plain = true }
+        }
+        if plain { return choice.clone() }
+        best = choice.clone()
+    }
+    best
+}
+
+priv fn read_leaf(items: [Item], section: str, mut parts: Vec<Part>) -> Vec<u64> {
+    if items.len() < 7 { return [] }
+    let params = read_params(.Some(items[2].clone()))
+    let disposition: str = ""
+    let file_params: Vec<Param> = []
+    // Its place depends on the type and on the server, but nothing else looks like it.
+    for i in 7..items.len() {
+        if items[i] is .List { items: field } && field.len() > 0 {
+            let word = std.text.ascii_lower_str(field[0].text())
+            if word == "attachment" || word == "inline" {
+                disposition = word
+                file_params = read_params(if field.len() > 1 { .Some(field[1].clone()) } else { .None })
+                break
+            }
+        }
+    }
+    let part = Part {
+        section: section.clone(),
+        kind: "${std.text.ascii_lower_str(items[0].text())}/${std.text.ascii_lower_str(items[1].text())}",
+        charset: find_param(params, "charset") ?? "",
+        transfer: Transfer.parse(items[5].text()),
+        size: items[6].number() ?? 0,
+        name: find_param(file_params, "filename") ?? find_param(params, "name") ?? "",
+        attached: disposition == "attachment",
+    }
+    let readable = !part.attached && part.name.is_empty() && (part.kind == "text/plain" || part.kind == "text/html")
+    parts.push(part)
+    if readable { [parts.len() - 1] } else { [] }
+}

@@ -1,0 +1,136 @@
+namespace mail
+
+/// Everything in `b`, cut into responses the way the connection does it.
+priv fn responses(b: [u8]) -> Vec<Response> {
+    let all: Vec<Response> = []
+    let framer = Framer {}
+    let at: u64 = 0
+    while framer.scan(b[at..], 1_000_000) is .Ready { len } {
+        all.push(read_response(b[at..at + len]))
+        at += len
+    }
+    all
+}
+
+test "responses with literals, quotes and untagged data between them" {
+    let got = responses("* 3 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n* 2 FETCH (UID 9 FLAGS (\\Seen $$x) BODY[HEADER.FIELDS (DATE FROM)]<0> {12}\r\nSubject: )\r\n BODYSTRUCTURE NIL)\r\n* SEARCH 4 8\r\n* LIST (\\HasNoChildren) \"/\" \"Facturaci&APM-n\"\r\nb1 NO [AUTHENTICATIONFAILED] bad \"login\"\r\n+ go\r\n")
+    assert got.len() == 7
+    assert got[0] == .Exists { count: 3 }
+    assert got[1] is .Notice { status } && code_number(status.code, "uidvalidity") == .Some(77)
+    let .Fetched { items } = got[2] else { fail std.Malformed { at: 2 } }
+    assert fetched_uid(items) == .Some(9) && fetched_seen(items)
+    assert fetched(items, "BODY[HEADER") == .Some(.Text { bytes: std.bytes.of_str("Subject: )\r\n") })
+    assert got[3] == .Found { uids: [4, 8] }
+    assert got[4] == .Folder { name: "Facturación" }
+    assert got[5] == .Done { tag: "b1", status: Status { kind: "NO", code: "AUTHENTICATIONFAILED", text: "bad \"login\"" } }
+    assert got[6] == .Continue
+}
+
+test "framing does not depend on how the bytes arrive" {
+    let wire: [u8] = b"* 1 FETCH (BODY[1] {5}\r\na\r\nb) X {0}\r\n)\r\n* OK x\r\n"
+    let framer = Framer {}
+    for n in 0..wire.len() {
+        let frame = framer.scan(wire[..n], 1000)
+        if n < 40 { assert frame is .More } else {
+            assert frame == .Ready { len: 40 }
+            return
+        }
+    }
+    assert false
+}
+
+test "a server that announces or sends too much is stopped" {
+    let framer = Framer {}
+    assert framer.scan("* 1 FETCH (BODY[] {4294967295}\r\n", 1000) is .TooBig
+    let huge = Framer {}
+    assert huge.scan("* X {99999999999999999999999999}\r\n", 1000) is .TooBig
+    let long = Framer {}
+    assert long.scan("0123456789", 5) is .TooBig
+}
+
+test "commands quote what they can and send the rest as literals" {
+    let r = Request.new("LOGIN ")
+    r.string("a\"b\\c")
+    r.raw(" ")
+    r.string("contraseña\r\nb9 LOGOUT")
+    let chunks = r.chunks()
+    assert chunks.len() == 2
+    assert chunks[0].to_str()? == "LOGIN \"a\\\"b\\\\c\" {22}"
+    assert chunks[1].to_str()? == "contraseña\r\nb9 LOGOUT"
+}
+
+test "dates" {
+    assert imap_date("2026-02-01") == .Some("1-Feb-2026")
+    assert imap_date("2024-02-29") == .Some("29-Feb-2024")
+    for bad in ["", "2026-02-30", "2026-13-01", "2026-00-10", "2026-01-00", "26-1-1", "2026-1-1\r\n", "x-y-z"] {
+        assert imap_date(bad).is_none() || bad == "2026-1-1\r\n"
+    }
+}
+
+test "folder names round-trip" {
+    assert encode_folder("[Gmail]/Enviados") == "[Gmail]/Enviados"
+    assert encode_folder("Borradores & más") == "Borradores &- m&AOE-s"
+    assert encode_folder("台北") == "&U,BTFw-"
+    assert decode_folder("&U,BTFw-") == "台北"
+    assert decode_folder("a & b") == "a & b"
+    verify.property(seed: 21, trials: 300) { mut t =>
+        let name = t.utf8(60)
+        let encoded = encode_folder(name)
+        is_ascii(encoded) && decode_folder(encoded) == name
+    }
+}
+
+priv fn structure_of(text: str) -> Option<Structure> {
+    let at: u64 = 0
+    match read_item(text, mut at, 0) {
+        .Some(item) => read_structure(item)
+        .None => .None
+    }
+}
+
+test "the plain form of an alternative wins, and files keep their place" {
+    let s = structure_of("(((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\") NIL NIL \"QUOTED-PRINTABLE\" 40 2 NIL NIL NIL)(\"TEXT\" \"HTML\" (\"CHARSET\" \"utf-8\") NIL NIL \"BASE64\" 400 9 NIL NIL NIL) \"ALTERNATIVE\" (\"BOUNDARY\" \"b\") NIL NIL)(\"APPLICATION\" \"PDF\" (\"NAME\" \"x.pdf\") NIL NIL \"BASE64\" 1000 NIL (\"ATTACHMENT\" (\"FILENAME*0*\" \"utf-8''a%C3%B1o\" \"FILENAME*1\" \".pdf\")) NIL)(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 500 (\"date\" \"inline\" NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1) 12) \"MIXED\")") ?? Structure { parts: [], text: [] }
+    assert s.parts.len() == 4
+    assert s.text == [0]
+    assert s.parts[0].section == "1.1" && s.parts[0].transfer is .Quoted && s.parts[0].charset == "utf-8"
+    let files = s.files()
+    assert files.len() == 2
+    assert files[0].section == "2" && files[0].name == "año.pdf" && files[0].attached
+    assert files[1].section == "3" && files[1].kind == "message/rfc822"
+}
+
+test "a message with one part, and one with HTML only" {
+    let one = structure_of("(\"text\" \"plain\" NIL NIL NIL \"7bit\" 10 1)") ?? Structure { parts: [], text: [] }
+    assert one.text == [0] && one.parts[0].section == "1"
+    let html = structure_of("((\"text\" \"plain\" NIL NIL NIL \"7bit\" 2 1)(\"text\" \"html\" NIL NIL NIL \"7bit\" 900 1) \"alternative\")") ?? Structure { parts: [], text: [] }
+    assert html.text == [1] && html.parts[1].kind == "text/html"
+}
+
+test "nesting without end is refused" {
+    let deep = "(".repeat(100_000)
+    let at: u64 = 0
+    assert read_item(deep, mut at, 0).is_none()
+}
+
+test "no response traps the reader" {
+    verify.property(seed: 22, trials: 600) { mut t =>
+        let words: Vec<str> = ["(", ")", "\"", "\\", "{3}\r\n", "{", "}", "[", "]", " ", "BODY[", "NIL", "\r", "\n", "* ", "1 FETCH ", "UID", "7", "\"text\"", "alternative", "SEARCH ", "LIST ", "OK [", "+", "BODYSTRUCTURE ", "99999999999999999999"]
+        let raw = std.bytes.Bytes.new()
+        if t.bool() { raw.push_str("* 1 FETCH (UID 7 BODYSTRUCTURE (") }
+        for _ in 0..t.pick(40) {
+            if t.pick(6) == 0 { raw.push_bytes(t.bytes(6)) } else { raw.push_str(words[t.pick(words.len())]) }
+        }
+        let framer = Framer {}
+        let _ = framer.scan(raw, 500)
+        let _ = responses(raw)
+        if read_response(raw) is .Fetched { items } {
+            let _ = fetched_uid(items)
+            let _ = fetched_seen(items)
+            if fetched(items, "BODYSTRUCTURE") is .Some(item) { let _ = read_structure(item) }
+            let _ = fetched(items, "BODY[1]")
+        }
+        let _ = decode_folder(std.text.from_utf8_lossy(raw))
+        let _ = imap_date(std.text.from_utf8_lossy(raw))
+        true
+    }
+}

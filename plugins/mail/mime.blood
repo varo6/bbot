@@ -1,0 +1,517 @@
+/// Mail text encodings: Base64 and Quoted-Printable, RFC 2047 words, RFC 2231 parameters,
+/// character sets and RFC 5322 headers. Nothing here traps, whatever the bytes are.
+namespace mail
+
+priv const MAX_HEADERS: u64 = 256
+
+/// What Windows-1252 has at 0x80..=0x9F.
+priv const CP1252_HIGH: [u32; 32] = [
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+]
+
+/// Text in `charset` as UTF-8. Every byte sequence gives some text.
+pub fn decode_charset(bytes: [u8], charset: str) -> str {
+    match std.text.ascii_lower_str(charset.trim()) {
+        // Nobody means the control characters Latin-1 has where Windows-1252 has quotes and the
+        // euro sign, so browsers and mail programs read one as the other.
+        "iso-8859-1" | "iso8859-1" | "iso_8859-1" | "latin1" | "latin-1" | "l1" | "windows-1252" | "cp1252" | "x-cp1252" => {
+            let out = std.bytes.Bytes.with_capacity(bytes.len())
+            for b in bytes {
+                if b >= 0x80 && b < 0xA0 {
+                    out.push_scalar(CP1252_HIGH[(b - 0x80).to_u64()])
+                } else {
+                    out.push_scalar(b.to_u32())
+                }
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        }
+        _ => std.text.from_utf8_lossy(bytes)
+    }
+}
+
+/// How a part's bytes are wrapped for the wire.
+@derive(Copy, Eq, Show)
+pub enum Transfer {
+    Plain
+    Base64
+    Quoted
+}
+
+pub fn Transfer.parse(name: str) -> Transfer {
+    match std.text.ascii_lower_str(name.trim()) {
+        "base64" => .Base64
+        "quoted-printable" => .Quoted
+        _ => .Plain
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum QuotedState {
+    Text
+    Escape
+    Hex { high: u8 }
+    /// Blanks between the `=` of a soft line break and the end of its line.
+    Blank
+    Return
+}
+
+/// Undoes a transfer encoding piece by piece, so a large attachment never sits in memory whole.
+/// The pieces may be cut anywhere.
+@derive(Copy)
+pub struct Decoder {
+    priv transfer: Transfer
+    priv bits: u32 = 0
+    priv held: u64 = 0
+    priv quoted: QuotedState = .Text
+}
+
+pub fn Decoder.new(transfer: Transfer) -> Decoder { Decoder { transfer } }
+
+pub fn Decoder.push(mut d: Decoder, input: [u8], mut out: std.bytes.Bytes) {
+    match d.transfer {
+        .Plain => out.push_bytes(input)
+        .Base64 => for b in input { d.push_base64(b, mut out) }
+        .Quoted => for b in input { d.push_quoted(b, mut out) }
+    }
+}
+
+/// Writes what an input that stopped half way still holds.
+pub fn Decoder.finish(mut d: Decoder, mut out: std.bytes.Bytes) {
+    match d.transfer {
+        .Plain => {}
+        .Base64 => d.flush_base64(mut out)
+        .Quoted => {
+            match d.quoted {
+                .Escape => out.push_byte('=')
+                .Hex { high } => {
+                    out.push_byte('=')
+                    out.push_byte(high)
+                }
+                .Text | .Blank | .Return => {}
+            }
+            d.quoted = .Text
+        }
+    }
+}
+
+pub fn decode_all(input: [u8], transfer: Transfer) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let d = Decoder.new(transfer)
+    d.push(input, mut out)
+    d.finish(mut out)
+    out
+}
+
+priv fn base64_value(b: u8) -> Option<u32> {
+    match b {
+        x if x >= 'A' && x <= 'Z' => .Some((x - 'A').to_u32())
+        x if x >= 'a' && x <= 'z' => .Some((x - 'a').to_u32() + 26)
+        x if x >= '0' && x <= '9' => .Some((x - '0').to_u32() + 52)
+        '+' => .Some(62)
+        '/' => .Some(63)
+        _ => .None
+    }
+}
+
+priv fn Decoder.push_base64(mut d: Decoder, b: u8, mut out: std.bytes.Bytes) {
+    // Some programs join several padded blocks, so padding ends a block and not the part.
+    if b == '=' {
+        d.flush_base64(mut out)
+        return
+    }
+    let .Some(value) = base64_value(b) else { return }
+    d.bits = (d.bits << 6) | value
+    d.held += 1
+    if d.held == 4 {
+        out.push_byte(((d.bits >> 16) & 255).to_u8())
+        out.push_byte(((d.bits >> 8) & 255).to_u8())
+        out.push_byte((d.bits & 255).to_u8())
+        d.bits = 0
+        d.held = 0
+    }
+}
+
+priv fn Decoder.flush_base64(mut d: Decoder, mut out: std.bytes.Bytes) {
+    if d.held == 2 {
+        out.push_byte(((d.bits >> 4) & 255).to_u8())
+    } else if d.held == 3 {
+        out.push_byte(((d.bits >> 10) & 255).to_u8())
+        out.push_byte(((d.bits >> 2) & 255).to_u8())
+    }
+    d.bits = 0
+    d.held = 0
+}
+
+priv fn Decoder.push_quoted(mut d: Decoder, b: u8, mut out: std.bytes.Bytes) {
+    match d.quoted {
+        .Text => {}
+        .Escape => {
+            if std.enc.hex_nibble(b) is .Some(_) {
+                d.quoted = .Hex { high: b }
+                return
+            }
+            if b == ' ' || b == '\t' {
+                d.quoted = .Blank
+                return
+            }
+            if b == '\r' {
+                d.quoted = .Return
+                return
+            }
+            d.quoted = .Text
+            if b == '\n' { return }
+            out.push_byte('=')
+        }
+        .Hex { high } => {
+            d.quoted = .Text
+            if std.enc.hex_nibble(high) is .Some(hi) && std.enc.hex_nibble(b) is .Some(lo) {
+                out.push_byte((hi << 4) | lo)
+                return
+            }
+            out.push_byte('=')
+            out.push_byte(high)
+        }
+        .Blank => {
+            if b == ' ' || b == '\t' { return }
+            if b == '\r' {
+                d.quoted = .Return
+                return
+            }
+            d.quoted = .Text
+            if b == '\n' { return }
+            out.push_str("= ")
+        }
+        .Return => {
+            d.quoted = .Text
+            if b == '\n' { return }
+            out.push_byte('=')
+        }
+    }
+    if b == '=' { d.quoted = .Escape } else { out.push_byte(b) }
+}
+
+priv struct EncodedWord {
+    pub charset: str
+    pub bytes: std.bytes.Bytes
+    pub end: u64
+}
+
+/// Longer than any real encoded word. It bounds the search for the end of a false one.
+priv const MAX_ENCODED_WORD: u64 = 2000
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+/// Decodes RFC 2047 encoded words in a header value.
+pub fn decode_rfc2047(input: str) -> str {
+    let bytes: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    // Neighbouring words are joined before they become text, because many programs cut a
+    // character in two between one word and the next.
+    let charset: str = ""
+    let pending = std.bytes.Bytes.new()
+    let after_word = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let at = i
+        if after_word {
+            while at < bytes.len() && is_blank(bytes[at]) { at += 1 }
+        }
+        if read_encoded_word(bytes, at) is .Some(word) {
+            if !std.text.eq_ignore_ascii_case(word.charset, charset) {
+                out.push_str(decode_charset(pending, charset))
+                pending.clear()
+                charset = word.charset.clone()
+            }
+            pending.push_bytes(word.bytes)
+            after_word = true
+            i = word.end
+            continue
+        }
+        if after_word {
+            out.push_str(decode_charset(pending, charset))
+            pending.clear()
+            after_word = false
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    out.push_str(decode_charset(pending, charset))
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn read_encoded_word(b: [u8], start: u64) -> Option<EncodedWord> {
+    let limit = std.num.min<u64>(b.len(), std.u64.saturating_add(start, MAX_ENCODED_WORD))
+    if start + 2 > limit || b[start] != '=' || b[start + 1] != '?' { return .None }
+    let name_from = start + 2
+    let name_end = b.find_byte(name_from, limit, '?')
+    if name_end == name_from || name_end + 3 > limit || b[name_end + 2] != '?' { return .None }
+    let kind = b[name_end + 1]
+    let is_base64 = kind == 'B' || kind == 'b'
+    if !is_base64 && kind != 'Q' && kind != 'q' { return .None }
+    let from = name_end + 3
+    let end = b.find(from, limit, b"?=")
+    if end == limit { return .None }
+    for i in name_from..end { if is_blank(b[i]) { return .None } }
+    // RFC 2231 lets a language follow the character set.
+    let charset = std.text.from_utf8_lossy(b[name_from..b.find_byte(name_from, name_end, '*')])
+    let bytes = if is_base64 {
+        decode_all(b[from..end], .Base64)
+    } else {
+        let plain = std.bytes.Bytes.with_capacity(end - from)
+        for i in from..end { plain.push_byte(if b[i] == '_' { ' ' } else { b[i] }) }
+        decode_all(plain, .Quoted)
+    }
+    .Some(EncodedWord { charset, bytes, end: end + 2 })
+}
+
+/// Encodes a header value using RFC 2047 UTF-8 Base64 encoded-words if it contains non-ASCII
+/// bytes or `=?`, or is too long for one line, splitting on UTF-8 boundaries so each word stays
+/// within 75 characters.
+pub fn encode_rfc2047(input: str) -> str {
+    // A line may have 998 characters, and plain text has no safe place to fold.
+    let needs_enc = input.contains("=?") || input.len() > 900
+    if !needs_enc {
+        for i in 0..input.len() {
+            let b = input.byte(i)
+            if b < 32 || b >= 127 {
+                needs_enc = true
+                break
+            }
+        }
+    }
+    if !needs_enc {
+        return input.clone()
+    }
+    // A word may be 75 characters long: 45 bytes make 60 of Base64 and the frame takes 12.
+    let chunk_max: u64 = 45
+    let out = std.bytes.Bytes.with_capacity(input.len() * 2 + 16)
+    let pos: u64 = 0
+    let first = true
+    while pos < input.len() {
+        let target = std.num.min<u64>(pos + chunk_max, input.len())
+        let end = input.floor_char_boundary(target)
+        if end <= pos {
+            // Advance at least one UTF-8 scalar if chunk_max were smaller than a char.
+            let dec = std.text.decode_char(input, pos)
+            end = if dec.len > 0 { pos + dec.len } else { pos + 1 }
+        }
+        if !first {
+            out.push_str("\r\n ")
+        }
+        first = false
+        let slice_bytes: [u8] = input
+        let encoded = std.enc.base64_str(slice_bytes[pos..end], std.enc.Base64.Standard)
+        out.push_str("=?UTF-8?B?")
+        out.push_str(encoded)
+        out.push_str("?=")
+        pos = end
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Encodes a UTF-8 plain text body using Quoted-Printable (RFC 2045 §6.7) with <= 75-char lines
+/// and CRLF line endings. Safe for arbitrary UTF-8 and lines of any length.
+pub fn encode_quoted_printable_body(input: str) -> str {
+    let bytes: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 32)
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            out.push_str("\r\n")
+            col = 0
+            continue
+        }
+        if b == '\n' {
+            out.push_str("\r\n")
+            col = 0
+            i += 1
+            continue
+        }
+        // A blank at the end of a line does not survive every server.
+        let at_eol = i + 1 >= bytes.len() || bytes[i + 1] == '\r' || bytes[i + 1] == '\n'
+        let must_hex = b < 32 || b >= 127 || b == '=' || ((b == ' ' || b == '\t') && at_eol)
+        let need: u64 = if must_hex { 3 } else { 1 }
+        if col + need > 75 {
+            out.push_str("=\r\n")
+            col = 0
+        }
+        if must_hex {
+            out.push_byte('=')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0F).to_u64()))
+            col += 3
+        } else {
+            out.push_byte(b)
+            col += 1
+        }
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn percent_decode(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            if std.enc.hex_nibble(b[i + 1]) is .Some(hi) && std.enc.hex_nibble(b[i + 2]) is .Some(lo) {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str
+    pub value: str
+}
+
+/// One piece of a parameter that RFC 2231 lets a program split as `name*0`, `name*1*`, ...
+priv struct ParamPiece {
+    pub index: u64
+    pub encoded: bool
+    pub value: str
+}
+
+/// The piece `param` holds of the parameter `target`, or nothing when it is another one.
+priv fn param_piece(param: Param, target: str) -> Option<ParamPiece> {
+    let name: [u8] = param.name
+    if name.len() < target.len() || !std.bytes.eq_ignore_ascii_case(name, 0, target.len(), target) { return .None }
+    let rest = name[target.len()..]
+    if rest.len() == 0 { return .None }
+    if rest[0] != '*' { return .None }
+    let encoded = rest[rest.len() - 1] == '*'
+    let to = if encoded && rest.len() > 1 { rest.len() - 1 } else { rest.len() }
+    let digits = std.text.from_utf8_lossy(rest[1..to])
+    let index = if digits.is_empty() { 0 } else {
+        match (try std.num.parse_u64(digits)).ok() { .Some(n) => n, .None => return .None }
+    }
+    .Some(ParamPiece { index, encoded, value: param.value.clone() })
+}
+
+/// The value of a MIME parameter, in any of the ways programs write one that is not plain ASCII.
+pub fn find_param(params: [Param], target: str) -> Option<str> {
+    let pieces: Vec<ParamPiece> = []
+    for p in params {
+        if param_piece(p, target) is .Some(piece) { pieces.push(piece) }
+    }
+    if pieces.is_empty() {
+        for p in params {
+            // RFC 2047 does not allow encoded words here, but many programs write them.
+            if std.text.eq_ignore_ascii_case(p.name, target) { return .Some(decode_rfc2047(p.value)) }
+        }
+        return .None
+    }
+    pieces.sort_by { a, b => a.index.cmp(b.index) }
+    let joined = std.bytes.Bytes.new()
+    let charset: str = ""
+    for i in 0..pieces.len() {
+        let value: [u8] = pieces[i].value
+        if !pieces[i].encoded {
+            joined.push_bytes(value)
+            continue
+        }
+        let from: u64 = 0
+        if i == 0 {
+            let first = value.find_byte(0, value.len(), '\'')
+            if first < value.len() {
+                let second = value.find_byte(first + 1, value.len(), '\'')
+                if second < value.len() {
+                    charset = std.text.from_utf8_lossy(value[..first])
+                    from = second + 1
+                }
+            }
+        }
+        joined.push_bytes(percent_decode(value[from..]))
+    }
+    .Some(decode_charset(joined, charset))
+}
+
+/// One unfolded RFC 5322 header field.
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// Parses an RFC 5322 header block up to the first blank line, unfolding folded lines.
+/// Returns `(headers, body_offset)`. Never traps on arbitrary bytes.
+pub fn parse_headers(raw: [u8]) -> (Vec<Header>, u64) {
+    let headers: Vec<Header> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        // Find end of current line.
+        let line_end = pos
+        while line_end < raw.len() && raw[line_end] != '\n' {
+            line_end += 1
+        }
+        let next_pos = if line_end < raw.len() { line_end + 1 } else { line_end }
+        let content_end = if line_end > pos && raw[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+        if content_end == pos {
+            // Blank line ends header block.
+            return (headers, next_pos)
+        }
+        let first = raw[pos]
+        if (first == ' ' || first == '\t') && !headers.is_empty() {
+            // Continuation (folded) line: append to previous header with a single space.
+            let last_idx = headers.len() - 1
+            let seg = std.text.from_utf8_lossy(raw[pos..content_end]).trim()
+            if !seg.is_empty() && headers[last_idx].value.len() < 16384 {
+                if !headers[last_idx].value.is_empty() {
+                    headers[last_idx].value.push(" ")
+                }
+                headers[last_idx].value.push(seg)
+            }
+            pos = next_pos
+            continue
+        }
+        if headers.len() < MAX_HEADERS {
+            let colon: Option<u64> = .None
+            for k in pos..content_end {
+                if raw[k] == ':' {
+                    colon = .Some(k)
+                    break
+                }
+            }
+            if colon is .Some(c) && c > pos {
+                let name = std.text.from_utf8_lossy(raw[pos..c]).trim()
+                let val_start = c + 1
+                let value = if val_start < content_end {
+                    std.text.from_utf8_lossy(raw[val_start..content_end]).trim()
+                } else {
+                    ""
+                }
+                headers.push(Header { name, value })
+            }
+        }
+        pos = next_pos
+    }
+    (headers, raw.len())
+}
+
+/// The first header called `name`, or nothing. The value is as it came.
+pub fn header_raw(headers: [Header], name: str) -> str {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return h.value.clone() }
+    }
+    ""
+}
+
+/// The first header called `name`, as text to read.
+pub fn header_text(headers: [Header], name: str) -> str { decode_rfc2047(header_raw(headers, name)) }

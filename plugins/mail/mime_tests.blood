@@ -1,0 +1,107 @@
+namespace mail
+
+priv fn decoded(input: [u8], transfer: Transfer) -> str { std.text.from_utf8_lossy(decode_all(input, transfer)) }
+
+test "character sets become UTF-8" {
+    assert decode_charset(b"caf\xE9", "ISO-8859-1") == "café"
+    assert decode_charset(b"\x8010 \x96 \x93ok\x94", "windows-1252") == "€10 – “ok”"
+    assert decode_charset(b"\x93ok\x94", "latin1") == "“ok”"
+    assert decode_charset("año", "UTF-8") == "año"
+    assert decode_charset(b"\xFF\xFEa", "utf-8").ends_with("a")
+}
+
+test "base64 survives line breaks, missing padding and joined blocks" {
+    assert decoded("SGVs\r\nbG8=", .Base64) == "Hello"
+    assert decoded("SGVsbG8", .Base64) == "Hello"
+    assert decoded("SGk=SGk=", .Base64) == "HiHi"
+}
+
+test "quoted-printable decodes escapes and joins soft breaks" {
+    assert decoded("caf=C3=A9 =\r\nuno=  \r\n dos=3D", .Quoted) == "café uno dos="
+    assert decoded("a=ZZ=4", .Quoted) == "a=ZZ=4"
+}
+
+test "encoded words decode, also when a character is cut between two" {
+    assert decode_rfc2047("=?UTF-8?B?SGVsbG8gV29ybGQ=?=") == "Hello World"
+    assert decode_rfc2047("=?ISO-8859-1?Q?caf=E9_au_lait?=") == "café au lait"
+    assert decode_rfc2047("=?UTF-8?Q?Hello_?=   =?UTF-8?Q?World?=") == "Hello World"
+    assert decode_rfc2047("Re: =?UTF-8*en?Q?Hi?= there") == "Re: Hi there"
+    assert decode_rfc2047("=?UTF-8?Q?ma=C3?= =?utf-8?Q?=B1ana?=") == "mañana"
+    assert decode_rfc2047("=?UTF-8?Q?open and =?x") == "=?UTF-8?Q?open and =?x"
+}
+
+test "a header value round-trips and never breaks its line rules" {
+    verify.property(seed: 11, trials: 200) { mut t =>
+        let text = if t.bool() { t.utf8(300) } else { "long words ".repeat(t.pick(200)) }
+        let encoded = encode_rfc2047(text)
+        let safe = true
+        for line in encoded.split("\r\n ") {
+            if line.len() > 998 || has_break(line) || !is_ascii(line) { safe = false }
+        }
+        safe && decode_rfc2047(encoded) == text
+    }
+}
+
+test "a body round-trips through quoted-printable in short ASCII lines" {
+    verify.property(seed: 12, trials: 200) { mut t =>
+        let text = t.utf8(400)
+        let encoded = encode_quoted_printable_body(text)
+        let safe = is_ascii(encoded)
+        for line in encoded.split("\r\n") { if line.len() > 76 || line.contains("\n") { safe = false } }
+        let expected = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+        safe && decoded(encoded, .Quoted) == expected
+    }
+}
+
+test "file names in every form that is not plain ASCII" {
+    let plain = [Param { name: "FileName", value: "=?UTF-8?Q?a=C3=B1o.pdf?=" }]
+    assert find_param(plain, "filename") == .Some("año.pdf")
+    let extended = [Param { name: "filename*", value: "UTF-8''hello%20caf%C3%A9.pdf" }]
+    assert find_param(extended, "filename") == .Some("hello café.pdf")
+    let split = [
+        Param { name: "filename*1*", value: "%E2%82%AC2026.csv" },
+        Param { name: "filename*0*", value: "utf-8''report%20" },
+    ]
+    assert find_param(split, "filename") == .Some("report €2026.csv")
+    let mixed = [Param { name: "name*0", value: "part1_" }, Param { name: "name*1", value: "part2.txt" }]
+    assert find_param(mixed, "name") == .Some("part1_part2.txt")
+    assert find_param(mixed, "filename").is_none()
+}
+
+test "HTML becomes text with its links, lists and entities" {
+    let page = "<html><head><title>Hidden</title><style>p{color:red}</style></head><body><!-- secret --><script>alert('</p>')</script><h1>Hola &amp; adi&oacute;s</h1><p>Pulsa <a href=\"https://example.com/?a=1&amp;b=2\">aqu&iacute;</a>&nbsp;&mdash; 10&euro;</p><ul><li>Uno</li><li>Dos</li></ul></body></html>"
+    assert html_to_text(page, 4096) == "Hola & adiós\n\nPulsa aquí (https://example.com/?a=1&b=2) — 10€\n\n- Uno\n- Dos"
+    assert html_to_text("a < b<br>c<!--x-->d", 100) == "a < b\ncd"
+    assert html_to_text("<p title=don't>uno</p><p>dos</p>", 100) == "uno\n\ndos"
+}
+
+test "decoding does not depend on where the input is cut" {
+    verify.property(seed: 13, trials: 300) { mut t =>
+        let alphabet: [u8] = b"=ab4F \t\r\n+/zA9"
+        let raw = t.vec(80, { mut u => alphabet[u.pick(alphabet.len())] })
+        let same = true
+        for transfer in [Transfer.Base64, Transfer.Quoted, Transfer.Plain] {
+            let out = std.bytes.Bytes.new()
+            let d = Decoder.new(transfer)
+            for i in 0..raw.len() { d.push(raw.view_of()[i..i + 1], mut out) }
+            d.finish(mut out)
+            if out.view_of() != decode_all(raw, transfer).view_of() { same = false }
+        }
+        same
+    }
+}
+
+test "no mail text parser traps on arbitrary bytes" {
+    verify.property(seed: 14, trials: 400) { mut t =>
+        let raw = t.bytes(300)
+        let text = std.text.from_utf8_lossy(raw)
+        let _ = decode_all(raw, .Base64)
+        let _ = decode_all(raw, .Quoted)
+        let _ = decode_rfc2047(text)
+        let _ = decode_rfc2047("=?$text?Q?$text?=")
+        let _ = parse_headers(raw)
+        let _ = find_param([Param { name: "name*$text", value: text.clone() }, Param { name: "name*", value: text.clone() }], "name")
+        let _ = html_to_text("<a href=$text>$text</a><!--$text<$text", 200)
+        true
+    }
+}

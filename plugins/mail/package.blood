@@ -1,0 +1,15 @@
+Package {
+    name: "mail"
+    entry: "mail.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "sdk", source: .Git { url: "https://github.com/varo6/bbot.git", tag: "v0.1.0", path: "sdk" } }
+        Dep { name: "html", source: .Blood, caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    caps: [.Env, .Fs, .Stdio, .Net, .Clock, .Random]
+}
