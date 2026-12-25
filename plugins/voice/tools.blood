@@ -6,6 +6,8 @@ pub bundle Machine = { std.sys.Fs, std.sys.Process, std.sys.Clock }
 priv const SECOND: u64 = 1_000_000_000
 priv const MEBIBYTE: u64 = 1_048_576
 
+pub fn on_mac() -> bool { std.os.target() is .MacOs }
+
 /// bbot kills a call after 60 seconds. The rest is for saving and answering.
 priv const CALL_NS: u64 = 54 * SECOND
 
@@ -44,8 +46,11 @@ pub fn run(limit: Limit, memory: u64, program: str, args: [str]) -> Ran needs { 
     let left = limit.left()
     // Zero would mean no limit.
     if left == 0 { return .TimedOut }
-    let cmd = std.sys.command("setpriv")
-    for arg in ["--pdeathsig", "KILL", "prlimit", "--as=$memory", "nice", "-n", "10", program.clone()] { std.sys.arg(mut cmd, arg) }
+    // macOS has nothing like the first two: no limit of memory, and a program that outlives a plugin
+    // that crashed ends by itself.
+    let around: Vec<str> = if on_mac() { [] } else { ["setpriv", "--pdeathsig", "KILL", "prlimit", "--as=$memory"] }
+    for arg in ["nice", "-n", "10", program.clone()] { around.push(arg.clone()) }
+    let cmd = std.sys.argv_command(around)
     for arg in args { std.sys.arg(mut cmd, arg) }
     std.sys.timeout(mut cmd, left)
     let out = std.sys.Process.run_status(cmd) catch {

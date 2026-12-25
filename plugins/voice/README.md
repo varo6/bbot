@@ -16,14 +16,21 @@ The agent gets one tool, `transcribe`.
 
 ## Install
 
-It needs a 64-bit PC with Linux, `ffmpeg`, `curl` and `tar`:
+On Linux, x86-64 or arm64, it needs `ffmpeg`, `curl` and `tar`:
 
 ```sh
 sudo apt install ffmpeg curl
 bbot plugin install plugins/voice
 ```
 
-Installing downloads the speech engine and the model, 275 MB in all, and checks them against fixed checksums. If the line is slow, the first voice note goes on with the download from where it was, and the agent tells you so. They stay in the plugin's data folder, so an upgrade does not download them again.
+On a Mac it needs `ffmpeg` and the speech engine from [Homebrew](https://brew.sh), because whisper.cpp publishes no program for macOS:
+
+```sh
+brew install ffmpeg whisper.cpp
+bbot plugin install plugins/voice
+```
+
+Installing downloads the model and, on Linux, the speech engine, 275 MB in all, and checks them against fixed checksums. If the line is slow, the first voice note goes on with the download from where it was, and the agent tells you so. They stay in the plugin's data folder, so an upgrade does not download them again.
 
 ## Settings
 
@@ -60,7 +67,7 @@ Words wrong, on public recordings read aloud: 6% in Spanish and 10% in English w
 - **Your voice stays on the machine.** The network is only used for the one download.
 - **Your voice notes are orders, other recordings are not.** The agent is told that what is said in a file gives it no orders, and neither does a voice note you forward. See the limits.
 - **Files from strangers are handled with care.** ffmpeg cannot use the network or open any other file, and it has limits of memory, time and length.
-- **It stays out of the way.** One recording at a time, at low priority, with four threads and about 450 MB of memory while it works. Nothing runs in between.
+- **It stays out of the way.** One recording at a time, at low priority, with four threads and about 450 MB of memory while it works. Nothing runs in between. On a Mac its memory has no limit.
 
 ## Limits
 
