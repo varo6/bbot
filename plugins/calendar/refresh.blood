@@ -1,0 +1,147 @@
+/// Keeps the copies of the calendars fresh, and opens them.
+namespace calendar
+
+bundle Host = { std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+/// How old a copy may be before the server is asked again: for a tick, and for somebody who waits for an
+/// answer. Most servers make the file again only every few hours.
+pub const TICK_AGE: i64 = 900
+pub const ANSWER_AGE: i64 = 300
+/// A server that cannot say that nothing changed sends everything each time.
+priv const HEAVY_AGE: i64 = 3_600
+priv const HEAVY_SIZE: u64 = 2_097_152
+/// For a calendar without a copy.
+priv const RETRY_AGE: i64 = 60
+
+/// How long somebody who waits for an answer waits for the servers.
+pub const ANSWER_SECONDS: u64 = 15
+
+pub fn Notes.is_due(n: Notes, has_copy: bool, age: i64, now: i64) -> bool {
+    let wait = if !has_copy { RETRY_AGE } else if n.size > HEAVY_SIZE && n.etag.is_empty() && n.modified.is_empty() { std.num.max<i64>(age, HEAVY_AGE) } else { age }
+    // A clock that was set back must not stop this for years.
+    now - n.tried_at >= wait || n.tried_at > now
+}
+
+priv fn job(link: str, notes: Notes, path: str, seconds: u64) -> Job needs { std.sys.Process } {
+    let q = Question { link: link.clone(), etag: notes.etag.clone(), modified: notes.modified.clone(), path: path.clone() }
+    Job { argv: [(try std.sys.Process.self_path()).ok() ?? "./calendar", "fetch"], input: std.json.encode(q), seconds }
+}
+
+priv fn read_answer(done: Done) -> Answer {
+    if done.late { return Answer { fault: "its server did not answer in time" } }
+    if !done.fault.is_empty() { return Answer { fault: "the part of this plugin that asks for it failed" } }
+    (try std.json.decode<Answer>(done.out)).ok() ?? Answer { fault: "the part of this plugin that asks for it gave no answer" }
+}
+
+/// What is known after an answer.
+pub fn Notes.after(n: Notes, a: Answer, now: i64) -> Notes {
+    if !a.fault.is_empty() {
+        return Notes { tried_at: now, fault: a.fault.clone(), failing_since: if n.failing_since == 0 { now } else { n.failing_since }, ..n.clone() }
+    }
+    if a.same { return Notes { tried_at: now, good_at: now, fault: "", failing_since: 0, ..n.clone() } }
+    Notes { etag: a.etag.clone(), modified: a.modified.clone(), size: a.size, version: n.version + 1, good_at: now, tried_at: now }
+}
+
+/// Asks for the calendars whose copy is older than `age`. While another process does it, there is
+/// nothing to do. What goes wrong is written in the notes of each one.
+pub fn refresh(ctx: sdk.Context, settings: Settings, age: i64, seconds: u64) needs { Host } fails { Wrong } {
+    let .Some(lock) = try_lock(ctx, "refresh")? else { return }
+    defer lock.release()
+    let now = now_seconds()
+    let asked: Vec<(u64, Notes)> = []
+    let jobs: Vec<Job> = []
+    for source in settings.calendars {
+        let notes = load_notes(ctx, source.id)?
+        let has_copy = std.sys.Fs.exists(copy_path(ctx, source.id, "ics")?) ?? false
+        if !notes.is_due(has_copy, age, now) { continue }
+        if !has_copy {
+            // Or the server would say that the copy there is not still holds.
+            notes.etag = ""
+            notes.modified = ""
+        }
+        jobs.push(job(source.link, notes, copy_path(ctx, source.id, "new")?, seconds))
+        asked.push((source.id, notes))
+    }
+    if jobs.is_empty() { return }
+    let done = run_all(jobs)
+    for i in 0..done.len() {
+        let (id, notes) = asked[i]
+        // Somebody was waiting. A tick gives a slow server more time before it calls that a failure.
+        if done[i].late && seconds < FETCH_SECONDS {
+            save_copy(ctx, id, Notes { tried_at: now, ..notes.clone() }, false)?
+            continue
+        }
+        let answer = read_answer(done[i])
+        save_copy(ctx, id, notes.after(answer, now), answer.fault.is_empty() && !answer.same)?
+    }
+}
+
+/// Gets a calendar nobody has seen yet, and adds it. Fails when it is not one.
+pub fn add_calendar(ctx: sdk.Context, name: str, link: str) -> Book needs { Host } fails { Wrong } {
+    let .Some(lock) = try_lock(ctx, "add")? else { fail wrong("another calendar is being added right now. Try again in a minute") }
+    defer lock.release()
+    // The number is taken before the server is asked, so that no other calendar can get what a copy of
+    // this program that was killed is still writing.
+    let id = change_settings(ctx) { mut s =>
+        s.check_new(name, link)?
+        // What was left by copies of this program that were killed.
+        for old in 1..s.next_id { if !s.calendars.any({ c => c.id == old }) { remove_copy(ctx, old)? } }
+        s.next_id += 1
+        s.next_id - 1
+    }?
+    make_folders(ctx)?
+    let now = now_seconds()
+    let done = run_all([job(link, Notes {}, copy_path(ctx, id, "new")?, FETCH_SECONDS)])
+    let answer = read_answer(done[0])
+    if !answer.fault.is_empty() {
+        remove_copy(ctx, id)?
+        fail wrong("I could not add $name: ${answer.fault}. $LINK_HELP")
+    }
+    change_settings(ctx) { mut s =>
+        s.check_new(name, link)?
+        s.calendars.push(Source { id, name: name.clone(), link: link.clone() })
+    }?
+    save_copy(ctx, id, (Notes {}).after(answer, now), true)?
+    open_book(ctx, Source { id, name: name.clone(), link: "" }, find_zone(ctx)?)? ?? fail wrong("the copy of $name is gone")
+}
+
+/// Nothing when there is no copy that can be read.
+pub fn open_book(ctx: sdk.Context, source: Source, zone: Zone) -> Option<Book> needs { std.sys.Fs } fails { Wrong } {
+    let path = copy_path(ctx, source.id, "ics")?
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        e => fail trouble(path, e)
+    }
+    if !is_calendar(bytes.view_of()) { return .None }
+    let calendar = parse_calendar(bytes.view_of())
+    let zones = find_zones(calendar, zone) { name => (try time.load_system(name)).ok() }
+    .Some(Book { name: source.name.clone(), calendar, zones })
+}
+
+/// How old a copy is before an answer says so by itself.
+priv const OLD: i64 = 7_200
+/// How long a server may be out of reach before it is more than a bad moment.
+pub const LONG: i64 = 21_600
+
+pub const NEW_LINK: str = "If the provider replaced the link, get the new one and add the calendar again: `/calendar remove NAME` and then `/calendar add NAME LINK`"
+
+/// What an answer from this copy has to warn about. In words of this program only.
+pub fn copy_warning(name: str, notes: Notes, book: Option<Book>, zone: Zone, now: i64) -> str {
+    let out: Vec<str> = []
+    let failed = if notes.fault.is_empty() { "" } else { "$name could not be read since ${say_time(zone, notes.failing_since)}: ${notes.fault}." }
+    match book {
+        .None => out.push(if failed.is_empty() { "$name has not been read yet, so its events are missing here." } else { "$failed Its events are missing here." })
+        .Some(b) => {
+            if !failed.is_empty() || now - notes.good_at > OLD {
+                if !failed.is_empty() { out.push(failed) }
+                out.push("This is the copy of $name from ${say_length(now - notes.good_at)} ago, without later changes.")
+            }
+            let lost = b.calendar.unreadable
+            if lost > 0 { out.push("$name has ${count(lost, "event")} that could not be read, missing here.") }
+            let strange = b.zones.unknown.len()
+            if strange > 0 { out.push("$name uses ${count(strange, "time zone")} that nothing explains. Those times are read as ${zone.name}.") }
+        }
+    }
+    if notes.failing_since != 0 && now - notes.failing_since >= LONG { out.push("$NEW_LINK.") }
+    std.text.join(out, " ")
+}

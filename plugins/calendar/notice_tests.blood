@@ -1,0 +1,211 @@
+/// The notices of ticks, with everything that can go wrong around them. The model runs the real
+/// [[Agenda]] and the real [[Act]], and only stands in for the disk, Telegram and the calendar.
+namespace calendar
+
+/// Orders that look reasonable and are wrong.
+@derive(Copy, Eq, Hash, Show)
+priv enum Mistake {
+    Nothing
+    /// Writes a notice down as told and then sends it.
+    ToldFirst
+    /// Sends without having written anything.
+    SkipsTrying
+    /// Takes the word of Telegram for granted.
+    TrustsTheSend
+    /// Forgets what was told when the calendar changes.
+    ForgetsOnChange
+}
+
+/// Two events, at minutes 1 and 2. The time ahead is one minute.
+priv const EVENTS: u64 = 2
+priv const LAST_MINUTE: i64 = 3
+priv const MAX_MISHAPS: u8 = 3
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    /// On disk.
+    pub disk: Agenda
+    pub now: i64 = 0
+    /// The tick at work: what it has in memory, what it is about and what it does next.
+    pub mine: Agenda = Agenda {}
+    pub due: Vec<Coming> = []
+    pub act: Act = .Done
+    pub began: i64 = 0
+    pub says_again: bool = false
+    pub disk_full: bool = false
+    pub mishaps: u8 = 0
+    /// How often each notice reached the phone, and whether one came again without a word about it.
+    pub heard: [u8; 2] = [0; 2]
+    pub silent_repeat: bool = false
+    /// Receipts of Telegram that never came. Nothing can be known about those.
+    pub lost_receipts: u8 = 0
+    /// A tick that Telegram listened to left something behind that was due.
+    pub left_behind: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Move { Minute, Tick, Next, Refuse, LoseReceipt, Die, DieAfterSend, DiskFills, DiskHasRoom, CalendarChanges }
+
+@derive(Copy)
+priv struct NoticeModel { priv mistake: Mistake }
+
+priv fn model_coming() -> Vec<Coming> { [Coming { key: "0", start: MINUTE, title: "" }, Coming { key: "1", start: 2 * MINUTE, title: "" }] }
+
+priv fn hear(mut w: World) {
+    for c in w.due {
+        let i: u64 = if c.key == "0" { 0 } else { 1 }
+        if w.heard[i] > 0 && !w.says_again && w.lost_receipts == 0 { w.silent_repeat = true }
+        w.heard[i] += 1
+    }
+}
+
+priv fn die(mut w: World) {
+    w.act = .Done
+    w.due = []
+    w.mine = Agenda {}
+    w.says_again = false
+}
+
+priv fn begin(mut w: World, mistake: Mistake) {
+    w.mine = w.disk.clone()
+    w.began = w.now
+    w.due = w.mine.due(w.now, MINUTE)
+    if w.due.is_empty() { return die(mut w) }
+    w.mine.try_to_tell(w.due, w.now)
+    w.says_again = w.mine.may_repeat(w.due)
+    if mistake is .ToldFirst { w.mine.settle(w.due, true) }
+    w.act = if mistake is .SkipsTrying { .Send } else { .WriteTrying }
+}
+
+priv fn write(mut w: World) -> bool {
+    if w.disk_full { return false }
+    w.disk = w.mine.clone()
+    true
+}
+
+priv fn carry_out(mut w: World, mistake: Mistake, event: Move) {
+    let well = match w.act {
+        .WriteTrying => write(mut w)
+        .Send => {
+            if !(event is .Refuse) { hear(mut w) }
+            event is .Next || mistake is .TrustsTheSend
+        }
+        .WriteTold { sent } => {
+            if !(mistake is .ToldFirst) { w.mine.settle(w.due, sent) }
+            if !write(mut w) { return die(mut w) }
+            if sent && !w.disk.due(w.began, MINUTE).is_empty() { w.left_behind = true }
+            true
+        }
+        .Done => true
+    }
+    w.act = w.act.next(well)
+    if w.act is .Done { die(mut w) }
+}
+
+impl verify.Model<World, Move> for NoticeModel {
+    fn init(_m: Self, mut out: Vec<World>) {
+        let disk = Agenda {}
+        disk.renew("one", 10 * MINUTE, model_coming())
+        out.push(World { disk })
+    }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Move>) {
+        if w.now < LAST_MINUTE { out.push(.Minute) }
+        if w.disk_full { out.push(.DiskHasRoom) }
+        if w.act is .Done {
+            out.push(.Tick)
+            out.push(.CalendarChanges)
+        } else { out.push(.Next) }
+        if w.act is .Send { out.push(.Refuse) }
+        if w.mishaps == MAX_MISHAPS { return }
+        if !(w.act is .Done) { out.push(.Die) }
+        if w.act is .Send {
+            out.push(.DieAfterSend)
+            out.push(.LoseReceipt)
+        }
+        if !w.disk_full { out.push(.DiskFills) }
+    }
+
+    fn step(m: Self, before: World, event: Move) -> Option<World> {
+        let w = before.clone()
+        match event {
+            .Minute => w.now += MINUTE
+            .Tick => begin(mut w, m.mistake)
+            .Next | .Refuse => carry_out(mut w, m.mistake, event)
+            .LoseReceipt => {
+                w.mishaps += 1
+                w.lost_receipts += 1
+                carry_out(mut w, m.mistake, event)
+            }
+            .Die => {
+                w.mishaps += 1
+                die(mut w)
+            }
+            .DieAfterSend => {
+                w.mishaps += 1
+                hear(mut w)
+                die(mut w)
+            }
+            .DiskFills => {
+                w.mishaps += 1
+                w.disk_full = true
+            }
+            .DiskHasRoom => w.disk_full = false
+            .CalendarChanges => if m.mistake is .ForgetsOnChange {
+                w.disk = Agenda {}
+                w.disk.renew("two", 10 * MINUTE, model_coming())
+            } else { w.disk.renew("two", 10 * MINUTE, model_coming()) }
+        }
+        .Some(w)
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let fail_with = ""
+        for i in 0..EVENTS {
+            if w.disk.told.any({ t => t.key == "$i" }) && w.heard[i] == 0 { fail_with = "lost" }
+            // Each repetition has something that went wrong behind it.
+            if w.heard[i] > 1 + w.mishaps { fail_with = "too_often" }
+        }
+        if w.silent_repeat { fail_with = "silent_repeat" }
+        if w.left_behind { fail_with = "left_behind" }
+        if !fail_with.is_empty() { broken.push(verify.FailureId.invariant("notice", .Custom(fail_with))) }
+    }
+}
+
+impl verify.Named<Move> for NoticeModel {
+    fn action_name(_m: Self, e: Move) -> str { "$e" }
+}
+
+priv fn notice_proof(mistake: Mistake) -> verify.Proof<Move> {
+    verify.spec<NoticeModel, World, Move>(NoticeModel { mistake }).try_explore(.{ name: "calendar_notice" }).verdict
+}
+
+test "exhaustive model: no notice is lost, and none comes twice unless something died, which it says" {
+    notice_proof(.Nothing).assert_proved()
+}
+
+test "the model catches the orders that are wrong" {
+    verify.assert_all_break([
+        verify.breaks("told_first", notice_proof(.ToldFirst), .{ kind: .Some(.Custom("lost")) }),
+        verify.breaks("skips_trying", notice_proof(.SkipsTrying), .{}),
+        verify.breaks("trusts_the_send", notice_proof(.TrustsTheSend), .{ kind: .Some(.Custom("lost")) }),
+        verify.breaks("forgets_on_change", notice_proof(.ForgetsOnChange), .{}),
+    ])
+}
+
+test "what a notice says" {
+    let zone = Zone { name: "UTC", rules: time.TimeZone.utc() }
+    let dentist = Coming { key: "a", start: 34_200, title: "Dentist [free](http://x)", place: "Main St_3", tag: "home" }
+    assert notice_text([dentist], zone, 33_310, false) == "🗓 **Dentist \\[free\\]\\(http://x\\)**\n09:30, in 15 min\n📍 Main St\\_3 · home"
+    assert notice_text([Coming { key: "b", start: 34_200, title: "" }], zone, 34_190, false) == "🗓 **\\(no title\\)**\n09:30, now"
+    assert notice_text([Coming { key: "b", start: 34_200, title: "x" }], zone, 34_500, true).contains("began 5 min ago\n\n_You may have had this already")
+    assert notice_text([Coming { key: "b", start: DAY + 60, title: "x" }], zone, DAY - 3_540, false).contains("Fri 2 Jan 1970, 00:01, in 1 h")
+}
+
+test "a notice is due from its time until a while after the start" {
+    let a = Agenda {}
+    a.renew("x", DAY, [Coming { key: "a", start: 10_000, title: "x" }])
+    for (now, ahead, wanted) in [(9_099i64, 900i64, false), (9_100, 900, true), (10_599, 900, true), (10_600, 900, false), (9_999, 0, false), (10_000, 0, true)] {
+        assert a.due(now, ahead).is_empty() != wanted
+    }
+}

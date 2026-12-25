@@ -1,0 +1,28 @@
+namespace calendar
+
+test "dates and times" {
+    assert parse_stamp("20270101", .Floating) == .Some(Stamp { wall: Wall { day: 20_819, second: 0 }, clock: .Whole })
+    assert parse_stamp("20270101T093015Z", .Floating) == .Some(Stamp { wall: Wall { day: 20_819, second: 34_215 }, clock: .Utc })
+    assert parse_stamp(" 20270101T0930 ", .Named(3)) == .Some(Stamp { wall: Wall { day: 20_819, second: 34_200 }, clock: .Named(3) })
+    for bad in ["", "2027", "20271301", "20270230", "00000101", "20270101X093000", "20270101T250000", "20270101T09", "2027-01-01"] {
+        assert parse_stamp(bad, .Floating) is .None
+    }
+}
+
+test "durations" {
+    assert parse_duration("P1DT2H3M4S") == .Some(Length { days: 1, seconds: 7_384 })
+    assert parse_duration("P2W") == .Some(Length { days: 14, seconds: 0 }) && parse_duration("+PT15M") == .Some(Length { days: 0, seconds: 900 })
+    assert parse_duration("-PT15M") == .Some(Length { days: 0, seconds: 0 })
+    // Cut to a hundred years.
+    assert parse_duration("P99999999999999999999D") == .Some(Length { days: 36_500, seconds: 0 })
+    for bad in ["", "P", "1D", "PT", "P1", "PXD", "P1X"] { assert parse_duration(bad) is .None }
+}
+
+test "any text is a date, a duration or nothing" {
+    verify.property(seed: 3, trials: 1_000) { mut t =>
+        let alphabet: [u8] = b"0123456789TZPWDHMS+-"
+        let text = std.text.from_utf8_lossy(if t.bool() { t.bytes(20) } else { t.vec(20, { mut u => alphabet[u.pick(alphabet.len())] }) })
+        let _ = parse_duration(text)
+        match parse_stamp(text, .Floating) { .Some(s) => s.wall.second >= 0 && s.wall.second < DAY, .None => true }
+    }
+}

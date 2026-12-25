@@ -1,0 +1,113 @@
+/// The lines of an iCalendar file, as RFC 5545 folds and escapes them. The file comes from the network:
+/// nothing in here can trap, and what makes no sense is passed over.
+namespace calendar
+
+/// `DTSTART;TZID=Europe/Madrid:20270101T090000` in its three parts.
+@derive(Eq, Show)
+pub struct Property {
+    /// In capitals.
+    pub name: str
+    pub params: str
+    pub value: str
+}
+
+/// Where a line begins and ends, without its line end.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64, pub folded: bool }
+
+/// The next line, with the ones that continue it. A fold can fall in the middle of a letter, so lines
+/// are put together as bytes and read as text later.
+pub fn next_line(b: [u8], mut at: u64) -> Option<Span> {
+    if at >= b.len() { return .None }
+    let from = at
+    let folded = false
+    while true {
+        let end = b.find_byte(at, b.len(), '\n')
+        at = std.num.min<u64>(end + 1, b.len())
+        if at < b.len() && (b[at] == ' ' || b[at] == '\t') {
+            folded = true
+            continue
+        }
+        let to = end
+        while to > from && b[to - 1] == '\r' { to -= 1 }
+        return .Some(Span { from, to, folded })
+    }
+    .None
+}
+
+/// The bytes of a line without its folds, in `out`.
+pub fn unfold(b: [u8], line: Span, mut out: std.bytes.Bytes) {
+    out.clear()
+    let at = line.from
+    while at < line.to {
+        let end = b.find_byte(at, line.to, '\n')
+        let to = end
+        if end < line.to && to > at && b[to - 1] == '\r' { to -= 1 }
+        out.push_bytes(b[at..to])
+        // The line end and the one blank after it.
+        at = end + 2
+    }
+}
+
+/// Where the value of a line begins: after the first colon that is not inside quotes.
+priv fn colon_of(line: [u8]) -> Option<u64> {
+    let quoted = false
+    for i in 0..line.len() {
+        if line[i] == '"' { quoted = !quoted }
+        if line[i] == ':' && !quoted { return .Some(i) }
+    }
+    // A quote nobody closed.
+    std.bytes.find_byte_opt(line, ':')
+}
+
+pub fn parse_line(line: [u8]) -> Option<Property> {
+    let colon = colon_of(line)?
+    let name_end = line.find_byte(0, colon, ';')
+    .Some(Property {
+        name: std.text.ascii_upper_str(std.text.from_utf8_lossy(line[..name_end]).trim())
+        params: std.text.from_utf8_lossy(line[name_end..colon])
+        value: std.text.from_utf8_lossy(line[colon + 1..])
+    })
+}
+
+/// A parameter of a property, or nothing.
+pub fn Property.param(p: Property, name: str) -> str {
+    let b: [u8] = p.params
+    let quoted = false
+    let from: u64 = 0
+    for i in 0..=b.len() {
+        if i < b.len() && b[i] == '"' { quoted = !quoted }
+        if i < b.len() && (b[i] != ';' || quoted) { continue }
+        let equals = b.find_byte(from, i, '=')
+        if equals < i && equals - from == name.len() && std.bytes.eq_ignore_ascii_case(b, from, equals, name) {
+            return std.text.from_utf8_lossy(b[equals + 1..i]).trim_matches("\" ")
+        }
+        from = std.num.min<u64>(i + 1, b.len())
+    }
+    ""
+}
+
+/// A text value without its escapes.
+pub fn unescape(value: str) -> str {
+    let b: [u8] = value
+    if std.bytes.find_byte_opt(b, '\\') is .None { return value.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' || i + 1 == b.len() {
+            out.push_byte(b[i])
+            i += 1
+            continue
+        }
+        match b[i + 1] {
+            'n' | 'N' => out.push_byte('\n')
+            '\\' | ',' | ';' | ':' | '"' => out.push_byte(b[i + 1])
+            other => {
+                out.push_byte('\\')
+                out.push_byte(other)
+            }
+        }
+        i += 2
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

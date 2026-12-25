@@ -1,0 +1,55 @@
+{
+  "api": 1,
+  "name": "calendar",
+  "version": "0.1.0",
+  "description": "Reads your calendars and tells you before an event starts",
+  "run": ["./calendar"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o calendar"],
+  "test": ["blood", "test"],
+  "commands": [
+    { "name": "calendar", "description": "Today and tomorrow. Also: add NAME LINK, remove NAME" }
+  ],
+  "tools": [
+    {
+      "name": "events",
+      "description": "The owner's events between two days, with the current local time. Read only: events cannot be made or changed",
+      "input": {
+        "from": "first day: today, tomorrow, fri or 2027-01-31 (default: today)",
+        "to": "last day, included (default: the same day)"
+      }
+    },
+    {
+      "name": "find",
+      "description": "When something is: the events that have all of these words, from a year ago to two years from now",
+      "input": { "text": "few words, in the language of the calendar. A part of a word is enough: dentist" }
+    },
+    {
+      "name": "free",
+      "description": "The free time of a day, and what takes the rest",
+      "input": {
+        "day": "as from in events (default: today)",
+        "from": "local time, such as 15:00 (default: 08:00)",
+        "to": "local time (default: 22:00)"
+      }
+    },
+    {
+      "name": "calendars",
+      "description": "Which calendars there are, whether they can be read, when notices come, and how the owner adds one",
+      "input": {}
+    },
+    {
+      "name": "notice",
+      "description": "Change how long before each event the owner is told",
+      "input": { "minutes": "0 to 1440, or off" }
+    },
+    {
+      "name": "remove",
+      "description": "Forget a calendar. Only when the owner asks",
+      "input": { "calendar": "its name, from calendars" }
+    }
+  ],
+  "every": 60,
+  "config": [
+    { "key": "timezone", "description": "Where the owner lives, such as Europe/Madrid (default: the server's)", "secret": false, "required": false }
+  ]
+}

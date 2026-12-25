@@ -1,0 +1,99 @@
+/// What happens every minute: tell the owner what is about to start, and keep the copies fresh.
+namespace calendar
+
+/// What is left of the 60 seconds of a tick after sending belongs to the servers.
+priv const SEND_SECONDS: u64 = 30
+priv const LAST_REFRESH_NS: u64 = 15_000_000_000
+
+/// How far an agenda looks beyond what is told now. Working one out means reading every calendar.
+priv const AGENDA_AHEAD: i64 = 86_400
+priv const MAX_AGENDA: u64 = 200
+
+pub fn tick(ctx: sdk.Context) needs { Host } fails { Wrong } {
+    let settings = load_settings(ctx)?
+    if settings.calendars.is_empty() { return }
+    // The last one is still at it.
+    let .Some(lock) = try_lock(ctx, "tick")? else { return }
+    defer lock.release()
+    let started = std.sys.Clock.now()
+    let zone = find_zone(ctx)?
+    if settings.notice_minutes is .Some(minutes) { tell(ctx, settings, zone, minutes.to_i64() * MINUTE)? }
+    if std.sys.Clock.now() - started < LAST_REFRESH_NS { refresh(ctx, settings, TICK_AGE, FETCH_SECONDS)? }
+    let failing = long_failures(ctx, settings, zone)?
+    if !failing.is_empty() { fail wrong(failing) }
+}
+
+/// Changes with everything an agenda is worked out from.
+priv fn sources(ctx: sdk.Context, settings: Settings, zone: Zone) -> str needs { std.sys.Fs } fails { Wrong } {
+    let out = zone.name.clone()
+    for source in settings.calendars { out.push(" ${source.id}:${source.name}:${load_notes(ctx, source.id)?.version}") }
+    out
+}
+
+/// What starts in the next hours. An event of a whole day has no moment to be told before.
+pub fn coming_up(days: Days, until: i64) -> (Vec<Coming>, i64) {
+    let out: Vec<Coming> = []
+    for e in days.entries {
+        if e.whole || e.declined || e.start >= until { continue }
+        // The rest comes when this one is worked out again.
+        if out.len() == MAX_AGENDA { return (out, e.start) }
+        out.push(Coming { key: "${one_line(e.uid, 200)}@${e.start}", start: e.start, title: e.title.clone(), place: one_line(e.place, 100), tag: e.tag.clone() })
+    }
+    (out, until)
+}
+
+priv fn tell(ctx: sdk.Context, settings: Settings, zone: Zone, ahead: i64) needs { Host } fails { Wrong } {
+    let agenda = load_agenda(ctx)?
+    let now = now_seconds()
+    let from = sources(ctx, settings, zone)?
+    if agenda.made_from != from || agenda.until <= now + ahead {
+        let books: Vec<Book> = []
+        for source in settings.calendars { if open_book(ctx, source, zone)? is .Some(book) { books.push(book) } }
+        let until = now + ahead + AGENDA_AHEAD
+        let w = Window { first: zone.wall(now).day, last: zone.wall(until).day, start: now - GRACE, end: until }
+        let (coming, end) = coming_up(look(books, zone, w, []), until)
+        agenda.renew(from, end, coming)
+        save_agenda(ctx, agenda)?
+    }
+    let due = agenda.due(now, ahead)
+    if due.is_empty() { return }
+    let may_repeat = false
+    let fault = ""
+    let act: Act = .WriteTrying
+    while true {
+        let went_well = match act {
+            .WriteTrying => {
+                agenda.try_to_tell(due, now)
+                may_repeat = agenda.may_repeat(due)
+                save_agenda(ctx, agenda)?
+                true
+            }
+            .Send => {
+                let text = notice_text(due, zone, now_seconds(), may_repeat)
+                let sent = run_all([Job { argv: [ctx.bbot_bin.clone(), "send"], input: text, seconds: SEND_SECONDS }])
+                fault = sent[0].fault.clone()
+                fault.is_empty()
+            }
+            .WriteTold { sent } => {
+                agenda.settle(due, sent)
+                save_agenda(ctx, agenda)?
+                true
+            }
+            .Done => break
+        }
+        act = act.next(went_well)
+    }
+    // The next tick tries again. It is worth a message of its own only when it came too late to help.
+    if !fault.is_empty() && due.any({ c => c.start <= now }) { fail wrong("I could not tell you in time that an event was about to start: $fault") }
+}
+
+/// The same words for as long as it lasts, because bbot tells the owner each new error once.
+priv fn long_failures(ctx: sdk.Context, settings: Settings, zone: Zone) -> str needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let out: Vec<str> = []
+    let now = now_seconds()
+    for source in settings.calendars {
+        let since = load_notes(ctx, source.id)?.failing_since
+        if since != 0 && now - since >= LONG { out.push("${source.name} could not be read since ${say_time(zone, since)}. For now I use its last copy, without later changes.") }
+    }
+    if out.is_empty() { "" } else { "${std.text.join(out, " ")} $NEW_LINK." }
+}

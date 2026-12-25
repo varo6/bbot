@@ -1,0 +1,104 @@
+/// Gets one calendar from its server, in a process of its own: looking up a name has no time limit, so
+/// the only sure one is the end of the process. The link comes in through stdin, because every user of
+/// the machine can read the arguments of a program.
+namespace calendar
+
+@derive(std.Json)
+pub struct Question {
+    pub link: str
+    /// What the server said about the copy there is.
+    pub etag: str = ""
+    pub modified: str = ""
+    /// Where to put a new one.
+    pub path: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Answer {
+    /// Why there is nothing, in words of this program. Empty when all went well.
+    pub fault: str = ""
+    /// The copy there is still holds.
+    pub same: bool = false
+    pub etag: str = ""
+    pub modified: str = ""
+    pub size: u64 = 0
+}
+
+/// For the program, with its start and its end.
+pub const FETCH_SECONDS: u64 = 40
+priv const ANSWER_MS: u64 = 36_000
+/// Some calendars hold twenty years of somebody's life.
+pub const MAX_FILE: u64 = 33_554_432
+priv const MAX_VALIDATOR: u64 = 1_000
+
+/// The authorities of the system, or those in the file that `SSL_CERT_FILE` names, as every other
+/// program understands it.
+pub layer Roots(file: str): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if !file.is_empty() { return .Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(file)?) } }
+        provide { std.sys.TlsRoots.Live } { std.sys.TlsRoots.system_roots()? }
+    }
+}
+
+/// What an answer that is not a calendar means.
+pub fn status_fault(status: u64) -> str {
+    match status {
+        401 | 403 | 404 | 410 => "the server does not have it, or does not give it to this link (status $status)"
+        _ => "the server answered with status $status"
+    }
+}
+
+/// Nothing when these bytes are a whole calendar.
+pub fn body_fault(body: [u8]) -> str {
+    if is_calendar(body) { return "" }
+    let start = body.trim_ascii()
+    if start.starts_with(b"<") { return "the server answered with a web page, not a calendar. It is the address of a page, not the one in iCal format, or the provider stopped the link" }
+    if start.starts_with(b"BEGIN:VCALENDAR") { return "the calendar arrived without its end" }
+    "the server answered with something that is not a calendar"
+}
+
+/// In words of our own: what the library says has the link in it.
+pub fn client_fault(e: http.ClientError) -> str {
+    match e {
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => "it is larger than ${MAX_FILE / 1_048_576} MB"
+            _ => "the server gave an answer that is not valid"
+        }
+        .Request { kind, .. } => match kind {
+            .Dns { .. } => "its server cannot be found: the name could not be looked up"
+            .Connect { detail } => if detail.starts_with("private address") {
+                "it leads to an address inside this network, and calendars are only read from the internet"
+            } else { "its server does not accept connections" }
+            .Timeout { .. } => "its server did not answer in time"
+            .Tls { .. } => "a safe connection to its server was not possible: its certificate is not valid or it does not speak TLS 1.3"
+            .Insecure | .Downgrade { .. } => "its server leads to an address without https"
+            .TooManyRedirects { .. } | .BadRedirect { .. } => "its server sends to other addresses without end"
+            _ => "the connection to its server broke"
+        }
+    }
+}
+
+priv fn validator(r: http.ClientResponse, name: str) -> str {
+    let value = r.header(name) ?? ""
+    if value.len() > MAX_VALIDATOR { "" } else { value }
+}
+
+priv fn request(q: Question) -> http.ClientRequest fails { http.InvalidHeader } {
+    let ask = http.ClientRequest.get(q.link).with_header("User-Agent", "calendar-reader")?.with_header("Accept", "text/calendar, */*;q=0.1")?
+    if !q.etag.is_empty() { ask = (move ask).with_header("If-None-Match", q.etag)? }
+    if !q.modified.is_empty() { ask = (move ask).with_header("If-Modified-Since", q.modified)? }
+    (move ask).with_max_response_bytes(MAX_FILE).with_timeout(http.ClientTimeout { total_ms: ANSWER_MS })
+}
+
+/// Asks, and leaves a new calendar in `path`.
+pub fn fetch(q: Question) -> Answer needs { http.Client, std.sys.Fs } {
+    let .Some(ask) = (try request(q)).ok() else { return Answer { fault: "it could not be asked for" } }
+    let response = http.execute_with_redirects(ask, http.RedirectConfig { max_redirects: 5 }) catch { e => return Answer { fault: client_fault(e) } }
+    let status = response.status.to_u64()
+    if status == 304 && (!q.etag.is_empty() || !q.modified.is_empty()) { return Answer { same: true, etag: q.etag.clone(), modified: q.modified.clone() } }
+    if status != 200 { return Answer { fault: status_fault(status) } }
+    let fault = body_fault(response.bytes())
+    if !fault.is_empty() { return Answer { fault } }
+    write_private(q.path, response.bytes()) catch { e => return Answer { fault: e.message } }
+    Answer { etag: validator(response, "ETag"), modified: validator(response, "Last-Modified"), size: response.bytes().len() }
+}

@@ -1,0 +1,36 @@
+namespace calendar
+
+test "the links people paste" {
+    for (text, want) in [
+        ("https://calendar.google.com/calendar/ical/a%40b.com/private-0f/basic.ics", "https://calendar.google.com/calendar/ical/a%40b.com/private-0f/basic.ics"),
+        ("webcal://p01-caldav.icloud.com/published/2/SECRET", "https://p01-caldav.icloud.com/published/2/SECRET"),
+        ("WEBCALS://example.com/x?token=1", "https://example.com/x?token=1"), ("<https://example.com:8443/x>", "https://example.com:8443/x"),
+    ] {
+        assert parse_link(text, false)? == want
+    }
+    assert host_of("https://p01-caldav.icloud.com/published/2/SECRET") == "p01-caldav.icloud.com"
+}
+
+test "what is wrong with a link is said without the link" {
+    for text in ["http://example.com/SECRET", "SECRET", "ftp://example.com/SECRET", "https://", "https://me:SECRET@example.com/x", "https://example.com/SECRET\u{1}", "file:///SECRET"] {
+        match try parse_link(text, false) {
+            .Ok(_) => assert false
+            .Err(e) => assert !e.message.contains("SECRET")
+        }
+    }
+    assert parse_link("http://127.0.0.1:80/x", true)?.starts_with("http://127.0.0.1")
+}
+
+test "any text is an https link or a mistake" {
+    verify.property(seed: 41, trials: 2_000) { mut t =>
+        let start: str = ["", "https://", "webcal://", "http://"][t.pick(4)].clone()
+        let text = "$start${std.text.from_utf8_lossy(t.bytes(30))}"
+        let _ = host_of(text)
+        match try parse_link(text, false) { .Ok(link) => link.starts_with("https://"), .Err(_) => true }
+    }
+}
+
+test "names" {
+    for good in ["work", "Familia", "niños", "a-b_2"] { assert parse_name(good)? == good }
+    for bad in ["", "two words", "a/b", "*x*", "https://x", "abcdefghijklmnopqrstuvwxyz", "a\n"] { assert (try parse_name(bad)).is_err() }
+}

@@ -1,0 +1,65 @@
+namespace calendar
+
+/// Folds after every `width` bytes, wherever that falls, as RFC 5545 allows.
+priv fn fold_bytes(text: str, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let raw: [u8] = text
+    for i in 0..raw.len() {
+        if i > 0 && i % width == 0 { for c in b"\r\n " { out.push(c) } }
+        out.push(raw[i])
+    }
+    out
+}
+
+priv fn read_one(b: [u8]) -> Option<Property> {
+    let at: u64 = 0
+    let line = next_line(b, mut at)?
+    let whole = std.bytes.Bytes.new()
+    unfold(b, line, mut whole)
+    if at < b.len() { return .None }
+    parse_line(whole.view_of())
+}
+
+test "a line folded in the middle of a letter reads back" {
+    verify.property(seed: 1, trials: 400) { mut t =>
+        let text = t.utf8(80).replace("\n", "").replace("\r", "")
+        let width = t.pick(9) + 1
+        read_one(fold_bytes("SUMMARY;X=\"a:b\":$text", width)) == .Some(Property { name: "SUMMARY", params: ";X=\"a:b\"", value: text })
+    }
+}
+
+test "parameters, with quotes and without" {
+    let .Some(p) = parse_line("dtstart;VALUE=DATE-TIME;tzid=\"(UTC+01:00) Brussels; Madrid\":20270101T090000") else { assert false; return }
+    assert p.name == "DTSTART" && p.value == "20270101T090000"
+    assert p.param("TZID") == "(UTC+01:00) Brussels; Madrid" && p.param("VALUE") == "DATE-TIME" && p.param("X") == ""
+    // A quote that nobody closed.
+    let .Some(open) = parse_line("A;B=\"c:d") else { assert false; return }
+    assert open.value == "d"
+    assert parse_line("no colon") is .None
+}
+
+test "escapes in text" {
+    assert unescape(r"Caf\é\, bar\; a\\b\nc\N") == "Caf\\é, bar; a\\b\nc\n"
+    assert unescape("ends in \\") == "ends in \\"
+}
+
+test "any bytes give lines that are in order" {
+    verify.property(seed: 2, trials: 500) { mut t =>
+        let alphabet: [u8] = b"A:;\"= \t\r\n\\,\xC3\xB1"
+        let raw = if t.bool() { t.bytes(120) } else { t.vec(120, { mut u => alphabet[u.pick(alphabet.len())] }) }
+        let at: u64 = 0
+        let fine = true
+        let out = std.bytes.Bytes.new()
+        let last: u64 = 0
+        while next_line(raw, mut at) is .Some(line) {
+            if line.from < last || line.to < line.from || at > raw.len() { fine = false }
+            last = line.to
+            unfold(raw, line, mut out)
+            if parse_line(out.view_of()) is .Some(p) {
+                let _ = p.param("TZID")
+                let _ = unescape(p.value)
+            }
+        }
+        fine && at == raw.len()
+    }
+}

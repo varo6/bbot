@@ -1,0 +1,19 @@
+Package {
+    name: "calendar"
+    entry: "calendar.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "sdk", source: .Git { url: "https://github.com/varo6/bbot.git", tag: "v0.1.1", path: "sdk" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    caps: [.Env, .Fs, .Stdio, .Net, .Clock, .Random, .Process, .Scheduler]
+}

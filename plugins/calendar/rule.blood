@@ -1,0 +1,268 @@
+/// The rules by which events repeat: RFC 5545, section 3.3.10. A rule only gives days, because the
+/// time of day is that of the event. Pure.
+namespace calendar
+
+@derive(Copy, Eq, Show)
+pub enum Every { Day, Week, Month, Year }
+
+/// `2MO` is the second Monday, `-1FR` the last Friday.
+@derive(Copy, Eq, Show)
+pub struct Nth { pub n: i64, pub weekday: i64 }
+
+@derive(Eq, Show)
+pub struct Rule {
+    pub every: Every
+    pub interval: i64 = 1
+    pub count: Option<i64> = .None
+    pub until: Option<Stamp> = .None
+    /// Bit 1 is January. None is every month.
+    pub months: u64 = 0
+    /// Bit 1 is the first day of the month.
+    pub month_days: u64 = 0
+    /// Bit 1 is the last day of the month.
+    pub last_days: u64 = 0
+    /// Bit 0 is Monday.
+    pub weekdays: u64 = 0
+    pub nth: Vec<Nth> = []
+    pub positions: Vec<i64> = []
+    pub week_start: i64 = 0
+}
+
+priv const WEEKDAYS: [str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+
+priv fn weekday_named(text: str) -> Option<i64> {
+    for i in 0..WEEKDAYS.len() { if WEEKDAYS[i] == text { return .Some(i.to_i64()) } }
+    .None
+}
+
+/// A whole number that is not 0, from `-most` to `most`.
+priv fn signed(text: str, most: i64) -> Option<i64> {
+    let n = (try std.num.parse_i64(if text.starts_with("+") { text[1..].clone() } else { text.clone() })).ok()?
+    if n == 0 || n > most || n < -most { .None } else { .Some(n) }
+}
+
+priv fn positive(text: str, most: i64) -> Option<i64> {
+    let n = signed(text, most)?
+    if n < 0 { .None } else { .Some(n) }
+}
+
+/// None when a part of the rule is not one this program follows. `start` is when the event begins:
+/// a rule may repeat what it says.
+pub fn parse_rule(text: str, start: Stamp) -> Option<Rule> {
+    let rule = Rule { every: .Day }
+    let has_every = false
+    for part in std.text.ascii_upper_str(text.trim()).split(";") {
+        if part.is_empty() { continue }
+        let pair = part.split("=")
+        if pair.len() != 2 { return .None }
+        let value = pair[1].trim()
+        let list = value.split(",")
+        match pair[0].trim() {
+            "FREQ" => {
+                has_every = true
+                rule.every = match value {
+                    "DAILY" => .Day
+                    "WEEKLY" => .Week
+                    "MONTHLY" => .Month
+                    "YEARLY" => .Year
+                    _ => return .None
+                }
+            }
+            "INTERVAL" => rule.interval = positive(value, 100_000)?
+            "COUNT" => rule.count = .Some(positive(value, 1_000_000_000_000)?)
+            // Without a zone it is on the clock of the event.
+            "UNTIL" => rule.until = .Some(parse_stamp(value, start.clock)?)
+            "WKST" => rule.week_start = weekday_named(value)?
+            "BYMONTH" => for item in list { rule.months |= 1u64 << positive(item, 12)?.to_u64() }
+            "BYMONTHDAY" => for item in list {
+                let n = signed(item, 31)?
+                if n > 0 { rule.month_days |= 1u64 << n.to_u64() } else { rule.last_days |= 1u64 << (-n).to_u64() }
+            }
+            "BYDAY" => for item in list {
+                let word = item.trim()
+                if word.len() < 2 || !std.text.is_ascii(word) { return .None }
+                let weekday = weekday_named(word[word.len() - 2..].clone())?
+                if word.len() == 2 { rule.weekdays |= 1u64 << weekday.to_u64() } else {
+                    rule.nth.push(Nth { n: signed(word[..word.len() - 2].clone(), 53)?, weekday })
+                }
+            }
+            "BYSETPOS" => for item in list { rule.positions.push(signed(item, 366)?) }
+            // Some programs write the time of the event once more.
+            "BYHOUR" => if positive_or_zero(value) != .Some(start.wall.second / HOUR) || start.clock is .Whole { return .None }
+            "BYMINUTE" => if positive_or_zero(value) != .Some(start.wall.second % HOUR / MINUTE) || start.clock is .Whole { return .None }
+            "BYSECOND" => if positive_or_zero(value) != .Some(start.wall.second % MINUTE) || start.clock is .Whole { return .None }
+            _ => return .None
+        }
+    }
+    if !has_every || rule.positions.len() > 366 || rule.nth.len() > 366 { return .None }
+    // Only months and years have a second Monday.
+    if rule.every is .Day | .Week {
+        for day in rule.nth { rule.weekdays |= 1u64 << day.weekday.to_u64() }
+        rule.nth.clear()
+    }
+    .Some(rule)
+}
+
+priv fn positive_or_zero(text: str) -> Option<i64> {
+    match (try std.num.parse_u64(text)).ok() { .Some(n) if n < 60 => .Some(n.to_i64()), _ => .None }
+}
+
+priv fn has_bit(mask: u64, bit: i64) -> bool { bit >= 0 && bit < 64 && (mask >> bit.to_u64()) & 1 == 1 }
+
+/// `month` is from 1 to 12.
+priv fn month_begin(year: i64, month: i64) -> i64 {
+    std.time.days_from_civil(std.time.Date { year: year.to_i32(), month: std.time.Month(month.to_u8()), day: 1 })
+}
+
+priv fn month_length(year: i64, month: i64) -> i64 { std.time.days_in_month(year.to_i32(), std.time.Month(month.to_u8())).to_i64() }
+
+/// The days of one month that the rule keeps. `first` and `last` are what a second Monday counts in:
+/// the month or the year.
+priv fn Rule.keep_month(r: Rule, year: i64, month: i64, first: i64, last: i64, mut out: Vec<i64>) {
+    if r.months != 0 && !has_bit(r.months, month) { return }
+    let from = month_begin(year, month)
+    let length = month_length(year, month)
+    let any_date = r.month_days == 0 && r.last_days == 0
+    let any_weekday = r.weekdays == 0 && r.nth.is_empty()
+    for i in 0..length {
+        if !any_date && !has_bit(r.month_days, i + 1) && !has_bit(r.last_days, length - i) { continue }
+        let day = from + i
+        let weekday = weekday_of(day)
+        let keeps = any_weekday || has_bit(r.weekdays, weekday)
+        for nth in r.nth {
+            if nth.weekday == weekday && (nth.n == (day - first) / 7 + 1 || nth.n == -((last - day) / 7 + 1)) { keeps = true }
+        }
+        if keeps { out.push(day) }
+    }
+}
+
+/// The days of a single day or of a week that the rule keeps.
+priv fn Rule.keep_days(r: Rule, from: i64, n: i64, mut out: Vec<i64>) {
+    for day in from..from + n {
+        if r.weekdays != 0 && !has_bit(r.weekdays, weekday_of(day)) { continue }
+        if r.months != 0 || r.month_days != 0 || r.last_days != 0 {
+            let date = std.time.civil_from_days(day)
+            let length = std.time.days_in_month(date.year, date.month).to_i64()
+            let of_month = date.day.to_i64()
+            if r.months != 0 && !has_bit(r.months, date.month.to_i64()) { continue }
+            if (r.month_days != 0 || r.last_days != 0) && !has_bit(r.month_days, of_month) && !has_bit(r.last_days, length + 1 - of_month) { continue }
+        }
+        out.push(day)
+    }
+}
+
+/// What BYSETPOS leaves of the days of one period, which are in order.
+priv fn Rule.choose(r: Rule, mut days: Vec<i64>) {
+    if r.positions.is_empty() { return }
+    let kept: Vec<i64> = []
+    let size = days.len().to_i64()
+    for i in 0..days.len() {
+        let place = i.to_i64() + 1
+        for wanted in r.positions {
+            if wanted == place || wanted == place - size - 1 {
+                kept.push(days[i])
+                break
+            }
+        }
+    }
+    days = kept
+}
+
+/// The last day a rule is followed to: the end of the year 9999.
+priv const LAST_DAY: i64 = 2_932_896
+
+/// Days a walk may look at before it gives up. It is shared by all the events of a question, so a
+/// hostile file cannot make it take long.
+pub const FUEL: i64 = 60_000_000
+
+/// The days from `from` to `last` on which an event that began on `start` happens again. That first day
+/// is not among them, and it counts for COUNT also when the rule would not give it, as the RFC says.
+/// False when the fuel ran out before the end.
+pub fn Rule.walk(r: Rule, start: i64, from: i64, last: i64, mut fuel: i64, mut out: Vec<i64>) -> bool {
+    let end = std.num.min<i64>(last, LAST_DAY)
+    let date = std.time.civil_from_days(start)
+    let this = r.clone()
+    // A rule that names no day repeats the day the event began on.
+    if r.weekdays == 0 && r.nth.is_empty() && r.month_days == 0 && r.last_days == 0 {
+        match r.every {
+            .Day => {}
+            .Week => this.weekdays = 1u64 << weekday_of(start).to_u64()
+            .Month | .Year => {
+                this.month_days = 1u64 << date.day.to_u64()
+                if r.every is .Year && r.months == 0 { this.months = 1u64 << date.month.to_u64() }
+            }
+        }
+    }
+    let week = start - std.i64.rem_floor(weekday_of(start) - r.week_start, 7)
+    let month = date.year.to_i64() * 12 + date.month.to_i64() - 1
+    let left = (r.count ?? std.i64.MAX) - 1
+    if left == 0 { return true }
+    let period: i64 = 0
+    // Without a count, what lies before `from` does not matter.
+    if r.count is .None && from > start {
+        let there = std.time.civil_from_days(std.num.min<i64>(from, LAST_DAY))
+        let passed = match r.every {
+            .Day => from - start
+            .Week => (from - week) / 7
+            .Month => there.year.to_i64() * 12 + there.month.to_i64() - 1 - month
+            .Year => there.year.to_i64() - date.year.to_i64()
+        }
+        period = passed / r.interval * r.interval
+    }
+    let days: Vec<i64> = []
+    while true {
+        days.clear()
+        let first = match r.every {
+            .Day => start + period
+            .Week => week + period * 7
+            .Month => {
+                if (month + period) / 12 > 9_999 { return true }
+                month_begin((month + period) / 12, (month + period) % 12 + 1)
+            }
+            .Year => {
+                let year = date.year.to_i64() + period
+                if year > 9_999 { return true }
+                month_begin(year, 1)
+            }
+        }
+        if first > end { return true }
+        if fuel <= 0 { return false }
+        match r.every {
+            .Day => {
+                fuel -= 1
+                this.keep_days(first, 1, mut days)
+            }
+            .Week => {
+                fuel -= 7
+                this.keep_days(first, 7, mut days)
+            }
+            .Month => {
+                fuel -= 31
+                let at = month + period
+                let length = month_length(at / 12, at % 12 + 1)
+                this.keep_month(at / 12, at % 12 + 1, first, first + length - 1, mut days)
+            }
+            .Year => {
+                fuel -= 366
+                let year = date.year.to_i64() + period
+                let year_end = month_begin(year, 12) + 30
+                for m in 1i64..=12 {
+                    let at = month_begin(year, m)
+                    let length = month_length(year, m)
+                    // With BYMONTH, the second Monday is that of the month.
+                    if r.months != 0 { this.keep_month(year, m, at, at + length - 1, mut days) } else { this.keep_month(year, m, first, year_end, mut days) }
+                }
+            }
+        }
+        this.choose(mut days)
+        for day in days {
+            if day <= start { continue }
+            if day > end { return true }
+            if day >= from { out.push(day) }
+            left -= 1
+            if left == 0 { return true }
+        }
+        period += r.interval
+    }
+    true
+}

@@ -1,0 +1,25 @@
+namespace calendar
+
+test "one line shows nothing hidden" {
+    assert one_line("  Cena\r\n con\t Ana ", 80) == "Cena con Ana"
+    assert one_line("a\u{202e}b\u{200b}c\u{e0041}", 80) == "abc"
+    assert one_line("áááá", 5) == "áá…"
+}
+
+test "words are found without accents and capitals" {
+    assert fold("Reunión de PADRES (niños)") == "reunion de padres ninos"
+    assert fold("cafe\u{301}") == "cafe" && fold("  ¿? ") == ""
+}
+
+test "a title cannot use Markdown" { assert plain("[x](http://y) *a* `b`") == "\\[x\\]\\(http://y\\) \\*a\\* \\`b\\`" }
+
+test "any text can be shown" {
+    verify.property(seed: 5, trials: 2_000) { mut t =>
+        let text = std.text.from_utf8_lossy(t.bytes(60))
+        let max = 4 + t.pick(30)
+        let line = one_line(text, max)
+        let again = fold(text)
+        // The mark of what was cut has three bytes.
+        line.len() <= max + 3 && !line.contains("\n") && fold(again) == again && plain(text).len() >= text.len() && untrusted(text, "m").ends_with("=== END m ===")
+    }
+}

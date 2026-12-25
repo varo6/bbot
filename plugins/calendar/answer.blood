@@ -1,0 +1,295 @@
+/// What the owner and the agent get to read about their days. Pure.
+namespace calendar
+
+/// A calendar that was read, with the name the owner gave it.
+pub struct Book {
+    pub name: str
+    pub calendar: Calendar
+    pub zones: Zones
+}
+
+/// One time of one event, with all there is to say about it.
+@derive(Eq, Show)
+pub struct Entry {
+    pub book: str
+    /// Empty when there is only one calendar.
+    pub tag: str
+    pub uid: str
+    pub whole: bool
+    pub start: i64
+    pub end: i64
+    pub title: str
+    pub place: str
+    pub notes: str
+    pub tentative: bool
+    pub declined: bool
+    pub free: bool
+    pub repeats: bool
+}
+
+priv const MAX_TITLE: u64 = 160
+priv const MAX_PLACE: u64 = 160
+priv const MAX_NOTES: u64 = 400
+
+/// When it begins, on the clock.
+pub fn Entry.at(e: Entry, zone: Zone) -> i64 { if e.whole { zone.midnight(e.start) } else { e.start } }
+
+pub fn Entry.first_day(e: Entry, zone: Zone) -> i64 { if e.whole { e.start } else { zone.wall(e.start).day } }
+
+/// The last day it is on. What ends at midnight ends on the day before.
+priv fn Entry.last_day(e: Entry, zone: Zone) -> i64 {
+    if e.whole { return e.end - 1 }
+    if e.end <= e.start { return zone.wall(e.start).day }
+    zone.wall(e.end - 1).day
+}
+
+/// What was found, and what the answer has to warn about.
+pub struct Days {
+    pub entries: Vec<Entry> = []
+    /// Titles in here are by strangers.
+    pub doubts: Vec<str> = []
+    pub cut: bool = false
+}
+
+/// Whether what is wrong with an event can matter for the days up to `last`.
+priv fn matters(e: Event, last: i64) -> bool { e.status is .Firm | .Tentative && !e.doubt.is_empty() && e.start.wall.day <= last + 1 }
+
+/// What happens in `w` in all the calendars, in order. With `words`, only the events that have them all.
+pub fn look(books: [Book], zone: Zone, w: Window, words: [str]) -> Days {
+    let out = Days {}
+    for book in books {
+        let c = book.calendar
+        let wanted: Vec<bool> = []
+        if words.len() > 0 { for e in c.events { wanted.push(has_words(e, words)) } }
+        let found = c.expand(book.zones, w, wanted)
+        if found.cut { out.cut = true }
+        for h in found.happenings {
+            let e = c.events[h.event]
+            out.entries.push(Entry {
+                book: book.name.clone()
+                tag: if books.len() > 1 { book.name.clone() } else { "" }
+                uid: e.uid.clone()
+                whole: h.whole
+                start: h.start
+                end: h.end
+                title: one_line(e.title, MAX_TITLE)
+                place: one_line(e.place, MAX_PLACE)
+                notes: if words.len() > 0 { one_line(e.notes, MAX_NOTES) } else { "" }
+                tentative: e.status is .Tentative
+                declined: e.declined
+                free: e.free
+                repeats: e.rule is .Some(_) || e.instead_of is .Some(_)
+            })
+        }
+        for i in 0..c.events.len() {
+            if !matters(c.events[i], w.last) || (i < wanted.len() && !wanted[i]) { continue }
+            out.doubts.push("\"${one_line(c.events[i].title, 80)}\" since ${say_day(c.events[i].start.wall.day)}: ${c.events[i].doubt}")
+        }
+    }
+    if books.len() > 1 { out.entries = in_order(out.entries, zone) }
+    out
+}
+
+/// By time, and what is in two calendars at once only the first time.
+priv fn in_order(entries: Vec<Entry>, zone: Zone) -> Vec<Entry> {
+    let keys: Vec<(i64, u64)> = []
+    for i in 0..entries.len() { keys.push((entries[i].at(zone), i)) }
+    keys.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<Entry> = []
+    let same_time: u64 = 0
+    for key in keys {
+        let e = entries[key.1]
+        if out.len() > 0 && out[out.len() - 1].at(zone) != key.0 { same_time = out.len() }
+        let known = for i in same_time..out.len() {
+            if out[i].uid == e.uid && out[i].title == e.title && out[i].end == e.end && out[i].whole == e.whole { break true }
+        } else { false }
+        if !known { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Whether each word is somewhere in the event, also as a part of another one: "dentist" finds "dentista".
+priv fn has_words(e: Event, words: [str]) -> bool {
+    let text = fold("${e.title} ${e.place}")
+    let notes: Option<str> = .None
+    for word in words {
+        if text.contains(word) { continue }
+        if notes is .None { notes = .Some(fold(e.notes)) }
+        if !(notes ?? "").contains(word) { return false }
+    }
+    true
+}
+
+/// "09:30-10:00", as seen from `day`, under which it is listed.
+priv fn say_span(e: Entry, zone: Zone, day: i64) -> str {
+    let first = e.first_day(zone)
+    let last = e.last_day(zone)
+    if e.whole {
+        if first == last { return "all day" }
+        return if first < day { "all day, ${say_day(first)} to ${say_day(last)}" } else { "all day, to ${say_day(last)}" }
+    }
+    let start = zone.wall(e.start)
+    let end = zone.wall(e.end)
+    let from = if first < day { "${say_day(first)}, ${say_clock(start.second)}" } else { say_clock(start.second) }
+    if e.end <= e.start { return from }
+    if last == first { return "$from-${if end.day > last { "24:00" } else { say_clock(end.second) }}" }
+    "$from to ${say_day(end.day)}, ${say_clock(end.second)}"
+}
+
+priv fn say_marks(e: Entry) -> str {
+    let marks: Vec<str> = []
+    if e.tentative { marks.push("tentative") }
+    if e.declined { marks.push("declined") }
+    if marks.is_empty() { "" } else { " (${std.text.join(marks, ", ")})" }
+}
+
+priv fn title_of(e: Entry) -> str { if e.title.is_empty() { "(no title)" } else { e.title.clone() } }
+
+/// More than an agent needs for a week, and small enough to read.
+priv const MAX_LINES: u64 = 80
+
+/// The list of an agent: one line for each event, below its day.
+pub fn list_days(days: Days, zone: Zone, w: Window) -> str {
+    let out = ""
+    let day = w.first - 1
+    let n: u64 = 0
+    for e in days.entries {
+        if n == MAX_LINES { break }
+        n += 1
+        let here = std.num.max<i64>(e.first_day(zone), w.first)
+        if here != day {
+            day = here
+            out.push("${say_day(day)}\n")
+        }
+        out.push("- ${say_span(e, zone, day)} ${title_of(e)}${say_marks(e)}")
+        if !e.place.is_empty() { out.push(" @ ${e.place}") }
+        if !e.tag.is_empty() { out.push(" [${e.tag}]") }
+        out.push("\n")
+    }
+    out
+}
+
+/// What was left out of [[list_days]], in words of this program.
+pub fn left_out(days: Days) -> str {
+    let n = days.entries.len().saturating_sub(MAX_LINES)
+    if n == 0 { "" } else { "$n more did not fit: ask for fewer days.\n" }
+}
+
+priv const MAX_DOUBTS: u64 = 5
+
+/// The events whose times are not certain. [[DOUBT_HELP]] says what that means.
+pub fn list_doubts(days: Days) -> str {
+    if days.doubts.is_empty() { return "" }
+    let out: str = "Not certain:\n"
+    for i in 0..std.num.min<u64>(days.doubts.len(), MAX_DOUBTS) { out.push("- ${days.doubts[i]}\n") }
+    if days.doubts.len() > MAX_DOUBTS { out.push("- and ${days.doubts.len() - MAX_DOUBTS} more\n") }
+    out
+}
+
+pub const DOUBT_HELP: str = "What is listed as not certain repeats or changes in a way this plugin does not follow. It may have more, fewer or other times than shown here, so it is better to look at it in the calendar itself."
+
+/// More than anybody reads on a phone.
+priv const MAX_SHOWN: u64 = 30
+
+/// The answer to `/calendar`: a day with its events, for a phone.
+pub fn day_for_owner(days: Days, zone: Zone, day: i64, name: str) -> str {
+    let out = "**$name**, ${say_day(day)}\n"
+    let n: u64 = 0
+    for e in days.entries {
+        if day < e.first_day(zone) || day > e.last_day(zone) { continue }
+        n += 1
+        if n > MAX_SHOWN { continue }
+        out.push("• ${say_span(e, zone, day)} **${plain(title_of(e))}**${say_marks(e)}")
+        if !e.place.is_empty() { out.push("\n   📍 ${plain(one_line(e.place, 80))}") }
+        if !e.tag.is_empty() { out.push(" · ${plain(e.tag)}") }
+        out.push("\n")
+    }
+    if n == 0 { out.push("Nothing\n") }
+    if n > MAX_SHOWN { out.push("…and ${n - MAX_SHOWN} more\n") }
+    out
+}
+
+priv const MAX_COMING: u64 = 8
+priv const MAX_PAST: u64 = 4
+
+/// The answer to `find`: the next time of each event that was found, and the last one of those before.
+pub fn list_found(days: Days, zone: Zone, now: i64) -> str {
+    let coming: Vec<u64> = []
+    let past: Vec<u64> = []
+    for i in 0..days.entries.len() {
+        let e = days.entries[i]
+        let is_over = if e.whole { zone.midnight(e.end) <= now } else { e.end < now || (e.end == now && e.end > e.start) }
+        // Each event once: the next time in one list, the last time in the other.
+        if is_over {
+            past.retain({ j => !same_series(days.entries[j], e) })
+            past.push(i)
+        } else if coming.len() < MAX_COMING && !coming.any({ j => same_series(days.entries[j], e) }) { coming.push(i) }
+    }
+    let out = ""
+    if !coming.is_empty() { out.push("Now or next:\n") }
+    for i in coming { out.push(say_found(days.entries[i], zone, true)) }
+    if !past.is_empty() { out.push("Last time:\n") }
+    for k in 0..std.num.min<u64>(past.len(), MAX_PAST) { out.push(say_found(days.entries[past[past.len() - 1 - k]], zone, false)) }
+    out
+}
+
+priv fn same_series(a: Entry, b: Entry) -> bool { a.repeats && b.repeats && !a.uid.is_empty() && a.uid == b.uid && a.book == b.book }
+
+priv fn say_found(e: Entry, zone: Zone, with_notes: bool) -> str {
+    let day = e.first_day(zone)
+    let out = "- ${say_day(day)}, ${say_span(e, zone, day)}: ${title_of(e)}${say_marks(e)}${if e.repeats { " (repeats)" } else { "" }}"
+    if !e.place.is_empty() { out.push(" @ ${e.place}") }
+    if !e.tag.is_empty() { out.push(" [${e.tag}]") }
+    if with_notes && !e.notes.is_empty() { out.push("\n  notes: ${e.notes}") }
+    "$out\n"
+}
+
+/// A stretch of time, in seconds since 1970.
+@derive(Copy, Eq, Show)
+pub struct Stretch { pub from: i64, pub to: i64 }
+
+/// What is left of `all` without the times that something takes.
+pub fn free_time(all: Stretch, busy: [Stretch]) -> Vec<Stretch> {
+    let taken = busy.to_vec()
+    taken.sort_by { a, b => a.from.cmp(b.from) }
+    let out: Vec<Stretch> = []
+    let at = all.from
+    for b in taken {
+        // Something without a length takes no time.
+        if b.to <= b.from || b.to <= at { continue }
+        if b.from >= all.to { break }
+        if b.from > at { out.push(Stretch { from: at, to: b.from }) }
+        at = b.to
+    }
+    if at < all.to { out.push(Stretch { from: at, to: all.to }) }
+    out
+}
+
+/// Whether the owner cannot do anything else meanwhile. A whole day is a birthday or a trip, and which
+/// one is for the reader to say.
+priv fn Entry.is_busy(e: Entry) -> bool { !e.whole && !e.free && !e.declined }
+
+/// The answer to `free` in words of this program, without titles.
+pub fn say_free(days: Days, zone: Zone, all: Stretch) -> str {
+    let busy: Vec<Stretch> = []
+    for e in days.entries { if e.is_busy() { busy.push(Stretch { from: e.start, to: e.end }) } }
+    let free = free_time(all, busy)
+    if free.len() == 1 && free[0] == all { return "Free all of that time." }
+    if free.is_empty() { return "No free time then." }
+    let out: Vec<str> = []
+    for f in free { out.push("${say_clock_of(zone, f.from, all)}-${say_clock_of(zone, f.to, all)} (${say_length(f.to - f.from)})") }
+    "Free: ${std.text.join(out, ", ")}."
+}
+
+/// The end of a day is 24:00, not 00:00.
+priv fn say_clock_of(zone: Zone, unix: i64, all: Stretch) -> str {
+    let wall = zone.wall(unix)
+    if unix == all.to && wall.second == 0 { "24:00" } else { say_clock(wall.second) }
+}
+
+/// What takes the time, and the whole days, which count as free.
+pub fn list_busy(days: Days, zone: Zone, w: Window) -> str {
+    let shown = Days {}
+    for e in days.entries { if e.whole || e.is_busy() { shown.entries.push(e.clone()) } }
+    list_days(shown, zone, w)
+}

@@ -1,0 +1,55 @@
+namespace calendar
+
+/// The switch bbot has to try it against a server on the same machine. Only then may a calendar come
+/// without https, or from an address inside this network.
+priv fn is_testing() -> bool needs { std.sys.Env } { !(std.sys.Env.var("BBOT_TELEGRAM_API") ?? "").is_empty() }
+
+priv fn answer(ctx: sdk.Context, request: sdk.Request) -> sdk.Reply needs { Host, std.sys.Random, std.sys.Env } {
+    try {
+        match request.kind {
+            .Check => sdk.Reply.ok()
+            .Command => sdk.Reply.text(run_command(ctx, request.text, is_testing())?)
+            .Tool => sdk.Reply.text(run_tool(ctx, request.name, request.input)?)
+            .Tick => {
+                tick(ctx)?
+                sdk.Reply.ok()
+            }
+        }
+    } catch { e => sdk.Reply.err(e.message) }
+}
+
+priv fn serve() needs { Host, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let config_path = std.sys.Env.var("BBOT_PLUGIN_CONFIG") ?? ""
+    let raw = std.sys.Stdio.read_all_bytes(sdk.MAX_REQUEST_BYTES)?
+    let reply = try {
+        let ctx = sdk.Context {
+            config_json: read_config(config_path)?
+            config_path
+            data_dir: std.sys.Env.var("BBOT_PLUGIN_DATA") ?? ""
+            bbot_bin: std.sys.Env.var("BBOT_BIN") ?? "bbot"
+        }
+        answer(ctx, sdk.decode_request_bytes(raw)?)
+    } catch {
+        Wrong { message } => sdk.Reply.err(message)
+        sdk.Error { message } => sdk.Reply.err(message)
+    }
+    std.sys.Stdio.write_out("${sdk.encode_reply(reply)}\n")?
+}
+
+/// The plugin starts itself like this for each calendar.
+priv fn serve_fetch() needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let raw = std.sys.Stdio.read_all_bytes(sdk.MAX_REQUEST_BYTES)?
+    let q = std.json.decode<Question>(std.text.from_utf8_lossy(raw.view_of()))?
+    std.sys.Stdio.write_out(std.json.encode(fetch(q)))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if std.os.args().is_empty() { return if (try serve()).is_ok() { 0 } else { 1 } }
+        let config = http.ClientReactorConfig { allow_http: is_testing(), allow_private_ips: is_testing(), max_idle_per_host: 0 }
+        provide { Roots(std.sys.Env.var("SSL_CERT_FILE") ?? ""), std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config) } {
+            let done: Option<()> = try serve_fetch()
+            if done.is_some() { 0 } else { 1 }
+        }
+    }
+}

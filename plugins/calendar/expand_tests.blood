@@ -1,0 +1,89 @@
+namespace calendar
+
+/// What happens from one day to another, as "title start end" with the owner in this zone.
+priv fn happens(lines: str, first: str, last: str, zone: str = "Europe/Madrid") -> str needs { std.sys.Fs } {
+    let c = parse_calendar(lines)
+    let owner = Zone { name: zone.clone(), rules: (try time.load_system(zone)).ok() ?? time.TimeZone.utc() }
+    let z = find_zones(c, owner, { name => (try time.load_system(name)).ok() })
+    let from = parse_day(first, 0, 0) ?? 0
+    let to = parse_day(last, 0, 0) ?? 0
+    let out: Vec<str> = []
+    for h in c.expand(z, Window.of(owner, from, to), []).happenings {
+        let (a, b) = if h.whole { (say_day(h.start), say_day(h.end)) } else { (say_time(owner, h.start), say_time(owner, h.end)) }
+        out.push("${c.events[h.event].title}: $a - $b".replace(" 2026", "").replace(" 2027", ""))
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn one(title: str, lines: str) -> str { "BEGIN:VEVENT\nUID:u\nSUMMARY:$title\n$lines\nEND:VEVENT\n" }
+
+test "a weekly meeting keeps its hour when the clocks change, both times" {
+    provide { std.sys.Host } {
+        let meeting = one("a", "DTSTART;TZID=Europe/Madrid:20260316T093000\nDTEND;TZID=Europe/Madrid:20260316T100000\nRRULE:FREQ=WEEKLY")
+        std.test.assert_eq("spring", happens(meeting, "2026-03-23", "2026-03-31"), "a: Mon 23 Mar, 09:30 - Mon 23 Mar, 10:00\na: Mon 30 Mar, 09:30 - Mon 30 Mar, 10:00")
+        std.test.assert_eq("autumn", happens(meeting, "2026-10-19", "2026-10-26"), "a: Mon 19 Oct, 09:30 - Mon 19 Oct, 10:00\na: Mon 26 Oct, 09:30 - Mon 26 Oct, 10:00")
+        // The same meeting on the clock of New York, which changes three weeks before.
+        let far = one("a", "DTSTART;TZID=Eastern Standard Time:20260302T100000\nDURATION:PT1H\nRRULE:FREQ=WEEKLY")
+        std.test.assert_eq("far", happens(far, "2026-03-02", "2026-03-10"), "a: Mon 2 Mar, 16:00 - Mon 2 Mar, 17:00\na: Mon 9 Mar, 15:00 - Mon 9 Mar, 16:00")
+        // 02:30 does not exist on the 29th, and a night shift ends when it says.
+        std.test.assert_eq("gap", happens(one("a", "DTSTART;TZID=Europe/Madrid:20260328T023000\nRRULE:FREQ=DAILY"), "2026-03-29", "2026-03-29"), "a: Sun 29 Mar, 03:30 - Sun 29 Mar, 03:30")
+        std.test.assert_eq("night", happens(one("a", "DTSTART;TZID=Europe/Madrid:20260327T220000\nDTEND;TZID=Europe/Madrid:20260328T060000\nRRULE:FREQ=DAILY"), "2026-03-29", "2026-03-29"), "a: Sat 28 Mar, 22:00 - Sun 29 Mar, 06:00\na: Sun 29 Mar, 22:00 - Mon 30 Mar, 06:00")
+    }
+}
+
+test "exceptions, one moved, one cancelled and one more" {
+    provide { std.sys.Host } {
+        let series = one("a", "DTSTART;TZID=Europe/Madrid:20270104T090000\nDURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=7\nEXDATE:20270105T080000Z\nRDATE;TZID=Europe/Madrid:20270120T180000")
+        let changes = "${one("moved", "RECURRENCE-ID;TZID=Europe/Madrid:20270106T090000\nDTSTART;TZID=Europe/Madrid:20270115T120000\nDURATION:PT2H\nSEQUENCE:1")}${one("older", "RECURRENCE-ID:20270106T080000Z\nDTSTART:20270107T120000Z")}${one("off", "RECURRENCE-ID;VALUE=DATE:20270107\nDTSTART;TZID=Europe/Madrid:20270107T090000\nSTATUS:CANCELLED")}"
+        std.test.assert_eq("series", happens("$changes$series", "2027-01-01", "2027-02-01"), """
+a: Mon 4 Jan, 09:00 - Mon 4 Jan, 10:00
+older: Thu 7 Jan, 13:00 - Thu 7 Jan, 13:00
+a: Fri 8 Jan, 09:00 - Fri 8 Jan, 10:00
+a: Sat 9 Jan, 09:00 - Sat 9 Jan, 10:00
+a: Sun 10 Jan, 09:00 - Sun 10 Jan, 10:00
+moved: Fri 15 Jan, 12:00 - Fri 15 Jan, 14:00
+a: Wed 20 Jan, 18:00 - Wed 20 Jan, 19:00
+""".trim())
+    }
+}
+
+test "whole days, several days, and ends that are missing or wrong" {
+    provide { std.sys.Host } {
+        for (lines, want) in [
+            ("DTSTART;VALUE=DATE:20270104", "a: Mon 4 Jan - Tue 5 Jan")
+            ("DTSTART;VALUE=DATE:20270104\nDTEND;VALUE=DATE:20270104", "a: Mon 4 Jan - Tue 5 Jan")
+            ("DTSTART;VALUE=DATE:20270101\nDTEND;VALUE=DATE:20270111", "a: Fri 1 Jan - Mon 11 Jan")
+            ("DTSTART;VALUE=DATE:20270101\nDURATION:P4D", "a: Fri 1 Jan - Tue 5 Jan")
+            ("DTSTART;VALUE=DATE:20270101\nDURATION:P3D", "")
+            ("DTSTART:20270102T100000\nDTEND:20270104T120000", "a: Sat 2 Jan, 10:00 - Mon 4 Jan, 12:00")
+            ("DTSTART:20270104T100000\nDTEND:20270104T090000", "a: Mon 4 Jan, 10:00 - Mon 4 Jan, 10:00")
+            // A moment at midnight belongs to the day it begins.
+            ("DTSTART:20270104T000000", "a: Mon 4 Jan, 00:00 - Mon 4 Jan, 00:00")
+            ("DTSTART:20270105T000000", "")
+            ("DTSTART:20270103T220000\nDTEND:20270104T000000", "")
+            // A calendar of birthdays, from before anybody counted seconds.
+            ("DTSTART;VALUE=DATE:16040104\nRRULE:FREQ=YEARLY", "a: Mon 4 Jan - Tue 5 Jan")
+            ("DTSTART;VALUE=DATE:20270103\nRRULE:FREQ=DAILY;UNTIL=20270103T230000Z", "a: Mon 4 Jan - Tue 5 Jan")
+            ("DTSTART;TZID=Europe/Madrid:20270103T090000\nRRULE:FREQ=DAILY;UNTIL=20270104T075959Z", "")
+            ("DTSTART;TZID=Europe/Madrid:20270103T090000\nRRULE:FREQ=DAILY;UNTIL=20270104T080000Z", "a: Mon 4 Jan, 09:00 - Mon 4 Jan, 09:00")
+        ] { std.test.assert_eq(lines, happens(one("a", lines), "2027-01-04", "2027-01-04"), want) }
+        // UTC in the owner's zone, and a time on any wall.
+        std.test.assert_eq("utc", happens("${one("a", "DTSTART:20270104T233000Z")}${one("b", "DTSTART:20270105T003000")}", "2027-01-05", "2027-01-05"), "a: Tue 5 Jan, 00:30 - Tue 5 Jan, 00:30\nb: Tue 5 Jan, 00:30 - Tue 5 Jan, 00:30")
+    }
+}
+
+test "the same event in two versions of a file is one" {
+    provide { std.sys.Host } {
+        let e = one("a", "DTSTART:20270104T100000Z")
+        assert happens("$e$e", "2027-01-04", "2027-01-04") == happens(e, "2027-01-04", "2027-01-04")
+        assert happens("$e${one("b", "DTSTART:20270104T100000Z")}", "2027-01-04", "2027-01-04").lines().len() == 2
+    }
+}
+
+test "a file made to take long is cut, and that is said" {
+    let owner = Zone { name: "UTC", rules: time.TimeZone.utc() }
+    let hostile = one("a", "DTSTART;VALUE=DATE:19000101\nDURATION:P90D\nRRULE:FREQ=DAILY;COUNT=99999999").repeat(3_000)
+    let c = parse_calendar(hostile)
+    let found = c.expand(find_zones(c, owner, { _ => .None }), Window.of(owner, 20_800, 20_830), [])
+    assert found.cut && found.happenings.len() <= MAX_HAPPENINGS
+}

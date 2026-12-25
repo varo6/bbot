@@ -1,0 +1,114 @@
+namespace calendar
+
+/// Fri 25 Dec 2026, in UTC.
+const FRIDAY: i64 = 20_812
+
+priv fn utc() -> Zone { Zone { name: "UTC", rules: time.TimeZone.utc() } }
+
+priv fn book(name: str, events: str) -> Book {
+    let text = "BEGIN:VCALENDAR\n${events.replace("[", "BEGIN:VEVENT\nUID:").replace("]", "\nEND:VEVENT\n")}END:VCALENDAR\n"
+    let calendar = parse_calendar(std.bytes.of_str(text).view_of())
+    let zones = find_zones(calendar, utc()) { _name => .None }
+    Book { name: name.clone(), calendar, zones }
+}
+
+priv fn one_day(books: [Book], words: [str]) -> Days { look(books, utc(), Window.of(utc(), FRIDAY, FRIDAY), words) }
+
+const DAY_ONE: str = """
+[1
+SUMMARY:Dentista
+LOCATION:Calle Mayor
+DTSTART:20261225T093000Z
+DTEND:20261225T100000Z][2
+SUMMARY:Navidad
+DTSTART;VALUE=DATE:20261225][3
+SUMMARY:Turno de noche
+DTSTART:20261224T220000Z
+DTEND:20261225T060000Z][4
+SUMMARY:Cena
+STATUS:TENTATIVE
+DTSTART:20261225T210000Z
+DTEND:20261226T000000Z][5
+SUMMARY:Tren
+DTSTART:20261225T230000Z
+DTEND:20261226T070000Z][6
+SUMMARY:Otro día
+DTSTART:20261226T100000Z][7
+SUMMARY:Anulado
+STATUS:CANCELLED
+DTSTART:20261225T100000Z][8
+SUMMARY:Llamar
+DTSTART:20261225T120000Z]
+"""
+
+test "a day, for an agent and for a phone" {
+    let days = one_day([book("casa", DAY_ONE)], [])
+    std.test.assert_eq("agent", list_days(days, utc(), Window.of(utc(), FRIDAY, FRIDAY)), """
+Fri 25 Dec 2026
+- Thu 24 Dec 2026, 22:00 to Fri 25 Dec 2026, 06:00 Turno de noche
+- all day Navidad
+- 09:30-10:00 Dentista @ Calle Mayor
+- 12:00 Llamar
+- 21:00-24:00 Cena (tentative)
+- 23:00 to Sat 26 Dec 2026, 07:00 Tren
+
+""")
+    let phone = day_for_owner(days, utc(), FRIDAY, "Today")
+    assert phone.starts_with("**Today**, Fri 25 Dec 2026\n") && phone.contains("• 09:30-10:00 **Dentista**\n   📍 Calle Mayor\n") && !phone.contains("casa")
+    assert day_for_owner(Days {}, utc(), FRIDAY, "Today").ends_with("Nothing\n")
+}
+
+test "what is in two calendars is shown once" {
+    let days = one_day([book("casa", DAY_ONE), book("work", "[1\nSUMMARY:Dentista\nDTSTART:20261225T093000Z\nDTEND:20261225T100000Z][1\nSUMMARY:Other\nDTSTART:20261225T093000Z]")], [])
+    let list = list_days(days, utc(), Window.of(utc(), FRIDAY, FRIDAY))
+    assert list.split("Dentista").len() == 2 && list.contains("Dentista @ Calle Mayor [casa]") && list.contains("Other [work]")
+}
+
+test "words find an event by title, place and notes" {
+    let books = [book("casa", "[1\nSUMMARY:Revisión\nLOCATION:Clínica\nDESCRIPTION:Con la DENTISTA\nDTSTART:20261225T093000Z\nRRULE:FREQ=DAILY]")]
+    for (text, n) in [("revision", 1u64), ("dentist clinica", 1), ("dentist madrid", 0)] {
+        assert one_day(books, std.text.split_whitespace(text)).entries.len() == n
+    }
+    let now = utc().unix(Wall { day: FRIDAY + 3, second: 12 * HOUR })
+    let found = list_found(look(books, utc(), Window.of(utc(), FRIDAY - 10, FRIDAY + 10), ["revision"]), utc(), now)
+    // Of something that repeats, the last time and the next one.
+    assert found == "Now or next:\n- Tue 29 Dec 2026, 09:30: Revisión (repeats) @ Clínica\n  notes: Con la DENTISTA\nLast time:\n- Mon 28 Dec 2026, 09:30: Revisión (repeats) @ Clínica\n"
+}
+
+test "free time" {
+    let days = one_day([book("casa", DAY_ONE)], [])
+    let all = Stretch { from: FRIDAY * DAY + 8 * HOUR, to: FRIDAY * DAY + DAY }
+    assert say_free(days, utc(), all) == "Free: 08:00-09:30 (1 h 30 min), 10:00-21:00 (11 h)."
+    let night = Stretch { from: FRIDAY * DAY, to: FRIDAY * DAY + 5 * HOUR }
+    assert say_free(days, utc(), night) == "No free time then."
+    assert say_free(days, utc(), Stretch { from: FRIDAY * DAY + 10 * HOUR, to: FRIDAY * DAY + 21 * HOUR }) == "Free all of that time."
+}
+
+/// Minute by minute, against the definition: free is what no event takes.
+test "free time is what nothing takes" {
+    verify.property(seed: 9, trials: 2_000) { mut t =>
+        let all = Stretch { from: 4, to: 5 + t.pick(16).to_i64() }
+        let busy = t.vec(5, { mut u => Stretch { from: u.pick(24).to_i64(), to: u.pick(24).to_i64() } })
+        let free = free_time(all, busy)
+        let ok = true
+        for m in 0i64..24 {
+            let taken = busy.any({ b => b.from <= m && m < b.to })
+            let is_free = free.any({ f => f.from <= m && m < f.to })
+            if is_free != (m >= all.from && m < all.to && !taken) { ok = false }
+        }
+        ok
+    }
+}
+
+test "a thousand events make a short answer that says so" {
+    let text = ""
+    for i in 0..1_000u64 { text.push("[$i\nSUMMARY:Event $i\nDTSTART:20261225T100000Z]") }
+    let days = one_day([book("casa", text)], [])
+    assert list_days(days, utc(), Window.of(utc(), FRIDAY, FRIDAY)).len() < 3_000 && left_out(days).starts_with("920 more")
+    assert day_for_owner(days, utc(), FRIDAY, "Today").ends_with("…and 970 more\n")
+}
+
+test "what is not followed is said" {
+    let days = one_day([book("casa", "[1\nSUMMARY:Raro\nDTSTART:20261201T100000Z\nRRULE:FREQ=YEARLY;BYWEEKNO=3][2\nSUMMARY:Later\nDTSTART:20270201T100000Z\nRRULE:FREQ=YEARLY;BYWEEKNO=3]")], [])
+    assert list_doubts(days).contains("\"Raro\"") && !list_doubts(days).contains("Later")
+}
