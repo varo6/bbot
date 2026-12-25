@@ -1,0 +1,64 @@
+/// What to run, and the two settings that choose it.
+namespace voice
+
+/// A file from the internet, pinned by its content.
+pub struct Asset {
+    /// Its name in the data folder.
+    pub file: str
+    pub url: str
+    pub size: u64
+    pub sha256: str
+}
+
+/// The programs that the whisper.cpp project built from release v1.9.5, commit
+/// d1be6fde11ac6e0407606b4e42fe72d34add8037. They choose the fastest code for the processor by
+/// themselves, and nothing has to be compiled on a small server.
+pub fn engine() -> Asset {
+    Asset {
+        file: "whisper-1.9.5.tar.gz",
+        url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-ubuntu-x64.tar.gz",
+        size: 10_364_195,
+        sha256: "a72becf15d7917f990f6313867a52638b82b7f9ef237fb0c980dac56a135781c",
+    }
+}
+
+priv fn model_asset(file: str, size: u64, sha256: str) -> Asset {
+    let revision = "5359861c739e955e79d9a303bcbc70fb988958b1"
+    Asset {
+        file: file.clone(),
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/$revision/$file",
+        size,
+        sha256: sha256.clone(),
+    }
+}
+
+pub struct Settings {
+    pub model: Asset
+    /// `auto` or a language code.
+    pub language: str
+}
+
+priv fn setting(ctx: sdk.Context, key: str, otherwise: str) -> str {
+    let value = (ctx.config_str(key) ?? "").trim()
+    if value.is_empty() { otherwise.clone() } else { value }
+}
+
+priv fn is_language(code: str) -> bool {
+    if code == "auto" { return true }
+    if code.len() < 2 || code.len() > 3 { return false }
+    for c in code.chars() { if c < 'a' || c > 'z' { return false } }
+    true
+}
+
+pub fn read_settings(ctx: sdk.Context) -> Settings fails { sdk.Error } {
+    let model = match setting(ctx, "model", "small") {
+        "small" => model_asset("ggml-small-q8_0.bin", 264_464_607, "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f")
+        "base" => model_asset("ggml-base-q8_0.bin", 81_768_585, "c577b9a86e7e048a0b7eada054f4dd79a56bbfa911fbdacf900ac5b567cbb7d9")
+        _ => fail sdk.Error { message: "the setting model must be small or base. Set it with: echo small | bbot plugin config voice set model" }
+    }
+    let language = setting(ctx, "language", "auto")
+    if !is_language(language) {
+        fail sdk.Error { message: "the setting language must be auto or a code such as es or en. Set it with: echo auto | bbot plugin config voice set language" }
+    }
+    Settings { model, language }
+}

@@ -1,0 +1,43 @@
+namespace voice
+
+test "what whisper-cli writes" {
+    let json = """
+{ "result": { "language": "es" }, "transcription": [
+  { "offsets": { "from": 0, "to": 900 }, "text": " Compra pan" },
+  { "text": " (wind blowing)" }, { "text": " [MÚSICA]" }, { "text": "♪ ♪" }, { "text": " *sighs*" },
+  { "text": " y  leche,\\n (dos litros) por favor." } ] }
+"""
+    assert read_heard(json)? == Heard { language: "es", text: "Compra pan y leche, (dos litros) por favor." }
+}
+
+test "no speech is no text" {
+    assert read_heard(r#"{"result":{"language":"en"},"transcription":[{"text":" (Bell)"}]}"#)?.text == ""
+    assert read_heard(r#"{"transcription":[]}"#)? == Heard {}
+}
+
+test "a letter cut in half does not lose the rest" {
+    let json = std.bytes.of_str(r#"{"transcription":[{"text":" uno"},{"text":" d?s"}]}"#)
+    for i in 0..json.len() { if json[i] == '?' { json[i] = 0xC3 } }
+    let heard = read_heard(json)?
+    assert heard.text.starts_with("uno d") && heard.text.ends_with("s")
+}
+
+test "an answer that is something else is refused" {
+    for bad in ["", "{", "[]", "{}", "null", r#"{"result":3}"#] { assert (try read_heard(std.bytes.of_str(bad))) is .Err(_) }
+}
+
+test "any bytes and any JSON are read or refused, on one clean line" {
+    verify.property(seed: 31, trials: 400) { mut t =>
+        let _ = try read_heard(t.bytes(200))
+        let said = t.utf8(80)
+        let json = "{\"transcription\":[{\"text\":${std.json.encode(said)}},{\"text\":7},3],\"result\":[]}"
+        match try read_heard(std.bytes.of_str(json)) {
+            .Err(_) => false
+            .Ok(heard) => {
+                let clean = heard.language.is_empty() && heard.text.trim() == heard.text && !heard.text.contains("  ")
+                for c in heard.text.chars() { if c < ' ' { clean = false } }
+                clean
+            }
+        }
+    }
+}

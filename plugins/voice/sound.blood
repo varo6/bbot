@@ -1,0 +1,80 @@
+/// The sound: 16 kHz, one channel, 16 bits, as Whisper wants it. Nothing here touches the machine.
+///
+/// Whisper listens to 30 seconds at a time, and costs the same for a shorter piece. Long sound is
+/// cut into pieces that fit, at the quietest moment near the end of each, so that no word is split
+/// and every finished piece can be kept.
+namespace voice
+
+pub const RATE: u64 = 16_000
+pub const SAMPLE_BYTES: u64 = 2
+pub const MAX_PIECE: u64 = 30 * RATE
+
+/// The cut goes after this point.
+priv const MIN_PIECE: u64 = 20 * RATE
+/// Whisper invents text for a very short rest.
+priv const MIN_REST: u64 = 5 * RATE
+/// Loudness is measured in frames of 20 ms, and a pause is 15 of them.
+priv const FRAME: u64 = RATE / 50
+priv const PAUSE_FRAMES: u64 = 15
+
+/// Below this there is only silence, for which Whisper invents words such as "you".
+priv const SILENCE: u64 = 64
+
+/// How far the sample at `i` is from zero. `pcm` must hold it.
+priv fn level(pcm: [u8], i: u64) -> u64 {
+    let raw = pcm[i * 2].to_u64() + pcm[i * 2 + 1].to_u64() * 256
+    if raw < 32_768 { raw } else { 65_536 - raw }
+}
+
+/// How many samples the next piece takes. `pcm` holds the sound from its start on: `MAX_PIECE`
+/// samples, or `rest` when there are fewer left.
+pub fn piece_length(pcm: [u8], rest: u64) -> u64 {
+    if rest <= MAX_PIECE { return rest }
+    let end = std.num.min<u64>(std.num.min<u64>(MAX_PIECE, rest - MIN_REST), pcm.len() / SAMPLE_BYTES)
+    let frames: Vec<u64> = []
+    loop (at: u64 = MIN_PIECE) {
+        if at + FRAME > end { break }
+        let sum: u64 = 0
+        for i in at..at + FRAME { sum += level(pcm, i) }
+        frames.push(sum)
+        continue(at + FRAME)
+    }
+    let best = std.u64.MAX
+    let cut = end
+    let sum: u64 = 0
+    for i in 0..frames.len() {
+        sum += frames[i]
+        if i >= PAUSE_FRAMES { sum -= frames[i - PAUSE_FRAMES] }
+        // The last of equal pauses makes the longest piece.
+        if i + 1 >= PAUSE_FRAMES && sum <= best {
+            best = sum
+            cut = MIN_PIECE + (i + 1) * FRAME - PAUSE_FRAMES * FRAME / 2
+        }
+    }
+    cut
+}
+
+pub fn is_silent(pcm: [u8]) -> bool {
+    for i in 0..pcm.len() / SAMPLE_BYTES { if level(pcm, i) >= SILENCE { return false } }
+    true
+}
+
+/// A WAV file with this sound.
+pub fn wav(pcm: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(pcm.len() + 44)
+    let size = pcm.len().to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(size + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(RATE.to_u32())
+    out.push_u32_le((RATE * SAMPLE_BYTES).to_u32())
+    out.push_u16_le(SAMPLE_BYTES.to_u16())
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    out.push_bytes(pcm)
+    out
+}

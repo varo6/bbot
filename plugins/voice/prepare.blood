@@ -1,0 +1,101 @@
+/// Getting the engine and the model, once, into the data folder. An upgrade of the plugin finds
+/// them there. A file has its final name only after its checksum was right, so whoever sees that
+/// name can use the file.
+namespace voice
+
+/// Where things are in the data folder.
+pub struct Places {
+    pub data: str
+}
+
+pub fn Places.engine(p: Places) -> str { std.path.join(p.data, "whisper-1.9.5") }
+pub fn Places.file(p: Places, asset: Asset) -> str { std.path.join(p.data, asset.file) }
+priv fn Places.part(p: Places, asset: Asset) -> str { "${p.file(asset)}.part" }
+
+@derive(Copy)
+pub enum Prepared {
+    Ready
+    Unfinished { done: u64, total: u64 }
+}
+
+priv const CURL_MEMORY: u64 = 512 * MEBIBYTE
+
+/// curl's exit code when the server cannot go on from the middle of a file.
+priv const CURL_NO_RANGE: u8 = 33
+
+priv fn has_sum(path: str, sha256: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(MEBIBYTE)
+    loop (at: u64 = 0) {
+        chunk.clear()
+        let got = std.sys.Fs.read_at(fd, at, MEBIBYTE, mut chunk)?
+        if got == 0 { break }
+        hash.update(chunk)
+        continue(at + got)
+    }
+    std.enc.hex_str(hash.finish()) == sha256
+}
+
+/// Downloads until the file is there or the time is over. Returns whether it is there.
+priv fn fetch(places: Places, asset: Asset, limit: Limit) -> bool needs { Machine } fails { sdk.Error } {
+    let path = places.file(asset)
+    let part = places.part(asset)
+    while true {
+        match next_fetch(exists(path)?, size_of(part), asset.size) {
+            .Ready => return true
+            .Discard => remove(part)?
+            .Check => {
+                if !(has_sum(part, asset.sha256) catch { e => fail disk_fault(e) }) {
+                    remove(part)?
+                    fail wrong("${asset.file} arrived damaged and was thrown away. Make the same call again to download it again")
+                }
+                publish(part, path)?
+            }
+            .Download => {
+                let ran = run(limit, CURL_MEMORY, "curl", [
+                    // First of all, so that no curlrc changes what follows.
+                    "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
+                    "-C", "-", "-o", part.clone(), asset.url.clone(),
+                ])?
+                match ran {
+                    .Ok => if size_of(part) < asset.size { fail wrong("the download of ${asset.file} ended too early. Make the same call again") }
+                    .TimedOut => return false
+                    .Failed { code, reason } => {
+                        if code == CURL_NO_RANGE { remove(part)? }
+                        fail wrong("${asset.file} could not be downloaded: $reason. What arrived is kept. Check the network and make the same call again")
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Unpacks the engine and starts it once: one that cannot run here must not count as installed.
+priv fn unpack(places: Places, archive: str, limit: Limit) needs { Machine } fails { sdk.Error } {
+    let fresh = "${places.engine()}.part"
+    remove(fresh)?
+    make_dir(fresh)?
+    let ran = run(limit, CURL_MEMORY, "tar", ["-xzf", archive.clone(), "-C", fresh.clone(), "--strip-components=1", "--no-same-owner"])?
+    if ran is .Failed { reason, .. } { fail wrong("the speech engine could not be unpacked: $reason") }
+    if ran is .TimedOut { return }
+    match run(limit, CURL_MEMORY, std.path.join(fresh, "whisper-cli"), ["--version"])? {
+        .Ok => {
+            publish(fresh, places.engine())?
+            remove(archive)?
+        }
+        .TimedOut => {}
+        .Failed { reason, .. } => fail wrong("the speech engine does not start here: $reason. It needs a 64-bit PC with Linux, and on Ubuntu: sudo apt install libstdc++6 libgomp1")
+    }
+}
+
+pub fn prepare(places: Places, model: Asset, limit: Limit) -> Prepared needs { Machine } fails { sdk.Error } {
+    let archive = engine()
+    if !exists(places.engine())? && fetch(places, archive, limit)? { unpack(places, places.file(archive), limit)? }
+    let engine_ready = exists(places.engine())?
+    if engine_ready && fetch(places, model, limit)? { return .Ready }
+    let engine_done = if engine_ready { archive.size } else { size_of(places.part(archive)) }
+    .Unfinished { done: engine_done + size_of(places.part(model)), total: archive.size + model.size }
+}

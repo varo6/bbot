@@ -1,0 +1,99 @@
+/// The programs that do the work: curl, tar, ffmpeg and whisper.cpp.
+namespace voice
+
+pub bundle Machine = { std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+priv const SECOND: u64 = 1_000_000_000
+priv const MEBIBYTE: u64 = 1_048_576
+
+/// bbot kills a call after 60 seconds. The rest is for saving and answering.
+priv const CALL_NS: u64 = 54 * SECOND
+
+/// When this call has to be over.
+@derive(Copy)
+pub struct Limit { pub end: u64 }
+
+pub fn Limit.start() -> Limit needs { std.sys.Clock } {
+    Limit { end: std.sys.Clock.now().saturating_add(CALL_NS) }
+}
+
+pub fn Limit.left(limit: Limit) -> u64 needs { std.sys.Clock } {
+    limit.end.saturating_sub(std.sys.Clock.now())
+}
+
+pub fn wrong(message: str) -> sdk.Error { sdk.Error { message: message.clone() } }
+
+pub fn disk_fault(e: std.sys.IoError) -> sdk.Error { wrong("${e.path}: ${e.kind.message()}") }
+
+/// How a program ended.
+pub enum Ran {
+    Ok
+    TimedOut
+    Failed { code: u8, reason: str }
+}
+
+priv fn last_line(text: str) -> str {
+    let found = ""
+    for line in text.lines() { if !line.trim().is_empty() { found = line.trim() } }
+    found
+}
+
+/// Runs a program behind the other work of the machine and with bounded memory. It dies with this
+/// process, because a call that was killed must not leave a second Whisper running.
+pub fn run(limit: Limit, memory: u64, program: str, args: [str]) -> Ran needs { std.sys.Process, std.sys.Clock } fails { sdk.Error } {
+    let left = limit.left()
+    // Zero would mean no limit.
+    if left == 0 { return .TimedOut }
+    let cmd = std.sys.command("setpriv")
+    for arg in ["--pdeathsig", "KILL", "prlimit", "--as=$memory", "nice", "-n", "10", program.clone()] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, left)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut { return .TimedOut }
+            fail wrong("$path does not start: ${kind.message()}")
+        }
+    }
+    match out.status {
+        .Code { code: 0 } => .Ok
+        .Code { code } => .Failed { code, reason: last_line(out.stderr) }
+        other => .Failed { code: 255, reason: "it was stopped: $other" }
+    }
+}
+
+/// How big the file at `path` is, or zero without one.
+pub fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(stat) => stat.len, .Err(_) => 0 }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { sdk.Error } {
+    std.sys.Fs.exists(path) catch { e => fail disk_fault(e) }
+}
+
+pub fn remove(path: str) needs { std.sys.Fs } fails { sdk.Error } {
+    std.sys.Fs.remove_tree(path) catch { e => fail disk_fault(e) }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { sdk.Error } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail disk_fault(e) }
+}
+
+/// Gives a finished file or folder its final name. What is in it reaches the disk first, so that a
+/// power cut cannot leave the name on an empty file.
+pub fn publish(from: str, to: str) needs { std.sys.Fs } fails { sdk.Error } {
+    try {
+        if std.sys.Fs.stat(from)?.kind is .Dir {
+            for entry in std.sys.Fs.list(from)? {
+                if entry.kind is .File { flush(std.path.join(from, entry.name))? }
+            }
+        } else { flush(from)? }
+        std.sys.Fs.rename(from, to)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(to) ?? "."))?
+    } catch { e => fail disk_fault(e) }
+}
+
+priv fn flush(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}

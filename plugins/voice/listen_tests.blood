@@ -1,0 +1,133 @@
+/// The real code against a machine whose programs only write files and let time pass.
+namespace voice
+
+priv const CONTENT: str = "engine"
+
+priv fn after(args: [str], flag: str) -> str {
+    for i in 1..args.len() { if args[i - 1] == flag { return args[i].clone() } }
+    ""
+}
+
+priv fn put(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+/// curl brings two bytes and then runs out of time, or gets the rest when `/slow` is not there.
+/// ffmpeg takes 5 seconds and writes what is in `/recording`. Whisper takes 15 and hears a number.
+priv layer Programs: std.sys.Process needs { std.sys.Fs, std.sys.Clock.TestControl } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let program = after(cmd.args, "10")
+        let ok = std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+        if program == "curl" {
+            let part = after(cmd.args, "-o")
+            let old = (try std.sys.Fs.read_text(part)).ok() ?? ""
+            if std.sys.Fs.exists("/slow")? {
+                put(part, "$old${CONTENT[old.len()..old.len() + 2]}")?
+                fail std.sys.IoError { kind: .TimedOut, path: "setpriv" }
+            }
+            put(part, if std.sys.Fs.exists("/damaged")? { "engin?" } else { "$old${CONTENT[old.len()..]}" })?
+        } else if program == "ffmpeg" {
+            std.sys.Clock.TestControl.advance(std.time.seconds(5))
+            if std.sys.Fs.exists("/broken")? {
+                return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "moov atom not found\n" }
+            }
+            std.sys.Fs.write(cmd.args[cmd.args.len() - 1].replace("file:", ""), std.sys.Fs.read("/recording")?)?
+        } else {
+            std.sys.Clock.TestControl.advance(std.time.seconds(15))
+            let heard = (try std.sys.Fs.read_text("/heard")).ok() ?? ""
+            put("/heard", "$heard.")?
+            put("${after(cmd.args, "-of")}.json", "{\"result\":{\"language\":\"es\"},\"transcription\":[{\"text\":\" ${heard.len()}-${after(cmd.args, "-l")}\"}]}")?
+        }
+        ok
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotFound, path: "" } }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn loud(seconds: u64) -> Vec<u8> { Vec.filled<u8>(seconds * RATE * SAMPLE_BYTES, 9) }
+
+priv fn asset() -> Asset {
+    Asset { file: "f", url: "https://example.com/f", size: CONTENT.len(), sha256: std.enc.hex_str(std.crypto.sha256(CONTENT)) }
+}
+
+test "a download goes on where the last call left it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Programs } {
+        let places = Places { data: "/data" }
+        make_dir("/data")?
+        put("/slow", "")?
+        assert !fetch(places, asset(), Limit.start())?
+        assert !exists("/data/f")?
+        assert !fetch(places, asset(), Limit.start())?
+        assert size_of("/data/f.part") == 4
+        remove("/slow")?
+        assert fetch(places, asset(), Limit.start())?
+        assert std.sys.Fs.read_text("/data/f")? == CONTENT
+        assert !exists("/data/f.part")?
+    }
+}
+
+test "a damaged download is thrown away, and the next call gets a good one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Programs } {
+        let places = Places { data: "/data" }
+        make_dir("/data")?
+        put("/damaged", "")?
+        let failed = try fetch(places, asset(), Limit.start())
+        assert failed is .Err(_)
+        assert !exists("/data/f")? && !exists("/data/f.part")?
+        remove("/damaged")?
+        assert fetch(places, asset(), Limit.start())?
+    }
+}
+
+test "a long recording takes several calls and every piece is heard once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Programs } {
+        let places = Places { data: "/data" }
+        let settings = read_settings(sdk.Context.for_test())?
+        put("/a.ogg", "x")?
+        std.sys.Fs.write("/recording", loud(80))?
+        let first = transcribe(places, settings, "/a.ogg", Limit.start())?
+        let .Unfinished { known } = first else { fail wrong("it should not be ready") }
+        assert known.text == "0-auto 1-es" && known.done < known.total
+        // A call that has no time left must not lose or repeat anything.
+        assert transcribe(places, settings, "/a.ogg", Limit { end: 0 })? is .Unfinished
+        let .Done { known: done, text_file } = transcribe(places, settings, "/a.ogg", Limit.start())? else { fail wrong("it should be ready") }
+        assert done.text == "0-auto 1-es 2-es" && done.done == 80 * RATE
+        assert std.sys.Fs.read_text(text_file)? == done.text
+        assert !exists(std.path.join(std.path.parent(text_file)?, "sound.pcm"))?
+        // Asking again costs nothing.
+        assert transcribe(places, settings, "/a.ogg", Limit { end: 0 })? is .Done
+        assert std.sys.Fs.read_text("/heard")? == "..."
+    }
+}
+
+test "silence is not given to Whisper" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Programs } {
+        put("/a.ogg", "x")?
+        std.sys.Fs.write("/recording", Vec.filled<u8>(64_000, 0))?
+        let outcome = transcribe(Places { data: "/data" }, read_settings(sdk.Context.for_test())?, "/a.ogg", Limit.start())?
+        let .Done { known, .. } = outcome else { fail wrong("it should be ready") }
+        assert known.text.is_empty() && !exists("/heard")?
+    }
+}
+
+test "what cannot be transcribed says why" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Programs } {
+        let settings = read_settings(sdk.Context.for_test())?
+        put("/a.ogg", "x")?
+        put("/broken", "")?
+        make_dir("/dir")?
+        for (path, why) in [("a.ogg", "full path"), ("/none.ogg", "cannot be read"), ("/dir", "not a file"), ("/a.ogg", "moov atom")] {
+            match try transcribe(Places { data: "/data" }, settings, path, Limit.start()) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.contains(why)
+            }
+        }
+        remove("/broken")?
+        std.sys.Fs.write("/recording", [])?
+        assert (try transcribe(Places { data: "/data" }, settings, "/a.ogg", Limit.start())) is .Err(_)
+    }
+}

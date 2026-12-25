@@ -1,0 +1,69 @@
+/// The order of the work, as two small state machines. The process can be killed at any moment, so
+/// each step is chosen only from what is on the disk. The models in `steps_tests.blood` run these
+/// functions through every order of steps and deaths.
+namespace voice
+
+/// The next step to get a pinned file.
+@derive(Copy, Eq, Show)
+pub enum Fetch {
+    /// Ask for the bytes from `part` on.
+    Download
+    /// All bytes are there: check them, and only then give the file its final name.
+    Check
+    /// More bytes than the file has. Start again.
+    Discard
+    Ready
+}
+
+/// `part` is the size of the unfinished file, zero without one.
+pub fn next_fetch(ready: bool, part: u64, size: u64) -> Fetch {
+    if ready { .Ready } else if part < size { .Download } else if part == size { .Check } else { .Discard }
+}
+
+/// What is known about one recording. Saved after every piece, words and position together, so a
+/// piece is either in the text or still to be done.
+@derive(Eq, Show, std.Json)
+pub struct Progress {
+    /// Samples in the whole recording.
+    pub total: u64 = 0
+    pub done: u64 = 0
+    pub language: str = ""
+    pub text: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Work {
+    /// Turn the recording into plain samples.
+    Decode
+    Listen
+    Finished
+}
+
+/// `sound` is how many samples the decoded file holds, zero without one.
+pub fn next_work(known: Option<Progress>, sound: u64) -> Work {
+    match known {
+        .Some(p) if p.total > 0 && p.done >= p.total => .Finished
+        .Some(p) if p.total > 0 && sound == p.total => .Listen
+        _ => .Decode
+    }
+}
+
+/// The progress once the recording is decoded. Pieces that are done stay done.
+pub fn after_decode(known: Option<Progress>, sound: u64) -> Progress {
+    match known {
+        .Some(p) if p.total == sound => p.clone()
+        _ => Progress { total: sound }
+    }
+}
+
+pub fn Progress.add(p: Progress, samples: u64, heard: Heard) -> Progress {
+    let next = p.clone()
+    next.done = std.num.min<u64>(p.done.saturating_add(samples), p.total)
+    if !heard.text.is_empty() {
+        if !next.text.is_empty() { next.text.push(" ") }
+        next.text.push(heard.text)
+        // Finding out the language costs as much as listening to a piece, so it is done once.
+        if next.language.is_empty() { next.language = heard.language.clone() }
+    }
+    next
+}
