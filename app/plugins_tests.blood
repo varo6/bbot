@@ -525,8 +525,8 @@ test "a starter refers to the release of this version and installs unchanged" {
 
         let local_store = test_store(tmp.join("home-local")?)
         local_store.sdk_url = "file://${git_repo}"
-        // Someone who sets this to speed up their own builds must not get another folder's program.
-        local_store.base_env = capture_host_env()
+        // Blood keeps a store for every folder it ever built in. This one goes away with the folder.
+        local_store.base_env.insert(0, "BLOOD_CACHE_DIR=${tmp.join("blood-cache")?}")?
 
         let hello_dir = local_store.new_plugin("hello")?
         let installed = local_store.install(hello_dir) catch {
