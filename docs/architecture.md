@@ -96,7 +96,7 @@ The program runs with its version folder as the working directory and with `BBOT
 
 ### How agents use plugins
 
-Agents call a tool with `bbot call PLUGIN TOOL '{"city":"Madrid"}'` from their shell. The system prompt lists the installed tools in one line each. That works the same in Claude Code, Codex and Antigravity and needs no MCP server.
+Agents call a tool with `bbot call PLUGIN TOOL '{"city":"Madrid"}'` from their shell. The system prompt lists the installed tools in one line each. Agents keep the system prompt a conversation began with, so when it changes bbot repeats it once, in front of the next message. That works the same in Claude Code, Codex and Antigravity and needs no MCP server.
 
 ### How bbot improves itself
 

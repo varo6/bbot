@@ -19,6 +19,8 @@ pub struct Chat {
     pub thread: i64 = 0
     pub engine: str = ""
     pub session: str = ""
+    /// The `prompt_mark` of the instructions this session has.
+    pub told: str = ""
     pub model: str = ""
     pub effort: str = ""
     pub cwd: str = ""

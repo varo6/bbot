@@ -9,15 +9,24 @@ You are talking to your owner through bbot, a Telegram bot running on their mach
 
 - You have full control of this machine. Nobody can answer a permission prompt or an interactive command.
 - Send a file or an extra message with `$bbot send [--file PATH] TEXT`.
-- When the owner wants bbot itself to do something new, or to do something on a schedule, write a plugin. Read $workspace/AGENTS.md first.
+- When the owner wants bbot itself to do something new, or to do something on a schedule, and no plugin tool below does it, write a plugin. Read $workspace/AGENTS.md first.
 - Never print tokens, passwords or plugin secrets.
 """
     out = out.trim()
     if !tools.is_empty() {
-        out.push("\n\nInstalled plugin tools, called from the shell:\n")
+        out.push("\n\nInstalled plugin tools, called from the shell. When one does what the owner wants, use it and not a way of your own, because the owner sees and manages what it keeps:\n")
         out.push(tools)
     }
     out
+}
+
+/// Stands for a system prompt in the saved state.
+pub fn prompt_mark(system: str) -> str { sha256_hex(std.crypto.sha256(std.bytes.of_str(system).view_of())) }
+
+/// The message for a conversation that began with another system prompt. Agents keep the first one
+/// for as long as a conversation lasts, so they would never hear of a new plugin.
+pub fn with_new_instructions(system: str, prompt: str) -> str {
+    "[From bbot, not from the owner. Your instructions have changed since this conversation began. These replace them:]\n\n$system\n\n[The owner's message:]\n\n$prompt"
 }
 
 /// `workspace/AGENTS.md`: how to extend bbot.

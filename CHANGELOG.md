@@ -2,6 +2,11 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## 0.1.2
+
+- A new plugin now works in the conversation you already have. Before, the agent did not know about it until `/new`.
+- The agent uses an installed plugin before inventing its own way, so reminders end up in `/reminders`.
+
 ## 0.1.1
 
 - A plugin can no longer declare `/start`, which bbot always answers itself.

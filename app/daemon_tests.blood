@@ -74,7 +74,8 @@ test "a message becomes a turn, and the conversation and offset are saved" {
         assert job is .Ok(j) && j.request.prompt == "hello" && j.request.engine is .Claude && j.request.cwd.ends_with("/workspace")
         assert saved(dir.path()).offset == 11
 
-        on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s1" })
+        let told = if job is .Ok(j) { core.prompt_mark(j.request.system) } else { "" }
+        on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s1", told })
         assert saved(dir.path()).chats[0].session == "s1"
         r.message(11, "and more")
         assert r.turns.len() == 0
@@ -82,6 +83,37 @@ test "a message becomes a turn, and the conversation and offset are saved" {
         let next = r.turns.try_recv()
         assert next is .Ok(j) && j.request.session == "s1" && j.request.prompt == "and more"
         assert r.d.active == 1
+        r.close()
+    }
+}
+
+test "a conversation that began before a plugin was installed hears of it once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let src = std.path.join(dir.path(), "src")
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"echo","version":"1.0","tools":[{"name":"shout"}],"run":["sh","-c","cat >/dev/null; echo '{}'"]}"#)?
+        let r = rig(dir.path())
+        r.message(1, "hello")
+        let first = r.turns.try_recv()
+        let old = if first is .Ok(j) { core.prompt_mark(j.request.system) } else { "" }
+        on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s", told: old })
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
+
+        let _ = r.d.store.install(src) catch { _ => { assert false; return r.close() } }
+        r.message(2, "/plugins")
+        r.message(3, "shout for me")
+        let second = r.turns.try_recv()
+        assert second is .Ok(j) && j.request.prompt.contains("bbot call echo shout") && j.request.prompt.ends_with("shout for me")
+        let new = if second is .Ok(j) { core.prompt_mark(j.request.system) } else { "" }
+        on_event(mut r.d, r.q, .Began { chat: 0, turn: 2, session: "s", told: new.clone() })
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 2 })
+        assert saved(dir.path()).chats[0].told == new
+
+        r.message(4, "again")
+        let third = r.turns.try_recv()
+        assert third is .Ok(j) && j.request.prompt == "again"
         r.close()
     }
 }
@@ -136,7 +168,7 @@ test "changing the agent or the folder starts a new conversation" {
         let r = rig(dir.path())
         r.message(1, "hi")
         let _ = r.turns.try_recv()
-        on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s1" })
+        on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s1", told: "" })
         r.message(2, "/model opus")
         r.press(3, "engine:codex")
         assert is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 })

@@ -26,7 +26,8 @@ priv const EFFORTS: [str; 4] = ["low", "medium", "high", "xhigh"]
 
 priv enum Event {
     Incoming { update: core.Update, file: str }
-    Began { chat: u64, turn: u64, session: str }
+    /// `told` is the mark of the instructions the turn was given.
+    Began { chat: u64, turn: u64, session: str, told: str }
     Ended { chat: u64, turn: u64 }
     Ask { chat: u64, prompt: str }
     Answered
@@ -255,7 +256,7 @@ priv fn take_turn(bot: Bot, job: TurnJob, command: (core.TurnRequest) -> core.In
             run_turn(job.request.engine, inv, .Some(cancel.token())) { move tick =>
                 if tick is .Some(event) {
                     if event is .Session { id } {
-                        let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone() })
+                        let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone(), told: core.prompt_mark(job.request.system) })
                     }
                     if event is .Failed { message } && !session.is_empty() && core.is_lost_session(message, session) { lost = true }
                     let shown = if lost { core.EngineEvent.Message { text: "🆕 The agent no longer has the previous conversation, so this is a new one." } } else { event }
@@ -487,7 +488,13 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
                 .Other => {}
             }
         }
-        .Began { chat, turn, session } => d.feed(q, chat, .Began { id: turn, session })
+        .Began { chat, turn, session, told } => {
+            if d.state.chats[chat].told != told {
+                d.state.chats[chat].told = told
+                d.save()
+            }
+            d.feed(q, chat, .Began { id: turn, session })
+        }
         .Ended { chat, turn } => {
             d.active -= 1
             // Not in the worker, which may be done with the agent before the owner sends `/stop`.
@@ -553,10 +560,12 @@ priv fn Daemon.request(d: Daemon, chat: u64, prompt: str, session: str) -> core.
     let manifests: Vec<core.Manifest> = []
     for p in d.plugins { manifests.push(p.manifest.clone()) }
     let c = d.state.chats[chat]
+    let system = core.system_prompt(std.path.join(d.home, "workspace"), d.bbot, core.describe_tools(manifests))
+    let knows = session.is_empty() || c.told == core.prompt_mark(system)
     core.TurnRequest {
         engine: d.engine(chat)
-        prompt: prompt.clone()
-        system: core.system_prompt(std.path.join(d.home, "workspace"), d.bbot, core.describe_tools(manifests))
+        prompt: if knows { prompt.clone() } else { core.with_new_instructions(system, prompt) }
+        system
         cwd: d.folder(chat)
         session: session.clone()
         model: c.model.clone()
