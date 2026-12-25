@@ -1,0 +1,67 @@
+namespace mail
+
+priv fn from(name: str) -> Envelope {
+    Envelope { email: "ada@example.com", name: name.clone(), now: std.time.Timestamp { ns: 1_700_000_000_987_654_321 }, unique: "u1" }
+}
+
+test "addresses" {
+    for good in ["a@b.co", "first.last+tag@mail.example.com", "o'neil@example.com"] { assert is_address(good) }
+    for bad in ["", "a", "@b.co", "a@", "a@b", "a@@b.co", "a@b..co", "a@b.co.", "a b@c.co", "a@b.co>", "a@b.co\r\nRCPT TO:<x@y.zz>", "añ@b.co", "<a@b.co>", "a@b.co,c@d.co", "a@b.co\0"] {
+        assert !is_address(bad)
+    }
+    assert split_addresses("Ada <a@b.co>, \"Doe, \\\"J\" <j@d.co>; c@d.co,") == ["a@b.co", "j@d.co", "c@d.co"]
+    assert split_addresses("nobody") == ["nobody"]
+    assert split_addresses("a@b.co <") == [""]
+}
+
+test "a message, whole" {
+    let text = compose(Outgoing {
+        to: ["a@b.co", "c@d.co"],
+        cc: ["e@f.co"],
+        subject: "Reunión",
+        body: "Hola\n.punto\nfin",
+        in_reply_to: "<1@x>",
+        references: ["<0@x>", "<1@x>"],
+    }, from("Ada \"A\" L"))
+    assert text == "From: \"Ada \\\"A\\\" L\" <ada@example.com>\r\nTo: a@b.co,\r\n c@d.co\r\nCc: e@f.co\r\nSubject: =?UTF-8?B?UmV1bmnDs24=?=\r\nDate: Tue, 14 Nov 2023 22:13:20 +0000\r\nMessage-ID: <u1@example.com>\r\nIn-Reply-To: <1@x>\r\nReferences: <0@x>\r\n <1@x>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHola\r\n.punto\r\nfin\r\n"
+    assert dot_stuff(text).ends_with("\r\nHola\r\n..punto\r\nfin\r\n.\r\n")
+}
+
+test "dots" {
+    assert dot_stuff(".") == "..\r\n.\r\n"
+    assert dot_stuff("a\r\n.\r\nb\r\n") == "a\r\n..\r\nb\r\n.\r\n"
+}
+
+/// The lines before the first empty one, unfolded, as `name: value`.
+priv fn header_names(message: str) -> Vec<str> {
+    let (headers, _) = parse_headers(message)
+    let names: Vec<str> = []
+    for h in headers { names.push(h.name.clone()) }
+    names
+}
+
+test "whatever the texts are, the headers stay the same and the message ends once" {
+    verify.property(seed: 41, trials: 400) { mut t =>
+        let nasty: Vec<str> = ["\r\nBcc: x@y.zz", "\n.\r\n", "\r\n\r\n", "\r", "é", "=?UTF-8?Q?=0D=0ABcc:_x?=", "."]
+        let subject = "${t.utf8(40)}${nasty[t.pick(nasty.len())]}${t.utf8(40)}"
+        let body = "${t.utf8(60)}${nasty[t.pick(nasty.len())]}${t.utf8(60)}"
+        let message = compose(Outgoing { to: ["a@b.co"], subject: reply_subject(subject), body }, from(t.utf8(30)))
+        let wire = dot_stuff(message)
+        let ends: u64 = 0
+        for line in wire.split("\r\n") { if line == "." { ends += 1 } }
+        ends == 1 && is_ascii(wire)
+            && header_names(message) == ["From", "To", "Subject", "Date", "Message-ID", "MIME-Version", "Content-Type", "Content-Transfer-Encoding"]
+    }
+}
+
+test "answers keep the subject and the conversation" {
+    assert reply_subject("Hola") == "Re: Hola"
+    assert reply_subject("RE: Hola") == "RE: Hola"
+    assert reply_subject("a\r\nBcc: x@y.zz") == "Re: a Bcc: x@y.zz"
+    assert message_ids("<a@b> junk <c@d>\t<e@f><g@h> <no> <x y@z>") == ["<a@b>", "<c@d>", "<e@f>", "<g@h>"]
+    assert reply_references("<a@b> <c@d>", "<a@b>") == ["<c@d>", "<a@b>"]
+    let many: Vec<str> = []
+    for i in 0..50 { many.push("<$i@x>") }
+    let kept = reply_references(std.text.join(many, " "), "<last@x>")
+    assert kept.len() == 20 && kept[0] == "<0@x>" && kept[19] == "<last@x>"
+}
