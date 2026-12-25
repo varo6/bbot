@@ -33,6 +33,7 @@ Anything that can be a pure function lives in `core`, where it is covered by pro
 config.json                 0600: token, owner id, channel id, default engine
 state.json                  per-chat session, engine, model; Telegram offset
 bin/bbot                    the running binary; bin/bbot.previous after an update
+bbot.log                    0600, macOS only: what the daemon printed; bbot.log.old before that
 workspace/                  where agents run: AGENTS.md, CLAUDE.md, src/<plugin>/
 inbox/                      files sent by the owner, deleted after 30 days
 plugins/.build/             where plugins are built, one at a time
@@ -121,7 +122,19 @@ bbot plugin new|install|list|remove|rollback|config
 
 ## Updates
 
-Releases are GitHub releases with a `bbot-linux-x86_64` binary and a `SHA256SUMS` file. The daemon checks every six hours, posts new release notes to the updates channel and offers the owner an update button. An update verifies the checksum, runs the new binary's `version` command, keeps the old binary as `bbot.previous` and restarts through systemd.
+Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64`, `bbot-linux-arm64` and `bbot-macos-arm64`, and a `SHA256SUMS` file. bbot asks for the one of its own system, so these names never change. The daemon checks every six hours, posts new release notes to the updates channel and offers the owner an update button. An update verifies the checksum, runs the new binary's `version` command, keeps the old binary as `bbot.previous` and ends, and the service starts the new one.
+
+## Linux and macOS
+
+`core/platform.blood` holds what is a matter of names: the release file and the commands of the service. The rest is a check of `std.os.target()` where the systems differ:
+
+| | Linux | macOS |
+|---|---|---|
+| Service | systemd user unit | launchd agent in `~/Library/LaunchAgents`, which needs the user to be logged in |
+| Log | The journal | `bbot.log`, which the daemon empties at 1 MiB after copying it to `bbot.log.old` |
+| When the service stops | systemd ends the agents too | The daemon catches the signal and ends them, because launchd leaves other process groups alone. If the daemon is killed or crashes, a running agent goes on to its end |
+| Processes that work in a folder | `/proc` | `lsof` |
+| `./program` of a plugin | Found from the folder it runs in | Made absolute, because it would be looked for in the folder of the daemon |
 
 ## Module ownership
 
@@ -133,6 +146,7 @@ Releases are GitHub releases with a `bbot-linux-x86_64` binary and a `SHA256SUMS
 | `core/plugin.blood`, `app/plugins.blood`, `sdk/` | Manifest, protocol, install and rollback |
 | `core/turn.blood` | The per-chat turn state machine |
 | `core/release.blood`, `app/update.blood` | Versions, checksums, self-update |
+| `core/platform.blood` | What differs between Linux and macOS |
 | `core/reply.blood`, `core/command.blood`, `core/prompt.blood` | The answer being written, slash commands, what agents are told |
 | `app/config.blood` | Config and saved state |
 | `app/daemon.blood`, `app/live.blood` | The daemon loop and its workers, a running turn's messages |

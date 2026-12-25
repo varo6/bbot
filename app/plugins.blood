@@ -22,6 +22,8 @@ priv const MAX_SOURCE_ENTRIES: u64 = 50_000
 priv const MAX_POLL_NS: u64 = 20_000_000
 priv const MIN_POLL_NS: u64 = 2_000_000
 
+priv const LSOF_TIMEOUT_NS: u64 = 10_000_000_000
+
 /// Installs before the build folder is replaced. Blood's store for it grows a little with each build
 /// and starts again from nothing with a new folder.
 priv const BUILDS_PER_FOLDER: u64 = 25
@@ -444,6 +446,28 @@ priv fn empty_dir(dir: str) needs { std.sys.Fs } fails { PluginError } {
     for entry in found.entries { remove_tree_forced(std.path.join(dir, entry.name))? }
 }
 
+/// The processes that work in `root` or below it.
+priv fn find_strays(root: str) -> Vec<u64> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        // There is no /proc, and lsof is part of the system. It ends with 1 when it could not look at
+        // the processes of others.
+        let ask = std.sys.command("/usr/sbin/lsof")
+        for word in ["-w", "-a", "-d", "cwd", "-Fpn"] { std.sys.arg(mut ask, word) }
+        std.sys.timeout(mut ask, LSOF_TIMEOUT_NS)
+        // Without this it does not print names beyond ASCII as they are.
+        ask.env = .Some(["LC_ALL=en_US.UTF-8"])
+        let listed = (try std.sys.Process.run_status(ask)).ok()
+        return match listed { .Some(out) => core.processes_in(out.stdout, root), .None => [] }
+    }
+    let out: Vec<u64> = []
+    for entry in (try std.sys.Fs.list("/proc")).ok() ?? [] {
+        let pid = (try std.num.parse_u64(entry.name)).ok() ?? continue
+        let cwd = (try std.sys.Fs.read_link("/proc/${pid}/cwd")).ok() ?? continue
+        if is_inside_root(cwd, root) { out.push(pid) }
+    }
+    out
+}
+
 /// Kills every process that works in `dir`. An installer that was killed leaves its build running, and
 /// a build can leave a daemon behind. Both would keep writing into the next plugin.
 priv fn kill_strays(dir: str) needs { std.sys.Fs, std.sys.Process } {
@@ -452,11 +476,8 @@ priv fn kill_strays(dir: str) needs { std.sys.Fs, std.sys.Process } {
     // A process can start another one while they are being listed, so look again until none is left.
     for _ in 0u64..5u64 {
         let found = false
-        for entry in (try std.sys.Fs.list("/proc")).ok() ?? [] {
-            let pid = (try std.num.parse_u64(entry.name)).ok() ?? continue
-            let cwd = (try std.sys.Fs.read_link("/proc/${pid}/cwd")).ok() ?? continue
-            if pid == own || !is_inside_root(cwd, root) { continue }
-            if (try std.sys.Process.kill(pid, std.sys.SIGKILL)) is .Ok(_) { found = true }
+        for pid in find_strays(root) {
+            if pid != own && (try std.sys.Process.kill(pid, std.sys.SIGKILL)) is .Ok(_) { found = true }
         }
         if !found { return }
     }
@@ -527,7 +548,9 @@ priv fn make_command(argv: [str], cwd: str, move env: Vec<str>) -> std.sys.Comma
     if argv.len() == 0 || argv[0].is_empty() {
         fail .Manifest { detail: "command argv must not be empty" }
     }
-    let cmd = std.sys.command(argv[0])
+    // macOS looks for `./program` in the folder of bbot and not in `cwd`.
+    let here = std.os.target() is .MacOs && argv[0].contains("/")
+    let cmd = std.sys.command(if here { std.path.join(cwd, argv[0]) } else { argv[0].clone() })
     for i in 1..argv.len() {
         std.sys.arg(mut cmd, argv[i])
     }
@@ -776,6 +799,9 @@ pub fn PluginStore.install(
     let data_dir = plugin_data_dir(p_root)
     std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
     let env = build_plugin_env(store.base_env.view_of(), cfg_path, data_dir, store.bbot_bin)
+    // Blood builds for newer arm64 processors than that of a Raspberry Pi 4, and the program would crash.
+    let is_arm = std.os.target() is .Linux && std.os.host_arch_raw() is .Some(.Aarch64)
+    if is_arm && !env.any({ e => e.starts_with("BLOOD_CPU=") }) { env.push("BLOOD_CPU=generic") }
     if !source.build.is_empty() && run_stage_command(source.build.view_of(), build, env.clone(), store.build_timeout_ns)? is .Some(output) {
         fail .BuildFailed { output }
     }

@@ -43,7 +43,7 @@ pub fn main() -> u8 {
 priv fn command_line(args: Vec<str>, telegram_api: str)
     needs {
         http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio
-        std.tasks.Tasks
+        std.sys.Signals, std.tasks.Tasks
     }
     fails { Failure }
 {
@@ -64,7 +64,7 @@ priv fn command_line(args: Vec<str>, telegram_api: str)
         "update" => update_binary(store.bbot_bin, second == "--check")?
         "rollback" => {
             let _ = app.update.rollback(store.bbot_bin) catch { e => fail Failure { message: e.describe() } }
-            print("Went back to the previous version. Restart the service to use it.")
+            print("Went back to the previous version. Restart the service to use it${restart_hint()}.")
         }
         "call" => call_tool(store, second, arg(args, 2), arg(args, 3))?
         "send" => send_owner(store.home, args, telegram_api)?
@@ -73,6 +73,9 @@ priv fn command_line(args: Vec<str>, telegram_api: str)
         _ => fail Failure { message: USAGE.trim() }
     }
 }
+
+/// On Linux everyone knows systemctl. launchctl needs the whole command.
+priv fn restart_hint() -> str { if std.os.target() is .MacOs { ": ${core.restart_command(.MacOs)}" } else { "" } }
 
 priv fn arg(args: Vec<str>, i: u64) -> str { args.get_cloned(i) ?? "" }
 
@@ -117,7 +120,7 @@ priv fn update_binary(bbot: str, only_check: bool)
     if !found.available { return print("bbot ${core.VERSION} is the latest version.") }
     if only_check { return print("bbot ${found.latest.tag} is available.\n\n${found.latest.notes}") }
     let done = app.update.apply(bbot, found.latest) catch { e => fail Failure { message: e.describe() } }
-    print("Installed ${done.tag}. Restart the service to use it.")
+    print("Installed ${done.tag}. Restart the service to use it${restart_hint()}.")
 }
 
 priv fn call_tool(store: PluginStore, plugin: str, tool: str, input: str)

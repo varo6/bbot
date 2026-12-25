@@ -1,7 +1,6 @@
 /// Semantic versions, GitHub release metadata, and SHA256SUMS parsing. Pure logic only.
 namespace core
 
-pub const RELEASE_BINARY_ASSET: str = "bbot-linux-x86_64"
 pub const RELEASE_CHECKSUMS_ASSET: str = "SHA256SUMS"
 pub const LATEST_RELEASE_URL: str = "https://api.github.com/repos/varo6/bbot/releases/latest"
 

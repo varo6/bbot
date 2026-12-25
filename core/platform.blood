@@ -1,0 +1,40 @@
+/// What differs between the systems bbot is released for: the file of a release, and how the service
+/// is started. Pure.
+namespace core
+
+/// The file of a release for this system and processor, or nothing if there is none. The names must
+/// not change: every installed bbot asks for its own.
+pub fn release_asset(os: std.os.Os, cpu: Option<std.os.CpuArch>) -> Option<str> {
+    match (os, cpu) {
+        (.Linux, .Some(.X86_64)) => .Some("bbot-linux-x86_64")
+        (.Linux, .Some(.Aarch64)) => .Some("bbot-linux-arm64")
+        (.MacOs, .Some(.Aarch64)) => .Some("bbot-macos-arm64")
+        _ => .None
+    }
+}
+
+/// The command that starts the service the installer wrote, now and from the next login on.
+pub fn start_command(os: std.os.Os) -> str {
+    if os is .MacOs { "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/bbot.plist" } else { "systemctl --user enable --now bbot" }
+}
+
+/// The command that restarts it.
+pub fn restart_command(os: std.os.Os) -> str {
+    if os is .MacOs { "launchctl kickstart -k gui/$(id -u)/bbot" } else { "systemctl --user restart bbot" }
+}
+
+/// The processes that work in `root` or below it, in what `lsof -a -d cwd -Fpn` prints: a line `p`
+/// and the process, and lines with `n` and its folder. Anyone can name a folder, so what is not
+/// understood is left out.
+pub fn processes_in(listing: str, root: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let pid: Option<u64> = .None
+    for line in listing.lines() {
+        if line.starts_with("p") {
+            pid = (try std.num.parse_u64(line[1..])).ok()
+        } else if (line == "n$root" || line.starts_with("n$root/")) && pid is .Some(found) && !out.contains(found) {
+            out.push(found)
+        }
+    }
+    out
+}
