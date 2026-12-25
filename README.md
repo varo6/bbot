@@ -72,7 +72,7 @@ bbot doctor     # checks agents, plugins and network
 
 ```sh
 systemctl --user enable --now bbot
-loginctl enable-linger
+loginctl enable-linger "$USER"
 ```
 
 **4.** Write to your bot.
@@ -87,6 +87,34 @@ loginctl enable-linger
 - At least one of `claude`, `codex` or `agy`, installed and signed in.
 - A bot token from [@BotFather](https://t.me/BotFather).
 - For the plugins below, and to let it write its own in Blood: [Blood](https://github.com/anomalyco/blood) 0.0.23 and clang 16 or later, both on your `PATH` when you run the installer. Plugins in other languages do not need them.
+
+</details>
+
+<details>
+<summary><b>On Windows</b></summary>
+<br>
+
+bbot runs inside [WSL 2](https://learn.microsoft.com/windows/wsl/install), the Linux that comes with Windows 10 and 11. Open PowerShell **as administrator**, install Ubuntu, and restart Windows if it asks for that:
+
+```powershell
+wsl --install -d Ubuntu-24.04
+```
+
+Open Ubuntu and follow the four steps above in it. Install and sign in to your agents there too: `bbot doctor` must not show one under `/mnt/c`, because that is the Windows version.
+
+Windows stops Ubuntu seconds after you close its last window, and bbot with it. This task keeps it running without a window and starts it with Windows, before you sign in. Paste it into PowerShell as administrator:
+
+```powershell
+$run = New-ScheduledTaskAction -Execute wsl.exe -Argument "-d Ubuntu-24.04 --exec sleep infinity"
+$as = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U
+$set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask bbot -Action $run -Principal $as -Settings $set -Trigger (New-ScheduledTaskTrigger -AtStartup)
+Start-ScheduledTask bbot
+```
+
+After `wsl --shutdown`, run `Start-ScheduledTask bbot` again. bbot does not answer while the computer sleeps. To undo it: `Unregister-ScheduledTask bbot`.
+
+The agents can also reach your Windows files, under `/mnt/c`. The Linux machine takes about 800 MB of memory while it runs.
 
 </details>
 
@@ -177,7 +205,7 @@ If you give `bbot setup --channel ID` a channel where the bot is an administrato
 
 ## Limits
 
-- Linux and Macs with Apple silicon only.
+- Linux and Macs with Apple silicon only. On Windows it runs inside WSL 2.
 - On a Mac, bbot runs only while you are logged in and the Mac is awake.
 - Antigravity is supported from its documented output format, but has not been tried with a signed-in account yet.
 - HTTPS uses Blood's own TLS, which has not had an independent audit.

@@ -304,6 +304,6 @@ case "$platform" in
     step "Start it, also after a restart and when you log out:"
     say "     systemctl --user daemon-reload"
     say "     systemctl --user enable --now bbot"
-    say "     loginctl enable-linger"
+    say "     loginctl enable-linger \"\$USER\""
     ;;
 esac
