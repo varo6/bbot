@@ -1,0 +1,505 @@
+namespace core
+
+/// Mutation modes for `verify.breaks`: each introduces one wrong operation order or missing guard.
+@derive(Copy, Eq, Hash, Show)
+priv enum LifecycleMutant {
+    None
+    /// Activates `current` symlink before publishing staging into `versions/<n>`.
+    LinkCurrentBeforePublish
+    /// Publishes and activates a version without running `StageTest` and `StageCheck`.
+    SkipTestAndCheck
+    /// Allows `prune` to delete `previous` when it is older than the newest `keep` versions.
+    PruneIgnoresPrevious
+    /// Sets `current` before `previous` so a crash or read-after-link corrupts rollback.
+    LinkCurrentBeforePrevious
+}
+
+/// On-disk state of the staging directory (persists across crashes until `CleanStaging`).
+@derive(Copy, Eq, Hash, Show)
+priv enum StageDisk {
+    Empty
+    Copied
+    Built
+    Tested
+    Checked
+}
+
+/// Currently executing multi-step filesystem operation.
+@derive(Copy, Eq, Hash, Show)
+priv enum ActiveOp {
+    Idle
+    /// Running the staging pipeline (steps 0..=4: CleanStaging, Copy, Build, Test, Check).
+    Staging { step: u8, old_cur: u8, new_ver: u8 }
+    /// Executing the activation + prune plan returned by `core.plan_install_activation`.
+    Activating { old_cur: u8, new_ver: u8, snap_present: u8, idx: u8 }
+    /// Executing the rollback plan returned by `core.plan_rollback`.
+    RollingBack { old_cur: u8, target: u8, idx: u8 }
+    /// Executing the prune plan returned by `core.plan_prune`.
+    Pruning { snap_present: u8, snap_cur: u8, snap_prev: u8, idx: u8 }
+}
+
+/// Compact, hashable model state for exhaustive BFS exploration.
+@derive(Copy, Eq, Hash, Show)
+priv struct PluginLifecycleState {
+    /// Bitmask of `versions/<v>` present on disk (`bit v-1` for `v in 1..=max_versions`).
+    present: u8
+    /// Bitmask of versions that completed copy + build + test + check.
+    tested: u8
+    /// Bitmask of all version numbers ever published (to verify monotonic non-reuse).
+    ever_published: u8
+    /// Version `current` symlink points to (0 = absent).
+    current: u8
+    /// Version `previous` symlink points to (0 = absent).
+    previous: u8
+    /// Whether any version has ever become active.
+    ever_active: bool
+    /// On-disk staging directory state.
+    staging: StageDisk
+    /// In-flight operation (if any).
+    op: ActiveOp
+    /// Ghost flag: a crash left `current` at neither old nor new version.
+    crash_corrupted: bool
+    /// Ghost flag: a version number was reused.
+    version_reused: bool
+    /// Ghost flag: prune deleted `current` or `previous`.
+    pruned_protected: bool
+    /// Ghost flag: rollback after a completed install failed to restore the previous version.
+    rollback_mismatch: bool
+    /// If nonzero, the version that an immediate rollback after the last completed install must restore.
+    post_install_prev: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LifecycleAct {
+    StartInstall
+    StartRollback
+    StartPrune
+    StepOp
+    FailStage
+    Crash
+}
+
+@derive(Copy)
+priv struct PluginLifecycleModel {
+    max_versions: u64
+    keep: u64
+    mutant: LifecycleMutant
+}
+
+priv fn bit_for(v: u8) -> u8 {
+    if v == 0 || v > 8 { 0 } else { 1u8 << (v - 1) }
+}
+
+priv fn has_ver(mask: u8, v: u8) -> bool {
+    v != 0 && (mask & bit_for(v)) != 0
+}
+
+priv fn mask_to_versions(mask: u8, max_versions: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in 1..=max_versions {
+        if has_ver(mask, v.to_u8()) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn opt_ver(v: u8) -> Option<u64> {
+    if v == 0 { .None } else { .Some(v.to_u64()) }
+}
+
+/// Computes the exact activation plan using `core.plan_install_activation` (or its mutated order).
+priv fn activation_ops(m: PluginLifecycleModel, new_ver: u8, old_cur: u8, snap_present: u8) -> Vec<FsOp> {
+    let existing = mask_to_versions(snap_present, m.max_versions)
+    let ops = plan_install_activation(new_ver.to_u64(), opt_ver(old_cur), existing.view_of(), m.keep)
+    match m.mutant {
+        .None | .SkipTestAndCheck => ops
+        .LinkCurrentBeforePublish => {
+            // Mutant: point `current` at `new_ver` BEFORE publishing `versions/<new_ver>`.
+            let bad: Vec<FsOp> = []
+            if old_cur != 0 {
+                bad.push(.LinkPrevious { target: old_cur.to_u64() })
+            }
+            bad.push(.LinkCurrent { target: new_ver.to_u64() })
+            bad.push(.PublishVersion { version: new_ver.to_u64() })
+            bad
+        }
+        .PruneIgnoresPrevious => {
+            // Mutant: drop `previous` protection when pruning.
+            let bad: Vec<FsOp> = []
+            bad.push(.PublishVersion { version: new_ver.to_u64() })
+            if old_cur != 0 {
+                bad.push(.LinkPrevious { target: old_cur.to_u64() })
+            }
+            bad.push(.LinkCurrent { target: new_ver.to_u64() })
+            let all: Vec<u64> = []
+            for v in existing { all.push(v) }
+            all.push(new_ver.to_u64())
+            for v in versions_to_prune(all.view_of(), .Some(new_ver.to_u64()), .None, m.keep) {
+                bad.push(.RemoveVersion { version: v })
+            }
+            bad
+        }
+        .LinkCurrentBeforePrevious => {
+            // Mutant: switch `current` before `previous`; then `LinkPrevious` overwrites `previous`
+            // with `new_ver` (as if re-reading `current`), breaking rollback.
+            let bad: Vec<FsOp> = []
+            bad.push(.PublishVersion { version: new_ver.to_u64() })
+            bad.push(.LinkCurrent { target: new_ver.to_u64() })
+            if old_cur != 0 {
+                bad.push(.LinkPrevious { target: new_ver.to_u64() })
+            }
+            bad
+        }
+    }
+}
+
+priv fn prune_ops(m: PluginLifecycleModel, snap_present: u8, snap_cur: u8, snap_prev: u8) -> Vec<FsOp> {
+    let existing = mask_to_versions(snap_present, m.max_versions)
+    match m.mutant {
+        .PruneIgnoresPrevious => plan_prune(existing.view_of(), opt_ver(snap_cur), .None, m.keep)
+        _ => plan_prune(existing.view_of(), opt_ver(snap_cur), opt_ver(snap_prev), m.keep)
+    }
+}
+
+priv fn apply_fs_op(s: PluginLifecycleState, op: FsOp) -> PluginLifecycleState {
+    let next = s
+    match op {
+        .CleanStaging => {
+            next.staging = .Empty
+        }
+        .StageCopy => {
+            next.staging = .Copied
+        }
+        .StageBuild => {
+            next.staging = .Built
+        }
+        .StageTest => {
+            next.staging = .Tested
+        }
+        .StageCheck => {
+            next.staging = .Checked
+        }
+        .PublishVersion { version } => {
+            let v = version.to_u8()
+            let bit = bit_for(v)
+            if (next.ever_published & bit) != 0 {
+                next.version_reused = true
+            }
+            next.present = next.present | bit
+            next.ever_published = next.ever_published | bit
+            if next.staging is .Checked {
+                next.tested = next.tested | bit
+            }
+            next.staging = .Empty
+        }
+        .LinkPrevious { target } => {
+            next.previous = target.to_u8()
+        }
+        .LinkCurrent { target } => {
+            next.current = target.to_u8()
+            next.ever_active = true
+        }
+        .RemoveVersion { version } => {
+            let v = version.to_u8()
+            if next.current == v || next.previous == v {
+                next.pruned_protected = true
+            }
+            let bit = bit_for(v)
+            next.present = next.present & (255u8 ^ bit)
+        }
+    }
+    next
+}
+
+impl verify.Model<PluginLifecycleState, LifecycleAct> for PluginLifecycleModel {
+    fn init(_m: Self, mut out: Vec<PluginLifecycleState>) {
+        out.push(PluginLifecycleState {
+            present: 0,
+            tested: 0,
+            ever_published: 0,
+            current: 0,
+            previous: 0,
+            ever_active: false,
+            staging: .Empty,
+            op: .Idle,
+            crash_corrupted: false,
+            version_reused: false,
+            pruned_protected: false,
+            rollback_mismatch: false,
+            post_install_prev: 0,
+        })
+    }
+
+    fn actions(m: Self, s: PluginLifecycleState, mut out: Vec<LifecycleAct>) {
+        match s.op {
+            .Idle => {
+                let existing = mask_to_versions(s.present, m.max_versions)
+                if next_version_number(existing.view_of()) <= m.max_versions {
+                    out.push(.StartInstall)
+                }
+                if !plan_rollback(opt_ver(s.current), opt_ver(s.previous)).is_empty() {
+                    out.push(.StartRollback)
+                }
+                if !prune_ops(m, s.present, s.current, s.previous).is_empty() {
+                    out.push(.StartPrune)
+                }
+            }
+            .Staging { step, .. } => {
+                out.push(.StepOp)
+                // Build (2), Test (3), or Check (4) can fail cleanly.
+                if step >= 2 && step <= 4 {
+                    out.push(.FailStage)
+                }
+                out.push(.Crash)
+            }
+            .Activating { .. } | .RollingBack { .. } | .Pruning { .. } => {
+                out.push(.StepOp)
+                out.push(.Crash)
+            }
+        }
+    }
+
+    fn step(m: Self, s: PluginLifecycleState, a: LifecycleAct) -> Option<PluginLifecycleState> {
+        match a {
+            .StartInstall => {
+                if !(s.op is .Idle) { return .None }
+                let existing = mask_to_versions(s.present, m.max_versions)
+                let next_v = next_version_number(existing.view_of())
+                if next_v > m.max_versions { return .None }
+                let next = s
+                next.op = .Staging { step: 0, old_cur: s.current, new_ver: next_v.to_u8() }
+                next.post_install_prev = 0
+                .Some(next)
+            }
+            .StartRollback => {
+                if !(s.op is .Idle) { return .None }
+                let ops = plan_rollback(opt_ver(s.current), opt_ver(s.previous))
+                if ops.is_empty() { return .None }
+                let next = s
+                next.op = .RollingBack { old_cur: s.current, target: s.previous, idx: 0 }
+                .Some(next)
+            }
+            .StartPrune => {
+                if !(s.op is .Idle) { return .None }
+                let ops = prune_ops(m, s.present, s.current, s.previous)
+                if ops.is_empty() { return .None }
+                let next = s
+                next.op = .Pruning { snap_present: s.present, snap_cur: s.current, snap_prev: s.previous, idx: 0 }
+                next.post_install_prev = 0
+                .Some(next)
+            }
+            .FailStage => {
+                let .Staging { step, .. } = s.op else { return .None }
+                if step < 2 || step > 4 { return .None }
+                let next = apply_fs_op(s, .CleanStaging)
+                next.op = .Idle
+                .Some(next)
+            }
+            .Crash => {
+                match s.op {
+                    .Idle => .None
+                    .Staging { old_cur, .. } => {
+                        let next = s
+                        if next.current != old_cur { next.crash_corrupted = true }
+                        next.op = .Idle
+                        next.post_install_prev = 0
+                        .Some(next)
+                    }
+                    .Activating { old_cur, new_ver, .. } => {
+                        let next = s
+                        if next.current != old_cur && next.current != new_ver {
+                            next.crash_corrupted = true
+                        }
+                        next.op = .Idle
+                        next.post_install_prev = 0
+                        .Some(next)
+                    }
+                    .RollingBack { old_cur, target, .. } => {
+                        let next = s
+                        if next.current != old_cur && next.current != target {
+                            next.crash_corrupted = true
+                        }
+                        next.op = .Idle
+                        next.post_install_prev = 0
+                        .Some(next)
+                    }
+                    .Pruning { snap_cur, .. } => {
+                        let next = s
+                        if next.current != snap_cur { next.crash_corrupted = true }
+                        next.op = .Idle
+                        next.post_install_prev = 0
+                        .Some(next)
+                    }
+                }
+            }
+            .StepOp => {
+                match s.op {
+                    .Idle => .None
+                    .Staging { step, old_cur, new_ver } => {
+                        let fs_op: FsOp = match step {
+                            0 => .CleanStaging
+                            1 => .StageCopy
+                            2 => .StageBuild
+                            3 => .StageTest
+                            _ => .StageCheck
+                        }
+                        let next = apply_fs_op(s, fs_op)
+                        let done_step: u8 = if m.mutant is .SkipTestAndCheck { 2 } else { 4 }
+                        if step >= done_step {
+                            next.op = .Activating { old_cur, new_ver, snap_present: next.present, idx: 0 }
+                        } else {
+                            next.op = .Staging { step: step + 1, old_cur, new_ver }
+                        }
+                        .Some(next)
+                    }
+                    .Activating { old_cur, new_ver, snap_present, idx } => {
+                        let ops = activation_ops(m, new_ver, old_cur, snap_present)
+                        let i = idx.to_u64()
+                        if i >= ops.len() { return .None }
+                        let next = apply_fs_op(s, ops[i])
+                        if i + 1 >= ops.len() {
+                            next.op = .Idle
+                            next.post_install_prev = old_cur
+                            // Immediately verify rollback target after a completed upgrade.
+                            if old_cur != 0 && next.previous != old_cur {
+                                next.rollback_mismatch = true
+                            }
+                        } else {
+                            next.op = .Activating { old_cur, new_ver, snap_present, idx: idx + 1 }
+                        }
+                        .Some(next)
+                    }
+                    .RollingBack { old_cur, target, idx } => {
+                        let ops = plan_rollback(opt_ver(old_cur), opt_ver(target))
+                        let i = idx.to_u64()
+                        if i >= ops.len() { return .None }
+                        let next = apply_fs_op(s, ops[i])
+                        if i + 1 >= ops.len() {
+                            if next.post_install_prev != 0 && next.current != next.post_install_prev {
+                                next.rollback_mismatch = true
+                            }
+                            next.post_install_prev = 0
+                            next.op = .Idle
+                        } else {
+                            next.op = .RollingBack { old_cur, target, idx: idx + 1 }
+                        }
+                        .Some(next)
+                    }
+                    .Pruning { snap_present, snap_cur, snap_prev, idx } => {
+                        let ops = prune_ops(m, snap_present, snap_cur, snap_prev)
+                        let i = idx.to_u64()
+                        if i >= ops.len() { return .None }
+                        let next = apply_fs_op(s, ops[i])
+                        if i + 1 >= ops.len() {
+                            next.op = .Idle
+                        } else {
+                            next.op = .Pruning { snap_present, snap_cur, snap_prev, idx: idx + 1 }
+                        }
+                        .Some(next)
+                    }
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: PluginLifecycleState, mut broken: Vec<verify.FailureId>) {
+        // 1. Once any version has been activated, `current` always points to a complete, tested version.
+        if s.ever_active {
+            if s.current == 0 || !has_ver(s.present, s.current) {
+                broken.push(verify.FailureId.invariant("current", .Custom("dangling_current")))
+            } else if !has_ver(s.tested, s.current) {
+                broken.push(verify.FailureId.invariant("current", .Custom("untested_current")))
+            }
+        }
+        // 2. Whenever `previous` exists, it must also point to a complete, tested version.
+        if s.previous != 0 {
+            if !has_ver(s.present, s.previous) {
+                broken.push(verify.FailureId.invariant("previous", .Custom("dangling_previous")))
+            } else if !has_ver(s.tested, s.previous) {
+                broken.push(verify.FailureId.invariant("previous", .Custom("untested_previous")))
+            }
+        }
+        // 3. A crash between any two file operations leaves old or new version active.
+        if s.crash_corrupted {
+            broken.push(verify.FailureId.invariant("crash", .Custom("corrupted_active")))
+        }
+        // 4. Version numbers increase monotonically and are never reused.
+        if s.version_reused {
+            broken.push(verify.FailureId.invariant("version", .Custom("version_reused")))
+        }
+        // 5. Prune never removes `current` or `previous`.
+        if s.pruned_protected {
+            broken.push(verify.FailureId.invariant("prune", .Custom("removed_protected")))
+        }
+        // 6. Rollback after a successful install restores the previous version.
+        if s.rollback_mismatch {
+            broken.push(verify.FailureId.invariant("rollback", .Custom("wrong_target")))
+        }
+    }
+}
+
+impl verify.Named<LifecycleAct> for PluginLifecycleModel {
+    fn action_name(_m: Self, a: LifecycleAct) -> str {
+        match a {
+            .StartInstall => "start_install"
+            .StartRollback => "start_rollback"
+            .StartPrune => "start_prune"
+            .StepOp => "step_op"
+            .FailStage => "fail_stage"
+            .Crash => "crash"
+        }
+    }
+}
+
+test "exhaustive model: install, activate, rollback and prune hold under arbitrary crashes" {
+    let model = PluginLifecycleModel {
+        max_versions: 5,
+        keep: PLUGIN_KEEP_VERSIONS,
+        mutant: .None,
+    }
+    let sp = verify.spec<PluginLifecycleModel, PluginLifecycleState, LifecycleAct>(model)
+    let explored = sp.try_explore(.{ name: "plugin_lifecycle", max_states: .Some(200_000) })
+    explored.verdict.assert_proved()
+    match explored.verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            assert states == 1516
+            assert edges == 3046
+            assert depth == 51
+        }
+        _ => std.test.fail_msg("expected Proved graph stats")
+    }
+}
+
+test "verify.breaks: model catches wrong operation order and missing guards" {
+    let m1 = verify.spec<PluginLifecycleModel, PluginLifecycleState, LifecycleAct>(PluginLifecycleModel {
+        max_versions: 5,
+        keep: PLUGIN_KEEP_VERSIONS,
+        mutant: .LinkCurrentBeforePublish,
+    }).try_explore(.{ name: "plugin_lifecycle", max_states: .Some(100_000) }).verdict
+
+    let m2 = verify.spec<PluginLifecycleModel, PluginLifecycleState, LifecycleAct>(PluginLifecycleModel {
+        max_versions: 5,
+        keep: PLUGIN_KEEP_VERSIONS,
+        mutant: .SkipTestAndCheck,
+    }).try_explore(.{ name: "plugin_lifecycle", max_states: .Some(100_000) }).verdict
+
+    let m3 = verify.spec<PluginLifecycleModel, PluginLifecycleState, LifecycleAct>(PluginLifecycleModel {
+        max_versions: 5,
+        keep: PLUGIN_KEEP_VERSIONS,
+        mutant: .PruneIgnoresPrevious,
+    }).try_explore(.{ name: "plugin_lifecycle", max_states: .Some(100_000) }).verdict
+
+    let m4 = verify.spec<PluginLifecycleModel, PluginLifecycleState, LifecycleAct>(PluginLifecycleModel {
+        max_versions: 5,
+        keep: PLUGIN_KEEP_VERSIONS,
+        mutant: .LinkCurrentBeforePrevious,
+    }).try_explore(.{ name: "plugin_lifecycle", max_states: .Some(100_000) }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("link_current_before_publish", m1, op: .Some("current"), kind: .Some(.Custom("dangling_current"))),
+        verify.breaks("skip_test_and_check", m2, op: .Some("current"), kind: .Some(.Custom("untested_current"))),
+        verify.breaks("prune_ignores_previous", m3, op: .Some("previous"), kind: .Some(.Custom("dangling_previous"))),
+        verify.breaks("link_current_before_previous", m4, op: .Some("rollback"), kind: .Some(.Custom("wrong_target"))),
+    ])
+}

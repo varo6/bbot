@@ -1,0 +1,302 @@
+namespace core
+
+test "parse_manifest accepts full valid manifest" {
+    let raw = """
+{
+  "api": 1,
+  "name": "weather",
+  "version": "0.1.0",
+  "description": "Weather by city",
+  "run": ["./weather"],
+  "build": ["blood", "build", "-o", "weather"],
+  "test": ["blood", "test"],
+  "commands": [{ "name": "weather", "description": "Forecast for a city" }],
+  "tools": [{ "name": "forecast", "description": "Forecast for a city", "input": { "city": "city name" } }],
+  "every": 60,
+  "config": [
+    { "key": "units", "description": "metric or imperial", "secret": false, "required": false },
+    { "key": "api_key", "description": "Weather API token", "secret": true, "required": true }
+  ]
+}
+"""
+    let m = parse_manifest(raw)?
+    assert m.api == 1
+    assert m.name == "weather"
+    assert m.version == "0.1.0"
+    assert m.description == "Weather by city"
+    assert m.run == ["./weather"]
+    assert m.build == ["blood", "build", "-o", "weather"]
+    assert m.test_cmd == ["blood", "test"]
+    assert m.commands == [CommandSpec { name: "weather", description: "Forecast for a city" }]
+    assert m.tools == [
+        ToolSpec {
+            name: "forecast",
+            description: "Forecast for a city",
+            input: [ToolArg { name: "city", description: "city name" }],
+        },
+    ]
+    assert m.every == 60
+    assert m.config.len() == 2
+    assert !m.config[0].secret && !m.config[0].required
+    assert m.config[1].secret && m.config[1].required
+}
+
+test "parse_manifest accepts minimal manifest with defaults" {
+    let raw = r#"{"api":1,"name":"ping","version":"1.0.0","run":["./ping.sh"]}"#
+    let m = parse_manifest(raw)?
+    assert m.name == "ping"
+    assert m.description == ""
+    assert m.build.is_empty()
+    assert m.test_cmd.is_empty()
+    assert m.commands.is_empty()
+    assert m.tools.is_empty()
+    assert m.every == 0
+    assert m.config.is_empty()
+}
+
+test "parse_manifest gives precise actionable errors" {
+    let cases: Vec<(str, str)> = [
+        (r#"[]"#, "manifest"),
+        (r#"{"name":"a","version":"1","run":["./a"]}"#, "api"),
+        (r#"{"api":2,"name":"a","version":"1","run":["./a"]}"#, "api"),
+        (r#"{"api":1,"name":"Bad_Name","version":"1","run":["./a"]}"#, "name"),
+        (r#"{"api":1,"name":"a","version":"  ","run":["./a"]}"#, "version"),
+        (r#"{"api":1,"name":"a","version":"1","run":[]}"#, "run"),
+        (r#"{"api":1,"name":"a","version":"1","run":[""]}"#, "run[0]"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"every":14}"#, "every"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"every":-5}"#, "every"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"commands":[{"name":"bad-cmd"}]}"#, "commands[0].name"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"commands":[{"name":"go"},{"name":"go"}]}"#, "commands[1].name"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"tools":[{"name":"bad-tool"}]}"#, "tools[0].name"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"tools":[{"name":"t","input":{"x":123}}]}"#, "tools[0].input.x"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"config":[{"key":"bad key"}]}"#, "config[0].key"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"extra":true}"#, "extra"),
+        (r#"{"api":1,"api":1,"name":"a","version":"1","run":["./a"]}"#, "api"),
+    ]
+    for pair in cases {
+        let res = try parse_manifest(pair.0)
+        match res {
+            .Ok(_) => std.test.fail_msg("expected failure for: ${pair.0}")
+            .Err(e) => {
+                assert e.field == pair.1
+                assert !e.message.is_empty()
+            }
+        }
+    }
+    // every == 15 is the exact allowed minimum.
+    let m15 = parse_manifest(r#"{"api":1,"name":"tick-ok","version":"1","run":["./t"],"every":15}"#)?
+    assert m15.every == 15
+}
+
+test "name validators enforce exact character classes and bounds" {
+    assert is_valid_plugin_name("a")
+    assert is_valid_plugin_name("my-plugin-2")
+    assert is_valid_plugin_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") // 32 chars
+    assert !is_valid_plugin_name("")
+    assert !is_valid_plugin_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") // 33 chars
+    assert !is_valid_plugin_name("1abc")
+    assert !is_valid_plugin_name("MyPlugin")
+    assert !is_valid_plugin_name("my_plugin")
+    assert !is_valid_plugin_name("-abc")
+
+    assert is_valid_symbol_name("forecast")
+    assert is_valid_symbol_name("get_weather_2")
+    assert !is_valid_symbol_name("")
+    assert !is_valid_symbol_name("get-weather")
+    assert !is_valid_symbol_name("_hidden")
+    assert !is_valid_symbol_name("GetWeather")
+
+    assert is_valid_config_key("api_key")
+    assert is_valid_config_key("HTTP.Timeout-Ms")
+    assert !is_valid_config_key("")
+    assert !is_valid_config_key("1key")
+    assert !is_valid_config_key("bad key")
+}
+
+test "protocol request and reply encode and decode cleanly" {
+    let input = std.json.Value.parse(r#"{"city":"Madrid","days":3}"#)?
+    let req = PluginRequest {
+        api: 1,
+        kind: .Tool,
+        name: "forecast",
+        text: "",
+        chat: 42,
+        input,
+    }
+    let encoded = encode_request(req)
+    let decoded = decode_request(encoded)?
+    assert decoded == req
+
+    let rep = PluginReply { text: "18C\nsunny", ask: "follow up?", error: "" }
+    let rep_json = encode_reply(rep)
+    let rep_dec = decode_reply(rep_json)?
+    assert rep_dec == rep
+
+    // Omitted optional fields default to empty string.
+    let partial = decode_reply(r#"  {"text":"ok"}  "#)?
+    assert partial == PluginReply { text: "ok", ask: "", error: "" }
+
+    // Bad replies fail with typed ProtocolError.
+    for bad in ["", "   ", "[]", "null", r#"{"text":123}"#, r#"{"unknown":"x"}"#, r#"{"text":"a","text":"b"}"#] {
+        assert (try decode_reply(bad)).is_err()
+    }
+}
+
+test "duplicate command checks catch core and cross-plugin collisions" {
+    let m1 = parse_manifest(r#"{"api":1,"name":"alpha","version":"1","run":["./a"],"commands":[{"name":"weather"}]}"#)?
+    let m2 = parse_manifest(r#"{"api":1,"name":"beta","version":"1","run":["./b"],"commands":[{"name":"weather"}]}"#)?
+    let m_core = parse_manifest(r#"{"api":1,"name":"hijack","version":"1","run":["./h"],"commands":[{"name":"help"}]}"#)?
+
+    let all_conflicts = check_command_conflicts([m1.clone(), m2.clone(), m_core.clone()])
+    assert all_conflicts.len() == 2
+    assert all_conflicts[0] == CommandConflict { command: "weather", plugin: "beta", existing: "plugin 'alpha'" }
+    assert all_conflicts[1] == CommandConflict { command: "help", plugin: "hijack", existing: "core" }
+
+    // Reinstalling the same plugin with the same command is allowed.
+    let m1_v2 = parse_manifest(r#"{"api":1,"name":"alpha","version":"2","run":["./a"],"commands":[{"name":"weather"}]}"#)?
+    check_plugin_commands(m1_v2, [m1.clone()])?
+
+    // Installing beta when alpha owns /weather is rejected.
+    assert (try check_plugin_commands(m2, [m1])).is_err()
+
+    // Every core command from docs/architecture.md is protected.
+    for core_cmd in CORE_COMMANDS {
+        assert is_core_command(core_cmd)
+    }
+    assert !is_core_command("weather")
+}
+
+test "describe_tools emits one deterministic bbot call line per tool" {
+    let w = parse_manifest("""
+{"api":1,"name":"weather","version":"1","run":["./w"],"tools":[
+  {"name":"forecast","description":"Forecast\\nfor a city","input":{"city":"city name","units":"metric or imperial"}},
+  {"name":"alerts","description":"Active alerts"}
+]}
+""")?
+    let a = parse_manifest("""
+{"api":1,"name":"alpha","version":"1","run":["./a"],"tools":[
+  {"name":"ping","description":"Check host","input":{"host":"user's host"}}
+]}
+""")?
+    let block = describe_tools([w, a])
+    let lines = block.lines()
+    assert lines.len() == 3
+    assert lines[0] == r#"bbot call alpha ping '{"host":"<user'\''s host>"}' - Check host"#
+    assert lines[1] == r#"bbot call weather alerts '{}' - Active alerts"#
+    assert lines[2] == r#"bbot call weather forecast '{"city":"<city name>","units":"<metric or imperial>"}' - Forecast for a city"#
+    assert describe_tools([]) == ""
+}
+
+test "mask_config_entries masks secrets and undeclared keys" {
+    let m = parse_manifest("""
+{"api":1,"name":"weather","version":"1","run":["./w"],"config":[
+  {"key":"units","description":"metric or imperial","secret":false,"required":false},
+  {"key":"api_key","description":"token","secret":true,"required":true}
+]}
+""")?
+    let cfg: Map<str, str> = Map.new()
+    cfg.insert("units", "metric")
+    cfg.insert("api_key", "super-secret-value")
+    cfg.insert("extra", "hidden-too")
+
+    let views = mask_config_entries(m, cfg)
+    assert views.len() == 3
+    assert views[0].key == "units" && views[0].value == "metric" && !views[0].secret && views[0].is_set
+    assert views[1].key == "api_key" && views[1].value == SECRET_MASK && views[1].secret && views[1].is_set
+    assert !views[1].value.contains("super-secret-value")
+    assert views[2].key == "extra" && views[2].value == SECRET_MASK && views[2].secret
+
+    let empty_cfg: Map<str, str> = Map.new()
+    assert missing_required_config(m, empty_cfg) == ["api_key"]
+}
+
+test "tail_output handles multi-byte utf8 without trapping" {
+    let s = "hello 世界 мир!"
+    let t = tail_output(s, "", 5)
+    assert t.len() <= 5
+    assert s.ends_with(t)
+    assert tail_output("out", "err", 100) == "out\nerr"
+}
+
+test "version numbering and pruning keep newest 3 plus current and previous" {
+    assert next_version_number([]) == 1
+    assert next_version_number([1, 2, 5]) == 6
+    assert parse_version_dir_name("12") == .Some(12)
+    assert parse_version_dir_name("0") == .None
+    assert parse_version_dir_name("01") == .None
+    assert parse_version_symlink_target("versions/7") == .Some(7)
+    assert parse_version_symlink_target("../etc") == .None
+
+    // Existing 1..=5, current=5, previous=4 -> keep 3,4,5; prune 1,2.
+    assert versions_to_prune([1, 2, 3, 4, 5], .Some(5), .Some(4), 3) == [1, 2]
+    // Rolled back to 1 with previous=5 -> keep 1 (current) and 3,4,5 (newest 3); prune only 2.
+    assert versions_to_prune([1, 2, 3, 4, 5], .Some(1), .Some(5), 3) == [2]
+    // Current=5, previous=1 -> keep 1 (previous) and 3,4,5 (newest 3); prune only 2.
+    assert versions_to_prune([1, 2, 3, 4, 5], .Some(5), .Some(1), 3) == [2]
+}
+
+test "property: arbitrary bytes never trap parse_manifest_bytes" {
+    verify.property(seed: 101, trials: 400) { mut t =>
+        let raw = t.bytes(256)
+        let _ = try parse_manifest_bytes(raw.view_of())
+        true
+    }
+}
+
+test "property: arbitrary bytes never trap decode_reply_bytes or decode_request_bytes" {
+    verify.property(seed: 202, trials: 400) { mut t =>
+        let raw = t.bytes(256)
+        let _ = try decode_reply_bytes(raw.view_of())
+        let _ = try decode_request_bytes(raw.view_of())
+        true
+    }
+}
+
+test "property: reply round-trips over arbitrary utf8 fields" {
+    verify.property(seed: 303, trials: 250) { mut t =>
+        let rep = PluginReply {
+            text: t.utf8(64),
+            ask: t.utf8(64),
+            error: t.utf8(64),
+        }
+        let encoded = encode_reply(rep)
+        match try decode_reply(encoded) {
+            .Ok(got) => got == rep
+            .Err(_) => false
+        }
+    }
+}
+
+test "property: request round-trips over arbitrary utf8 fields and kinds" {
+    verify.property(seed: 404, trials: 250) { mut t =>
+        let kind: RequestKind = match t.pick(4) {
+            0 => .Check
+            1 => .Command
+            2 => .Tool
+            _ => .Tick
+        }
+        let req = PluginRequest {
+            api: PLUGIN_API,
+            kind,
+            name: t.utf8(32),
+            text: t.utf8(64),
+            chat: t.int_span(-100_000, 100_000),
+            input: empty_json_object(),
+        }
+        let encoded = encode_request(req)
+        match try decode_request(encoded) {
+            .Ok(got) => got == req
+            .Err(_) => false
+        }
+    }
+}
+
+test "property: tail_output never traps and respects max_bytes on arbitrary utf8" {
+    verify.property(seed: 505, trials: 250) { mut t =>
+        let a = t.utf8(96)
+        let b = t.utf8(96)
+        let cap = t.uint_span(1, 128)
+        let res = tail_output(a, b, cap)
+        res.len() <= cap
+    }
+}
