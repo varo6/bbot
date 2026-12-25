@@ -1,0 +1,118 @@
+/// Words as search sees them: Spanish and English, without case, accents or plurals.
+namespace memory
+
+priv const ACCENTED: [(str, str); 18] = [
+    ("áàâäãåāăąª", "a"), ("éèêëēĕėęě", "e"), ("íìîïĩīĭįı", "i"), ("óòôöõøōŏőº", "o"), ("úùûüũūŭůű", "u"),
+    ("ñńņň", "n"), ("çćĉċč", "c"), ("ýÿ", "y"), ("ðďđ", "d"), ("ĝğġģ", "g"), ("łĺļľ", "l"), ("ŕŗř", "r"),
+    ("śŝşšș", "s"), ("ţťț", "t"), ("źżž", "z"), ("ß", "ss"), ("æ", "ae"), ("œ", "oe"),
+]
+
+/// Adds a small letter that is not ASCII, as its plain one if it has any.
+priv fn push_plain(mut out: str, c: std.text.Char) {
+    for (accented, plain) in ACCENTED {
+        for other in accented.chars() {
+            if other == c {
+                out.push(plain)
+                return
+            }
+        }
+    }
+    std.text.push_char(mut out, c)
+}
+
+/// Every word of `text`, folded, in order.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for c in text.chars() {
+        if c < 0x80 {
+            if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+                std.text.push_char(mut word, c)
+                continue
+            }
+            if c >= 'A' && c <= 'Z' {
+                std.text.push_char(mut word, std.text.lower_char(c))
+                continue
+            }
+        } else if c >= 0x300 && c < 0x370 {
+            // Text from a Mac often has the accent as a character of its own.
+            continue
+        } else if std.text.is_alphanumeric(c) || c == 0xAA || c == 0xBA {
+            push_plain(mut word, std.text.lower_char(c))
+            continue
+        }
+        if !word.is_empty() { out.push(std.mem.take(mut word)) }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+priv fn cut(word: str, bytes: u64) -> str { word[..word.len() - bytes].clone() }
+
+/// A key that the singular and the plural of a word share, in both languages. It is not always a
+/// word: `luz` and `luces` give `luc`, `city` and `cities` give `citi`.
+pub fn stem(word: str) -> str {
+    // Short words are mostly names, numbers and codes. Words outside ASCII are left as they are.
+    if word.len() < 3 || !std.text.is_ascii(word) { return word.clone() }
+    let out = word.clone()
+    if out.len() >= 8 && out.ends_with("eses") {
+        // `ingleses`: its singular ends in an `s` that goes too.
+        out = cut(out, 4)
+    } else if out.len() > 3 && out.ends_with("s") && !out.ends_with("ss") && !out.ends_with("us") && !out.ends_with("is") {
+        out = cut(out, 1)
+    }
+    if out.len() > 3 && out.ends_with("e") { out = cut(out, 1) }
+    if out.ends_with("z") { out = "${cut(out, 1)}c" } else if out.ends_with("y") { out = "${cut(out, 1)}i" }
+    out
+}
+
+priv fn has(list: [str], word: str) -> bool {
+    for other in list { if other == word { return true } }
+    false
+}
+
+/// Words that say nothing about what a sentence is about.
+priv const FILLERS: [str; 98] = [
+    "a", "al", "and", "are", "as", "at", "be", "by", "como", "con", "cual", "cuales", "cuando", "de", "del",
+    "did", "do", "does", "donde", "e", "el", "ella", "en", "era", "es", "esta", "este", "for", "from", "fue",
+    "ha", "had", "has", "have", "he", "her", "his", "how", "i", "in", "is", "it", "its", "la", "las", "le",
+    "les", "lo", "los", "me", "mi", "mis", "my", "no", "not", "o", "of", "on", "or", "para", "pero", "por",
+    "que", "quien", "s", "se", "she", "si", "sin", "sobre", "son", "su", "sus", "tengo", "that", "the", "their",
+    "they", "this", "tiene", "to", "tu", "un", "una", "uno", "unos", "was", "were", "what", "when", "where",
+    "which", "who", "with", "y", "yo", "you", "your",
+]
+
+/// The stems that matter in `text`, each once. When it is all filler, the filler has to do.
+pub fn topics_of(text: str) -> Vec<str> {
+    let all = words(text)
+    let out: Vec<str> = []
+    for word in all {
+        let key = stem(word)
+        if !has(FILLERS, word) && !out.contains(key) { out.push(key) }
+    }
+    if out.is_empty() {
+        for word in all { if !out.contains(word) { out.push(stem(word)) } }
+    }
+    out
+}
+
+/// How well a stem of a text answers a stem of a question, from 0 to 1. Words of one family count a
+/// little: `trabajo` for `trabaja`, `alergia` for `alérgico`.
+pub fn match_weight(asked: str, found: str) -> f64 {
+    if asked == found { return 1.0 }
+    let a: [u8] = asked
+    let b: [u8] = found
+    let short = std.num.min<u64>(a.len(), b.len())
+    if short < 4 { return 0.0 }
+    let same: u64 = 0
+    while same < short && a[same] == b[same] { same += 1 }
+    if same == short || (same >= 4 && same * 3 >= std.num.max<u64>(a.len(), b.len()) * 2) { 0.4 } else { 0.0 }
+}
+
+/// How alike two texts are, from 0 to 1, by the words that matter.
+pub fn likeness(a: [str], b: [str]) -> f64 {
+    if a.len() == 0 || b.len() == 0 { return 0.0 }
+    let shared: u64 = 0
+    for word in a { if has(b, word) { shared += 1 } }
+    2.0 * shared.to_f64() / (a.len() + b.len()).to_f64()
+}
