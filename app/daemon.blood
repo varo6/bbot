@@ -1319,8 +1319,8 @@ priv fn Daemon.set_model(mut d: Daemon, chat: u64, at: Place, name: str) -> Chan
     }
     let model = d.accept(chat, at, "model", name) ?? return .Refused
     d.state.chats[chat].model = if model == "default" { "" } else { model.clone() }
-    // It was one of the levels of that model.
-    if model == "default" && d.engine(chat) is .Opencode { d.state.chats[chat].effort = "" }
+    // It was one of the levels of that model, or the model already names one.
+    if (model == "default" || model.contains("#")) && d.engine(chat) is .Opencode { d.state.chats[chat].effort = "" }
     d.save()
     d.say(at, "Model: **$model**, from the next message on.")
     .Kept
