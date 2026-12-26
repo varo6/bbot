@@ -191,6 +191,10 @@ pub struct Say {
     pub ref: str = ""
     /// Nothing of the turn shows in the chat.
     pub quiet: bool = false
+    /// `.Some(true)` gives the turn a conversation of its own, with `"needs_bbot": ["fresh"]`. A bbot from
+    /// before this field refuses it, so nothing of it is written otherwise.
+    @std.Json(omit_empty)
+    pub fresh: Option<bool> = .None
 }
 
 /// Reply written back to bbot on stdout.

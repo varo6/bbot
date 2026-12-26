@@ -157,3 +157,9 @@ test "a plugin with buttons and turns of its own handles each event through its 
         assert !dispatch(Context.for_test(), Request.button("x")).error.is_empty() && dispatch(Context.for_test(), Request.answer("x", "")) == Reply.ok()
     }
 }
+
+test "a turn with a conversation of its own is on the wire only when it is asked for" {
+    let ask = Say { ask: "Review it", ref: "review-1" }
+    assert encode_reply(Reply.say([ask.clone()])) == "{\"text\":\"\",\"ask\":\"\",\"error\":\"\",\"say\":[{\"replace\":false,\"ask\":\"Review it\",\"ref\":\"review-1\",\"quiet\":false}]}"
+    assert encode_reply(Reply.say([Say { fresh: .Some(true), ..ask.clone() }])).ends_with("\"quiet\":false,\"fresh\":true}]}")
+}
