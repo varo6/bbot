@@ -134,6 +134,10 @@ pub fn Routine.want(mut r: Routine, cause: Cause) {
         if size + n.len() <= MAX_NEWS {
             size += n.len()
             all.news.push(n.clone())
+        } else if all.news.is_empty() {
+            let cut = clip(n, MAX_NEWS)
+            size += cut.len()
+            all.news.push(cut)
         } else {
             all.more = std.u64.saturating_add(all.more, 1)
         }
@@ -276,8 +280,8 @@ pub fn Routine.redo(mut r: Routine) {
     r.want(Cause { is_test: true, planned: 0, ..cause })
 }
 
-/// How many runs began after `since`. The last 20 are more than an hour may have.
-pub fn Routine.began_since(r: Routine, since: i64) -> u64 { r.past.count({ p => !(p.end is .Missed) && p.at > since }) + (if r.run is .Some(run) && run.began > since { 1 } else { 0 }) }
+/// How many runs began in `(since, until]`. The last 20 are more than an hour may have.
+pub fn Routine.began_since(r: Routine, since: i64, until: i64 = std.i64.MAX) -> u64 { r.past.count({ p => !(p.end is .Missed) && p.at > since && p.at <= until }) + (if r.run is .Some(run) && run.began > since && run.began <= until { 1 } else { 0 }) }
 
 /// Whether what is in a file can be used.
 pub fn Routine.is_sound(r: Routine) -> bool { !r.id.is_empty() && !r.owner.is_empty() && r.past.len() <= MAX_PAST_RUNS && r.triggers.len() <= MAX_TRIGGERS && !r.triggers.any({ t => !t.start.is_sound() }) }

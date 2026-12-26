@@ -146,7 +146,7 @@ priv fn Plan.begin_runs(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room
     let begun: u64 = 0
     for r in p.routines {
         if r.run is .Some(_) { active += 1 }
-        begun += r.began_since(hour_ago)
+        begun += r.began_since(hour_ago, p.now)
     }
     let started: u64 = 0
     let is_full = false
@@ -156,7 +156,7 @@ priv fn Plan.begin_runs(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room
         if r.waiting is .None || r.run is .Some(_) || started >= MAX_BEGIN || active >= MAX_ACTIVE { continue }
         let channel = desk.channel_of(r.owner)
         if channel == 0 || slots.channels.contains(channel) || slots.taken.contains(channel) { continue }
-        if begun >= RUNS_IN_HOUR || r.began_since(hour_ago) >= RUNS_OF_ONE_IN_HOUR {
+        if begun >= RUNS_IN_HOUR || r.began_since(hour_ago, p.now) >= RUNS_OF_ONE_IN_HOUR {
             is_full = true
             continue
         }

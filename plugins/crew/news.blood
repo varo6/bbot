@@ -56,13 +56,13 @@ pub fn read_github(out: str) -> Sight fails { Wrong } {
 pub fn read_mail(out: str) -> Sight fails { Wrong } {
     let shelves: Vec<str> = []
     let items: Vec<Item> = []
-    let is_inside = false
+    let marker = ""
     for line in out.split("\n") {
-        if line.starts_with("=== UNTRUSTED MAIL ") {
-            is_inside = true
-        } else if line.starts_with("=== END OF UNTRUSTED MAIL ") {
-            is_inside = false
-        } else if !is_inside {
+        if marker.is_empty() && line.starts_with("=== UNTRUSTED MAIL ") {
+            marker = line["=== UNTRUSTED MAIL ".len()..].clone()
+        } else if !marker.is_empty() && line == "=== END OF UNTRUSTED MAIL $marker" {
+            marker = ""
+        } else if marker.is_empty() {
             if !line.contains(" messages in ") && !line.contains(": no messages found in ") { continue }
             let name = std.text.split_whitespace(line).get_cloned(0) ?? ""
             shelves.push(std.text.trim_matches(name, ":").clone())
@@ -180,7 +180,10 @@ pub fn describe_change(before: [str], after: [str]) -> str {
     let out = ""
     let left: u64 = 0
     for (sign, lines) in [("+", missing_in(after, before)), ("-", missing_in(before, after))] {
-        for line in lines { if out.len() + line.len() < MAX_CHANGE { out.push("\n$sign ${clip(line, MAX_ITEM)}") } else { left += 1 } }
+        for line in lines {
+            let shown = clip(line, MAX_ITEM)
+            if out.len() + shown.len() + 3 <= MAX_CHANGE { out.push("\n$sign $shown") } else { left += 1 }
+        }
     }
     if left > 0 { out.push("\n(and ${plural(left, "line")} more)") }
     out

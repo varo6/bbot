@@ -339,6 +339,9 @@ test "advance does not mark retried turns as asked when there is no room" {
     let list: Vec<Errand> = [e]
     let moves = advance(mut list, 1 + ASK_AGAIN + 10, LIMITS, 0, [], { _ => true }, { _ => true })
     assert moves.is_empty() && list[0].jobs[1].asked == 1
+    // A clock that stepped back does not lock out the hourly handover budget with future starts.
+    let future = Errand { id: "00000002", by_owner: true, made: 50_000, closed: true, starts: Vec.filled(LIMITS.hourly, 50_000), jobs: [Job { from: 0, member: "a", name: "Nora", channel: 4, step: .Over }] }
+    assert !Slots.of([future], 10_000, []).is_hour_full(LIMITS)
 }
 
 test "in a team channel, allow offers for different members do not merge into one card" {

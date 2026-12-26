@@ -123,6 +123,14 @@ test "news and past runs are bounded" {
     std.test.assert_eq("news", size <= MAX_NEWS && c.news.len() + c.more == 60, true)
     for _ in 0..30 { let _ = run_once(mut r, Cause {}, "x", "") }
     std.test.assert_eq("past", (r.past.len(), r.began_since(99), r.began_since(100)), (20, 20, 0))
+    // A clock that stepped back does not lock out runs with future timestamps.
+    r.past = [Past { at: 50_000, start: "time", end: .Told }]
+    std.test.assert_eq("future past ignored on clock back", r.began_since(10_000 - HOUR, 10_000), 0)
+    // A single oversized news item is clipped rather than silently dropped.
+    let big = routine_with("command echo ok", 0)?
+    big.want(Cause { news: ["x".repeat(MAX_NEWS + 200)] })
+    let kept = big.waiting ?? Cause {}
+    assert kept.news.len() == 1 && kept.news[0].len() <= MAX_NEWS + 3
 }
 
 test "no number in a file stops the program" {
