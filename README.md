@@ -10,7 +10,7 @@
 
 </div>
 
-bbot puts **Claude Code**, **Codex** and **Antigravity** in your Telegram. It runs the vendors' own programs with the subscriptions you are signed in to, so there are no API keys and no agent loop of its own.
+bbot puts **Claude Code**, **OpenCode**, **Codex** and **Antigravity** in your Telegram. It runs the vendors' own programs with the accounts you are signed in to, so there are no API keys to give it and no agent loop of its own.
 
 <div align="center">
 <img src="docs/assets/chat.svg" alt="An example chat: a voice note becomes a reminder, bbot writes a plugin when asked, sends back an updated CV and warns that a service failed" width="640">
@@ -71,7 +71,7 @@ loginctl enable-linger "$USER"
 - One of these:
   - Linux on x86-64 or arm64, with glibc 2.35 or later. On x86-64, a processor with AVX2.
   - A Mac with Apple silicon and macOS 15 or later. The service is a launchd agent there: instead of step 3, use the command that the installer and `bbot setup` print.
-- At least one of `claude`, `codex` or `agy`, installed and signed in.
+- At least one of `claude`, `opencode`, `codex` or `agy`, installed and signed in.
 - A bot token from [@BotFather](https://t.me/BotFather).
 - To let it write plugins of its own in Blood: [Blood](https://github.com/anomalyco/blood) 0.0.23 and clang 16 or later, both on your `PATH` when you run the installer. Plugins in other languages do not need them.
 
@@ -101,7 +101,7 @@ The installer checks the download against its SHA-256, puts the program in `~/.b
 |---|---|
 | `/new` | Start a new conversation |
 | `/stop` | Stop the agent |
-| `/engine` | Choose Claude, Codex or Antigravity |
+| `/engine` | Choose Claude, Codex, OpenCode or Antigravity |
 | `/model`, `/effort` | Choose the model and the reasoning effort |
 | `/cd` | Choose the working folder |
 | `/channels` | Show your channels, delete one, or turn them off |
@@ -164,7 +164,7 @@ The build, the tests and a check have to pass before a new version becomes activ
 ```mermaid
 flowchart LR
     you(["You, in Telegram"]) <--> bbot["bbot<br/>one small daemon"]
-    bbot <--> agents["claude · codex · agy<br/>one process per message"]
+    bbot <--> agents["claude · opencode · codex · agy<br/>one process per message"]
     bbot <--> plugins["plugins<br/>one process per event"]
     agents -- "bbot call" --> plugins
     agents -- "write, test, install" --> plugins

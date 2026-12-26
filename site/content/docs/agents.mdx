@@ -1,6 +1,6 @@
 ---
 title: Agents
-description: Claude Code, Codex and Antigravity, with the subscriptions you already have.
+description: Claude Code, OpenCode, Codex and Antigravity, with the accounts you already have.
 ---
 
 bbot runs the program of the vendor for each message, and the program ends when the answer does. Sign in to each one in a terminal, with the user that runs bbot.
@@ -8,6 +8,7 @@ bbot runs the program of the vendor for each message, and the program ends when 
 | Agent | Program |
 |---|---|
 | Claude Code | `claude` |
+| OpenCode | `opencode` |
 | Codex | `codex` |
 | Antigravity | `agy` |
 
@@ -20,6 +21,15 @@ Ask for it ("switch to Codex"), or send `/engine`. It changes that chat only, an
 `/model NAME` takes any name the agent knows. `/model default` goes back.
 
 `/effort` takes `low`, `medium`, `high` or `xhigh`.
+
+## OpenCode
+
+OpenCode reaches many providers, so its models have two names: `/model opencode/big-pickle`. `opencode models` lists yours, and some of them are free and need no account.
+
+- Start `opencode` once in a terminal before you use it here. The first time it does not know its models yet.
+- Its effort levels belong to a model, so choose the model before the effort. Not every model has them all.
+- Its answer arrives in whole paragraphs, not word by word.
+- bbot tried this with OpenCode 2.0.11.
 
 ## What they can do
 
