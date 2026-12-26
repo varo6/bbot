@@ -132,7 +132,7 @@ print(json.dumps({"text": "" if r["kind"] == "check" else "LOUD " + (r["text"] o
 
 # Uses every piece that `needs_bbot` can name, and keeps what it is told.
 BELL_MANIFEST = {
-    "api": 1, "needs_bbot": ["say", "channel", "silent"], "name": "bell", "version": "1.0", "run": ["./run.py"], "every": 15,
+    "api": 1, "needs_bbot": ["say", "channel", "silent", "fresh"], "name": "bell", "version": "1.0", "run": ["./run.py"], "every": 15,
     "commands": [{"name": "bell", "description": "ring"}], "tools": [{"name": "ring", "description": "ring", "input": {}}],
 }
 BELL = """#!/usr/bin/env python3
@@ -145,7 +145,7 @@ if kind == "command" and words[0] == "card":
     say = [{"channel": int(words[1]), "text": "Ring it?", "buttons": [[{"text": "Yes", "data": "yes"}, {"text": "No", "data": "no"}]]}]
 elif kind == "command":
     # So many turns, in that channel and in the ones after it.
-    say = [{"channel": int(words[1]) + i % int(words[4]), "ask": words[2], "ref": f"{words[0]}-{i}", "quiet": True} for i in range(int(words[3]))]
+    say = [{"channel": int(words[1]) + i % int(words[4]), "ask": words[2].replace("_", " "), "ref": f"{words[0]}-{i}", "quiet": True, "fresh": words[0] == "fresh"} for i in range(int(words[3]))]
 elif kind == "button":
     say = [{"text": "It rang" if name == "yes" else "Silence", "replace": True}]
 elif kind == "answer":
@@ -668,13 +668,22 @@ def check_pieces(built, version):
         seen = {json.loads(line)[1].split()[-1]: line for line in (b.root / "seen").read_text().splitlines()}
         assert "for this channel:" in seen["who"] and "You are Nora." in seen["who"] and "Nora" not in seen["whom"]
 
-        # bbot dies in the middle of a turn that a plugin waits for, with another one in line.
-        write("/bell lost 2 SLOW 2 1")
+        # A fresh turn is in a conversation of its own, and that of the channel goes on after it.
+        ask(b.world, "mine", "you said mine, default, s", thread_id=mail)
+        mine = b.world.texts(mail)[-1].split()[-1]
+        ask(b.world, "/bell fresh 2 review 1 1", "fresh-0 ended: you said review", thread_id=bbot, expect_thread=mail)
+        assert not b.world.texts(mail)[-1].endswith(mine), b.world.texts(mail)
+        ask(b.world, "/bell fresh 2 CHAT_new 1 1", "gave you this work in a conversation of its own", thread_id=bbot, expect_thread=mail)
+
+        # bbot dies in the middle of a turn that a plugin waits for, with another one in line. It is a fresh
+        # one, and the conversation of the channel is still there.
+        write("/bell fresh 2 SLOW 2 1")
         until("the agent works in the background", lambda: '"SLOW"' in (b.root / "seen").read_text())
         b.stop()
         b.start()
-        until("the plugin hears of both turns", lambda: "lost-1 ended: restarted" in b.world.texts(mail))
-        assert [(r["name"], r["error"]) for r in told("answer")] == [("look-0", ""), ("lost-0", "restarted"), ("lost-1", "restarted")], told("answer")
+        until("the plugin hears of both turns", lambda: "fresh-1 ended: restarted" in b.world.texts(mail))
+        ask(b.world, "still", f"you said still, default, {mine}", thread_id=mail)
+        assert [(r["name"], r["error"]) for r in told("answer")] == [("look-0", ""), ("fresh-0", ""), ("fresh-0", ""), ("fresh-0", "restarted"), ("fresh-1", "restarted")], told("answer")
 
         # However much a plugin has in line, the owner is answered at once elsewhere, and next in the same place.
         write("/bell many 2 SLOW 10 5")
@@ -689,7 +698,7 @@ def check_pieces(built, version):
         ask(b.world, "/stop", "I stopped what the agent had to do here for <b>bell</b>", thread_id=last)
         until("the plugin hears the end of all of them", lambda: len({r["name"] for r in told("answer")}) == 13, timeout=30)
         until("bbot forgets them", lambda: json.loads((b.home / "asks.json").read_text())["asks"] == [])
-        assert len(told("answer")) == 13, told("answer")
+        assert len(told("answer")) == 15, told("answer")
         until("a tick knows how long the owner is silent", lambda: told("tick"), timeout=20)
         assert 0 <= told("tick")[0]["silent"] <= 30 and "channel" not in told("tick")[0], told("tick")
 
