@@ -92,3 +92,52 @@ pub fn read_media(filename: str, bytes: [u8]) -> Media {
     if name.ends_with(".mp4") || name.ends_with(".m4a") { return read_mp4(bytes) }
     .Document
 }
+
+/// Supported image formats accepted by Telegram's `sendPhoto`.
+@derive(Copy, Eq, Show)
+pub enum PhotoKind { Webp, Png, Jpeg, Gif }
+
+pub fn PhotoKind.file_name(k: PhotoKind) -> str {
+    match k {
+        .Webp => "channel.webp"
+        .Png => "channel.png"
+        .Jpeg => "channel.jpg"
+        .Gif => "channel.gif"
+    }
+}
+
+pub fn PhotoKind.content_type(k: PhotoKind) -> str {
+    match k {
+        .Webp => "image/webp"
+        .Png => "image/png"
+        .Jpeg => "image/jpeg"
+        .Gif => "image/gif"
+    }
+}
+
+/// Detects a supported photo format from raw magic bytes without trusting the file extension.
+/// Never traps on arbitrary bytes.
+pub fn detect_photo(bytes: [u8]) -> Option<PhotoKind> {
+    if bytes.len() >= 12
+        && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P'
+    {
+        return .Some(.Webp)
+    }
+    if bytes.len() >= 8
+        && bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+        && bytes[4] == 0x0Du8 && bytes[5] == 0x0Au8 && bytes[6] == 0x1Au8 && bytes[7] == 0x0Au8
+    {
+        return .Some(.Png)
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8 {
+        return .Some(.Jpeg)
+    }
+    if bytes.len() >= 6
+        && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8'
+        && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a'
+    {
+        return .Some(.Gif)
+    }
+    .None
+}

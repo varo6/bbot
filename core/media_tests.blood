@@ -72,3 +72,16 @@ test "property: a damaged file is read without a trap" {
         true
     }
 }
+
+test "detect_photo identifies WebP, PNG, JPEG and GIF and never traps on arbitrary bytes" {
+    assert detect_photo(std.bytes.of_str("RIFF\x24\x00\x00\x00WEBPVP8 ").view_of()) == .Some(.Webp)
+    assert detect_photo([0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]) == .Some(.Png)
+    assert detect_photo([0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]) == .Some(.Jpeg)
+    assert detect_photo(std.bytes.of_str("GIF89a...").view_of()) == .Some(.Gif)
+    assert detect_photo(std.bytes.of_str("not an image").view_of()) == .None
+    assert detect_photo([]) == .None
+    verify.property(seed: 72, trials: 500) { mut t =>
+        let _ = detect_photo(t.bytes(64).view_of())
+        true
+    }
+}
