@@ -39,6 +39,7 @@ pub struct Trigger {
     /// Why it could not be looked at, and how often in a row.
     pub fault: str = ""
     pub faults: u64 = 0
+    pub is_fault_told: bool = false
 }
 
 pub const MAX_TRIGGERS: u64 = 8

@@ -118,8 +118,7 @@ pub fn Routine.resume(mut r: Routine, now: i64) {
     for t in mut r.triggers {
         t.last = if t.start is .At { .. } { now } else { 0 }
         t.is_seen = false
-        t.fault = ""
-        t.faults = 0
+        t.mend()
     }
 }
 

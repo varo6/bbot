@@ -188,11 +188,16 @@ pub fn describe_change(before: [str], after: [str]) -> str {
 
 // --- What is new ---
 
+pub fn Trigger.mend(mut t: Trigger) {
+    t.fault = ""
+    t.faults = 0
+    t.is_fault_told = false
+}
+
 /// Takes in what a look found. Returns the news for a run, if there is any. `before` is what a page or
 /// a command said last time, and is only for showing.
 pub fn Trigger.see(mut t: Trigger, sight: Sight, before: [str]) -> Option<Cause> {
-    t.fault = ""
-    t.faults = 0
+    t.mend()
     let was_seen = t.is_seen
     t.is_seen = true
     let place = t.start.say()
@@ -225,9 +230,15 @@ pub fn Trigger.see(mut t: Trigger, sight: Sight, before: [str]) -> Option<Cause>
 /// Looks that fail one after another before the owner hears of it. A phone line drops all the time.
 pub const QUIET_FAULTS: u64 = 4
 
-/// A look that did not work. Says whether the owner has to hear of it.
-pub fn Trigger.miss(mut t: Trigger, fault: str) -> bool {
+/// A look that did not work.
+pub fn Trigger.miss(mut t: Trigger, fault: str) {
     t.fault = clip(one_line(fault), 200)
     t.faults = std.u64.saturating_add(t.faults, 1)
-    t.faults == QUIET_FAULTS
+}
+
+/// Whether the owner has to hear that it cannot be looked at, which is so once.
+pub fn Trigger.tell_fault(mut t: Trigger) -> bool {
+    if t.faults < QUIET_FAULTS || t.is_fault_told { return false }
+    t.is_fault_told = true
+    true
 }

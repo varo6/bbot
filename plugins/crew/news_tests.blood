@@ -64,7 +64,10 @@ test "a page changed when what a person reads on it did" {
 
 test "a place that cannot be looked at is told of once, until it works again" {
     let t = Trigger { start: read_start("mail", 0)? }
-    std.test.assert_eq("faults", Vec.from_fn(6) { _i => t.miss("no\nnetwork") }, [false, false, false, true, false, false])
+    std.test.assert_eq("faults", Vec.from_fn(6) { _i =>
+        t.miss("no\nnetwork")
+        t.tell_fault()
+    }, [false, false, false, true, false, false])
     let _ = t.see(.Items { shelves: ["work"], items: [] }, [])
     std.test.assert_eq("works", (t.fault.clone(), t.faults), ("", 0))
 }

@@ -1,0 +1,134 @@
+/// The files of routines, beside those that `store.blood` has:
+///
+///     routines/ID.json   a routine, what waits for it and its last runs
+///     initiative.json    check-ins, what was offered, and whether the owner is there
+///     open/REF           a turn that bbot was asked for and whose answer has not come
+///     seen/ID-MARK.txt   what a page or a command said last time, to show what changed
+///
+/// They have a lock of their own, held for every change and never while a place is looked at. A routine
+/// whose file cannot be read is left alone, and the others go on.
+namespace crew
+
+pub struct Plan {
+    pub routines: Vec<Routine> = []
+    pub initiative: Initiative = Initiative {}
+    pub damaged: Vec<str> = []
+    pub now: i64 = 0
+}
+
+priv const LOCAL_TIME: str = "/etc/localtime"
+priv const ZONE_FOLDER: str = "zoneinfo/"
+priv const SET_ZONE: str = "Set the zone where the owner lives: echo 'Europe/Madrid' | bbot plugin config crew set timezone"
+
+/// The oldest first.
+pub fn load_routines(root: str, mut damaged: Vec<str>) -> Vec<Routine> needs { std.sys.Fs } {
+    let out: Vec<Routine> = []
+    for id in list_ids("$root/routines") {
+        let path = "$root/routines/$id.json"
+        if read_json<Routine>(path, mut damaged) is .Some(r) { if r.id == id && r.is_sound() { out.push(r.clone()) } else { damaged.push(path) } }
+    }
+    out.sort_by { a, b => a.made.cmp(b.made) }
+    out
+}
+
+priv fn load_plan(root: str) -> Plan needs { std.sys.Fs, std.sys.Clock } {
+    let plan = Plan { now: unix_now() }
+    plan.routines = load_routines(root, mut plan.damaged)
+    let path = "$root/initiative.json"
+    let found = read_json<Initiative>(path, mut plan.damaged) ?? Initiative {}
+    if found.is_sound() { plan.initiative = found } else { plan.damaged.push(path) }
+    plan
+}
+
+priv fn save_plan(root: str, before: Plan, after: Plan) needs { std.sys.Fs } fails { Wrong } {
+    let path = "$root/initiative.json"
+    if after.initiative != before.initiative && !after.damaged.contains(path) { write_file(path, std.json.encode(after.initiative))? }
+    for r in after.routines { if !before.routines.any({ old => old == r }) { write_file("$root/routines/${r.id}.json", std.json.encode(r))? } }
+    for old in before.routines {
+        if after.routines.any({ r => r.id == old.id }) { continue }
+        std.sys.Fs.remove("$root/routines/${old.id}.json") catch { e => if !(e.kind is .NotFound) { fail trouble("$root/routines", e) } }
+        if old.run is .Some(run) { close_turn(root, run.ref) }
+        for entry in (try std.sys.Fs.list("$root/seen")).ok() ?? [] { if entry.name.starts_with("${old.id}-") { let _ = (try std.sys.Fs.remove("$root/seen/${entry.name}")).ok() } }
+    }
+}
+
+/// Changes what is there with nobody else in between. Nothing is saved when `change` fails.
+pub fn change_plan<R>(ctx: sdk.Context, change: |mut Plan| -> R fails E) -> R needs { std.sys.Fs, std.sys.Clock } fails { Wrong, E } {
+    let root = ctx.data_dir.clone()
+    if root.is_empty() { fail wrong("BBOT_PLUGIN_DATA is not set: run this through bbot") }
+    for folder in ["routines", "open", "seen", "runs"] { make_folder("$root/$folder")? }
+    let lock = std.sys.Fs.lock_path_within("$root/plan", std.time.seconds(LOCK_SECONDS)) catch {
+        e => fail if e.kind is .TimedOut { wrong("nothing was changed: another change is still being made. Try again in a minute") } else { trouble(root, e) }
+    }
+    defer lock.release()
+    let plan = load_plan(root)
+    let before = Plan { routines: plan.routines.clone(), initiative: plan.initiative.clone() }
+    let result = change(mut plan)?
+    save_plan(root, before, plan)?
+    result
+}
+
+/// What is there, without changing it.
+pub fn read_plan(ctx: sdk.Context) -> Plan needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    if ctx.data_dir.is_empty() { fail wrong("BBOT_PLUGIN_DATA is not set: run this through bbot") }
+    load_plan(ctx.data_dir)
+}
+
+// --- Turns without an answer ---
+
+/// Before anything else is said of the turn. Without this file it would never be asked for again.
+pub fn open_turn(root: str, ref: str) needs { std.sys.Fs } fails { Wrong } { write_file("$root/open/$ref", "")? }
+
+/// Works on a full disk too, and needs no lock.
+pub fn close_turn(root: str, ref: str) needs { std.sys.Fs } { let _ = (try std.sys.Fs.remove("$root/open/$ref")).ok() }
+
+/// When in doubt it has come: a turn that is not asked for again is told, and one that runs twice may
+/// do harm.
+pub fn is_turn_open(root: str, ref: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists("$root/open/$ref")).ok() ?? false }
+
+// --- What was seen ---
+
+priv const MAX_SEEN: u64 = 262_144
+
+priv fn seen_path(root: str, id: str, start: Start) -> str { "$root/seen/$id-${mark_of(start.write(), 8)}.txt" }
+
+pub fn read_seen(root: str, id: str, start: Start) -> Vec<str> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(seen_path(root, id, start), 2 * MAX_SEEN)).ok() ?? return []
+    std.text.from_utf8_lossy(bytes.view_of()).split("\n")
+}
+
+/// Only for showing, so nothing depends on it.
+pub fn write_seen(root: str, id: str, start: Start, sight: Sight) needs { std.sys.Fs } {
+    let .Lines { lines } = sight else { return }
+    let text = std.text.join(lines, "\n")
+    let _ = (try write_file(seen_path(root, id, start), text[..text.floor_char_boundary(std.num.min<u64>(text.len(), MAX_SEEN))])).ok()
+}
+
+// --- The time zone ---
+
+/// Where the owner is: the setting `timezone`, or else the zone of the machine.
+pub fn find_zone(ctx: sdk.Context) -> Zone needs { std.sys.Fs } fails { Wrong } {
+    let name = (ctx.config_str("timezone") ?? "").trim()
+    if name.is_empty() { return machine_zone()? }
+    if name == "UTC" { return Zone { name, rules: time.TimeZone.utc() } }
+    let rules = time.load_system(name) catch {
+        _ => fail wrong(if (try std.sys.Fs.exists(time.DEFAULT_ZONEINFO_DIR)).ok() ?? false { "the setting `timezone` of crew is \"${clip(one_line(name), 60)}\", which is no time zone, so no routine starts. $SET_ZONE" } else { "this machine has no time zone data, so no routine starts. Install the package tzdata" })
+    }
+    Zone { name, rules }
+}
+
+/// The variable TZ is left out on purpose: the shell of an agent and the service of bbot can have
+/// different ones, and then a time would be set in one zone and come in another.
+priv fn machine_zone() -> Zone needs { std.sys.Fs } fails { Wrong } {
+    let path = std.sys.Fs.resolve(LOCAL_TIME) ?? LOCAL_TIME
+    let rules = try { time.TimeZone.parse(std.sys.Fs.read_regular_bounded(path, time.MAX_TZIF_BYTES)?)? } catch {
+        // What the C library does without that file.
+        std.sys.IoError { kind: .NotFound, .. } => return Zone { name: "UTC", rules: time.TimeZone.utc(), is_chosen: false }
+        _ => fail wrong("the time zone of this machine could not be read from $LOCAL_TIME, so no routine starts. $SET_ZONE")
+    }
+    let name = match (try std.text.rsplit_once(path, ZONE_FOLDER)).ok() { .Some(pair) => pair.after.clone(), .None => "local time" }
+    Zone { name, rules, is_chosen: false }
+}
+
+/// What an agent has to know of the zone, when nobody chose it.
+pub fn Zone.warning(z: Zone) -> str { if z.is_chosen { "" } else { " That is the zone of this machine, ${z.name}. If the owner lives elsewhere: echo 'Europe/Madrid' | bbot plugin config crew set timezone" } }
