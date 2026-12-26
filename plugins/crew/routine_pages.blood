@@ -74,7 +74,7 @@ priv fn with_routine(ctx: sdk.Context, id: str, change: |mut Routine, i64, Desk|
 }
 
 priv fn require_active_owner(desk: Desk, owner: str) fails { Wrong } {
-    if desk.channel_of(owner) == 0 { fail wrong("${desk.who(owner)} does not work for you any more. Hire them again first") }
+    if !desk.is_here(owner) { fail wrong("${desk.who(owner)} does not work for you any more. Hire them again first") }
 }
 
 /// A button of a routine or a check-in. `more` is what comes after the id.
@@ -145,7 +145,7 @@ pub fn press_routine(ctx: sdk.Context, word: str, id: str, more: str) -> sdk.Rep
                 let now = plan.now
                 let count: u64 = 0
                 for r in mut plan.routines {
-                    if !(r.standing is .Paused) || r.why != SILENT_WHY || desk.channel_of(r.owner) == 0 { continue }
+                    if !(r.standing is .Paused) || r.why != SILENT_WHY || !desk.is_here(r.owner) { continue }
                     r.resume(now)
                     count += 1
                 }

@@ -402,10 +402,12 @@ test "a routine of a let-go member cannot be tested, resumed, signaled or re-ask
         let home = tmp.path()
         let (bbot, nora, vars) = prepare_places(home)?
         provide { std.sys.Env.Fixed(move vars) } {
-            hire_nora(bbot, home)?
-            assert call(nora, "routine", r#"{"do":"set","name":"Invoices","text":"Check","when":"signal"}"#).error == ""
+            // A newly hired member whose channel is still being made can still have routines signaled.
+            assert call(bbot, "hire", r#"{"name":"Nora","job":"Takes care of the invoices"}"#).error == ""
+            assert call(bbot, "routine", r#"{"do":"set","member":"Nora","name":"Invoices","text":"Check","when":"signal"}"#).error == ""
+            assert call(bbot, "signal", r#"{"routine":"Invoices"}"#).error == ""
+            list(home, NORA)?
             let id = only_routine(nora)?.id
-            assert call(nora, "signal", r#"{"routine":"Invoices"}"#).error == ""
             assert asks(nora).len() == 1
             // Let Nora go while her routine run is still open and past ASK_RUN_AGAIN.
             change_desk(bbot) { mut desk => desk.release(0) }?

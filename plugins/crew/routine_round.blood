@@ -41,6 +41,8 @@ pub fn Desk.channel_of(d: Desk, member: str) -> u64 {
     0
 }
 
+pub fn Desk.is_here(d: Desk, member: str) -> bool { d.members.any({ m => m.id == member && m.is_here() }) }
+
 /// The name of who has a routine.
 pub fn Desk.who(d: Desk, member: str) -> str {
     for m in d.members { if m.id == member { return m.name.clone() } }
