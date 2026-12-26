@@ -13,6 +13,7 @@ const strip = localFont({ src: '../fonts/openmono-brand-700.woff2', variable: '-
 const PLUGINS = [
   { name: 'remind', text: 'Reminders and scheduled work', color: '#f2b020' },
   { name: 'memory', text: 'Facts about you, and your documents', color: '#a0c9b1' },
+  { name: 'crew', text: 'Assistants who ask before they act', color: '#95b2c3' },
   { name: 'calendar', text: 'Google, iCloud, Outlook, Nextcloud', color: '#b0d1e9' },
   { name: 'watch', text: 'Disks, services and websites', color: '#161f41', dark: true },
   { name: 'voice', text: 'Voice notes into text, on your machine', color: '#cab8ee' },
@@ -208,9 +209,9 @@ export default function HomePage() {
             .
           </p>
         </div>
-        <ul className="grid grid-cols-2 md:grid-cols-4">
+        <ul className="grid grid-cols-2 md:grid-cols-3">
           {PLUGINS.map(({ name, text, color, dark }) => (
-            <li key={name} style={{ background: color, color: dark ? '#fff5ec' : '#1c0a10' }}>
+            <li key={name} className="max-md:last:odd:col-span-2" style={{ background: color, color: dark ? '#fff5ec' : '#1c0a10' }}>
               <Link href={`/docs/plugins/${name}`} className="group block h-full px-4 pb-5 pt-2 focus-visible:outline-3 focus-visible:-outline-offset-6 focus-visible:outline-current md:px-6 md:pb-7">
                 <Art name={name} className="mx-auto max-w-64" />
                 <span className="block text-2xl font-bold tracking-tight underline-offset-4 group-hover:underline md:text-3xl">{name}</span>

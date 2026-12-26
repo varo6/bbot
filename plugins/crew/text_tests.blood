@@ -1,0 +1,33 @@
+namespace crew
+
+test "a block of code cannot be ended from inside" {
+    std.test.assert_eq("plain", fenced("ls"), "```\nls\n```")
+    std.test.assert_eq("with a fence", fenced("a\n````\nb"), "`````\na\n````\nb\n`````")
+    verify.property(seed: 3, trials: 300) { mut t =>
+        let text = "${t.utf8(20)}${"`".repeat(t.pick(6))}${t.utf8(20)}"
+        let shown = fenced(text)
+        let fence = shown.split("\n").get_cloned(0) ?? ""
+        !text.contains(fence) && shown == "$fence\n$text\n$fence"
+    }
+}
+
+test "words in two alphabets and text from right to left are told of, and other languages are not" {
+    for text in ["mail ana@ex\u{430}mple.com", "p\u{3bf}st", "echo \u{5d0}\u{5d1}"] { std.test.assert_eq(text, find_disguise(text).is_some(), true) }
+    for text in ["año niño ẞ", "echo Привет мир", "mail --subject 'Γειά' a@b.c", "日本語 ok", "a😀b"] { std.test.assert_eq(text, find_disguise(text) is .None, true) }
+}
+
+test "text of others stays on its line and in its marks" {
+    verify.property(seed: 4, trials: 300) { mut t =>
+        let text = std.text.from_utf8_lossy(t.bytes(80))
+        let line = one_line(text)
+        let shows = true
+        for c in line.chars() { if is_unseen(c) { shows = false } }
+        let marked = true
+        for l in quoted(text).split("\n") { if !l.starts_with("> ") { marked = false } }
+        let _ = plain(text)
+        let _ = name_key(text)
+        shows && marked && clip(text, 10).len() <= 13
+    }
+    std.test.assert_eq("lines", quoted("a\r\nb\u{2028}c\u{202e}d"), "> a\n> b\n> cd")
+    std.test.assert_eq("line", one_line("  a \n b\u{200b}c "), "a bc")
+}

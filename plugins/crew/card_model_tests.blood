@@ -1,0 +1,226 @@
+/// Every order in which presses, ticks and the programs that run a command can come, with a death of
+/// any of them, or of the whole machine, between any two steps. The steps on the disk are the ones of
+/// [[Card]]; the world adds only what is not saved: who is at work, who has the lock, and what the
+/// command really did.
+namespace crew
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Mistake {
+    None
+    /// The command begins before the card says so.
+    RunsFirst
+    /// Who runs it does not ask whether it is still to be run.
+    TrustsTheStart
+    /// Nobody holds a lock while the command runs.
+    NoLock
+    /// What was running when all died is begun once more.
+    RunsAgain
+    /// A press counts whatever the card says.
+    TrustsThePress
+}
+
+/// How far a program that was started to run the command is.
+@derive(Copy, Eq, Hash, Show)
+priv enum Hand { None, Started, Locked, Begun, Ran }
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    pub card: Card
+    pub clock: u8 = 0
+    /// Presses and ticks that have yet to start a program.
+    pub starting: u8 = 0
+    pub hands: [Hand; 2] = [.None; 2]
+    pub presses: u8 = 3
+    pub deaths: u8 = 3
+    /// What really happened.
+    pub runs: u8 = 0
+    pub allowed: bool = false
+    pub refused: bool = false
+    /// Whether bbot has a turn about it.
+    pub turn: bool = false
+    pub heard: bool = false
+    pub lost: u8 = 0
+}
+
+priv fn World.now(w: World) -> i64 { w.clock.to_i64() * 700 + 1 }
+
+priv fn World.is_alive(w: World) -> bool { w.hands.any({ h => h is .Locked | .Begun | .Ran }) }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act { SeeAll, Press { press: Press }, Start, StartFails, Tick, TickIsLost, Work { who: u8 }, Kill { who: u8 }, MachineDies, Wait, TurnEnds, TurnIsLost }
+
+@derive(Copy)
+priv struct CardModel { priv mistake: Mistake }
+
+impl verify.Model<World, Act> for CardModel {
+    fn init(_m: Self, mut out: Vec<World>) {
+        let command = Command { text: "x", folder: "/", what: "", reaches: "", can_undo: false, kind: "send" }
+        for ends in [0i64, 500] {
+            let offer = Offer { deed: .Run { command: command.clone() }, owner: "a", who: "a", channel: 2, made: 0, ends }
+            out.push(World { card: Card { offer, shown: ends == 0 } })
+        }
+    }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        if !w.card.shown { out.push(.SeeAll) }
+        if w.presses > 0 { for press in [Press.Yes, .No] { out.push(.Press { press }) } }
+        if w.starting > 0 {
+            out.push(.Start)
+            out.push(.StartFails)
+        }
+        out.push(.Tick)
+        out.push(.TickIsLost)
+        for who in 0..2u8 {
+            if w.hands[who.to_u64()] is .None { continue }
+            out.push(.Work { who })
+            if w.deaths > 0 { out.push(.Kill { who }) }
+        }
+        if w.deaths > 0 { out.push(.MachineDies) }
+        if w.clock < 2 { out.push(.Wait) }
+        if w.turn {
+            out.push(.TurnEnds)
+            if w.deaths > 0 { out.push(.TurnIsLost) }
+        }
+    }
+
+    fn step(m: Self, w: World, act: Act) -> Option<World> {
+        let next = w.clone()
+        match act {
+            .SeeAll => next.card.shown = true
+            .Press { press } => {
+                next.presses -= 1
+                if m.mistake is .TrustsThePress && !(press is .No) { next.card.state = .Waiting }
+                match next.card.press(press, w.now()) {
+                    .Go => {
+                        next.allowed = true
+                        next.starting += 1
+                    }
+                    .No => next.refused = true
+                    .Unseen | .Late | .Already => {}
+                }
+            }
+            .Start => {
+                next.starting -= 1
+                let free: u64 = if w.hands[0] is .None { 0 } else { 1 }
+                if !(w.hands[free] is .None) { return .None }
+                next.hands[free] = .Started
+            }
+            .StartFails => next.starting -= 1
+            .Tick | .TickIsLost => {
+                if m.mistake is .RunsAgain && w.card.state is .Running && !w.is_alive() { next.card.state = .Allowed }
+                if next.card.look(w.now(), w.is_alive() && !(m.mistake is .NoLock)) { next.starting = std.num.max<u8>(next.starting, 1) }
+                // bbot dies before it reads what the tick wants, or does it.
+                if next.card.tell(w.now()) && act is .Tick { next.turn = true }
+                if act is .TickIsLost { next.starting = w.starting }
+            }
+            .Work { who } => next.work(m, who.to_u64())
+            .Kill { who } => {
+                next.deaths -= 1
+                next.hands[who.to_u64()] = .None
+            }
+            .MachineDies => {
+                next.deaths -= 1
+                next.hands = [.None; 2]
+                next.starting = 0
+            }
+            .Wait => next.clock += 1
+            .TurnEnds => {
+                next.turn = false
+                next.heard = true
+                next.card.hear("")
+            }
+            .TurnIsLost => {
+                next.deaths -= 1
+                next.turn = false
+                next.lost += 1
+                next.card.hear("restarted")
+            }
+        }
+        if next == w { .None } else { .Some(next) }
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let state = w.card.state
+        let fault = if w.runs > 1 {
+            "twice"
+        } else if w.runs > 0 && !w.allowed {
+            "without_a_yes"
+        } else if w.runs > 0 && (w.refused || state is .Waiting | .Allowed | .Denied | .Over || !w.card.ran) {
+            "hidden"
+        } else if state is .Done && w.runs == 0 {
+            "invented"
+        } else if state is .Unknown && w.hands.any({ h => h is .Begun | .Ran }) {
+            "given_up"
+        } else if w.card.told && !w.heard && w.lost < 3 && !(state is .Over) {
+            "untold"
+        } else {
+            return
+        }
+        broken.push(verify.FailureId.invariant("card", .Custom(fault)))
+    }
+}
+
+/// The next step of a program that runs the command, as [[work]] has them.
+priv fn World.work(mut w: World, m: CardModel, who: u64) {
+    match w.hands[who] {
+        .None => {}
+        .Started => w.hands[who] = if w.is_alive() && !(m.mistake is .NoLock) { .None } else { .Locked }
+        .Locked => {
+            if m.mistake is .RunsFirst {
+                w.runs += 1
+                w.hands[who] = .Ran
+                return
+            }
+            let mine = w.card.begin(w.now()) || m.mistake is .TrustsTheStart
+            w.hands[who] = if mine { .Begun } else { .None }
+        }
+        .Begun => {
+            w.runs += 1
+            w.hands[who] = .Ran
+        }
+        .Ran => {
+            if m.mistake is .RunsFirst { let _ = w.card.begin(w.now()) }
+            w.card.finish(true, "", "", w.now())
+            w.hands[who] = .None
+        }
+    }
+}
+
+/// The files are plain text, and somebody may write anything into them.
+test "no number in a file makes a card or a member stop the program" {
+    let numbers = [std.i64.MIN, -1, 0, 1, 1_800_000_000, std.i64.MAX]
+    let places = Places { on: true, channels: [Place { id: 1, kind: "general" }] }
+    for a in numbers { for b in numbers { for now in [0i64, 1_800_000_000] {
+        for state in [State.Waiting, .Allowed, .Running, .Done] {
+            let offer = Offer { deed: .Allow { rule: "x" }, owner: "a", who: "a", channel: 2, made: a, ends: b }
+            let card = Card { offer, state, since: a, asked: b, tries: std.u64.MAX }
+            let pressed = card.clone()
+            let _ = pressed.press(.Yes, now)
+            let _ = card.look(now, false)
+            let _ = card.tell(now)
+            card.hear("busy")
+            assert card.told
+        }
+        let team: Vec<Member> = [Member { id: "a", name: "a", job: "", hiring: .Some(Hiring { turn: "", after: std.u64.MAX, over: a }), gone: 0 }]
+        let _ = settle(mut team, places, now, { _t => true })
+        assert !show_day(a).is_empty()
+    } } }
+}
+
+impl verify.Named<Act> for CardModel {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+priv fn card_proof(mistake: Mistake) -> verify.Proof<Act> { verify.spec<CardModel, World, Act>(CardModel { mistake }).try_explore(.{ name: "crew_card" }).verdict }
+
+test "exhaustive model: a command runs once at most, only after a yes, and what is said of it is true" { card_proof(.None).assert_proved() }
+
+test "the model sees what goes wrong in other ways to do it" {
+    verify.assert_all_break([
+        verify.breaks("runs_first", card_proof(.RunsFirst), .{}),
+        verify.breaks("trusts_the_start", card_proof(.TrustsTheStart), .{}),
+        verify.breaks("no_lock", card_proof(.NoLock), .{ kind: .Some(.Custom("given_up")) }),
+        verify.breaks("runs_again", card_proof(.RunsAgain), .{}),
+        verify.breaks("trusts_the_press", card_proof(.TrustsThePress), .{}),
+    ])
+}

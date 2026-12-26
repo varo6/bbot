@@ -1,0 +1,73 @@
+{
+  "api": 1,
+  "needs_bbot": ["say", "channel"],
+  "name": "crew",
+  "version": "0.1.0",
+  "description": "A team of assistants, each with a job, a channel and a memory, who ask you before what cannot be undone",
+  "run": ["./crew"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o crew"],
+  "test": ["blood", "test", "--release"],
+  "commands": [
+    { "name": "crew", "description": "Your crew, what waits for you and the rules: NAME, ask TEXT, allow TEXT" }
+  ],
+  "tools": [
+    {
+      "name": "hire",
+      "description": "Give your owner an assistant for a lasting job, with a channel and a memory of its own, when they want somebody who takes care of something. Not for a single task. Name and job change later with `bbot channel rename` and `purpose`",
+      "input": {
+        "name": "as the owner says, or a short first name you choose",
+        "job": "what they are to do and how, as an instruction to them, with all the owner said about it",
+        "channel": "only to give them a channel that is there already: its name"
+      }
+    },
+    {
+      "name": "let_go",
+      "description": "End the work of somebody of the crew when the owner wants it. What they know is kept until the owner wants it deleted too",
+      "input": { "name": "who", "forget": "true, in a call of its own, to delete all they know for good" }
+    },
+    {
+      "name": "remember",
+      "description": "Keep something for somebody of the crew: what the owner wants done in their way, at once and unasked, and what will matter in later work. Not what is known about the owner in general if there is a tool memory save",
+      "input": {
+        "text": "one thing, in a sentence that makes sense on its own",
+        "kind": "rule: how to work and what the owner likes. fact. log: what was done today. ask: what always needs a yes. allow: what needs none, which the owner confirms",
+        "member": "who it is for, or all (default: whose channel this is, and all in others)",
+        "replaces": "id of the entry that this one corrects",
+        "source": "where it comes from if the owner did not say it, such as a mail"
+      }
+    },
+    {
+      "name": "recall",
+      "description": "Who is in the crew, what waits for the owner, and what is kept: rules, facts and the log. Look before you say that you do not know",
+      "input": { "query": "words to search for, also in other forms. Without it: all of it", "member": "as in remember" }
+    },
+    {
+      "name": "forget",
+      "description": "Delete what is kept, rules too, when the owner asks",
+      "input": { "id": "ids that recall shows" }
+    },
+    {
+      "name": "propose",
+      "description": "Before anything that sends, buys, deletes, publishes, changes permissions or cannot be undone, unless a rule allows it: shows the owner the command with buttons. After a yes Crew runs it once, just as it is, and you get what it printed in a new turn. Do nothing of it yourself",
+      "input": {
+        "command": "the whole command for sh, ready to run. Attachments and scripts by their path, finished: a change after this stops it",
+        "folder": "whole path of the folder it runs in",
+        "what": "what it does, in one line for the owner, in their language",
+        "reaches": "whom or what it reaches: addresses, shop and price, files",
+        "undo": "yes or no: whether it can be undone",
+        "kind": "send, buy, delete, publish, permissions or other",
+        "rule": "optional: what to allow from now on with \"Always allow\", narrow, in the owner's language",
+        "secrets": "optional: names of secrets it needs. It has each as $NAME"
+      }
+    },
+    {
+      "name": "run",
+      "description": "Run a command that needs no yes but a secret of the crew, for up to 50 s. You get what it prints without the secret. The owner gives one with: bbot plugin config crew ask password.NAME --why TEXT",
+      "input": { "command": "for sh, with each secret as $NAME", "folder": "whole path of the folder it runs in", "secrets": "names, with commas" }
+    }
+  ],
+  "every": 15,
+  "config": [
+    { "key": "password", "description": "A secret for the commands of the crew. Each has a name: password.NAME", "secret": true, "required": false }
+  ]
+}

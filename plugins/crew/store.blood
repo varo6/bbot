@@ -1,0 +1,251 @@
+/// The plugin's folder on disk. Every tool call, press and tick is a process of its own, and so is
+/// every program that runs a command:
+///
+///     members/ID.json    somebody of the crew and all they keep, also after they are let go
+///     all.json           what is kept for everybody
+///     cards/ID.json      what waits for the owner, runs, or has to be told to the member
+///     past/ID.json       the cards that are over, for 30 days
+///     runs/              a lock for each command, held while it runs
+///     channels.json      the channels as they were when Crew last looked
+///     notes/ID.md        what bbot tells the agent of a channel
+///
+/// One lock is held for every change, and never while something else is waited for. A file is
+/// replaced by a rename, so a kill leaves the old one or the new one. A file that cannot be read is
+/// left as it is, and the others still work.
+namespace crew
+
+pub bundle Host = { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+
+/// Far more than any of them takes.
+priv const MAX_FILE: u64 = 4_194_304
+/// Shorter than the time bbot gives a plugin, and longer than a change takes on a busy machine.
+priv const LOCK_SECONDS: i64 = 20
+priv const KEEP_PAST: i64 = 2_592_000
+priv const MAX_PAST: u64 = 300
+
+/// Everything that is there, read and written as one.
+pub struct Desk {
+    pub members: Vec<Member> = []
+    pub shared: Book = Book {}
+    pub cards: Vec<Card> = []
+    pub places: Places = Places {}
+    /// Files that could not be read.
+    pub damaged: Vec<str> = []
+    pub now: i64 = 0
+    pub today: i64 = 0
+}
+
+priv fn trouble(path: str, e: std.sys.IoError) -> Wrong { wrong("$path could not be used: ${e.kind}") }
+
+pub fn data_path(ctx: sdk.Context, name: str) -> str fails { Wrong } { ctx.data_path(name) catch { e => fail wrong(e.message) } }
+
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Today where the owner is, counted from 1970.
+priv fn today() -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let there = (try std.time.local(now)).ok() ?? std.time.utc(now)
+    std.time.days_from_civil(there.date)
+}
+
+priv fn make_folder(path: str) needs { std.sys.Fs } fails { Wrong } {
+    std.sys.Fs.create_dir_mode(path, 0o700u32) catch { e => if !(e.kind is .Exists) { fail trouble(path, e) } }
+}
+
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Wrong } {
+    // The name on the way is fixed, so a write that was killed leaves nothing the next one does not reuse.
+    let tmp = "$path.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        // Before the rename, or a power cut could leave an empty file.
+        std.sys.Fs.sync(fd, .Ordered)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch { e => fail trouble(path, e) }
+}
+
+/// Without a value if the file is not there.
+priv fn read_json<T: std.Json>(path: str, mut damaged: Vec<str>) -> Option<T> needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE) {
+        .Ok(bytes) => {
+            if (try bytes.to_str()) is .Ok(text) && (try std.json.decode<T>(text)) is .Ok(value) { return .Some(value) }
+            damaged.push(path.clone())
+        }
+        .Err(e) => if !(e.kind is .NotFound) { damaged.push(path.clone()) }
+    }
+    .None
+}
+
+/// The names of the JSON files of a folder, without the ending.
+priv fn list_ids(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in (try std.sys.Fs.list(folder)).ok() ?? [] { if entry.name.ends_with(".json") && !entry.name.starts_with(".") { out.push(entry.name[..entry.name.len() - 5].clone()) } }
+    out.sort()
+    out
+}
+
+/// A card whose content is not the one it is called after was changed by somebody else than Crew.
+priv fn read_card(path: str, id: str, mut damaged: Vec<str>) -> Option<Card> needs { std.sys.Fs } {
+    let card = read_json<Card>(path, mut damaged) ?? return .None
+    if card.offer.id() == id { return .Some(card) }
+    damaged.push(path.clone())
+    .None
+}
+
+priv fn load(root: str) -> Desk needs { std.sys.Fs, std.sys.Clock } {
+    let desk = Desk { now: unix_now(), today: today() }
+    for id in list_ids("$root/members") { if read_json<Member>("$root/members/$id.json", mut desk.damaged) is .Some(m) { if m.id == id { desk.members.push(m.clone()) } else { desk.damaged.push("$root/members/$id.json") } } }
+    desk.shared = read_json<Book>("$root/all.json", mut desk.damaged) ?? Book {}
+    for id in list_ids("$root/cards") { if read_card("$root/cards/$id.json", id, mut desk.damaged) is .Some(c) { desk.cards.push(c.clone()) } }
+    desk.cards.sort_by { a, b => a.offer.made.cmp(b.offer.made) }
+    // It is only a copy, and the next look at the channels makes another.
+    let old: Vec<str> = []
+    desk.places = read_json<Places>("$root/channels.json", mut old) ?? Places {}
+    desk
+}
+
+priv fn save(root: str, before: Desk, after: Desk) needs { std.sys.Fs } fails { Wrong } {
+    if after.shared != before.shared {
+        let path = "$root/all.json"
+        if after.damaged.contains(path) { fail wrong("nothing was changed: $path cannot be read. Repair it, or move it out of the way") }
+        write_file(path, std.json.encode(after.shared))?
+    }
+    for m in after.members {
+        if before.members.any({ old => old == m }) { continue }
+        let path = "$root/members/${m.id}.json"
+        if after.damaged.contains(path) { fail wrong("nothing was changed: $path cannot be read. Repair it, or move it out of the way") }
+        write_file(path, std.json.encode(m))?
+    }
+    for old in before.members {
+        if after.members.any({ m => m.id == old.id }) { continue }
+        std.sys.Fs.remove("$root/members/${old.id}.json") catch { e => if !(e.kind is .NotFound) { fail trouble("$root/members", e) } }
+    }
+    // After what they allow: a press that is cut off here can be made again.
+    for c in after.cards {
+        let id = c.offer.id()
+        let is_new = !before.cards.any({ old => old == c })
+        if is_new { write_file("$root/cards/$id.json", std.json.encode(c))? }
+        if c.told && !c.is_open() { retire(root, id)? }
+    }
+    if after.places != before.places { write_file("$root/channels.json", std.json.encode(after.places))? }
+    write_notes(root, after)?
+}
+
+/// Puts a card that is over with the others.
+priv fn retire(root: str, id: str) needs { std.sys.Fs } fails { Wrong } {
+    std.sys.Fs.rename("$root/cards/$id.json", "$root/past/$id.json") catch { e => fail trouble("$root/past", e) }
+    let _ = (try std.sys.Fs.remove("$root/runs/.$id.lock")).ok()
+}
+
+/// Forgets the cards that nobody will ask about any more.
+priv fn prune(root: str, now: i64) needs { std.sys.Fs } {
+    let found: Vec<(i64, str)> = []
+    for id in list_ids("$root/past") {
+        let path = "$root/past/$id.json"
+        if (try std.sys.Fs.lstat(path)).ok() is .Some(stat) { found.push((stat.modified.ns / 1_000_000_000, path)) }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    for i in 0..found.len() { if i >= MAX_PAST || now - found[i].0 > KEEP_PAST { let _ = (try std.sys.Fs.remove(found[i].1)).ok() } }
+}
+
+/// Writes the notes that are not as they should be. With a damaged file they all stay: one of them
+/// could lose a rule that asks.
+priv fn write_notes(root: str, desk: Desk) needs { std.sys.Fs } fails { Wrong } {
+    if !desk.damaged.is_empty() { return }
+    let wanted: Vec<(u64, str)> = []
+    for m in desk.members { if m.is_here() && m.channel != 0 { wanted.push((m.channel, make_note(.Some(m.clone()), desk.shared, desk.today))) } }
+    let general = desk.places.general()
+    if general != 0 && (!desk.shared.entries.is_empty() || !wanted.is_empty()) { wanted.push((general, make_note(.None, desk.shared, desk.today))) }
+    for entry in (try std.sys.Fs.list("$root/notes")).ok() ?? [] {
+        if !wanted.any({ w => entry.name == "${w.0}.md" }) { let _ = (try std.sys.Fs.remove("$root/notes/${entry.name}")).ok() }
+    }
+    for (id, text) in wanted {
+        let path = "$root/notes/$id.md"
+        if (try std.sys.Fs.read_text(path)).ok() != .Some(text.clone()) { write_file(path, text)? }
+    }
+}
+
+/// Changes what is there with nobody else in between. Nothing is saved when `change` fails.
+pub fn change_desk<R>(ctx: sdk.Context, change: |mut Desk| -> R fails E) -> R needs { std.sys.Fs, std.sys.Clock } fails { Wrong, E } {
+    let root = ctx.data_dir.clone()
+    if root.is_empty() { fail wrong("BBOT_PLUGIN_DATA is not set: run this through bbot") }
+    for folder in ["members", "cards", "past", "runs", "notes"] { make_folder("$root/$folder")? }
+    let lock = std.sys.Fs.lock_path_within("$root/crew", std.time.seconds(LOCK_SECONDS)) catch {
+        e => fail if e.kind is .TimedOut { wrong("nothing was changed: another change is still being made. Try again in a minute") } else { trouble(root, e) }
+    }
+    defer lock.release()
+    let desk = load(root)
+    let before = Desk { members: desk.members.clone(), shared: desk.shared.clone(), cards: desk.cards.clone(), places: desk.places.clone() }
+    let result = change(mut desk)?
+    save(root, before, desk)?
+    if desk.cards.any({ c => c.told && !c.is_open() }) { prune(root, desk.now) }
+    result
+}
+
+/// What is there, without changing it.
+pub fn read_desk(ctx: sdk.Context) -> Desk needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    if ctx.data_dir.is_empty() { fail wrong("BBOT_PLUGIN_DATA is not set: run this through bbot") }
+    load(ctx.data_dir)
+}
+
+/// A card that is over.
+pub fn find_past(ctx: sdk.Context, id: str) -> Option<Card> needs { std.sys.Fs } {
+    let damaged: Vec<str> = []
+    if !is_card_id(id) { return .None }
+    read_card("${ctx.data_dir}/past/$id.json", id, mut damaged)
+}
+
+/// Forgets what somebody wanted to do.
+pub fn forget_past(ctx: sdk.Context, member: str) needs { std.sys.Fs } {
+    for id in list_ids("${ctx.data_dir}/past") {
+        if find_past(ctx, id) is .Some(card) && card.offer.owner == member { let _ = (try std.sys.Fs.remove("${ctx.data_dir}/past/$id.json")).ok() }
+    }
+}
+
+/// Whether the owner said no to this very command in that channel.
+pub fn was_denied(ctx: sdk.Context, channel: u64, text: str, folder: str) -> bool needs { std.sys.Fs } {
+    for id in list_ids("${ctx.data_dir}/past") {
+        let card = find_past(ctx, id) ?? continue
+        if card.state is .Denied && card.offer.channel == channel && card.offer.deed is .Run { command } && command.text == text && command.folder == folder { return true }
+    }
+    false
+}
+
+/// The right to run a command, or nothing while somebody else has it.
+pub fn try_run_lock(ctx: sdk.Context, id: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { Wrong } {
+    std.sys.Fs.try_lock_path("${ctx.data_dir}/runs/$id") catch { e => fail trouble("${ctx.data_dir}/runs", e) }
+}
+
+pub fn is_running(ctx: sdk.Context, id: str) -> bool needs { std.sys.Fs } fails { Wrong } {
+    match try_run_lock(ctx, id)? {
+        .Some(lock) => {
+            lock.release()
+            false
+        }
+        .None => true
+    }
+}
+
+pub fn Desk.index_at(d: Desk, channel: u64) -> Option<u64> { if channel == 0 { .None } else { d.members.find_index({ m => m.is_here() && m.channel == channel }) } }
+
+/// Somebody of the crew by name, or somebody who was let go.
+pub fn Desk.index_of(d: Desk, name: str, is_here: bool) -> Option<u64> { d.members.find_index({ m => m.is_here() == is_here && name_key(m.name) == name_key(name) }) }
+
+/// Asks bbot, as the agent of the turn if there is one.
+pub fn ask_bbot(ctx: sdk.Context, args: [str]) -> str needs { std.sys.Process } fails { Wrong } {
+    let cmd = std.sys.command(ctx.bbot_bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 20_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { e => fail wrong("bbot could not be asked: ${e.kind}") }
+    if out.status == (.Code { code: 0 }) { return out.stdout.clone() }
+    let said = out.stderr.trim()
+    fail wrong(if said.is_empty() { "bbot could not do it" } else { said.clone() })
+}
+
+/// Reads which channels there are.
+pub fn look_at_channels(ctx: sdk.Context) -> Places needs { std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let places = read_places(ask_bbot(ctx, ["channel", "list", "--json"])?) ?? fail wrong("the list of channels of bbot could not be read. Update bbot first")
+    places.at = unix_now()
+    places
+}

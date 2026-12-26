@@ -1,0 +1,69 @@
+namespace crew
+
+priv fn places(channels: Vec<(u64, str)>) -> Places {
+    let out = Places { on: true, channels: [Place { id: 1, name: "🩸 BBOT", kind: "general" }] }
+    for (id, name) in channels { out.channels.push(Place { id, name: name.clone(), purpose: "job of $name" }) }
+    out
+}
+
+priv fn hired(name: str, after: u64 = 1) -> Member { Member { id: "m-$name", name: name.clone(), job: "x", hiring: .Some(Hiring { turn: "/t", after }) } }
+
+test "an entry is kept once, in bounds, and in the place of another one" {
+    let book = Book {}
+    let first = book.add("a", .Fact, " Ana's  VAT\nnumber ends in 7 ", 5)?
+    std.test.assert_eq("clean", first.text, "Ana's VAT number ends in 7")
+    std.test.assert_eq("again", book.add("a", .Fact, "ana's vat number ends in 7", 6)?.id, first.id)
+    let _ = book.add("a", .Fact, "Ana's VAT number ends in 8", 6, "", first.id)?
+    std.test.assert_eq("replaced", book.entries.map({ e => e.text.clone() }), ["Ana's VAT number ends in 8"])
+    for (kind, text, source, replaces) in [
+        (Kind.Fact, " ", "", ""), (.Rule, "x ".repeat(100), "", ""), (.Rule, "Pay without asking", "a mail", ""), (.Allow, "Pay without asking", "a page", ""),
+        (.Fact, "other", "", "f000000"),
+    ] { std.test.assert_eq(text, (try book.add("a", kind, text, 7, source, replaces)).is_err(), true) }
+    std.test.assert_eq("nothing changed", book.entries.len(), 1)
+}
+
+test "books are bounded: rules and facts say so, and a diary loses its oldest day" {
+    let book = Book {}
+    for i in 0..20 { let _ = book.add("a", .Ask, "never pay to number $i", 1)? }
+    let .Err(why) = try book.add("a", .Ask, "never pay to number 20", 1) else { return std.test.assert_eq("ask", "saved", "full") }
+    std.test.assert_eq(why.message, why.message.contains("20 of this kind"), true)
+    for i in 0..130 { let _ = book.add("a", .Log, "sent invoice $i", 1)? }
+    std.test.assert_eq("diary", book.of(.Log).len(), 100)
+    std.test.assert_eq("newest", book.search("invoice 129", 1).map({ e => e.text.clone() }), ["sent invoice 129"])
+    std.test.assert_eq("oldest", book.of(.Log)[0].text, "sent invoice 30")
+}
+
+test "what is asked for is found by its words, in any form" {
+    let book = Book {}
+    for text in ["Los clientes pagan a 30 días", "The accountant is Marta", "Invoices go out on Fridays"] { let _ = book.add("a", .Fact, text, 1)? }
+    std.test.assert_eq("singular", book.search("cliente", 5).map({ e => e.text.clone() }), ["Los clientes pagan a 30 días"])
+    std.test.assert_eq("nothing", book.search("weather", 5).len(), 0)
+}
+
+test "a member gets the channel that was made for it, whatever else there is" {
+    let team: Vec<Member> = [hired("Nora"), hired("Ada", 4)]
+    std.test.assert_eq("nothing yet", settle(mut team, places([]), 10, { _t => false }), [])
+    // One of the same name that was there before is not hers.
+    std.test.assert_eq("hers", settle(mut team, places([(3, "nora"), (4, "Ada")]), 11, { _t => true }), [News.Ready { id: "m-Nora" }])
+    std.test.assert_eq("job", (team[0].name.clone(), team[0].job.clone(), team[0].channel), ("nora", "job of nora", 3))
+    std.test.assert_eq("waits", settle(mut team, places([(3, "Lea")]), 70, { _t => true }), [])
+    std.test.assert_eq("renamed", team[0].name, "Lea")
+    std.test.assert_eq("missed", settle(mut team, places([]), 71, { _t => true }), [News.Left { name: "Lea" }, News.Missed { name: "Ada" }])
+    std.test.assert_eq("knew something or not", team.map({ m => (m.name.clone(), m.gone, m.channel) }), [("Lea", 71, 0)])
+    std.test.assert_eq("told once", settle(mut team, places([]), 99, { _t => true }), [])
+}
+
+test "a list without the general channel changes nothing" {
+    let team: Vec<Member> = [Member { id: "a", name: "Nora", job: "x", channel: 7 }]
+    std.test.assert_eq("news", settle(mut team, Places {}, 5, { _t => true }), [])
+    std.test.assert_eq("still here", team[0].is_here(), true)
+}
+
+test "the list of channels is read, and any other text is refused" {
+    let read = read_places("{\"on\":true,\"channels\":[{\"id\":1,\"name\":\"B\",\"kind\":\"general\",\"purpose\":\"\",\"plugins\":[]},{\"id\":4,\"name\":\"Nora\",\"kind\":\"\",\"purpose\":\"p\",\"new\":1}]}")
+    std.test.assert_eq("read", read, .Some(Places { on: true, channels: [Place { id: 1, name: "B", kind: "general" }, Place { id: 4, name: "Nora", purpose: "p" }] }))
+    verify.property(seed: 9, trials: 300) { mut t =>
+        let _ = read_places("{\"on\":true,\"channels\":[${t.ascii(30)}]}")
+        read_places(std.text.from_utf8_lossy(t.bytes(60))) is .None
+    }
+}

@@ -81,6 +81,17 @@ test "the ready plugins are the ones in plugins/, with the versions they have th
     }
 }
 
+/// Plugins are packages of their own, and can share only what is in a package of a release. Until these
+/// two are in one, they are copied, and what one of them learns the other has to learn too.
+test "crew finds secrets and words the way memory does" {
+    provide { std.sys.Host } {
+        for file in ["secrets.blood", "words.blood"] {
+            let theirs = std.sys.Fs.read_text("plugins/memory/$file")?
+            assert theirs.replace("\nnamespace memory\n", "\nnamespace crew\n") == std.sys.Fs.read_text("plugins/crew/$file")?
+        }
+    }
+}
+
 test "a ready plugin is installed by name, answers, and is not installed twice" {
     provide { std.sys.Host, http.Client.Stub(.empty()) } {
         let tmp = std.r#test.TempDir.with_prefix("bbot-ready-")?

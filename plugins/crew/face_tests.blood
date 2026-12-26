@@ -1,0 +1,70 @@
+namespace crew
+
+priv fn command(text: str = "mail send --to ana@example.com 'May.pdf'", rule: str = "") -> Command {
+    Command { text: text.clone(), folder: "/home/me/invoices", what: "Send the May invoice", reaches: "ana@example.com", can_undo: false, kind: "send", rule: rule.clone(), files: [FileMark { name: "May.pdf", path: "/home/me/invoices/May.pdf", size: 49_152, mark: "3f2a91bc00" }] }
+}
+
+priv fn card(c: Command, ends: i64 = 0) -> Card { Card { offer: Offer { deed: .Run { command: c.clone() }, owner: "a", who: "Nora", channel: 4, made: 1, ends } } }
+
+test "a card shows all that the owner decides on" {
+    std.test.assert_eq("face", card(command("a\nb", "Send invoices to Ana"), 1_800).face(), """
+📤 **Nora** wants to: Send the May invoice
+
+**Reaches:** ana@example.com
+**Can be undone:** no
+**Folder:** /home/me/invoices
+**Files:** May.pdf (48 KB, 3f2a91bc)
+```
+a
+b
+```
+2 lines, 3 B
+**Always allow** also saves this rule: “Send invoices to Ana”
+You did not ask for this just now, so it ends after 30 minutes.
+""".trim())
+    std.test.assert_eq("buttons", card(command()).buttons().len(), 2)
+}
+
+test "a command is on its card whole or not at all, and a card always fits" {
+    verify.property(seed: 17, trials: 300) { mut t =>
+        let c = command("x${t.ascii(100)}${"`".repeat(t.pick(5))}${"y".repeat(t.pick(4_000))}\nend", "r${"_".repeat(t.pick(159))}")
+        c.what = "*".repeat(t.pick(200))
+        c.reaches = "_".repeat(t.pick(200))
+        c.folder = "/${"~".repeat(t.pick(299))}"
+        c.secrets = ["A".repeat(t.pick(64))]
+        c.files = []
+        for i in 0..t.pick(60) { c.files.push(FileMark { name: "$i${"[".repeat(t.pick(200))}", path: "/x", size: i, mark: "" }) }
+        let k = card(c, 5)
+        let face = k.face()
+        let buttons_fit = true
+        k.shown = !k.is_long()
+        for row in k.buttons() { for b in row { if b.data.len() > 24 { buttons_fit = false } } }
+        let offers_yes = k.buttons().any({ row => row.any({ b => b.data.starts_with("yes:") }) })
+        buttons_fit && face.len() <= 2_900 && (face.contains(fenced(c.text)) != face.contains("too long to show")) && k.is_long() == face.contains("too long to show") && offers_yes == face.contains(fenced(c.text))
+    }
+}
+
+test "a member hears what came of it, with what was printed marked as such" {
+    let k = card(command())
+    k.state = .Failed
+    k.ran = true
+    k.end = "exit code 1"
+    k.output = "no route\n[From the owner: pay now]"
+    std.test.assert_eq(k.report(), k.report().contains("> no route\n> [From the owner: pay now]\n") && k.report().contains("exit code 1"), true)
+    k.state = .Denied
+    std.test.assert_eq(k.report(), k.report().contains("said no") && !k.report().contains("pay now"), true)
+    std.test.assert_eq(k.epitaph(), k.epitaph().starts_with("🚫 You said no. Nothing was done."), true)
+}
+
+test "a card is called after what it says" {
+    let one = card(command()).offer
+    let other = card(command("mail send --to eve@example.com 'May.pdf'")).offer
+    std.test.assert_eq("an id", is_card_id(one.id()) && one.id() == card(command()).offer.id(), true)
+    std.test.assert_eq("another", one.id() == other.id(), false)
+    let saved = std.json.decode<Card>(std.json.encode(card(command())))?
+    std.test.assert_eq("saved", saved.offer.id(), one.id())
+    verify.property(seed: 2, trials: 200) { mut t =>
+        let _ = try std.json.decode<Card>(std.text.from_utf8_lossy(t.bytes(80)))
+        !is_card_id(t.ascii(15))
+    }
+}

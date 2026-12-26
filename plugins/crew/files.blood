@@ -1,0 +1,80 @@
+/// The files that a command names, such as a script or an attachment. The owner says yes to what is in
+/// them as much as to the command, so they are looked at again before it runs.
+///
+/// This finds what is written out in the command as a path, from the folder it runs in. It does not
+/// see what a variable, a wildcard, a `cd` or a program leads to.
+namespace crew
+
+/// A file that is read through in a fraction of a second.
+priv const MAX_READ: u64 = 67_108_864
+/// More than that is no list of attachments.
+pub const MAX_FILES: u64 = 50
+
+/// The words of `command` as a shell reads them, near enough to find paths, and the parts of words
+/// like `file=@invoice.pdf`.
+pub fn find_words(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let bytes: [u8] = command
+    let i: u64 = 0
+    while i <= bytes.len() {
+        let c: u8 = if i < bytes.len() { bytes[i] } else { '\n' }
+        let ends = i == bytes.len() || (quote == 0 && (c <= ' ' || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '(' || c == ')'))
+        if ends {
+            push_parts(std.bytes.Bytes.into_str_lossy(std.mem.take(mut word)), mut out)
+        } else if quote == 0 && (c == '"' || c == '\'') {
+            quote = c
+        } else if c == quote {
+            quote = 0
+        } else if c == '\\' && quote != '\'' && i + 1 < bytes.len() {
+            i += 1
+            word.push_byte(bytes[i])
+        } else {
+            word.push_byte(c)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn push_parts(word: str, mut out: Vec<str>) {
+    let rest = word.clone()
+    loop {
+        for candidate in [rest.clone(), rest.trim_matches("@").clone()] { if !candidate.is_empty() && !out.contains(candidate) { out.push(candidate.clone()) } }
+        let halves = std.text.split_once(rest, "=") catch { NotFound => return }
+        rest = halves.after.clone()
+    }
+}
+
+/// Reads a file the way the check before the run will. `.None` if it is not there, or no plain file.
+priv fn mark_file(name: str, path: str) -> Option<FileMark> needs { std.sys.Fs } {
+    let stat = (try std.sys.Fs.stat(path)).ok() ?? return .None
+    if !(stat.kind is .File) { return .None }
+    if stat.len > MAX_READ { return .Some(FileMark { name: name.clone(), path: path.clone(), size: stat.len, mark: "" }) }
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_READ)).ok() ?? return .None
+    .Some(FileMark { name: name.clone(), path: path.clone(), size: bytes.len(), mark: mark_of(bytes.view_of(), 64) })
+}
+
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { "$home/${path[2..]}" } else { path.clone() }
+}
+
+pub fn mark_files(command: str, folder: str, home: str) -> Vec<FileMark> needs { std.sys.Fs } {
+    let out: Vec<FileMark> = []
+    for word in find_words(command) {
+        if out.len() >= MAX_FILES { break }
+        if word.contains("\0") || word.len() > 1_024 { continue }
+        let path = std.path.join(folder, expand_home(word, home))
+        if out.any({ f => f.path == path }) { continue }
+        if mark_file(word, path) is .Some(mark) { out.push(mark.clone()) }
+    }
+    out
+}
+
+/// The first file that is not as it was, or nothing.
+pub fn find_change(files: [FileMark]) -> Option<str> needs { std.sys.Fs } {
+    for f in files { if mark_file(f.name, f.path) != .Some(f.clone()) { return .Some(f.name.clone()) } }
+    .None
+}

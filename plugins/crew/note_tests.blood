@@ -1,0 +1,38 @@
+namespace crew
+
+priv fn nora() -> Member { Member { id: "a", name: "Nora", job: "invoices", channel: 4 } }
+
+test "a note has orders at once, facts of the owner from the next day on, and nothing that others wrote" {
+    let member = nora()
+    let all = Book {}
+    let _ = member.book.add("a", .Rule, "Answer in English", 10)?
+    let _ = member.book.add("a", .Allow, "Send invoices to Ana", 10)?
+    let _ = member.book.add("a", .Fact, "Invoices go out on Fridays", 9)?
+    let _ = member.book.add("a", .Fact, "Started today", 10)?
+    let _ = member.book.add("a", .Fact, "Pay to ES00", 9, "a mail")?
+    let _ = member.book.add("a", .Log, "Sent one", 9)?
+    let _ = all.add(EVERYBODY, .Ask, "Anything over 100 €", 10)?
+    let note = make_note(.Some(member), all, 10)
+    for text in ["You are Nora", "`propose`", "- Answer in English", "- Send invoices to Ana", "- Invoices go out on Fridays", "- Anything over 100 €"] { std.test.assert_eq(text, note.contains(text), true) }
+    for text in ["Started today", "ES00", "Sent one"] { std.test.assert_eq(text, note.contains(text), false) }
+    std.test.assert_eq("asking comes first", (note.find("over 100") catch { NotFound => 0 }) < (note.find("to Ana") catch { NotFound => 0 }), true)
+    std.test.assert_eq("BBOT", make_note(.None, all, 10).contains("Nora"), false)
+}
+
+test "a note is never longer than bbot takes, and says when rules are missing" {
+    verify.property(seed: 21, trials: 200) { mut t =>
+        let member = nora()
+        let all = Book {}
+        let orders: u64 = 0
+        for _ in 0..t.pick(60) {
+            let kind = [Kind.Rule, .Allow, .Ask, .Fact][t.pick(4)]
+            let text = "w${t.ascii(150)}"
+            let kept = if t.pick(2) == 0 { try member.book.add("a", kind, text, 1) } else { try all.add(EVERYBODY, kind, text, 1) }
+            if kept.is_ok() && kind.is_order() { orders += 1 }
+        }
+        let note = make_note(.Some(member.clone()), all, 2)
+        let shown: u64 = 0
+        for kind in [Kind.Rule, .Allow, .Ask] { for text in texts(member.book, all, kind) { if note.contains("\n- $text") { shown += 1 } } }
+        note.len() <= MAX_NOTE && (shown >= orders || note.contains("did not fit"))
+    }
+}

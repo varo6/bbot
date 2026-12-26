@@ -1,0 +1,22 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "sdk"
+      url: "https://github.com/varo6/bbot.git"
+      version: "0.1.0"
+      commit: "3a781c0c79870513ce8e0d38d4bbc9e3180058e0"
+      hash: "blake3:9993b7e5da00f235846a827000a1948e549cf2ecee9881eed4a98e70c5ac1e48"
+      path: "sdk"
+    }
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:7f1213f55720b3b0205d1ee4b18657644a33faf885cdbeb1ea8a20c04e422ead"
+      path: "pkg/verify"
+      test_only: true
+    }
+  ]
+}

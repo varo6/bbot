@@ -141,6 +141,8 @@ Limits: 16 entries, 65,536 bytes in all their texts together, 3,000 bytes in a t
 
 What a tool says is said when the turn of its agent ends, and not at all if the owner stops it. In one turn, 16 calls can do that. A tool that is called outside of a turn gets an error.
 
+A tool also has the variables of the agent that calls it. `BBOT_TURN` is the folder of the turn, which goes away with it. If there is a file `no-rest` in it, the owner did not start that turn: a plugin, another channel or the agent itself did. So a plugin can keep for the owner what only they may ask for.
+
 ### Buttons
 
 ```json

@@ -1,0 +1,147 @@
+/// Runs commands. One that the owner allowed can take longer than bbot waits for a plugin, so Crew
+/// starts itself once more for it, as `crew work ID`, in a session of its own. That program holds the
+/// lock of the card while it lives, which is how the others know.
+namespace crew
+
+/// A command that takes longer has most likely stopped to wait for something.
+priv const MOST_SECONDS: u64 = 3_600
+priv const SECOND: u64 = 1_000_000_000
+/// What a command left running can still print after its end.
+priv const LINGER: u64 = 1
+/// Saving again, when what came of a command could not be saved.
+priv const SAVE_TRIES: u64 = 10
+
+pub struct Outcome {
+    pub is_well: bool
+    pub end: str
+    pub output: str = ""
+}
+
+/// The variables of this program, without the ones that are about the plugin or a turn, and the secrets.
+priv fn environment(secrets: [Secret]) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if name.starts_with("BBOT_PLUGIN") || name == "BBOT_TURN" || secrets.any({ s => s.name == name }) { continue }
+        out.push("$name=$value")
+    }
+    for s in secrets { out.push("${s.name}=${s.value}") }
+    out
+}
+
+pub fn run_command(text: str, folder: str, move secrets: Vec<Secret>, seconds: u64) -> Outcome needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let cmd = std.sys.command("sh")
+    for a in ["-c", text.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, folder)
+    cmd.env = .Some(environment(secrets))
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    let end = std.sys.Clock.now() + seconds * SECOND
+    let capture = Capture.new(move secrets)
+    let .Ok(child) = move try std.sys.spawn_io(cmd, options) else { return Outcome { is_well: false, end: "it could not be started" } }
+    let bytes = std.bytes.Bytes.new()
+    let is_open = true
+    let exit: Option<std.sys.Exit> = .None
+    let until = end
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until || !is_open && exit.is_some() { break }
+        // In slices: a program that the command left running can hold its output open.
+        let slice = std.num.min<u64>(until - now, SECOND / 10)
+        if is_open {
+            match try child.read_stdout_within(mut bytes, slice) {
+                .Ok(0) => is_open = false
+                .Ok(_) => {
+                    capture.push(bytes.view_of())
+                    bytes.clear()
+                }
+                .Err(e) => if !(e.kind is .TimedOut) { is_open = false }
+            }
+        }
+        if exit is .None {
+            // An error here means that nobody can say any more.
+            exit = try { if is_open { child.try_wait()? } else { child.wait_within(slice)? } } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+            if exit.is_some() { until = std.num.min<u64>(end, std.sys.Clock.now() + LINGER * SECOND) }
+        }
+    }
+    // Also ends what the command left running.
+    child.abort()
+    let output = capture.text()
+    match exit {
+        .Some(.Code { code: 0 }) => Outcome { is_well: true, end: "", output }
+        .Some(.Code { code }) => Outcome { is_well: false, end: "exit code $code", output }
+        .Some(.Signal { number }) => Outcome { is_well: false, end: "it was ended by signal $number", output }
+        .Some(.Unknown) => Outcome { is_well: false, end: "nobody knows how it ended", output }
+        .None => Outcome { is_well: false, end: "it was stopped after ${if seconds >= 120 { "${seconds / 60} minutes" } else { "$seconds seconds" }}", output }
+    }
+}
+
+/// Starts the program that runs an allowed command.
+pub fn start_work(ctx: sdk.Context, id: str) needs { Host } fails { Wrong } {
+    let me = std.sys.Process.self_path() catch { e => fail trouble("the plugin", e) }
+    let cmd = std.sys.command(me)
+    for a in ["work", id.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, ctx.data_dir)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    // bbot ends the group of a plugin when its time is over.
+    options.detached = true
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail trouble(me, e) }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: left, error: _ }) => std.sys.IoChild.abort(move left)
+    }
+}
+
+/// Changes one card, if it is still there. Returns what `change` says of it.
+priv fn change_card(ctx: sdk.Context, id: str, change: |mut Card, i64| -> bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let out = false
+    change_desk(ctx) { mut desk =>
+        let now = desk.now
+        for c in mut desk.cards { if c.offer.id() == id { out = change(mut c, now) } }
+    }?
+    out
+}
+
+/// Why the command cannot be run as the owner saw it, or nothing.
+priv fn find_obstacle(c: Command, secrets: [Secret]) -> Option<str> needs { std.sys.Fs } {
+    for name in c.secrets { if !secrets.any({ s => s.name == name }) { return .Some("the secret $name is not there any more") } }
+    if find_change(c.files) is .Some(name) { return .Some("the file ${clip(one_line(name), 100)} is not as it was when you were asked") }
+    if !((try std.sys.Fs.stat(c.folder)).ok() is .Some(stat) && stat.kind is .Dir) { return .Some("the folder is not there any more") }
+    .None
+}
+
+/// Runs the command of a card, unless somebody else does or did.
+pub fn work(ctx: sdk.Context, id: str) needs { Host } fails { Wrong } {
+    if !is_card_id(id) { return }
+    // Somebody may be looking just now whether it runs.
+    let lock = std.sys.Fs.lock_path_within("${ctx.data_dir}/runs/$id", std.time.seconds(2)) catch { std.sys.IoError { .. } => return }
+    defer lock.release()
+    let desk = read_desk(ctx)?
+    let at = desk.cards.find_index({ c => c.offer.id() == id }) ?? return
+    let .Run { command } = desk.cards[at].offer.deed.clone() else { return }
+    let secrets = read_secrets(settings_of(ctx)?)
+    secrets.retain { s => command.secrets.contains(s.name) }
+    if find_obstacle(command, secrets) is .Some(why) {
+        let _ = change_card(ctx, id) { mut card, now =>
+            card.refuse(why, now)
+            true
+        }?
+        return
+    }
+    let is_mine = change_card(ctx, id) { mut card, now => card.begin(now) }?
+    if !is_mine { return }
+    let outcome = run_command(command.text, command.folder, move secrets, MOST_SECONDS)
+    for _ in 0..SAVE_TRIES {
+        let saved = try change_card(ctx, id) { mut card, now =>
+            card.finish(outcome.is_well, outcome.end, outcome.output, now)
+            true
+        }
+        if saved.is_ok() { return }
+        std.time.sleep(std.time.seconds(1))
+    }
+}
+
+pub fn settings_of(ctx: sdk.Context) -> std.json.Value fails { Wrong } { ctx.config_value() catch { _ => fail wrong("the settings of the plugin could not be read") } }

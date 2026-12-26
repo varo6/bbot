@@ -1,0 +1,259 @@
+/// Who works for the owner, and what each of them keeps. Pure.
+namespace crew
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Kind {
+    /// How to work, and what the owner likes.
+    Rule
+    Fact
+    /// What was done, by day.
+    Log
+    /// What needs no yes.
+    Allow
+    /// What always needs one.
+    Ask
+}
+
+pub fn Kind.parse(word: str) -> Option<Kind> {
+    match word { "rule" => .Some(.Rule), "fact" => .Some(.Fact), "log" => .Some(.Log), "allow" => .Some(.Allow), "ask" => .Some(.Ask), _ => .None }
+}
+
+pub fn Kind.word(k: Kind) -> str { match k { .Rule => "rule", .Fact => "fact", .Log => "log", .Allow => "allow", .Ask => "ask" } }
+
+/// Those that the owner has set: they decide what is done, and a mail or a page never does.
+pub fn Kind.is_order(k: Kind) -> bool { k is .Rule | .Allow | .Ask }
+
+@derive(std.Json, Eq, Show)
+pub struct Entry {
+    pub id: str
+    pub kind: Kind
+    pub text: str
+    pub day: i64
+    /// Where it comes from if the owner did not say it.
+    @std.Json(omit_empty)
+    pub source: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Book { pub entries: Vec<Entry> = [] }
+
+/// All that is kept for everybody is in one book, under this name.
+pub const EVERYBODY: str = "all"
+
+/// The orders are in the instructions of a channel, which have 1,200 bytes.
+pub const MAX_ORDER_BYTES: u64 = 160
+pub const MAX_FACT_BYTES: u64 = 500
+priv const MAX_ORDERS: u64 = 20
+priv const MAX_FACTS: u64 = 150
+priv const MAX_SHARED_FACTS: u64 = 20
+/// The oldest go, because a diary is never finished.
+priv const MAX_LOG: u64 = 100
+
+pub fn Book.find(b: Book, id: str) -> Option<Entry> {
+    for e in b.entries { if e.id == id { return .Some(e.clone()) } }
+    .None
+}
+
+pub fn Book.of(b: Book, kind: Kind) -> Vec<Entry> { b.entries.filter { e => e.kind == kind } }
+
+pub fn Book.remove(mut b: Book, id: str) { b.entries.retain { e => e.id != id } }
+
+/// Keeps `text`, in the place of the entry `replaces` if there is one. Says it again if it is there.
+pub fn Book.add(mut b: Book, owner: str, kind: Kind, raw: str, day: i64, source: str = "", replaces: str = "") -> Entry fails { Wrong } {
+    let text = one_line(raw)
+    let most = if kind.is_order() { MAX_ORDER_BYTES } else { MAX_FACT_BYTES }
+    if words(text).is_empty() { fail wrong("nothing was saved: there is no text") }
+    if text.len() > most { fail wrong("nothing was saved: that is ${text.len()} bytes long, and a ${kind.word()} has $most at most. Say it shorter, or in two") }
+    if !source.is_empty() && kind.is_order() { fail wrong("nothing was saved: a ${kind.word()} comes from the owner only, and never from ${clip(one_line(source), 60)}. It can be kept as a fact") }
+    for e in b.entries { if e.kind == kind && e.id != replaces && words(e.text) == words(text) { return e.clone() } }
+    let at = b.entries.find_index { e => e.id == replaces }
+    if !replaces.is_empty() && at is .None { fail wrong("nothing was saved: there is no entry ${clip(one_line(replaces), 20)} to replace. `recall` shows the ids") }
+    let full = b.of(kind).len()
+    let limit = match kind { .Fact => if owner == EVERYBODY { MAX_SHARED_FACTS } else { MAX_FACTS }, .Log => std.u64.MAX, _ => MAX_ORDERS }
+    if at is .None && full >= limit { fail wrong("nothing was saved: there are $full of this kind (${kind.word()}) already, and no more fit. Join some into one, or `forget` what is over") }
+    let id = ""
+    let salt: u64 = 0
+    loop {
+        id = "${kind.word()[0..1]}${mark_of("$owner ${kind.word()} $salt $text", 6)}"
+        if b.find(id) is .None || id == replaces { break }
+        salt += 1
+    }
+    let entry = Entry { id, kind, text, day, source: clip(one_line(source), 100) }
+    if at is .Some(i) { b.entries[i] = entry.clone() } else { b.entries.push(entry.clone()) }
+    if kind is .Log && full >= MAX_LOG && b.entries.find_index({ e => e.kind is .Log }) is .Some(oldest) { let _ = b.entries.remove(oldest) catch { NotFound => return entry } }
+    entry
+}
+
+/// The entries that answer `question`, the best first.
+pub fn Book.search(b: Book, question: str, most: u64) -> Vec<Entry> {
+    let asked = topics_of(question)
+    let ranked: Vec<(f64, Entry)> = []
+    for e in b.entries {
+        let there = topics_of("${e.text} ${e.source}")
+        let points = 0.0
+        for a in asked {
+            let best = 0.0
+            for t in there { best = std.num.max<f64>(best, match_weight(a, t)) }
+            points += best
+        }
+        if points > 0.0 { ranked.push((points, e.clone())) }
+    }
+    // The newest first among equals.
+    ranked.reverse()
+    ranked.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { .Equal } }
+    let out: Vec<Entry> = []
+    for (_, e) in ranked { if out.len() < most { out.push(e.clone()) } }
+    out
+}
+
+/// A channel that was asked for when somebody was hired, and is made when that turn ends.
+@derive(std.Json, Eq, Hash, Show)
+pub struct Hiring {
+    /// The folder of the turn, which goes away with it.
+    pub turn: str
+    /// The highest number a channel had then. The new one has a higher one.
+    pub after: u64
+    /// When the turn was first seen to be over.
+    pub over: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Member {
+    pub id: str
+    /// Name and job are those of the channel, so that the owner can change them in either place.
+    pub name: str
+    pub job: str
+    /// 0 while there is none.
+    pub channel: u64 = 0
+    pub hiring: Option<Hiring> = .None
+    /// When the owner let them go.
+    pub gone: i64 = 0
+    pub book: Book = Book {}
+}
+
+pub fn Member.is_here(m: Member) -> bool { m.gone == 0 }
+
+/// The name in Markdown.
+pub fn Member.bold(m: Member) -> str { "**${plain(m.name)}**" }
+
+/// A channel of the owner, as bbot lists it.
+@derive(std.Json, Eq, Show)
+pub struct Place {
+    pub id: u64
+    pub name: str = ""
+    /// "general", "updates" or empty.
+    pub kind: str = ""
+    pub purpose: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Places {
+    pub on: bool = false
+    pub channels: Vec<Place> = []
+    /// When they were looked at.
+    pub at: i64 = 0
+}
+
+priv fn word_of(item: std.json.Value, key: str) -> str { match item.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" } }
+
+pub fn read_places(text: str) -> Option<Places> {
+    let root = (try std.json.Value.parse(text)).ok() ?? return .None
+    let on = match root.get_view("on") { .Some(v) => v.as_bool() ?? false, .None => return .None }
+    let .Some(.List { items }) = root.get_view("channels") else { return .None }
+    let out = Places { on }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let id = match item.get_view("id") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        if id == 0 { return .None }
+        out.channels.push(Place { id, name: word_of(item, "name"), kind: word_of(item, "kind"), purpose: word_of(item, "purpose") })
+    }
+    .Some(out)
+}
+
+pub fn Places.general(p: Places) -> u64 {
+    for c in p.channels { if c.kind == "general" { return c.id } }
+    0
+}
+
+pub fn Places.by_name(p: Places, name: str) -> Option<Place> {
+    for c in p.channels { if name_key(c.name) == name_key(name) { return .Some(c.clone()) } }
+    .None
+}
+
+pub fn Places.find(p: Places, id: u64) -> Option<Place> {
+    for c in p.channels { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+
+/// What became of somebody, for the owner to read.
+@derive(Eq, Hash, Show)
+pub enum News {
+    /// The channel is there.
+    Ready { id: str }
+    /// It was never made.
+    Missed { name: str }
+    /// The owner deleted it by hand.
+    Left { name: str }
+}
+
+/// A turn ends a moment before what it asked for is done.
+pub const GRACE: i64 = 60
+
+pub fn Member.leave(mut m: Member, now: i64) {
+    m.channel = 0
+    m.hiring = .None
+    m.gone = now
+}
+
+/// Looks for the channel of somebody who was hired in the turn of `h`.
+priv fn Member.join(mut m: Member, h: Hiring, places: Places, taken: Vec<u64>, now: i64, is_over: bool) -> Option<News> {
+    let has_place = m.channel != 0 && is_over
+    if m.channel == 0 {
+        for c in places.channels {
+            if c.id <= h.after || !c.kind.is_empty() || taken.contains(c.id) || name_key(c.name) != name_key(m.name) { continue }
+            m.channel = c.id
+            has_place = true
+            break
+        }
+    }
+    if has_place {
+        m.hiring = .None
+        return .Some(.Ready { id: m.id.clone() })
+    }
+    if is_over && h.over == 0 { m.hiring = .Some(Hiring { over: now, ..h.clone() }) }
+    if !is_over || h.over == 0 || now.saturating_sub(h.over) < GRACE { return .None }
+    m.leave(now)
+    .Some(.Missed { name: m.name.clone() })
+}
+
+/// Brings the members in line with the channels there are. `is_over` says whether a turn has ended.
+pub fn settle(mut members: Vec<Member>, places: Places, now: i64, is_over: |str| -> bool) -> Vec<News> {
+    let news: Vec<News> = []
+    // Without the general one this is no list to act on.
+    if places.general() == 0 { return news }
+    let taken = members.map { m => m.channel }
+    let missed: Vec<str> = []
+    for i in 0..members.len() {
+        let m = members[i].clone()
+        if m.gone != 0 { continue }
+        let news_of: Option<News> = if members[i].hiring is .Some(h) { m.join(h, places, taken, now, is_over(h.turn)) } else { .None }
+        if m.hiring is .None && m.gone == 0 {
+            match places.find(m.channel) {
+                .Some(place) => {
+                    m.name = place.name.clone()
+                    m.job = place.purpose.clone()
+                }
+                .None => {
+                    news_of = .Some(News.Left { name: m.name.clone() })
+                    m.leave(now)
+                }
+            }
+        }
+        if news_of is .Some(News.Missed { .. }) { missed.push(m.id.clone()) }
+        if news_of is .Some(what) { news.push(what.clone()) }
+        members[i] = m
+    }
+    // Nobody who never worked and knows nothing needs to be kept.
+    members.retain { m => !missed.contains(m.id) || !m.book.entries.is_empty() }
+    news
+}

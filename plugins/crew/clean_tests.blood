@@ -1,0 +1,88 @@
+namespace crew
+
+priv fn secret(value: str) -> Secret { Secret { name: "KEY", value: value.clone() } }
+
+priv fn percent(text: str) -> str {
+    let out = ""
+    let bytes: [u8] = text
+    for c in bytes { if std.text.is_ascii_alnum(c) { std.text.push_char(mut out, std.text.Char(c.to_u32())) } else { out.push("%${std.enc.hex_str([c])}") } }
+    out
+}
+
+/// `text` without the secrets, whatever its length.
+priv fn without_secrets(text: str, secrets: [Secret]) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    show_part(raw, find_secrets(raw, secrets), 0, raw.len(), mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `text` in lines of `width`.
+priv fn wrapped(text: str, width: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        std.text.push_char(mut out, c)
+        n += 1
+        if n % width == 0 { out.push("\r\n") }
+    }
+    out
+}
+
+test "a secret is hidden as it is, in base64, percent-encoded, in hex and broken into lines" {
+    let value = "s3cret/&+ key~ñ"
+    let all = [secret(value)]
+    for around in ["", "a", "ab", "user:"] {
+        for text in [
+            "$around$value$around", "$around${percent(value)}$around", std.enc.base64_str("$around$value$around", .Standard),
+            std.enc.base64_str("$around$value$around", .Standard).replace("+", "-").replace("/", "_"),
+            std.enc.hex_str("$around$value"), std.text.upper(std.enc.hex_str(value)), std.json.encode("$around$value$around"),
+            "q=${percent(value).replace("%20", "+")}",
+        ] {
+            for shown in [text.clone(), wrapped(text, 7)] {
+                let out = without_secrets("before $shown after", all)
+                std.test.assert_eq(shown, out.contains("[KEY]") && out.starts_with("before ") && out.ends_with("after"), true)
+                std.test.assert_eq(shown, secret_in(out, all) is .None, true)
+            }
+        }
+    }
+    std.test.assert_eq("all of the code goes", without_secrets("a%2Fb%2Fc!", [secret("/b/c")]), "a[KEY]!")
+    std.test.assert_eq("others stay", without_secrets("s3cret key", all), "s3cret key")
+}
+
+test "whatever is printed, in whatever pieces, no secret comes out and nothing else is lost" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let value = "Zq${t.ascii(12)}7~"
+        let all = [secret(value)]
+        let whole = std.bytes.Bytes.new()
+        for _ in 0..t.pick(30) {
+            match t.pick(4) {
+                0 => whole.push_str(value)
+                1 => whole.push_str(std.enc.base64_str("${"x".repeat(t.pick(3))}$value", .Standard))
+                2 => whole.push_str("line ".repeat(t.pick(900)))
+                _ => whole.push_bytes(t.bytes(60))
+            }
+        }
+        let capture = Capture.new([secret(value)])
+        let raw = whole.view_of()
+        let at: u64 = 0
+        while at < raw.len() {
+            let next = std.num.min<u64>(raw.len(), at + 1 + t.pick(5_000))
+            capture.push(raw[at..next])
+            at = next
+        }
+        let text = capture.text()
+        // What was no UTF-8 takes up to three times the room.
+        let clean = secret_in(text, all) is .None && text.len() <= (MAX_HEAD + MAX_TAIL) * 3 + 100
+        clean && (raw.len() > MAX_HEAD + MAX_TAIL || text == without_secrets(std.text.from_utf8_lossy(raw), all) || secret_in(std.text.from_utf8_lossy(raw), all).is_some())
+    }
+}
+
+test "of a long text the beginning and the end are kept, however long it is" {
+    for lines in [1_400u64, 3_000, 200_000] {
+        let capture = Capture.new([])
+        for i in 0..lines { capture.push("line $i\n") }
+        let text = capture.text()
+        std.test.assert_eq("$lines", text.starts_with("line 0\n") && text.ends_with("line ${lines - 1}\n") && text.contains(" left out]\n") && text.len() < 8_100, true)
+    }
+}
