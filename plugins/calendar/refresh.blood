@@ -77,7 +77,7 @@ pub fn refresh(ctx: sdk.Context, settings: Settings, age: i64, seconds: u64) nee
 }
 
 /// Gets a calendar nobody has seen yet, and adds it. Fails when it is not one.
-pub fn add_calendar(ctx: sdk.Context, name: str, link: str) -> Book needs { Host } fails { Wrong } {
+pub fn add_calendar(ctx: sdk.Context, name: str, link: str, zone: Zone) -> Book needs { Host } fails { Wrong } {
     let .Some(lock) = try_lock(ctx, "add")? else { fail wrong("another calendar is being added right now. Try again in a minute") }
     defer lock.release()
     // The number is taken before the server is asked, so that no other calendar can get what a copy of
@@ -102,7 +102,7 @@ pub fn add_calendar(ctx: sdk.Context, name: str, link: str) -> Book needs { Host
         s.calendars.push(Source { id, name: name.clone(), link: link.clone() })
     }?
     save_copy(ctx, id, (Notes {}).after(answer, now), true)?
-    open_book(ctx, Source { id, name: name.clone(), link: "" }, find_zone(ctx)?)? ?? fail wrong("the copy of $name is gone")
+    open_book(ctx, Source { id, name: name.clone(), link: "" }, zone)? ?? fail wrong("the copy of $name is gone")
 }
 
 /// Nothing when there is no copy that can be read.

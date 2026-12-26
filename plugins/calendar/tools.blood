@@ -221,8 +221,9 @@ pub fn run_command(ctx: sdk.Context, text: str, testing: bool) -> str needs { Ho
 }
 
 priv fn added(ctx: sdk.Context, name: str, link: str) -> str needs { Host } fails { Wrong } {
-    let book = add_calendar(ctx, name, link)?
+    // First, because a setting that is wrong would otherwise be said after the calendar is in.
     let zone = find_zone(ctx)?
+    let book = add_calendar(ctx, name, link, zone)?
     let events = book.calendar.events.len()
     let now = now_seconds()
     let warning = copy_warning(name, Notes { good_at: now }, .Some(move book), zone, now)

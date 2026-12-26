@@ -139,3 +139,14 @@ test "a calendar that is not one leaves nothing, and what others left goes" {
         assert std.sys.Fs.exists(copy_path(context(), kept, "ics")?)? && load_settings(context())?.calendars.len() == 1
     }
 }
+
+test "a time zone that is wrong is said before a calendar is added" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+        at_now()?
+        let ctx = sdk.Context.for_test(r#"{"timezone":"Nowhere/City"}"#)
+        let before = load_settings(ctx)?.next_id
+        let said = try { run_command(ctx, "add home https://example.com/SECRET", false)? } catch { e => "ERROR ${e.message}" }
+        assert said.starts_with("ERROR ") && said.contains("time zone") && !said.contains("could not add")
+        assert load_settings(ctx)?.next_id == before
+    }
+}
