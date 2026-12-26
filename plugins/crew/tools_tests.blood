@@ -443,3 +443,9 @@ test "expired unseen cards expire on see, non-run cards leave no run lock, delet
         }
     }
 }
+
+test "a joiner that hides between letters is refused, and one inside an emoji is not" {
+    assert (try read_command("echo a\u{200d}b")).is_err()
+    assert (try read_command("\u{200d}echo")).is_err()
+    assert (try read_command("echo 👩\u{200d}💻")).is_ok()
+}

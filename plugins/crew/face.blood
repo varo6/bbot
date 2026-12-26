@@ -3,6 +3,11 @@ namespace crew
 
 /// bbot takes 3,000 bytes in a text with buttons or a replacement, leaving room for verdict and rule notices.
 priv const MAX_FACE: u64 = 2_400
+/// The most bytes of each part on a card, with what Markdown needs to show its signs.
+priv const MAX_SHOWN_LINE: u64 = 240
+priv const MAX_SHOWN_FOLDER: u64 = 340
+priv const MAX_SHOWN_SECRETS: u64 = 260
+pub const MAX_SHOWN_RULE: u64 = 200
 /// Files that are named on a card. All of them are checked.
 priv const NAMED_FILES: u64 = 4
 
@@ -23,11 +28,21 @@ priv fn files_line(files: [FileMark]) -> str {
     std.text.join(named, ", ")
 }
 
+/// What a card could not show whole. The owner must not say yes to something that is cut off.
+pub fn Command.find_cut(c: Command) -> Option<str> {
+    let parts: [(str, str, u64); 5] = [
+        ("what", c.what.clone(), MAX_SHOWN_LINE), ("reaches", c.reaches.clone(), MAX_SHOWN_LINE), ("folder", c.folder.clone(), MAX_SHOWN_FOLDER)
+        ("secrets", std.text.join(c.secrets, ", "), MAX_SHOWN_SECRETS), ("rule", c.rule.clone(), MAX_SHOWN_RULE)
+    ]
+    for (name, text, most) in parts { if plain(text).len() > most { return .Some(name.clone()) } }
+    .None
+}
+
 /// All but the command itself.
 priv fn describe(o: Offer, c: Command) -> str {
-    let out = "${icon_of(c.kind)} **${plain_clip(one_line(o.who), 80)}** wants to: ${plain_clip(c.what, 240)}\n\n**Reaches:** ${plain_clip(c.reaches, 240)}\n**Can be undone:** ${if c.can_undo { "yes" } else { "no" }}\n**Folder:** ${plain_clip(c.folder, 340)}"
+    let out = "${icon_of(c.kind)} **${plain_clip(one_line(o.who), 80)}** wants to: ${plain_clip(c.what, MAX_SHOWN_LINE)}\n\n**Reaches:** ${plain_clip(c.reaches, MAX_SHOWN_LINE)}\n**Can be undone:** ${if c.can_undo { "yes" } else { "no" }}\n**Folder:** ${plain_clip(c.folder, MAX_SHOWN_FOLDER)}"
     if !c.files.is_empty() { out.push("\n**Files:** ${files_line(c.files)}") }
-    if !c.secrets.is_empty() { out.push("\n**Gets the secrets:** ${plain_clip(std.text.join(c.secrets, ", "), 260)}") }
+    if !c.secrets.is_empty() { out.push("\n**Gets the secrets:** ${plain_clip(std.text.join(c.secrets, ", "), MAX_SHOWN_SECRETS)}") }
     out
 }
 
@@ -46,14 +61,14 @@ pub fn Card.face(card: Card) -> str {
             let whole = "\n${fenced(c.text)}"
             let after = if lines > 1 { "\n$size" } else { "" }
             if find_disguise("${c.text} ${c.reaches} ${c.folder}") is .Some(why) { after.push("\n⚠️ **Look twice:** $why.") }
-            if !c.rule.is_empty() { after.push("\n**Always allow** also saves this rule${if everybody { " for the whole crew" } else { "" }}: “${plain_clip(c.rule, 200)}”") }
+            if !c.rule.is_empty() { after.push("\n**Always allow** also saves this rule${if everybody { " for the whole crew" } else { "" }}: “${plain_clip(c.rule, MAX_SHOWN_RULE)}”") }
             if o.ends != 0 { after.push("\nYou did not ask for this just now, so it ends after 30 minutes.") }
             if out.len() + whole.len() + after.len() <= MAX_FACE { return "$out$whole$after" }
             let where = if card.shown { "It is the file above" } else { "**Show the command** sends it as a file, and then you can decide" }
             "$out\n**Command:** too long to show here ($size). $where.${after[if lines > 1 { size.len() + 1 } else { 0 }..]}"
         }
-        .Allow { rule } => "🔁 A new rule for **${plain_clip(one_line(o.whose()), 80)}**? From now on this would need no yes from you:\n\n“${plain_clip(rule, 240)}”"
-        .Drop { rule, .. } => "🔁 Delete this rule for **${plain_clip(one_line(o.whose()), 80)}**? It is one that asks you first:\n\n“${plain_clip(rule, 240)}”"
+        .Allow { rule } => "🔁 A new rule for **${plain_clip(one_line(o.whose()), 80)}**? From now on this would need no yes from you:\n\n“${plain(rule)}”"
+        .Drop { rule, .. } => "🔁 Delete this rule for **${plain_clip(one_line(o.whose()), 80)}**? It is one that asks you first:\n\n“${plain(rule)}”"
         .Erase { name, .. } => "🗑 Delete for good all that **${plain_clip(one_line(name), 80)}** knows? It cannot be undone."
     }
 }

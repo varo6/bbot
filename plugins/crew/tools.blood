@@ -398,7 +398,11 @@ priv fn read_command(raw: str) -> str fails { Wrong } {
     let text = raw.trim()
     if text.is_empty() { fail wrong("nothing was done: there is no command") }
     if text.len() > MAX_COMMAND { fail wrong("nothing was done: the command has ${text.len()} bytes, and $MAX_COMMAND are the most. Write a script, and name it in the command") }
+    let after_plain = true
     for c in text.chars() {
+        // A joiner belongs between the parts of an emoji, and hides between letters.
+        if c == 0x200D && after_plain { fail wrong("nothing was done: the command has a sign in it that the owner could not see. Write it without") }
+        after_plain = c < 0x80
         if is_unseen(c) && c != '\n' && c != '\t' { fail wrong("nothing was done: the command has a sign in it that the owner could not see. Write it without") }
     }
     text
@@ -442,6 +446,7 @@ priv fn propose(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } 
         let now = desk.now
         let at = desk.index_at(channel)
         let command = Command { text: text.clone(), folder: folder.clone(), what: what.clone(), reaches: reaches.clone(), can_undo, kind: kind.clone(), rule: rule.clone(), secrets: secrets.clone(), files: files.clone() }
+        if command.find_cut() is .Some(part) { fail wrong("nothing was done: `$part` is too long to show the owner all of it. Say it shorter") }
         for i in 0..desk.cards.len() {
             let c = desk.cards[i].clone()
             let .Run { command: old } = c.offer.deed.clone() else { continue }

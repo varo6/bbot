@@ -87,6 +87,9 @@ test "worst-case escaped cards and their replacements always fit in bbot's 3000-
     assert k.epitaph().len() <= 3_000
     assert ("$about_rule${k.epitaph()}").len() <= 3_000
 
+    assert c.find_cut() is .Some(part) && part == "what"
+    assert command("echo hi", "a".repeat(160)).find_cut() is .None && command("echo hi", "_".repeat(160)).find_cut() is .Some(_)
+
     // Even when a long command fits inline on the card, adding Always allow + verdict stays <= 3000 bytes.
     let mid = command("echo ${"a".repeat(2_000)}", "Allow sending monthly invoices to Ana from the invoices folder")
     let mk = card(mid, 5)
