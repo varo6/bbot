@@ -13,12 +13,28 @@ priv const NAMES: [str; 8] = ["VERDICT", "WHY", "SCRIPT", "FIX", "TITLE", "REVIE
 @derive(Eq, Show)
 priv struct Field { pub name: str, pub value: str }
 
+/// `text` without `mark` at both its ends, if the two belong together.
+priv fn unwrapped(text: str, mark: str) -> str {
+    let rest = std.text.strip_prefix(text, mark) catch { NotFound => return text.clone() }
+    let inner = std.text.strip_suffix(rest, mark) catch { NotFound => return text.clone() }
+    if inner.is_empty() || inner.contains(mark) { text.clone() } else { inner.trim().clone() }
+}
+
 priv fn field_of(line: str) -> Option<Field> {
-    let bare = line.trim().trim_matches("*`#").trim().clone()
-    let parts = std.text.split_once(bare, ":") catch { NotFound => return .None }
-    let name = parts.before.trim().trim_matches("*`").clone()
+    let parts = std.text.split_once(line, ":") catch { NotFound => return .None }
+    let head = parts.before.trim().trim_matches("#").trim().clone()
+    let name = head.trim_matches("*`").trim().clone()
     if !NAMES.any({ n => n == name }) { return .None }
-    .Some(Field { name, value: parts.after.trim().trim_matches("*`").trim().clone() })
+    let value = parts.after.trim().clone()
+    // A mark that opens before the name may close behind the colon or at the end of the line. Any
+    // other mark is of the value, such as the one of a name in code at its beginning.
+    for mark in ["**", "`"] {
+        if !head.starts_with(mark) || head.ends_with(mark) { continue }
+        value = (try std.text.strip_prefix(value, mark)).ok() ?? (try std.text.strip_suffix(value, mark)).ok() ?? value
+        value = value.trim().clone()
+    }
+    for mark in ["**", "`"] { value = unwrapped(value, mark) }
+    .Some(Field { name, value })
 }
 
 /// The fields of an answer. What follows a line belongs to it until the next one.

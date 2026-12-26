@@ -10,6 +10,14 @@ test "a triage needs one verdict and a reason" {
     assert read_triage("> VERDICT: bug\nVERDICT: wish\nWHY: they ask for more") == .Some(Triage { kind: .Wish, why: "they ask for more" })
 }
 
+test "the marks around a line go, and those of its text stay" {
+    for line in ["WHY: `a()` calls `b()`", "**WHY:** `a()` calls `b()`", "**WHY**: `a()` calls `b()`", "**WHY: `a()` calls `b()`**", "## WHY: **`a()` calls `b()`**", "`WHY`: `a()` calls `b()`"] {
+        std.test.assert_eq(line, (read_triage("VERDICT: bug\n$line") ?? Triage { kind: .None, why: "" }).why, "`a()` calls `b()`")
+    }
+    for line in ["VERDICT: `bug`", "`VERDICT: bug`", "**VERDICT:** **bug**", "### VERDICT: bug."] { assert read_triage("$line\nWHY: x") == .Some(Triage { kind: .Bug, why: "x" }) }
+    assert read_found_checks("`CHECK: npm test`\nCHECK: echo `date`\nCHECK: `echo a`; `echo b`") == .Some(["npm test", "echo `date`", "`echo a`; `echo b`"])
+}
+
 test "the other answers" {
     assert read_script("SCRIPT: ready") == .Some(.Yes) && read_script("SCRIPT: impossible\nWHY: needs a phone") == .Some(.No { why: "needs a phone" }) && read_script("ready") is .None
     assert read_fix("FIX: done\nTITLE: fix: add adds\nWHY: it took away") == .Some(.Done { title: "fix: add adds", why: "it took away" })
