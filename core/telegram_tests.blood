@@ -265,8 +265,4 @@ test "topic API decoders, builders, icon lookup and ThreadNotFound errors" {
     let dt_v = std.json.Value.parse(build_delete_topic(42i64, 10i64))?
     assert dt_v.get_view("message_thread_id") is .Some(v) && v.as_i64() == .Some(10i64)
 
-    let pin_v = std.json.Value.parse(build_pin_message(42i64, 55i64))?
-    assert pin_v.get_view("message_id") is .Some(v) && v.as_i64() == .Some(55i64)
-    assert pin_v.get_view("disable_notification") is .Some(v) && v.as_bool() == .Some(true)
-
 }

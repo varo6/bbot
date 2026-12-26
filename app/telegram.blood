@@ -410,14 +410,6 @@ pub fn Bot.delete_topic(b: Bot, chat_id: i64, thread_id: i64) needs { http.Clien
     b.tell("deleteForumTopic", core.build_delete_topic(chat_id, thread_id))?
 }
 
-pub fn Bot.pin(b: Bot, chat_id: i64, message_id: i64) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
-    b.tell("pinChatMessage", core.build_pin_message(chat_id, message_id))?
-}
-
-pub fn Bot.unpin(b: Bot, chat_id: i64, message_id: i64) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
-    b.tell("unpinChatMessage", core.build_pin_message(chat_id, message_id))?
-}
-
 /// Downloads a Telegram file by `file_id` to `dest_path`, bounded at Telegram's 20 MiB limit.
 /// Returns the number of bytes written.
 pub fn Bot.download(b: Bot, file_id: str, dest_path: str) -> u64

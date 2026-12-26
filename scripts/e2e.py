@@ -123,7 +123,7 @@ class World:
         self.topics = {}  # thread_id -> {name, icon_color, icon_custom_emoji_id}
         self.msg_threads = {}  # message_id -> thread_id (or None)
         self.updates, self.said, self.said_items, self.deleted, self.files = [], [], [], [], {}
-        self.photos, self.pinned, self.unpinned = [], [], []
+        self.photos = []
         self.calls = []
         # Is asked before every call to Telegram, with its method and how many of them there were. It can
         # return (code, description, seconds to wait) to refuse it, or do harm of its own.
@@ -300,12 +300,6 @@ def serve(world):
                         })
                         world.seen.notify_all()
                         result = {"message_id": mid}
-                    case "pinChatMessage":
-                        world.pinned.append(int(data["message_id"]))
-                        world.seen.notify_all()
-                    case "unpinChatMessage":
-                        world.unpinned.append(int(data["message_id"]))
-                        world.seen.notify_all()
                     case "deleteMessage":
                         world.deleted.append(data["message_id"])
             self.answer(json.dumps({"ok": True, "result": result}).encode())
@@ -616,12 +610,12 @@ def main():
         else:
             daemon = subprocess.Popen([str(home / "bin/bbot"), "run"], env=env, stderr=open(home / "bbot.log", "w"))
 
-        # 1. First start enables topics and creates 🩸 BBOT with red icon color and pinned picture.
+        # 1. First start enables topics and creates 🩸 BBOT with red icon color and its picture.
         bbot_tid = until("first start creates BBOT topic", lambda: (world.named("BBOT") or [0])[0])
         assert world.settings == {"has_topics_enabled": True, "has_topic_sidebar": True, "allows_users_to_create_topics": False}, world.settings
         assert world.topics[bbot_tid]["name"] == "🩸 BBOT"
         assert world.topics[bbot_tid]["icon_color"] == 16478047
-        until("its picture is pinned", lambda: any(p["thread_id"] == bbot_tid and p["message_id"] in world.pinned for p in world.photos))
+        until("its picture is there", lambda: any(p["thread_id"] == bbot_tid for p in world.photos))
 
         until("a new bbot offers to recommend plugins in BBOT", lambda: any(i["thread_id"] == bbot_tid and "recommend a few" in i["text"] for i in world.said_items))
         ask(world, "recommend", "Good ones to start with", button=True, thread_id=bbot_tid, expect_thread=bbot_tid)
@@ -634,16 +628,15 @@ def main():
         ask(world, "CHANNELS_MULTI:\nnew Mail --icon 💬 --purpose 'Handle email' --picture work\nsend Mail 'Mail is ready'", "is ready", thread_id=bbot_tid)
         mail_tid = until("Mail topic created", lambda: (world.named("Mail") or [0])[0])
         assert world.topics[mail_tid]["icon_custom_emoji_id"] == "53201"
-        until("Mail received stock picture URL and pinned it", lambda: any(p["thread_id"] == mail_tid and p["photo"] == "https://bbot.ptylabs.dev/channels/work.webp" and p["message_id"] in world.pinned for p in world.photos))
+        until("Mail received stock picture URL", lambda: any(p["thread_id"] == mail_tid and p["photo"] == "https://bbot.ptylabs.dev/channels/work.webp" for p in world.photos))
         until("Mail received same-turn send", lambda: any(i["thread_id"] == mail_tid and "Mail is ready" in i["text"] for i in world.said_items))
         ask(world, "inbox", "you said inbox, default, s2", thread_id=mail_tid, expect_thread=mail_tid)
 
-        # Update Mail picture to a local WebP file -> old pinned message is unpinned and new one is pinned.
+        # Update Mail picture to a local WebP file, which is shown in it.
         local_pic = root / "custom.webp"
         local_pic.write_bytes(Path("core/assets/general.webp").read_bytes())
-        old_mail_pin = [p["message_id"] for p in world.photos if p["thread_id"] == mail_tid][0]
         ask(world, f"CHANNEL picture Mail {shlex.quote(str(local_pic))}", "has its new picture", thread_id=bbot_tid)
-        until("old picture unpinned and new pinned", lambda: old_mail_pin in world.unpinned and any(p["thread_id"] == mail_tid and p["message_id"] != old_mail_pin and p["message_id"] in world.pinned for p in world.photos))
+        until("Mail shows the new picture", lambda: sum(p["thread_id"] == mail_tid for p in world.photos) == 2)
 
         # Read Mail history from BBOT.
         ask(world, "CHANNEL read Mail --last 5", "Mail is ready", thread_id=bbot_tid)
@@ -665,7 +658,7 @@ def main():
         until("remind channel offer shown", lambda: any("ch:own:remind" in json.dumps(i["reply_markup"] or {}) for i in world.said_items))
         ask(world, "ch:own:remind", "is ready", button=True, thread_id=bbot_tid)
         rem_tid = until("Reminders channel created with plugin channel.webp", lambda: (world.named("Reminders") or [0])[0])
-        until("Reminders picture pinned", lambda: any(p["thread_id"] == rem_tid and isinstance(p["photo"], dict) and p["message_id"] in world.pinned for p in world.photos))
+        until("Reminders shows its picture", lambda: any(p["thread_id"] == rem_tid and isinstance(p["photo"], dict) for p in world.photos))
         # A plugin running `bbot send` (with BBOT_PLUGIN=remind) is routed to Reminders without any change in the plugin!
         subprocess.run([str(home / "bin/bbot"), "send", "Drink water"], env={**env, "BBOT_PLUGIN": "remind"}, check=True)
         until("plugin notice routed to Reminders channel", lambda: any(i["thread_id"] == rem_tid and "Drink water" in i["text"] for i in world.said_items))
@@ -685,7 +678,7 @@ def main():
             world.files["latest"] = json.dumps({"tag_name": "v9.9.9", "body": "Shiny update.", "assets": release}).encode()
             daemon = subprocess.Popen([str(home / "bin/bbot"), "run"], env=env, stderr=open(home / "bbot.log", "a"))
             upd_tid = until("UPDATES channel created lazily on new release", lambda: (world.named("UPDATES") or [0])[0])
-            until("UPDATES picture pinned", lambda: any(p["thread_id"] == upd_tid and p["message_id"] in world.pinned for p in world.photos))
+            until("UPDATES shows its picture", lambda: any(p["thread_id"] == upd_tid for p in world.photos))
             until("UPDATES notice has Update, Later and Skip buttons", lambda: any(
                 i["thread_id"] == upd_tid and "v9.9.9" in i["text"] and "later" in json.dumps(i["reply_markup"] or {}) and "skip" in json.dumps(i["reply_markup"] or {})
                 for i in world.said_items

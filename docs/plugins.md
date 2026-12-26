@@ -11,7 +11,7 @@ bbot runs one process per event, writes one JSON object to stdin, reads one JSON
   - `BBOT_PLUGIN_CONFIG` — path to `$BBOT_HOME/plugins/<name>/config.json` (mode `0600`, JSON object of string values; may not exist until a key is set).
   - `BBOT_PLUGIN_DATA` — path to `$BBOT_HOME/plugins/<name>/data/` (persists across upgrades and rollbacks).
   - `BBOT_BIN` — path to the `bbot` binary.
-- **Channel picture:** a plugin that suggests a channel may have a `channel.webp` beside `plugin.json`. The channel opens with it, pinned, and with the first line of the purpose under it.
+- **Channel picture:** a plugin that suggests a channel may have a `channel.webp` beside `plugin.json`. The channel opens with it, and with the first line of the purpose under it.
 - **Note for the agents:** what a plugin writes to `prompt.md` in its data folder is added to the instructions of every conversation, up to 1,200 bytes. It costs tokens in all of them, so keep it for what must always count, and never put text from outside in it.
 - **Limits:** 60 seconds per invocation, 1 MiB maximum stdout reply. On timeout, oversized reply, or exit, bbot kills the entire process group. The reply counts when the program exits, so a child left in the background does not delay it, but does not survive either.
 - **Systems:** bbot runs on Linux and macOS. A plugin that cannot work on one of them, or lacks a program it needs, says so in its answer to `check`, and is then not installed.

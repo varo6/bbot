@@ -234,7 +234,7 @@ pub fn Daemon.on_made(mut d: Daemon, q: Queues, before: core.Channel, result: Re
             d.step_channels(.Made { id, thread })
             let c = d.desk.find(id) ?? return
             if c.name != before.name || c.icon != before.icon { d.outbox.push(.Edit { channel: c.clone(), at: .None }) }
-            d.show_picture(c, .None)
+            d.outbox.push(.Picture { channel: c.clone(), at: .None })
             if before.tries > 1 { d.say(d.place_of(.Some(c.clone())), "I was interrupted while I made this channel. If you see a second ${c.bold()}, write in it and I can remove it.") }
             return d.take_up_waiting(q, id)
         }
@@ -278,23 +278,6 @@ priv fn Daemon.give_up_waiting(mut d: Daemon, q: Queues) needs { std.sys.Clock, 
 }
 
 priv fn plugins_line(c: core.Channel) -> str { if c.plugins.is_empty() { "" } else { " What ${std.text.join(c.plugins, " and ")} has to say comes there." } }
-
-priv fn Daemon.show_picture(mut d: Daemon, channel: core.Channel, at: Option<Place>) {
-    d.calls += 1
-    d.outbox.push(.Picture { channel: channel.clone(), at })
-}
-
-pub fn Daemon.on_pictured(mut d: Daemon, channel: core.Channel, result: Result<i64, Failure>, at: Option<Place>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    d.calls -= 1
-    match result {
-        .Ok(message) => {
-            for c in mut d.desk.channels { if c.id == channel.id && c.thread == channel.thread { c.pinned = message } }
-            let _ = d.save_channels()
-            if at is .Some(place) { d.say(place, "${channel.bold()} has its new picture.") }
-        }
-        .Err(e) => if at is .Some(place) { d.say(place, "⚠️ That picture did not work for ${channel.bold()}: ${e.message}") }
-    }
-}
 
 pub fn Daemon.on_no_icon(mut d: Daemon, channel: core.Channel, at: Option<Place>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     for c in mut d.desk.channels { if c.id == channel.id && c.icon == channel.icon { c.icon = "" } }
@@ -443,7 +426,7 @@ pub fn Daemon.do_channel_ask(mut d: Daemon, q: Queues, chat: u64, ask: core.Chan
         }
         "rename" => if c.thread != 0 { d.outbox.push(.Edit { channel: c, at: .None }) }
         "icon" => if c.thread != 0 { d.outbox.push(.Edit { channel: c, at: .Some(at) }) }
-        "picture" => if c.thread != 0 { d.show_picture(c, .Some(at)) }
+        "picture" => if c.thread != 0 { d.outbox.push(.Picture { channel: c, at: .Some(at) }) }
         "delete" => d.confirm_delete(at, c)
         "send" => d.tell(c.id, Note { at, text: ask.text.clone() })
         "ask" => {

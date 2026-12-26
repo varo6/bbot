@@ -853,18 +853,6 @@ pub fn build_delete_topic(chat_id: i64, thread_id: i64) -> str {
     w.finish()
 }
 
-/// Builds the JSON request body for `pinChatMessage`, without a sound, and for `unpinChatMessage`,
-/// which has no such field and ignores it.
-pub fn build_pin_message(chat_id: i64, message_id: i64) -> str {
-    let w: std.json.Writer = std.json.Writer.new()
-    w.object { mut w =>
-        w.field_i64("chat_id", chat_id)
-        w.field_i64("message_id", message_id)
-        w.field_bool("disable_notification", true)
-    }
-    w.finish()
-}
-
 /// Builds the JSON request body for `sendPhoto` with an address that Telegram fetches by itself.
 pub fn build_send_photo(chat_id: i64, thread_id: i64, url: str, caption_html: str) -> str {
     let w: std.json.Writer = std.json.Writer.new()

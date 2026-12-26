@@ -28,8 +28,9 @@ priv enum Post {
     /// Shows or hides topics. `at` is where the owner asked for it.
     Topics { on: bool, at: Option<Place> }
     Make { channel: core.Channel }
-    /// Puts the picture of a channel at the top of it, for the one there may be. `at` is where the owner
-    /// asked for it, or nothing if the channel has just been made.
+    /// Shows the picture of a channel in it. It is not pinned: in a private chat Telegram shows what is
+    /// pinned in one topic in all of them. `at` is where the owner asked for it, or nothing if the channel
+    /// has just been made.
     Picture { channel: core.Channel, at: Option<Place> }
     /// Gives a topic the name and the icon of its channel. `at` is where the owner asked for the icon.
     Edit { channel: core.Channel, at: Option<Place> }
@@ -65,18 +66,14 @@ priv fn send_posts(bot: Bot, owner: i64, posts: std.sync.Channel<Post>, turns: s
             }
             .Picture { channel, at } => {
                 let place = Place { chat: owner, thread: .Some(channel.thread) }
-                let result: Result<i64, Failure> = try {
-                    let id = send_picture(bot, owner, channel)?
-                    // Quietly, and it does not matter much: the picture is there anyway.
-                    if (try bot.pin(owner, id)) is .Err(e) { log("could not pin a picture: ${e.describe()}") }
-                    if channel.pinned != 0 && (try bot.unpin(owner, channel.pinned)) is .Err(e) { log("could not unpin a picture: ${e.describe()}") }
-                    .Ok(id)
-                } catch { e => .Err(e) }
-                if result is .Err(e) && at is .None {
+                let sent: Result<(), Failure> = try send_picture(bot, owner, channel)
+                if at is .Some(to) {
+                    let text = match move sent { .Ok(_) => "${channel.bold()} has its new picture.", .Err(e) => "⚠️ That picture did not work for ${channel.bold()}: ${e.message}" }
+                    send_note(bot, Note { at: to, text }, events)
+                } else if move sent is .Err(e) {
                     if !e.message.is_empty() { log("${channel.name} has no picture: ${e.message}") }
                     send_note(bot, Note { at: place, text: core.literal(channel.opening()) }, events)
                 }
-                let _ = events.send(.Pictured { channel, result, at })
             }
             .Edit { channel, at } => {
                 let icon = find_icon(bot, mut icons, channel, at, events)
@@ -121,9 +118,8 @@ priv fn find_icon(bot: Bot, mut known: Vec<core.TopicIconSticker>, channel: core
     found ?? ""
 }
 
-/// Sends the picture of a channel and returns the number of the message. The failure has no text if
-/// there is no picture.
-priv fn send_picture(bot: Bot, owner: i64, channel: core.Channel) -> i64
+/// Sends the picture of a channel. The failure has no text if there is no picture.
+priv fn send_picture(bot: Bot, owner: i64, channel: core.Channel)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
     fails { Failure }
 {
@@ -139,5 +135,5 @@ priv fn send_picture(bot: Bot, owner: i64, channel: core.Channel) -> i64
             try deliver_once() { try bot.send_photo(owner, channel.thread, image.view_of(), caption) }
         }
     }
-    match move sent { .Ok(id) => id, .Err(e) => fail Failure { message: e.describe() } }
+    if move sent is .Err(e) { fail Failure { message: e.describe() } }
 }

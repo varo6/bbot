@@ -52,8 +52,6 @@ priv enum Event {
     Topics { on: bool, at: Option<Place>, error: Option<core.TelegramError> }
     /// `channel` is as it was when its topic was asked for.
     Made { channel: core.Channel, result: Result<i64, core.TelegramError> }
-    /// The picture of a channel was sent, or not.
-    Pictured { channel: core.Channel, result: Result<i64, Failure>, at: Option<Place> }
     /// Telegram does not have the icon of a channel.
     NoIcon { channel: core.Channel, at: Option<Place> }
     /// Telegram refused a message for a topic.
@@ -720,7 +718,6 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
             d.on_made(q, channel, result)
             d.greet()
         }
-        .Pictured { channel, result, at } => d.on_pictured(channel, result, at)
         .NoIcon { channel, at } => d.on_no_icon(channel, at)
         .Returned { note, gone } => d.on_returned(note, gone)
         .Stop => d.stop = true

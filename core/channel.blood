@@ -45,8 +45,6 @@ pub struct Channel {
     pub purpose: str = ""
     /// A word of [STOCK_PICTURES], a file, or empty.
     pub picture: str = ""
-    /// The message with the picture, to unpin it when another one comes.
-    pub pinned: i64 = 0
     pub plugins: Vec<str> = []
 }
 
@@ -246,7 +244,6 @@ pub fn ChannelDesk.step(mut d: ChannelDesk, input: ChannelInput) -> Vec<ChannelE
             // A burst of messages finds the same topic gone.
             if d.channels[i].id != id || d.channels[i].thread != thread { continue }
             d.channels[i].thread = 0
-            d.channels[i].pinned = 0
             out.push(.Save)
             d.make(i, mut out)
         }

@@ -54,13 +54,17 @@ test "an icon that Telegram does not have does not keep a channel from being mad
     }
 }
 
-test "a picture is pinned for the old one, and a channel without it opens with a line" {
-    let ok = stub_ok_json(200, OK)
+test "a channel opens with its picture, or with a line" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
-        let old = core.Channel { pinned: 5, ..mail("", "work") }
-        let (methods, heard) = sent_with([.Picture { channel: old, at: .None }], [stub_ok_json(200, SENT), ok.clone(), ok.clone()])
-        assert methods == "sendPhoto pinChatMessage unpinChatMessage "
-        assert heard.len() == 1 && heard[0] is .Pictured { result: .Ok(7), .. }
+        let (methods, _) = sent_with([.Picture { channel: mail("", "work"), at: .None }], [stub_ok_json(200, SENT)])
+        assert methods == "sendPhoto "
+    }
+    // The owner hears where they asked for it whether it worked.
+    for (reply, said) in [(stub_ok_json(200, SENT), "has its new picture"), (stub_ok_json(400, REFUSED), "did not work")] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+            let (methods, _) = sent_with([.Picture { channel: mail("", "work"), at: .Some(Place { chat: 42, thread: .Some(9) }) }], [reply.clone(), stub_ok_json(200, SENT)])
+            assert methods == "sendPhoto sendMessage " && calls().1.contains(said) && calls().1.contains("\"message_thread_id\":9")
+        }
     }
     for picture in ["work", "/nowhere/x.webp", ""] {
         provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
@@ -74,8 +78,8 @@ test "a picture is pinned for the old one, and a channel without it opens with a
     // The two of bbot come with it, and need no file.
     for kind in ["general", "updates"] {
         provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
-            let (methods, _) = sent_with([.Picture { channel: core.Channel { id: 1, kind: kind.clone(), name: "x", thread: 10 }, at: .None }], [stub_ok_json(200, SENT), ok.clone()])
-            assert methods == "sendPhoto pinChatMessage "
+            let (methods, _) = sent_with([.Picture { channel: core.Channel { id: 1, kind: kind.clone(), name: "x", thread: 10 }, at: .None }], [stub_ok_json(200, SENT)])
+            assert methods == "sendPhoto "
         }
     }
 }
