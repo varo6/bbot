@@ -70,8 +70,8 @@ priv fn redact_error(move err: core.TelegramError, token: str) -> core.TelegramE
             .Api { code, description: core.redact_token(description, token) }
         .Decode { detail } =>
             .Decode { detail: core.redact_token(detail, token) }
-        .Transport { detail, retryable } =>
-            .Transport { detail: core.redact_token(detail, token), retryable }
+        .Transport { detail, retryable, unsent } =>
+            .Transport { detail: core.redact_token(detail, token), retryable, unsent }
         .FileTooLarge { size, limit } =>
             .FileTooLarge { size, limit }
         .Io { detail } =>
@@ -96,11 +96,11 @@ priv fn map_client_error(err: http.ClientError, token: str) -> core.TelegramErro
             .TooManyRedirects { max } =>
                 .Transport { detail: "too many redirects ($max)", retryable: false }
             .Connect { detail } =>
-                .Transport { detail: core.redact_token("connect: $detail", token), retryable: true }
+                .Transport { detail: core.redact_token("connect: $detail", token), retryable: true, unsent: true }
             .Dns { host, detail } =>
-                .Transport { detail: core.redact_token("dns $host: $detail", token), retryable: true }
+                .Transport { detail: core.redact_token("dns $host: $detail", token), retryable: true, unsent: true }
             .Tls { kind: tls_kind, detail } =>
-                .Transport { detail: core.redact_token("tls $tls_kind: $detail", token), retryable: true }
+                .Transport { detail: core.redact_token("tls $tls_kind: $detail", token), retryable: true, unsent: true }
             .Timeout { phase } =>
                 .Transport { detail: "timed out during $phase", retryable: true }
             .Cancelled =>
@@ -375,126 +375,47 @@ pub fn Bot.delete_message(b: Bot, chat_id: i64, message_id: i64)
     }
 }
 
-/// Configures bot topic settings (`setMySettings`, Bot API 10.5).
-pub fn Bot.set_my_settings(b: Bot, settings: core.BotSettings)
-    needs { http.Client, std.sys.Clock }
-    fails { core.TelegramError }
-{
-    let body: str = core.build_set_my_settings(settings)
-    let raw: Vec<u8> = post_json(b, "setMySettings", body, default_api_timeout(), true)?
-    try {
-        core.decode_ok(raw.view_of())?
-    } catch {
-        err => fail redact_error(move err, b.token)
-    }
+/// Calls a method that only answers whether it worked, and that does no harm twice.
+priv fn Bot.tell(b: Bot, method: str, body: str) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
+    let raw: Vec<u8> = post_json(b, method, body, default_api_timeout(), true)?
+    try { core.decode_ok(raw.view_of())? } catch { err => fail redact_error(move err, b.token) }
 }
 
-/// Fetches the allowed forum topic icon stickers (`getForumTopicIconStickers`).
-pub fn Bot.get_topic_icon_stickers(b: Bot) -> Vec<core.TopicIconSticker>
-    needs { http.Client, std.sys.Clock }
-    fails { core.TelegramError }
-{
-    let req: http.ClientRequest = http.ClientRequest.get(bot_method_url(b, "getForumTopicIconStickers"))
-        .with_timeout(default_api_timeout())
-    let resp: http.ClientResponse = execute_with_retry(b, req, true)?
-    try {
-        core.decode_topic_icon_stickers(resp.body.view_of())?
-    } catch {
-        err => fail redact_error(move err, b.token)
-    }
+/// Shows or hides topics in the private chats of the bot.
+pub fn Bot.set_topics(b: Bot, on: bool) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
+    b.tell("setMySettings", core.build_topic_settings(on))?
 }
 
-/// Creates a forum topic in `chat_id` and returns its `message_thread_id`.
-/// Not safe to retry on transient transport errors to avoid creating duplicate topics.
-pub fn Bot.create_forum_topic(
-    b: Bot,
-    chat_id: i64,
-    name: str,
-    icon_color: Option<i64> = .None,
-    icon_custom_emoji_id: str = "",
-) -> i64
-    needs { http.Client, std.sys.Clock }
-    fails { core.TelegramError }
-{
-    let body: str = core.build_create_forum_topic(chat_id, name, icon_color, icon_custom_emoji_id)
-    let raw: Vec<u8> = post_json(b, "createForumTopic", body, default_api_timeout(), false)?
-    try {
-        core.decode_topic_id(raw.view_of())?
-    } catch {
-        err => fail redact_error(move err, b.token)
-    }
+/// The icons that a topic can have.
+pub fn Bot.topic_icons(b: Bot) -> Vec<core.TopicIconSticker> needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
+    let raw: Vec<u8> = post_json(b, "getForumTopicIconStickers", "{}", default_api_timeout(), true)?
+    try { core.decode_topic_icon_stickers(raw.view_of())? } catch { err => fail redact_error(move err, b.token) }
 }
 
-/// Edits a forum topic's name and/or custom emoji icon.
-pub fn Bot.edit_forum_topic(
-    b: Bot,
-    chat_id: i64,
-    thread_id: i64,
-    name: Option<str> = .None,
-    icon_custom_emoji_id: Option<str> = .None,
-)
+/// Makes a topic and returns its thread. Twice makes two.
+pub fn Bot.create_topic(b: Bot, chat_id: i64, name: str, color: i64, icon_id: str) -> i64
     needs { http.Client, std.sys.Clock }
     fails { core.TelegramError }
 {
-    let body: str = core.build_edit_forum_topic(chat_id, thread_id, name, icon_custom_emoji_id)
-    let attempt: Result<Vec<u8>, core.TelegramError> = try post_json(b, "editForumTopic", body, default_api_timeout(), true)
-    let raw: Vec<u8> = match move attempt {
-        .Ok(bytes) => move bytes
-        .Err(err) => {
-            if err.is_not_modified() { return () }
-            fail move err
-        }
-    }
-    try {
-        core.decode_ok(raw.view_of())?
-    } catch {
-        err => {
-            if err.is_not_modified() { return () }
-            fail redact_error(move err, b.token)
-        }
-    }
+    let raw: Vec<u8> = post_json(b, "createForumTopic", core.build_create_topic(chat_id, name, color, icon_id), default_api_timeout(), false)?
+    try { core.decode_topic_id(raw.view_of())? } catch { err => fail redact_error(move err, b.token) }
 }
 
-/// Deletes a forum topic and all its messages.
-pub fn Bot.delete_forum_topic(b: Bot, chat_id: i64, thread_id: i64)
-    needs { http.Client, std.sys.Clock }
-    fails { core.TelegramError }
-{
-    let body: str = core.build_delete_forum_topic(chat_id, thread_id)
-    let raw: Vec<u8> = post_json(b, "deleteForumTopic", body, default_api_timeout(), true)?
-    try {
-        core.decode_ok(raw.view_of())?
-    } catch {
-        err => fail redact_error(move err, b.token)
-    }
+pub fn Bot.edit_topic(b: Bot, chat_id: i64, thread_id: i64, name: str, icon_id: str) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
+    b.tell("editForumTopic", core.build_edit_topic(chat_id, thread_id, name, icon_id))?
 }
 
-/// Pins a message in `chat_id` (silently by default).
-pub fn Bot.pin_message(b: Bot, chat_id: i64, message_id: i64, disable_notification: bool = true)
-    needs { http.Client, std.sys.Clock }
-    fails { core.TelegramError }
-{
-    let body: str = core.build_pin_chat_message(chat_id, message_id, disable_notification)
-    let raw: Vec<u8> = post_json(b, "pinChatMessage", body, default_api_timeout(), true)?
-    try {
-        core.decode_ok(raw.view_of())?
-    } catch {
-        err => fail redact_error(move err, b.token)
-    }
+/// Deletes a topic with all its messages.
+pub fn Bot.delete_topic(b: Bot, chat_id: i64, thread_id: i64) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
+    b.tell("deleteForumTopic", core.build_delete_topic(chat_id, thread_id))?
 }
 
-/// Unpins a specific message in `chat_id`.
-pub fn Bot.unpin_message(b: Bot, chat_id: i64, message_id: i64)
-    needs { http.Client, std.sys.Clock }
-    fails { core.TelegramError }
-{
-    let body: str = core.build_unpin_chat_message(chat_id, message_id)
-    let raw: Vec<u8> = post_json(b, "unpinChatMessage", body, default_api_timeout(), true)?
-    try {
-        core.decode_ok(raw.view_of())?
-    } catch {
-        err => fail redact_error(move err, b.token)
-    }
+pub fn Bot.pin(b: Bot, chat_id: i64, message_id: i64) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
+    b.tell("pinChatMessage", core.build_pin_message(chat_id, message_id))?
+}
+
+pub fn Bot.unpin(b: Bot, chat_id: i64, message_id: i64) needs { http.Client, std.sys.Clock } fails { core.TelegramError } {
+    b.tell("unpinChatMessage", core.build_pin_message(chat_id, message_id))?
 }
 
 /// Downloads a Telegram file by `file_id` to `dest_path`, bounded at Telegram's 20 MiB limit.
@@ -614,6 +535,7 @@ priv fn build_send_file_multipart(
     }
     let field = match media {
         .Document => "document"
+        .Photo => "photo"
         .Audio { seconds } => {
             push_multipart_field(mut out, boundary, "duration", "$seconds")
             "audio"
@@ -643,6 +565,7 @@ priv fn send_file_once(
     chat_id: i64,
     filename: str,
     file_bytes: [u8],
+    media: core.Media,
     caption: str,
     parse_mode: Option<str>,
     thread_id: Option<i64>,
@@ -651,8 +574,7 @@ priv fn send_file_once(
     fails { core.TelegramError }
 {
     let boundary: str = choose_boundary(file_bytes, caption, filename)
-    let media: core.Media = core.read_media(filename, file_bytes)
-    let method: str = match media { .Document => "sendDocument", .Audio => "sendAudio", .Video => "sendVideo" }
+    let method: str = match media { .Document => "sendDocument", .Photo => "sendPhoto", .Audio => "sendAudio", .Video => "sendVideo" }
     let body: Vec<u8> = build_send_file_multipart(boundary, chat_id, filename, file_bytes, media, caption, parse_mode, thread_id)
     // Big files get the time that a slow line needs, at 200 KB a second.
     let total_ms: u64 = 120_000u64 + file_bytes.len() / 200u64
@@ -696,11 +618,13 @@ pub fn Bot.send_file(
         io_err => fail .Io { detail: core.redact_token("read $path failed: $io_err", b.token) }
     }
     let filename: str = sanitize_filename(path)
+    let media: core.Media = core.read_media(filename, file_bytes.view_of())
     let attempt: Result<Vec<u8>, core.TelegramError> = try send_file_once(
         b,
         chat_id,
         filename,
         file_bytes.view_of(),
+        media,
         caption,
         parse_mode,
         thread_id,
@@ -709,7 +633,7 @@ pub fn Bot.send_file(
         .Ok(bytes) => move bytes
         .Err(err) => {
             if err.is_bad_html() && !caption.is_empty() && parse_mode.is_some() {
-                send_file_once(b, chat_id, filename, file_bytes.view_of(), core.telegram_html_to_plain(caption), .None, thread_id)?
+                send_file_once(b, chat_id, filename, file_bytes.view_of(), media, core.telegram_html_to_plain(caption), .None, thread_id)?
             } else {
                 fail move err
             }
@@ -722,143 +646,21 @@ pub fn Bot.send_file(
     }
 }
 
-priv fn build_send_photo_multipart(
-    boundary: str,
-    chat_id: i64,
-    filename: str,
-    content_type: str,
-    photo_bytes: [u8],
-    caption: str,
-    parse_mode: Option<str>,
-    thread_id: Option<i64>,
-) -> Vec<u8> {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(photo_bytes.len() + 512u64)
-    push_multipart_field(mut out, boundary, "chat_id", "$chat_id")
-    if thread_id is .Some(tid) {
-        push_multipart_field(mut out, boundary, "message_thread_id", "$tid")
-    }
-    if !caption.is_empty() {
-        push_multipart_field(mut out, boundary, "caption", caption)
-        if parse_mode is .Some(mode) && !mode.is_empty() {
-            push_multipart_field(mut out, boundary, "parse_mode", mode)
-        }
-    }
-    out.push_str("--")
-    out.push_str(boundary)
-    out.push_str("\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"")
-    out.push_str(filename)
-    out.push_str("\"\r\nContent-Type: ")
-    out.push_str(content_type)
-    out.push_str("\r\n\r\n")
-    out.push_bytes(photo_bytes)
-    out.push_str("\r\n--")
-    out.push_str(boundary)
-    out.push_str("--\r\n")
-    std.bytes.Bytes.into_vec(move out)
-}
-
-priv fn send_photo_once(
-    b: Bot,
-    chat_id: i64,
-    filename: str,
-    content_type: str,
-    photo_bytes: [u8],
-    caption: str,
-    parse_mode: Option<str>,
-    thread_id: Option<i64>,
-) -> Vec<u8>
+/// Shows an image in a topic. `caption_html` must be valid, as nothing is tried without it.
+pub fn Bot.send_photo(b: Bot, chat_id: i64, thread_id: i64, image: [u8], caption_html: str) -> i64
     needs { http.Client, std.sys.Clock }
     fails { core.TelegramError }
 {
-    let boundary: str = choose_boundary(photo_bytes, caption, filename)
-    let body: Vec<u8> = build_send_photo_multipart(boundary, chat_id, filename, content_type, photo_bytes, caption, parse_mode, thread_id)
-    let req: http.ClientRequest = try {
-        http.ClientRequest.post(bot_method_url(b, "sendPhoto"))
-            .with_header("Content-Type", "multipart/form-data; boundary=$boundary")?
-            .with_bytes_body(move body)
-            .with_timeout(default_api_timeout())
-    } catch {
-        _ => fail .Transport { detail: "invalid multipart Content-Type header", retryable: false }
-    }
-    let resp: http.ClientResponse = execute_with_retry(b, req, false)?
-    resp.body
+    let kind = core.photo_type(image) ?? fail .Io { detail: "it is no image that Telegram can show" }
+    let raw = send_file_once(b, chat_id, "channel.$kind", image, .Photo, caption_html, .Some("HTML"), .Some(thread_id))?
+    try { core.decode_message_id(raw.view_of())? } catch { err => fail redact_error(move err, b.token) }
 }
 
-/// Uploads validated image bytes via `sendPhoto` and returns `message_id`.
-pub fn Bot.send_photo_bytes(
-    b: Bot,
-    chat_id: i64,
-    photo_bytes: [u8],
-    caption: str = "",
-    parse_mode: Option<str> = .Some("HTML"),
-    thread_id: Option<i64> = .None,
-) -> i64
+/// The same with an address, which Telegram fetches by itself.
+pub fn Bot.send_photo_from(b: Bot, chat_id: i64, thread_id: i64, url: str, caption_html: str) -> i64
     needs { http.Client, std.sys.Clock }
     fails { core.TelegramError }
 {
-    if photo_bytes.len() > core.TELEGRAM_MAX_PHOTO_BYTES {
-        fail .FileTooLarge { size: photo_bytes.len(), limit: core.TELEGRAM_MAX_PHOTO_BYTES }
-    }
-    let .Some(kind) = core.detect_photo(photo_bytes) else {
-        fail .Io { detail: "unsupported image format (expected WebP, PNG, JPEG or GIF)" }
-    }
-    let filename = kind.file_name()
-    let content_type = kind.content_type()
-    let attempt: Result<Vec<u8>, core.TelegramError> = try send_photo_once(
-        b,
-        chat_id,
-        filename,
-        content_type,
-        photo_bytes,
-        caption,
-        parse_mode,
-        thread_id,
-    )
-    let raw: Vec<u8> = match move attempt {
-        .Ok(bytes) => move bytes
-        .Err(err) => {
-            if err.is_bad_html() && !caption.is_empty() && parse_mode.is_some() {
-                send_photo_once(b, chat_id, filename, content_type, photo_bytes, core.telegram_html_to_plain(caption), .None, thread_id)?
-            } else {
-                fail move err
-            }
-        }
-    }
-    try {
-        core.decode_message_id(raw.view_of())?
-    } catch {
-        err => fail redact_error(move err, b.token)
-    }
-}
-
-/// Sends a photo by URL via `sendPhoto` (Telegram fetches it itself) and returns `message_id`.
-pub fn Bot.send_photo_url(
-    b: Bot,
-    chat_id: i64,
-    photo_url: str,
-    caption: str = "",
-    parse_mode: Option<str> = .Some("HTML"),
-    thread_id: Option<i64> = .None,
-) -> i64
-    needs { http.Client, std.sys.Clock }
-    fails { core.TelegramError }
-{
-    let body: str = core.build_send_photo_url(chat_id, photo_url, caption, parse_mode, thread_id)
-    let attempt: Result<Vec<u8>, core.TelegramError> = try post_json(b, "sendPhoto", body, default_api_timeout(), false)
-    let raw: Vec<u8> = match move attempt {
-        .Ok(bytes) => move bytes
-        .Err(err) => {
-            if err.is_bad_html() && !caption.is_empty() && parse_mode.is_some() {
-                let plain = core.build_send_photo_url(chat_id, photo_url, core.telegram_html_to_plain(caption), .None, thread_id)
-                post_json(b, "sendPhoto", plain, default_api_timeout(), false)?
-            } else {
-                fail move err
-            }
-        }
-    }
-    try {
-        core.decode_message_id(raw.view_of())?
-    } catch {
-        err => fail redact_error(move err, b.token)
-    }
+    let raw: Vec<u8> = post_json(b, "sendPhoto", core.build_send_photo(chat_id, thread_id, url, caption_html), default_api_timeout(), false)?
+    try { core.decode_message_id(raw.view_of())? } catch { err => fail redact_error(move err, b.token) }
 }

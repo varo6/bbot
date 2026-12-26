@@ -1,0 +1,143 @@
+/// The one task that brings to Telegram what the loop has to say, in order.
+namespace app
+
+/// Something said in a chat.
+priv struct Note {
+    at: Place
+    text: str
+    keyboard: Vec<Vec<core.InlineButton>> = []
+    /// The phone gets ready to answer it, and there are no buttons.
+    wants_reply: bool = false
+    /// "bbot" or the name of a plugin.
+    by: str = "bbot"
+    /// Topics it was meant for that were gone.
+    tries: u64 = 0
+}
+
+/// Something the loop wants Telegram to have.
+priv enum Post {
+    Say { note: Note }
+    /// Deletes what the owner wrote, and says `text` and whether that worked.
+    Erase { at: Place, message: i64, text: str }
+    Menu { commands: Vec<core.BotCommand> }
+    /// Stops the spinner on a button.
+    Pressed { callback: str }
+    /// Not for Telegram: a turn that begins once everything before it is in the chat. Its answer would
+    /// otherwise stand above the change it was waiting for.
+    Start { job: TurnJob }
+    /// Shows or hides topics. `at` is where the owner asked for it.
+    Topics { on: bool, at: Option<Place> }
+    Make { channel: core.Channel }
+    /// Puts the picture of a channel at the top of it, for the one there may be. `at` is where the owner
+    /// asked for it, or nothing if the channel has just been made.
+    Picture { channel: core.Channel, at: Option<Place> }
+    /// Gives a topic the name and the icon of its channel. `at` is where the owner asked for the icon.
+    Edit { channel: core.Channel, at: Option<Place> }
+    /// Deletes a topic.
+    Drop { thread: i64 }
+}
+
+/// Sends what the loop says until the channel closes.
+priv fn send_posts(bot: Bot, owner: i64, posts: std.sync.Channel<Post>, turns: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let icons: Vec<core.TopicIconSticker> = []
+    while (try posts.recv()).ok() is .Some(post) {
+        match move post {
+            .Say { note } => send_note(bot, note, events)
+            .Erase { at, message, text } => send_note(bot, Note { at, text: erase(bot, at, message, text) }, events)
+            .Menu { commands } => {
+                let sent: Result<(), core.TelegramError> = try deliver() { try bot.set_commands(commands) }
+                if sent is .Err(e) { log("could not publish the commands: ${e.describe()}") }
+            }
+            // Nothing depends on it: the button only spins a little longer.
+            .Pressed { callback } => if (try bot.answer_callback(callback)) is .Err(e) { log("could not answer a button: ${e.describe()}") }
+            .Start { job } => { let _ = turns.send(job) }
+            .Topics { on, at } => {
+                let set: Result<(), core.TelegramError> = try deliver() { try bot.set_topics(on) }
+                let _ = events.send(.Topics { on, at, error: match move set { .Ok(_) => .None, .Err(e) => .Some(e) } })
+            }
+            .Make { channel } => {
+                let icon = find_icon(bot, mut icons, channel, .None, events)
+                let result: Result<i64, core.TelegramError> = try deliver_once() { try bot.create_topic(owner, channel.name, channel.color(), icon) }
+                // At once: until this is saved, nobody knows the topic.
+                let _ = events.send(.Made { channel, result })
+            }
+            .Picture { channel, at } => {
+                let place = Place { chat: owner, thread: .Some(channel.thread) }
+                let result: Result<i64, Failure> = try {
+                    let id = send_picture(bot, owner, channel)?
+                    // Quietly, and it does not matter much: the picture is there anyway.
+                    if (try bot.pin(owner, id)) is .Err(e) { log("could not pin a picture: ${e.describe()}") }
+                    if channel.pinned != 0 && (try bot.unpin(owner, channel.pinned)) is .Err(e) { log("could not unpin a picture: ${e.describe()}") }
+                    .Ok(id)
+                } catch { e => .Err(e) }
+                if result is .Err(e) && at is .None {
+                    if !e.message.is_empty() { log("${channel.name} has no picture: ${e.message}") }
+                    send_note(bot, Note { at: place, text: core.literal(channel.opening()) }, events)
+                }
+                let _ = events.send(.Pictured { channel, result, at })
+            }
+            .Edit { channel, at } => {
+                let icon = find_icon(bot, mut icons, channel, at, events)
+                let sent: Result<(), core.TelegramError> = try deliver() { try bot.edit_topic(owner, channel.thread, channel.name, icon) }
+                if sent is .Err(e) {
+                    log("could not change a topic: ${e.describe()}")
+                    if at is .Some(to) { send_note(bot, Note { at: to, text: "⚠️ Telegram did not change ${channel.bold()}: ${e.describe()}" }, events) }
+                } else if at is .Some(to) && (channel.icon.is_empty() || !icon.is_empty()) {
+                    send_note(bot, Note { at: to, text: "${channel.bold()} has its new icon." }, events)
+                }
+            }
+            .Drop { thread } => {
+                let sent: Result<(), core.TelegramError> = try deliver() { try bot.delete_topic(owner, thread) }
+                if sent is .Err(e) && !e.is_thread_not_found() {
+                    log("could not delete a topic: ${e.describe()}")
+                    send_note(bot, Note { at: Place { chat: owner, thread: .None }, text: "⚠️ Telegram did not delete a topic that I no longer use. Write in it to try again." }, events)
+                }
+            }
+        }
+    }
+}
+
+priv fn send_note(bot: Bot, move note: Note, events: std.sync.Channel<Event>) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(e) = say(bot, note.at, note.text, note.keyboard, note.wants_reply) else { return }
+    log("could not send a message: ${e.describe()}")
+    if note.at.thread.is_some() && e.is_refusal() { let _ = events.send(.Returned { note, gone: e.is_thread_not_found() }) }
+}
+
+/// The number Telegram has for the icon of a channel, or empty. The loop hears if there is none.
+priv fn find_icon(bot: Bot, mut known: Vec<core.TopicIconSticker>, channel: core.Channel, at: Option<Place>, events: std.sync.Channel<Event>) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Stdio }
+{
+    if channel.icon.is_empty() { return "" }
+    if known.is_empty() {
+        known = bot.topic_icons() catch { e => {
+            log("could not read the icons: ${e.describe()}")
+            return ""
+        } }
+    }
+    let found = core.lookup_topic_icon_id(known, channel.icon)
+    if found is .None { let _ = events.send(.NoIcon { channel: channel.clone(), at }) }
+    found ?? ""
+}
+
+/// Sends the picture of a channel and returns the number of the message. The failure has no text if
+/// there is no picture.
+priv fn send_picture(bot: Bot, owner: i64, channel: core.Channel) -> i64
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { Failure }
+{
+    let caption = core.escape_html(channel.opening())
+    let sent: Result<i64, core.TelegramError> = match channel.picture {
+        "" if channel.kind == "general" => try deliver_once() { try bot.send_photo(owner, channel.thread, core.GENERAL_PICTURE, caption) }
+        "" if channel.kind == "updates" => try deliver_once() { try bot.send_photo(owner, channel.thread, core.UPDATES_PICTURE, caption) }
+        "" => fail Failure { message: "" }
+        name => if core.stock_picture(name) is .Some(url) {
+            try deliver_once() { try bot.send_photo_from(owner, channel.thread, url, caption) }
+        } else {
+            let image = load_picture(name)?
+            try deliver_once() { try bot.send_photo(owner, channel.thread, image.view_of(), caption) }
+        }
+    }
+    match move sent { .Ok(id) => id, .Err(e) => fail Failure { message: e.describe() } }
+}

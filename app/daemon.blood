@@ -1,6 +1,6 @@
 /// The daemon. One loop owns all the state and never waits on an agent, a plugin or Telegram: agents
-/// and plugins run in a fixed set of workers that report back through one channel, and what the loop
-/// has to say leaves through another.
+/// and plugins run in a fixed set of workers that report back through one queue, and what the loop
+/// has to say leaves through another, to the sender. What it does about channels is in `daemon_channels`.
 namespace app
 
 /// Agents that can run at once, each in its own chat or topic. More turns than this wait.
@@ -18,6 +18,8 @@ priv const WAKE_NS: u64 = 60_000_000_000
 /// Telegram still has what the owner sent, and an agent that needs a file for longer copies it.
 priv const INBOX_SECONDS: i64 = 30 * 86_400
 priv const UPDATE_CHECK_NS: u64 = 21_600_000_000_000
+/// How long "Later" is.
+priv const REMIND_SECONDS: i64 = 3 * 86_400
 priv const SECOND_NS: u64 = 1_000_000_000
 priv const MAX_BACKOFF_SECONDS: u64 = 60
 
@@ -34,23 +36,28 @@ priv enum Event {
     Incoming { update: core.Update, file: str }
     /// `told` is the mark of the instructions the turn was given.
     Began { chat: u64, turn: u64, session: str, told: str }
-    Ended { chat: u64, turn: u64, at: Place = Place { chat: 0, thread: .None }, reply: str = "" }
-    Say { at: Place, text: str, from: str = "", external: bool = false }
-    Ask { chat: u64, prompt: str, at: Place = Place { chat: 0, thread: .None } }
+    /// `reply` is what the agent said, for the owner at `at`. `lost` if Telegram refused to show it there.
+    Ended { chat: u64, turn: u64, at: Place, reply: str, lost: Option<core.TelegramError> }
+    Say { at: Place, text: str }
+    /// A plugin said something: where it was asked, or by itself.
+    PluginSaid { plugin: str, at: Option<Place>, text: str }
+    PluginAsked { plugin: str, at: Option<Place>, prompt: str }
     Answered
     Ticked { plugin: str, error: str }
     Checked { result: Result<app.update.UpdateCheck, app.update.UpdateError>, asked: Option<Place> }
     Updated { result: Result<app.update.UpdateResult, app.update.UpdateError>, at: Place }
     /// A ready plugin was installed or updated, or could not be.
     Added { name: str, result: Result<InstalledPlugin, PluginError>, at: Place }
-    /// A `createForumTopic` (+ optional picture pin) completed in a task worker.
-    TopicCreated { channel_id: u64, result: Result<(i64, str, i64), str>, reply_at: Option<Place> }
-    /// A vanished topic was recreated by `send_posts` or `show_turn`.
-    TopicRecovered { channel_id: u64, old_thread: i64, new_thread: i64, icon_id: str }
-    /// `setMySettings` for `/channels on` or `/channels off` completed.
-    ChannelSettingsSet { enabled: bool, result: Result<(), str>, reply_at: Place }
-    /// `bbot channel picture` completed.
-    PictureSet { channel_id: u64, result: Result<i64, str>, reply_at: Place }
+    /// Telegram shows topics, or hides them. `at` is where the owner asked for it.
+    Topics { on: bool, at: Option<Place>, error: Option<core.TelegramError> }
+    /// `channel` is as it was when its topic was asked for.
+    Made { channel: core.Channel, result: Result<i64, core.TelegramError> }
+    /// The picture of a channel was sent, or not.
+    Pictured { channel: core.Channel, result: Result<i64, Failure>, at: Option<Place> }
+    /// Telegram does not have the icon of a channel.
+    NoIcon { channel: core.Channel, at: Option<Place> }
+    /// Telegram refused a message for a topic.
+    Returned { note: Note, gone: bool }
     /// The system wants bbot to end now.
     Stop
 }
@@ -68,53 +75,25 @@ priv struct TurnJob {
 }
 
 priv enum TaskJob {
-    Command { plugin: InstalledPlugin, name: str, text: str, chat: u64, at: Place }
-    Tick { plugin: InstalledPlugin, chat: u64, at: Place }
+    Command { plugin: InstalledPlugin, name: str, text: str, at: Place }
+    Tick { plugin: InstalledPlugin }
     Check { asked: Option<Place> }
     Update { at: Place }
     /// Installs a ready plugin that is not there.
     Add { name: str, at: Place }
     /// Updates the plugins that came from a release.
     UpdatePlugins { at: Place }
-    CreateTopic { channel_id: u64, owner: i64, name: str, color: i64, icon: str, picture: PictureSource, caption: str, reply_at: Option<Place> }
-    EditTopic { owner: i64, thread: i64, name: Option<str>, icon: Option<str> }
-    DeleteTopic { owner: i64, thread: i64 }
-    SetMySettings { enabled: bool, reply_at: Place }
-    SetPicture { channel_id: u64, owner: i64, thread: i64, source: PictureSource, caption: str, old_pinned_id: i64, reply_at: Place }
-}
-
-/// Actions waiting for a channel's Telegram topic to finish being created (e.g., `new` + `send`/`ask` in one turn).
-priv enum PendingChannelAction {
-    Say { text: str, keyboard: Vec<Vec<core.InlineButton>>, from: str, external: bool }
-    Ask { from: str, text: str }
-    Picture { file: str, reply_at: Place }
-}
-
-/// Something the loop wants Telegram to have.
-priv enum Post {
-    /// With `wants_reply` the phone gets ready to answer it, and there are no buttons.
-    Say { at: Place, text: str, keyboard: Vec<Vec<core.InlineButton>>, wants_reply: bool = false }
-    /// Deletes what the owner wrote, and says `text` and whether that worked.
-    Erase { at: Place, message: i64, text: str }
-    Menu { commands: Vec<core.BotCommand> }
-    /// Stops the spinner on a button.
-    Pressed { callback: str }
-    /// Not for Telegram: a turn that begins once everything before it is in the chat. Its answer would
-    /// otherwise stand above the change it was waiting for.
-    Start { job: TurnJob }
 }
 
 @derive(Copy, Eq)
 priv struct TurnKey { chat: u64, turn: u64 }
 
 /// Where the loop sends work.
-priv linear struct Queues {
+pub linear struct Queues {
     turns: std.sync.Sink<TurnJob>
     tasks: std.sync.Sink<TaskJob>
     /// Turns the owner stopped and whose agent may still be there.
     stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>
-    /// Live snapshot of private-chat channels for vanishing-topic recovery in workers.
-    topics: std.sync.Shared<std.sync.Mutex<TopicDirectory>>
 }
 
 /// What a command did to the conversation of its chat.
@@ -129,7 +108,8 @@ priv enum Change {
 
 priv struct Schedule { plugin: str, due: u64, busy: bool, error: str }
 
-priv struct Daemon {
+/// Its methods are in two files, and a private one is only known in its own.
+pub struct Daemon {
     home: str
     bbot: str
     user_home: str
@@ -140,8 +120,6 @@ priv struct Daemon {
     store: PluginStore
     /// Pending rest folders per chat, in the same order as `state.chats`.
     rests: Vec<Vec<str>> = []
-    /// Where each chat's next turn should answer (same order as `state.chats`).
-    reply_at: Vec<Place> = []
     /// In the order it was said. The loop passes it on after every step.
     outbox: Vec<Post> = []
     /// One per entry of `state.chats`, in the same order.
@@ -152,12 +130,17 @@ priv struct Daemon {
     schedule: Vec<Schedule> = []
     next_check: u64 = 0
     next_refresh: u64 = 0
-    /// Plugin commands and ticks handed to the workers and not finished.
+    /// What was handed to the workers or the sender, must not be cut short and is not finished.
     calls: u64 = 0
-    /// True for this run if Telegram refused `setMySettings` or `createForumTopic` at start.
-    channels_unsupported: bool = false
-    /// Follow-ups waiting on an in-flight `createForumTopic`, keyed by `channel_id`.
-    pending_channels: Map<u64, Vec<PendingChannelAction>> = Map.new()
+    desk: core.ChannelDesk = core.ChannelDesk {}
+    /// Telegram does not let this bot have topics. It is asked again at the next start.
+    refused: bool = false
+    /// What waits for the topic of a channel, by the number of the channel.
+    waiting: Vec<(u64, Waiting)> = []
+    /// Topics that went away since bbot started, and whose they were. Messages may still be on their way.
+    gone: Vec<(i64, u64)> = []
+    /// The owner last wrote to the general channel from outside of any topic.
+    off_topic: bool = false
     /// The new binary is in place; restart when no agent and no plugin is working.
     restart: bool = false
     /// End now, whatever is working.
@@ -188,50 +171,27 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
     let posts = std.sync.Channel.unbounded<Post>()
     let posted = std.sync.WaitFlag.new()
     let stopped = std.sync.Shared.new_mutex(no_turns())
-    let topics = std.sync.Shared.new_mutex(TopicDirectory {})
-    let recover_lock = std.sync.Shared.new_mutex(false)
-    let q = Queues { turns: turns.sink(), tasks: tasks.sink(), stopped: stopped.share(), topics: topics.share() }
+    let q = Queues { turns: turns.sink(), tasks: tasks.sink(), stopped: stopped.share() }
     let user_home = std.sys.Env.var("HOME") ?? "/"
     let d = Daemon { home: home.clone(), bbot: bbot.clone(), user_home, born: std.sys.Clock.wall().ns, config, state, store: store.clone() }
-    for c in d.state.chats {
+    d.load_channels()
+    for _ in d.state.chats {
         d.turns.push(core.ChatState.new())
         d.rests.push([])
-        d.reply_at.push(Place { chat: c.chat, thread: if c.thread == 0 { .None } else { .Some(c.thread) } })
     }
     for i in 0..d.turns.len() { d.turns[i].session = d.state.chats[i].session.clone() }
 
-    // Enable private-chat topics and create BBOT once before sending any startup notices.
-    bootstrap_channels(quick, mut d, q)
-
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = [fork {
-            let td = topics.share()
-            let rl = recover_lock.share()
-            send_posts(quick, posts, turns, td, rl, events)
-            std.sync.Shared.release_mutex(move td)
-            std.sync.Shared.release_mutex(move rl)
+            send_posts(quick, owner, posts, turns, events)
             posted.notify_all()
         }]
-        for _ in 0..TURN_WORKERS {
-            workers.push(fork {
-                let td = topics.share()
-                let rl = recover_lock.share()
-                work_turns(quick, store.base_env, turns, events, stopped, td, rl)
-                std.sync.Shared.release_mutex(move td)
-                std.sync.Shared.release_mutex(move rl)
-            })
-        }
-        for _ in 0..TASK_WORKERS {
-            workers.push(fork {
-                let td = topics.share()
-                work_tasks_with_bot(store, bbot, quick, td, tasks, events)
-                std.sync.Shared.release_mutex(move td)
-            })
-        }
+        for _ in 0..TURN_WORKERS { workers.push(fork { work_turns(quick, store.base_env, turns, events, stopped) }) }
+        for _ in 0..TASK_WORKERS { workers.push(fork { work_tasks(store, bbot, tasks, events) }) }
         // systemd ends everything a service started. launchd ends only the group of bbot, and agents
         // have groups of their own.
         if std.os.target() is .MacOs { workers.push(fork { await_stop(events) }) }
-        start(mut d, q)
+        start(mut d)
         resume_asked(mut d, q)
         d.post(posts)
         // The poll has a scope of its own, because cancelling a task cancels all of its scope.
@@ -249,81 +209,22 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
         }
         posts.close()
         let _ = posted.wait_timeout(FAREWELL_NS)
+        // The loop is over, so a message that a topic did not take goes outside of it.
+        while events.len() > 0 && events.recv_timeout(0) is .Ok(event) {
+            if event is .Returned { note, .. } { let _ = try quick.send(owner, core.telegram_html_to_plain(std.text.join(core.split_message(note.text), "\n")), .None) }
+        }
         for w in move workers { std.tasks.Task.cancel(move w) }
     }
-    let Queues { turns: turn_sink, tasks: task_sink, stopped: stop_handle, topics: topics_handle } = move q
+    let Queues { turns: turn_sink, tasks: task_sink, stopped: stop_handle } = move q
     std.sync.Sink.release(move turn_sink)
     std.sync.Sink.release(move task_sink)
     std.sync.Shared.release_mutex(move stop_handle)
-    std.sync.Shared.release_mutex(move topics_handle)
     std.sync.Shared.release_mutex(move stopped)
-    std.sync.Shared.release_mutex(move topics)
-    std.sync.Shared.release_mutex(move recover_lock)
     std.sync.Channel.release(move turns)
     std.sync.Channel.release(move tasks)
     std.sync.Channel.release(move events)
     std.sync.Channel.release(move posts)
     std.sync.WaitFlag.close(move posted)
-}
-
-/// Turns topics on at startup and creates BBOT once, crash-safely. If Telegram refuses
-/// (older API server without `setMySettings`), disables channels for this run only.
-priv fn bootstrap_channels(bot: Bot, mut d: Daemon, q: Queues)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-{
-    if d.state.channels.is_off() {
-        q.sync_topics(d.config.owner, d.state.channels, false)
-        return
-    }
-    let supported = match try bot.set_my_settings(core.BotSettings { has_topics_enabled: true, has_topic_sidebar: true, allows_users_to_create_topics: false }) {
-        .Ok(_) => true
-        .Err(e) => {
-            log("channels disabled for this run: ${e.describe()}")
-            d.channels_unsupported = true
-            false
-        }
-    }
-    let effects = d.state.channels.step(.Start { supported })
-    for effect in effects {
-        match effect {
-            .Save => d.save()
-            .CreateTopic { channel_id, name, color, .. } => {
-                match create_topic_with_retry(bot, d.config.owner, name, color, "") {
-                    .Ok(tid) => {
-                        let _ = d.state.channels.step(.TopicCreated { channel_id, thread: tid })
-                        // Persist thread_id immediately to keep the crash window as small as possible.
-                        d.save()
-                        // Open BBOT with its pinned picture (non-blocking: plain line fallback on error).
-                        let pinned = send_and_pin_picture(
-                            bot,
-                            d.config.owner,
-                            tid,
-                            default_channel_picture("general"),
-                            core.GENERAL_CAPTION,
-                            0,
-                            true,
-                        )
-                        if pinned is .Ok(mid) {
-                            for i in 0..d.state.channels.channels.len() {
-                                if d.state.channels.channels[i].id == channel_id {
-                                    d.state.channels.channels[i].pinned_message_id = mid
-                                }
-                            }
-                            d.save()
-                        }
-                    }
-                    .Err(e) => {
-                        log("could not create BBOT topic: ${e.describe()}")
-                        let _ = d.state.channels.step(.TopicCreateFailed { channel_id })
-                        d.save()
-                        d.channels_unsupported = true
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
 }
 
 /// Tells the loop when bbot is asked to end. The end of its scope stops the agents.
@@ -345,42 +246,6 @@ pub fn prepare_workspace(home: str, bbot: str) needs { std.sys.Fs } fails { std.
     for part in ["src", "tmp"] { std.sys.Fs.make_dir_all(std.path.join(dir, part))? }
     let guide = core.workspace_guide(bbot)
     for name in ["AGENTS.md", "CLAUDE.md"] { std.sys.Fs.write_atomic(std.path.join(dir, name), guide)? }
-}
-
-/// Sends what the loop says, in order, until the channel closes.
-priv fn send_posts(
-    bot: Bot,
-    posts: std.sync.Channel<Post>,
-    turns: std.sync.Channel<TurnJob>,
-    topics: std.sync.Shared<std.sync.Mutex<TopicDirectory>>,
-    recover_lock: std.sync.Shared<std.sync.Mutex<bool>>,
-    events: std.sync.Channel<Event>,
-) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    while (try posts.recv()).ok() is .Some(post) {
-        match post {
-            .Say { at, text, keyboard, wants_reply } => {
-                let resolved = std.sync.Shared.with_mutex(topics) { mut td => td.resolve_place(at) }
-                let owner = std.sync.Shared.with_mutex(topics) { mut td => td.owner }
-                say_with_recovery(bot, resolved, text, keyboard, wants_reply) { old_tid =>
-                    if resolved.chat == owner { recover_vanished_topic(bot, topics, recover_lock, old_tid, events) } else { .None }
-                }
-            }
-            .Erase { at, message, text } => {
-                let resolved = std.sync.Shared.with_mutex(topics) { mut td => td.resolve_place(at) }
-                let owner = std.sync.Shared.with_mutex(topics) { mut td => td.owner }
-                erase_with_recovery(bot, resolved, message, text) { old_tid =>
-                    if resolved.chat == owner { recover_vanished_topic(bot, topics, recover_lock, old_tid, events) } else { .None }
-                }
-            }
-            .Menu { commands } => {
-                let sent: Result<(), core.TelegramError> = try deliver() { try bot.set_commands(commands) }
-                if sent is .Err(e) { log("could not publish the commands: ${e.describe()}") }
-            }
-            // Nothing depends on it: the button only spins a little longer.
-            .Pressed { callback } => if (try bot.answer_callback(callback)) is .Err(e) { log("could not answer a button: ${e.describe()}") }
-            .Start { job } => { let _ = turns.send(job) }
-        }
-    }
 }
 
 /// Feeds Telegram updates to the loop. Attachments are downloaded here, so a file and the message
@@ -436,49 +301,16 @@ priv fn fetch_attachment(bot: Bot, inbox: str, update: core.Update) -> (str, str
     }
 }
 
-priv fn work_turns(
-    bot: Bot,
-    env: Vec<str>,
-    jobs: std.sync.Channel<TurnJob>,
-    events: std.sync.Channel<Event>,
-    stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>,
-    topics: std.sync.Shared<std.sync.Mutex<TopicDirectory>>,
-    recover_lock: std.sync.Shared<std.sync.Mutex<bool>>,
-)
+priv fn work_turns(bot: Bot, env: Vec<str>, jobs: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     while (try jobs.recv()).ok() is .Some(job) {
         for folder in job.rest_of { discard_tree(folder) }
-        let resolved_at = std.sync.Shared.with_mutex(topics) { mut td => td.resolve_place(job.at) }
-        let owner = std.sync.Shared.with_mutex(topics) { mut td => td.owner }
-        let job2 = TurnJob { at: resolved_at, ..job }
-        take_turn_with_recovery(
-            bot,
-            job2,
-            { req => core.Invocation { env: turn_env(env, job2.folder), ..core.invocation(req) } },
-            events,
-            stopped,
-            { old_tid =>
-                if resolved_at.chat == owner { recover_vanished_topic(bot, topics, recover_lock, old_tid, events) } else { .None }
-            },
-        )
+        take_turn(bot, job, { req => core.Invocation { env: turn_env(env, job.folder, job.at), ..core.invocation(req) } }, events, stopped)
     }
 }
 
 priv fn take_turn(bot: Bot, job: TurnJob, command: (core.TurnRequest) -> core.Invocation, events: std.sync.Channel<Event>, stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>)
-    needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
-{
-    take_turn_with_recovery(bot, job, command, events, stopped) { _ => .None }
-}
-
-priv fn take_turn_with_recovery(
-    bot: Bot,
-    job: TurnJob,
-    command: (core.TurnRequest) -> core.Invocation,
-    events: std.sync.Channel<Event>,
-    stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>,
-    on_vanished: (i64) -> Option<i64>,
-)
     needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     let key = TurnKey { chat: job.chat, turn: job.turn }
@@ -486,37 +318,33 @@ priv fn take_turn_with_recovery(
     if is_stopped(stopped, key) { cancel.cancel() }
     let draft = std.sync.Mutex.new(Draft.new())
     let over = std.sync.WaitFlag.new()
+    let lost: Option<core.TelegramError> = .None
     scope {
-        let showing = fork { show_turn_with_recovery(bot, job.at, draft, over, on_vanished) }
+        let showing = fork { show_turn(bot, job.at, draft, over) }
         // Agents delete old conversations, and that must not leave the chat unable to go on.
         for session in [job.request.session.clone(), ""] {
-            let lost = false
+            let is_gone = false
             let inv = command(core.TurnRequest { session: session.clone(), ..job.request.clone() })
             run_turn(job.request.engine, inv, .Some(cancel.token())) { move tick =>
                 if tick is .Some(event) {
                     if event is .Session { id } {
                         let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone(), told: core.prompt_mark(job.request.system) })
                     }
-                    if event is .Failed { message } && !session.is_empty() && core.is_lost_session(message, session) { lost = true }
-                    let shown = if lost { core.EngineEvent.Message { text: "🆕 The agent no longer has the previous conversation, so this is a new one." } } else { event }
+                    if event is .Failed { message } && !session.is_empty() && core.is_lost_session(message, session) { is_gone = true }
+                    let shown = if is_gone { core.EngineEvent.Message { text: "🆕 The agent no longer has the previous conversation, so this is a new one." } } else { event }
                     draft.with { mut d => d.apply(shown) }
                 }
                 if is_stopped(stopped, key) { cancel.cancel() }
             }
-            if !lost { break }
+            if !is_gone { break }
         }
         over.notify_all()
-        showing.join_ok()
+        lost = showing.join_ok()
     }
     std.tasks.CancelSource.close(move cancel)
     std.sync.WaitFlag.close(move over)
-    let finished_draft = std.sync.Mutex.into_inner(move draft)
-    let reply = finished_draft.plain_text()
-    let _ = events.send(.Ended { chat: job.chat, turn: job.turn, at: job.at, reply })
-}
-
-priv fn Queues.sync_topics(q: Queues, owner: i64, desk: core.ChannelDesk, unsupported: bool) {
-    std.sync.Shared.with_mutex(q.topics) { mut td => td.sync(owner, desk, unsupported) }
+    let reply = std.sync.Mutex.into_inner(move draft).reply.text()
+    let _ = events.send(.Ended { chat: job.chat, turn: job.turn, at: job.at, reply, lost })
 }
 
 priv fn Queues.stop(q: Queues, key: TurnKey) {
@@ -532,32 +360,17 @@ priv fn is_stopped(stopped: std.sync.Shared<std.sync.Mutex<Vec<TurnKey>>>, key: 
 }
 
 priv fn work_tasks(store: PluginStore, bbot: str, jobs: std.sync.Channel<TaskJob>, events: std.sync.Channel<Event>)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
-{
-    let td = std.sync.Shared.new_mutex(TopicDirectory {})
-    work_tasks_with_bot(store, bbot, Bot.new("0:none").quick(), td, jobs, events)
-    std.sync.Shared.release_mutex(move td)
-}
-
-priv fn work_tasks_with_bot(
-    store: PluginStore,
-    bbot: str,
-    bot: Bot,
-    topics: std.sync.Shared<std.sync.Mutex<TopicDirectory>>,
-    jobs: std.sync.Channel<TaskJob>,
-    events: std.sync.Channel<Event>,
-)
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
     while (try jobs.recv()).ok() is .Some(job) {
         match move job {
-            .Command { plugin, name, text, chat, at } => {
-                let error = answer(store, plugin, core.PluginRequest { kind: .Command, name, text, chat: at.chat }, chat, at, events)
+            .Command { plugin, name, text, at } => {
+                let error = answer(store, plugin, core.PluginRequest { kind: .Command, name, text, chat: at.chat }, .Some(at), events)
                 if !error.is_empty() { let _ = events.send(.Say { at, text: "⚠️ ${plugin.name}: $error" }) }
                 let _ = events.send(.Answered)
             }
-            .Tick { plugin, chat, at } => {
-                let error = answer(store, plugin, core.PluginRequest { kind: .Tick }, chat, at, events)
+            .Tick { plugin } => {
+                let error = answer(store, plugin, core.PluginRequest { kind: .Tick }, .None, events)
                 let _ = events.send(.Ticked { plugin: plugin.name, error })
             }
             .Check { asked } => {
@@ -591,193 +404,75 @@ priv fn work_tasks_with_bot(
                 }
                 let _ = events.send(.Answered)
             }
-            .CreateTopic { channel_id, owner, name, color, icon, picture, caption, reply_at } => {
-                let icon_id = if icon.is_empty() { "" } else { resolve_icon_id(bot, topics, icon) }
-                let result: Result<(i64, str, i64), str> = match create_topic_with_retry(bot, owner, name, color, icon_id) {
-                    .Ok(tid) => {
-                        let pinned_id: i64 = match picture {
-                            .None => 0
-                            _ => match send_and_pin_picture(bot, owner, tid, picture, caption, 0, true) {
-                                .Ok(mid) => mid
-                                .Err(_) => 0
-                            }
-                        }
-                        .Ok((tid, icon_id, pinned_id))
-                    }
-                    .Err(e) => .Err(e.describe())
-                }
-                let _ = events.send(.TopicCreated { channel_id, result, reply_at })
-                let _ = events.send(.Answered)
-            }
-            .EditTopic { owner, thread, name, icon } => {
-                let icon_id: Option<str> = match icon {
-                    .None => .None
-                    .Some(e) if e.is_empty() => .Some("")
-                    .Some(e) => {
-                        let id = resolve_icon_id(bot, topics, e)
-                        if id.is_empty() { .None } else { .Some(id) }
-                    }
-                }
-                if name.is_some() || icon_id.is_some() {
-                    if (try bot.edit_forum_topic(owner, thread, name, icon_id)) is .Err(e) {
-                        log("could not edit topic $thread: ${e.describe()}")
-                    }
-                }
-                let _ = events.send(.Answered)
-            }
-            .DeleteTopic { owner, thread } => {
-                if (try bot.delete_forum_topic(owner, thread)) is .Err(e) && !e.is_thread_not_found() {
-                    log("could not delete topic $thread: ${e.describe()}")
-                }
-                let _ = events.send(.Answered)
-            }
-            .SetMySettings { enabled, reply_at } => {
-                let res = (try bot.set_my_settings(core.BotSettings { has_topics_enabled: enabled, has_topic_sidebar: enabled, allows_users_to_create_topics: false })).map_err { move e => e.describe() }
-                let _ = events.send(.ChannelSettingsSet { enabled, result: res, reply_at })
-                let _ = events.send(.Answered)
-            }
-            .SetPicture { channel_id, owner, thread, source, caption, old_pinned_id, reply_at } => {
-                let res = send_and_pin_picture(bot, owner, thread, source, caption, old_pinned_id, false)
-                let _ = events.send(.PictureSet { channel_id, result: res, reply_at })
-                let _ = events.send(.Answered)
-            }
         }
     }
 }
 
-/// Runs a plugin and passes on what it says. Returns its error, or nothing.
-priv fn answer(store: PluginStore, plugin: InstalledPlugin, request: core.PluginRequest, chat: u64, at: Place, events: std.sync.Channel<Event>) -> str
+/// Runs a plugin and passes on what it says, at `at` or by itself. Returns its error, or nothing.
+priv fn answer(store: PluginStore, plugin: InstalledPlugin, request: core.PluginRequest, at: Option<Place>, events: std.sync.Channel<Event>) -> str
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
-    let reply = store.invoke(plugin, request) catch { e => return "$e" }
+    let here = PluginStore { base_env: if at is .Some(p) { answering_env(store.base_env, p) } else { outside_turns(store.base_env) }, ..store.clone() }
+    let reply = here.invoke(plugin, request) catch { e => return "$e" }
     // Replies go through the sender so a Telegram outage never blocks the task workers.
-    if !reply.text.trim().is_empty() {
-        let _ = events.send(.Say { at, text: reply.text.clone(), from: "plugin:${plugin.name}", external: true })
-    }
-    if !reply.ask.trim().is_empty() {
-        let _ = events.send(.Ask { chat, prompt: reply.ask.clone(), at })
-    }
+    if !reply.text.trim().is_empty() { let _ = events.send(.PluginSaid { plugin: plugin.name.clone(), at, text: reply.text.clone() }) }
+    if !reply.ask.trim().is_empty() { let _ = events.send(.PluginAsked { plugin: plugin.name.clone(), at, prompt: reply.ask.clone() }) }
     reply.error
 }
 
-priv fn Daemon.owner_place(d: Daemon) -> Place { Place { chat: d.config.owner, thread: .None } }
-
-priv fn Daemon.channels_active(d: Daemon) -> bool {
-    d.state.channels.is_on() && !d.channels_unsupported
-}
-
-/// Where general notices to the owner go: BBOT topic when channels are active, else private chat.
-priv fn Daemon.general_place(d: Daemon) -> Place {
-    if !d.channels_active() { return d.owner_place() }
-    match d.state.channels.route_general() {
-        .Topic { thread, .. } => Place { chat: d.config.owner, thread: .Some(thread) }
-        .NoTopic => d.owner_place()
-    }
-}
-
-/// Where a plugin's proactive output (ticks, errors) goes.
-priv fn Daemon.plugin_place(d: Daemon, plugin: str) -> Place {
-    if !d.channels_active() { return d.owner_place() }
-    match d.state.channels.route_plugin(plugin) {
-        .Topic { thread, .. } => Place { chat: d.config.owner, thread: .Some(thread) }
-        .NoTopic => d.owner_place()
-    }
-}
-
-/// Canonical thread id stored in `state.chats`. In the private chat, BBOT and off-topic share thread 0.
-priv fn Daemon.canonical_thread(d: Daemon, at: Place) -> i64 {
-    let tid = at.thread ?? 0
-    if at.chat == d.config.owner && tid != 0 {
-        if d.state.channels.general() is .Some(g) && g.thread == tid { return 0 }
-    }
-    tid
-}
-
-priv fn Daemon.place(d: Daemon, chat: u64) -> Place {
-    let c = d.state.chats[chat]
-    if c.chat == d.config.owner && c.thread == 0 {
-        if chat < d.reply_at.len() && d.reply_at[chat].chat == d.config.owner {
-            return d.reply_at[chat]
-        }
-        return d.general_place()
-    }
-    Place { chat: c.chat, thread: if c.thread == 0 { .None } else { .Some(c.thread) } }
-}
-
-/// The channel owning `chat`, if `chat` is in the private chat and channels are active.
-priv fn Daemon.channel_of_chat(d: Daemon, chat: u64) -> Option<core.Channel> {
-    if !d.channels_active() || chat >= d.state.chats.len() { return .None }
-    let c = d.state.chats[chat]
-    if c.chat != d.config.owner { return .None }
-    if c.thread == 0 { d.state.channels.general() } else { d.state.channels.find_by_thread(c.thread) }
-}
-
-/// Records one non-secret message in the target channel's bounded 0600 history file.
-priv fn Daemon.record_history_at(d: Daemon, at: Place, from: str, external: bool, text: str)
-    needs { std.sys.Clock, std.sys.Fs }
-{
-    if at.chat != d.config.owner || text.trim().is_empty() { return }
-    let ch_id: Option<u64> = match at.thread {
-        .Some(tid) => match d.state.channels.find_by_thread(tid) {
-            .Some(ch) => .Some(ch.id)
-            .None => match d.state.channels.general() { .Some(g) => .Some(g.id), .None => .None }
-        }
-        .None => match d.state.channels.general() { .Some(g) => .Some(g.id), .None => .None }
-    }
-    if ch_id is .Some(id) {
-        record_channel_history(d.home, id, wall_seconds(), from, external, text)
-    }
-}
-
-/// The index of a chat in `state.chats`, `turns`, `rests` and `reply_at`, adding it on first use.
-priv fn Daemon.chat_at(mut d: Daemon, at: Place) -> u64 {
-    let canon = d.canonical_thread(at)
-    let index = d.state.chat(at.chat, canon)
+/// The index of a chat in `state.chats`, `turns` and `rests`, adding it on first use. `key` is the
+/// thread its conversation is saved under.
+pub fn Daemon.chat_of(mut d: Daemon, chat: i64, key: i64) -> u64 {
+    let index = d.state.chat(chat, key)
     while d.turns.len() < d.state.chats.len() { d.turns.push(core.ChatState.new()) }
     while d.rests.len() < d.state.chats.len() { d.rests.push([]) }
-    while d.reply_at.len() < d.state.chats.len() {
-        let idx = d.reply_at.len()
-        let c = d.state.chats[idx]
-        d.reply_at.push(Place { chat: c.chat, thread: if c.thread == 0 { .None } else { .Some(c.thread) } })
-    }
     index
 }
 
-priv fn Daemon.say(mut d: Daemon, at: Place, text: str, keyboard: Vec<Vec<core.InlineButton>> = []) {
-    d.outbox.push(.Say { at, text: text.clone(), keyboard: keyboard.clone() })
+pub fn Daemon.say(mut d: Daemon, at: Place, text: str, keyboard: Vec<Vec<core.InlineButton>> = []) {
+    d.outbox.push(.Say { note: Note { at, text: text.clone(), keyboard: keyboard.clone() } })
 }
 
 /// Hands over what was said since the last time.
-priv fn Daemon.post(mut d: Daemon, posts: std.sync.Channel<Post>) {
-    for p in move std.mem.take(mut d.outbox) { let _ = posts.send(move p) }
+pub fn Daemon.post(mut d: Daemon, posts: std.sync.Channel<Post>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for p in move std.mem.take(mut d.outbox) {
+        if p is .Say { note } && note.tries == 0 { d.keep_record(d.channel_at(note.at), note.by, note.text) }
+        let _ = posts.send(move p)
+    }
 }
 
-priv fn Daemon.save(d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn Daemon.save(d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let saved = try save_state(d.home, d.state)
     if saved is .Err(e) { log("could not save state.json: $e") }
 }
 
-priv fn start(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let is_first = d.state.version.is_empty()
-    if d.state.version != core.VERSION {
-        if !is_first { greet_version(mut d, q) }
-        d.state.version = core.VERSION
-        d.save()
-    }
+priv fn start(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.plugins = d.store.list() catch { e => { log("could not list plugins: $e"); [] } }
     d.next_refresh = std.u64.saturating_add(std.sys.Clock.now(), WAKE_NS)
     d.publish_commands()
     d.reschedule()
-    if is_first && d.plugins.is_empty() { d.welcome(d.general_place()) }
+    // The answer decides where bbot greets.
+    if d.desk.mode == "off" { d.greet() } else { d.ask_topics(true, .None) }
     log("bbot ${core.VERSION} is running")
 }
 
-priv fn Daemon.welcome(mut d: Daemon, at: Place) {
-    d.say(at, """
+/// Says that bbot is new here, or was updated. Only once for each version.
+pub fn Daemon.greet(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // It would be lost if bbot died before there is a topic to say it in.
+    if d.state.version == core.VERSION || (d.has_channels() && d.desk.general() is .Some(c) && c.making) { return }
+    if !d.state.version.is_empty() { greet_version(mut d) } else if d.plugins.is_empty() { d.tell_home("", welcome(d.general_place())) }
+    d.state.version = core.VERSION
+    d.save()
+}
+
+/// The first thing a new owner reads.
+priv fn welcome(at: Place) -> Note {
+    let text = """
 Hi! Write to me in any language, and the agent on this machine gets to work.
 
 I start small: everything beyond this chat is a plugin. **Do you want me to recommend a few to start with?** Or describe what you would like me to do, and we will build your own.
-""".trim(), [[core.InlineButton { text: "Recommend plugins", callback_data: "recommend" }]])
+""".trim()
+    Note { at, text, keyboard: [[core.InlineButton { text: "Recommend plugins", callback_data: "recommend" }]] }
 }
 
 priv fn Daemon.recommend(mut d: Daemon, at: Place) needs { std.sys.Fs } {
@@ -798,74 +493,12 @@ priv fn add_button(name: str) -> core.InlineButton {
 }
 
 /// Says that bbot was updated, and offers the later versions of plugins that came with it.
-priv fn greet_version(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn greet_version(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let news = "✅ bbot is now version ${core.VERSION}."
     let updates = find_offers((try d.store.survey()).ok() ?? PluginSurvey {}).updates
-    if updates.is_empty() { return d.say_to_updates(q, news) }
+    if updates.is_empty() { return d.tell_updates(news) }
     let names = updates.map { u => "**${u.name}** ${u.version}" }
-    d.say_to_updates(q, "$news\n\nIt brings later versions of your plugins: ${std.text.join(names, ", ")}.", [[update_plugins_button()]])
-}
-
-/// Sends an update notice to UPDATES (creating it lazily on the first update), or to the private chat
-/// if channels are off/unsupported.
-priv fn Daemon.say_to_updates(mut d: Daemon, q: Queues, text: str, keyboard: Vec<Vec<core.InlineButton>> = [])
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
-{
-    if !d.channels_active() {
-        d.say(d.owner_place(), text, keyboard)
-        return
-    }
-    if d.state.channels.updates() is .Some(u) {
-        if u.thread > 0 {
-            let at = Place { chat: d.config.owner, thread: .Some(u.thread) }
-            d.say(at, text, keyboard)
-            d.record_history_at(at, "bbot", false, text)
-            return
-        }
-        if u.creating {
-            // Either currently creating in this run (has pending entry) or stuck from a crash.
-            if d.pending_channels.contains(u.id) {
-                d.queue_pending_channel(u.id, .Say { text: text.clone(), keyboard: keyboard.clone(), from: "bbot", external: false })
-            } else {
-                d.say(d.general_place(), text, keyboard)
-            }
-            return
-        }
-    }
-    let effects = d.state.channels.step(.EnsureUpdates)
-    let created_id: Option<u64> = .None
-    for effect in effects {
-        match effect {
-            .Save => d.save()
-            .CreateTopic { channel_id, name, color, icon } => {
-                created_id = .Some(channel_id)
-                d.calls += 1
-                let _ = q.tasks.send(.CreateTopic {
-                    channel_id
-                    owner: d.config.owner
-                    name: name.clone()
-                    color
-                    icon: icon.clone()
-                    picture: default_channel_picture("updates")
-                    caption: core.UPDATES_CAPTION
-                    reply_at: .None
-                })
-            }
-            _ => {}
-        }
-    }
-    q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-    if created_id is .Some(id) {
-        d.queue_pending_channel(id, .Say { text: text.clone(), keyboard: keyboard.clone(), from: "bbot", external: false })
-    } else {
-        d.say(d.general_place(), text, keyboard)
-    }
-}
-
-priv fn Daemon.queue_pending_channel(mut d: Daemon, channel_id: u64, move action: PendingChannelAction) {
-    let list = d.pending_channels.remove(channel_id) ?? []
-    list.push(move action)
-    d.pending_channels.insert(channel_id, move list)
+    d.tell_updates("$news\n\nIt brings later versions of your plugins: ${std.text.join(names, ", ")}.", [[update_plugins_button()]])
 }
 
 priv fn update_plugins_button() -> core.InlineButton {
@@ -924,12 +557,9 @@ priv fn run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std
     if !d.restart && now >= d.next_refresh { d.refresh_plugins(d.general_place()) }
     // systemd looks after its journal by itself.
     if std.os.target() is .MacOs { trim_log(std.path.join(d.home, "bbot.log")) }
-    let remind_due = d.state.update_remind_at > 0 && wall_seconds() >= d.state.update_remind_at
-    if !d.restart && (now >= d.next_check || remind_due) {
-        if now >= d.next_check {
-            d.next_check = std.u64.saturating_add(now, UPDATE_CHECK_NS)
-            sweep_inbox(std.path.join(d.home, "inbox"), wall_seconds())
-        }
+    if !d.restart && now >= d.next_check {
+        d.next_check = std.u64.saturating_add(now, UPDATE_CHECK_NS)
+        sweep_inbox(std.path.join(d.home, "inbox"), wall_seconds())
         let _ = q.tasks.send(.Check { asked: .None })
     }
     if !d.restart { let _ = d.advance_secrets() }
@@ -937,12 +567,10 @@ priv fn run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std
         if d.restart || d.schedule[i].busy || now < d.schedule[i].due { continue }
         for p in d.plugins {
             if p.name != d.schedule[i].plugin { continue }
-            let at = d.plugin_place(p.name)
-            let chat = d.chat_at(at)
             d.schedule[i].busy = true
             d.schedule[i].due = std.u64.saturating_add(now, std.u64.saturating_mul(p.manifest.every, SECOND_NS))
             d.calls += 1
-            let _ = q.tasks.send(.Tick { plugin: p.clone(), chat, at })
+            let _ = q.tasks.send(.Tick { plugin: p.clone() })
         }
     }
 }
@@ -976,7 +604,7 @@ priv fn sweep_inbox(inbox: str, now: i64) needs { std.sys.Clock, std.sys.Fs, std
 
 /// Notices plugins that appeared, changed or went away since the last look, whoever did it, and tells
 /// the owner with a way back.
-priv fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.next_refresh = std.u64.saturating_add(std.sys.Clock.now(), WAKE_NS)
     let seen = d.store.survey() catch { e => return log("could not list plugins: $e") }
     let now = seen.plugins
@@ -991,15 +619,10 @@ priv fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, 
             .Some(v) => if p.active_version > v { "🧩 **${p.name}** is now ${p.manifest.version}." } else { "↩️ **${p.name}** is back to ${p.manifest.version}." }
         }
         for c in p.manifest.commands { news.push("\n/${c.name} ${c.description}") }
-        d.say(at, news, [[undo_button(p)]])
-        if before is .None && d.channels_active() && p.manifest.channel is .Some(hint) && d.state.channels.channel_for_plugin(p.name).is_none() {
-            let verb = if d.state.channels.find_by_name(hint.name).is_some() { "Use" } else { "Create" }
-            let offer_at = if at.chat == d.config.owner { at } else { d.general_place() }
-            d.say(offer_at, "Where should **${p.name}** send its notices? By default it speaks in **BBOT**.", [[
-                core.InlineButton { text: "$verb ${hint.name} channel", callback_data: "ch:plug:own:${p.name}" }
-                core.InlineButton { text: "Keep in BBOT", callback_data: "ch:plug:bbot:${p.name}" }
-            ]])
-        }
+        let buttons: Vec<Vec<core.InlineButton>> = [[undo_button(p)]]
+        // Plugins that were there before channels suggest theirs with an update.
+        if !d.plugins.any({ o => o.name == p.name && o.manifest.channel.is_some() }) { d.offer_channel(p, mut news, mut buttons) }
+        d.say(at, news, buttons)
     }
     for o in d.plugins {
         if now.any({ p => p.name == o.name }) { continue }
@@ -1053,48 +676,31 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
             }
             d.feed(q, chat, .Began { id: turn, session })
         }
-        .Ended { chat, turn, at, reply } => {
+        .Ended { chat, turn, at, reply, lost } => {
             d.active -= 1
             // Not in the worker, which may be done with the agent before the owner sends `/stop`.
             q.forget(TurnKey { chat, turn })
-            let reply_place = if at.chat != 0 { at } else { d.place(chat) }
-            if !reply.is_empty() { d.record_history_at(reply_place, "bbot", false, reply) }
-            d.refresh_plugins(reply_place)
+            d.on_answered(chat, at, reply, lost)
+            d.refresh_plugins(d.place(chat))
             let (anew, rest, rest_folder) = d.carry_out(q, chat, close_turn(turn_path(d, chat, turn)))
             d.feed(q, chat, .Ended { id: turn, anew, rest }, rest_folder)
         }
-        .Say { at, text, from, external } => {
-            d.say(at, text)
-            if !from.is_empty() { d.record_history_at(at, from, external, text) }
-        }
-        .Ask { chat, prompt, at } => {
-            if at.chat != 0 && chat < d.reply_at.len() { d.reply_at[chat] = at }
-            d.feed(q, chat, .Message { text: prompt })
-        }
+        .Say { at, text } => d.say(at, text)
+        .PluginSaid { plugin, at, text } => d.on_plugin_said(plugin, at, text)
+        .PluginAsked { plugin, at, prompt } => d.on_plugin_asked(q, plugin, at, prompt)
         .Answered => d.calls -= 1
         .Ticked { plugin, error } => {
             d.calls -= 1
             d.on_ticked(plugin, error)
         }
-        .Checked { result, asked } => d.on_checked(q, result, asked)
-        .Updated { result, at } => {
-            let target: Option<Place> = if at.chat == d.config.owner && d.channels_active() { .None } else { .Some(at) }
-            match result {
-                .Ok(done) => {
-                    let msg = "⬇️ ${done.tag} is installed. Restarting as soon as no agent or plugin is working."
-                    match target { .Some(p) => d.say(p, msg), .None => d.say_to_updates(q, msg) }
-                    d.restart = true
-                }
-                .Err(e) => {
-                    let msg = "⚠️ The update failed and nothing changed: ${e.describe()}"
-                    match target { .Some(p) => d.say(p, msg), .None => d.say_to_updates(q, msg) }
-                }
+        .Checked { result, asked } => d.on_checked(result, asked)
+        .Updated { result, at } => match result {
+            .Ok(done) => {
+                d.say(at, "⬇️ ${done.tag} is installed. Restarting as soon as no agent or plugin is working.${d.pointer_to_updates(at)}")
+                d.restart = true
             }
+            .Err(e) => d.say(at, "⚠️ The update failed and nothing changed: ${e.describe()}")
         }
-        .TopicCreated { channel_id, result, reply_at } => d.on_topic_created(q, channel_id, result, reply_at)
-        .TopicRecovered { channel_id, old_thread, new_thread, icon_id } => d.on_topic_recovered(q, channel_id, old_thread, new_thread, icon_id)
-        .ChannelSettingsSet { enabled, result, reply_at } => d.on_channel_settings_set(q, enabled, result, reply_at)
-        .PictureSet { channel_id, result, reply_at } => d.on_picture_set(channel_id, result, reply_at)
         .Added { name, result, at } => {
             d.refresh_plugins(at)
             match result {
@@ -1109,12 +715,20 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
                 }
             }
         }
+        .Topics { on, at, error } => d.on_topics(q, on, at, error)
+        .Made { channel, result } => {
+            d.on_made(q, channel, result)
+            d.greet()
+        }
+        .Pictured { channel, result, at } => d.on_pictured(channel, result, at)
+        .NoIcon { channel, at } => d.on_no_icon(channel, at)
+        .Returned { note, gone } => d.on_returned(note, gone)
         .Stop => d.stop = true
     }
 }
 
 /// Steps one chat's state machine and carries out what it asks for.
-priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput, rest_folder: str = "")
+pub fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput, rest_folder: str = "")
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     if !rest_folder.is_empty() { d.rests[chat].push(rest_folder.clone()) }
@@ -1123,9 +737,8 @@ priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput, 
             .StartTurn { id, prompt, session } => {
                 let request = d.request(chat, prompt, session)
                 let folder = turn_path(d, chat, id)
-                // Without it the agent works as always, and only `bbot chat` / `bbot channel` fails.
-                let may_chain = !core.is_rest_prompt(prompt) && !core.is_channel_ask_prompt(prompt)
-                open_turn(folder, may_chain) catch { e => log("could not make ${e.path}: ${e.kind}") }
+                // Without it the agent works as always, and only `bbot chat` fails.
+                open_turn(folder, !core.is_rest_prompt(prompt) && !core.is_channel_ask(prompt)) catch { e => log("could not make ${e.path}: ${e.kind}") }
                 d.active += 1
                 let job = TurnJob { chat, turn: id, at: d.place(chat), request, folder, rest_of: std.mem.take(mut d.rests[chat]) }
                 if d.outbox.is_empty() { let _ = q.turns.send(job) } else { d.outbox.push(.Start { job }) }
@@ -1169,10 +782,7 @@ priv fn Daemon.cancel(mut d: Daemon, q: Queues, chat: u64, turn: u64) needs { st
         d.say(d.place(chat), "Not done, because you stopped the agent: ${"${ask.name} ${ask.value}".trim()}")
     }
     for ask in asked.secrets { d.say(d.place(chat), "Not done, because you stopped the agent: ask you for ${ask.describe()}") }
-    for pair in asked.channels {
-        let op = pair.1
-        d.say(d.place(chat), "Not done, because you stopped the agent: channel ${"${op.op} ${op.name}".trim()}")
-    }
+    for (_, ask) in asked.channels { d.say(d.place(chat), "Not done, because you stopped the agent: channel ${ask.what} ${core.literal(ask.name)}".trim()) }
 }
 
 /// Does what the agent of a finished turn asked for, as the commands do. Returns whether that ends the
@@ -1211,7 +821,10 @@ priv fn Daemon.carry_out(mut d: Daemon, q: Queues, chat: u64, asked: Asked) -> (
         // It is in the saved state by now, and must not be asked for twice.
         withdraw(asked.folder, ask.file())
     }
-    d.apply_channel_ops(q, chat, at, asked.folder, asked.channels)
+    for (file, ask) in asked.channels {
+        d.do_channel_ask(q, chat, ask)
+        withdraw(asked.folder, file)
+    }
     let rest = std.text.join(rests, "\n\n")
     if rest.is_empty() || refused { asked.discard() }
     if asked.asks.any({ a => a.name == "update" }) { d.update(q, at) }
@@ -1229,7 +842,7 @@ priv fn Daemon.carry_out(mut d: Daemon, q: Queues, chat: u64, asked: Asked) -> (
 priv fn resume_asked(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     for entry in (try std.sys.Fs.list(turns_dir(d.home))).ok() ?? [] {
         let (chat_id, thread) = core.turn_folder_chat(entry.name) ?? continue
-        let chat = d.chat_at(Place { chat: chat_id, thread: if thread == 0 { .None } else { .Some(thread) } })
+        let chat = d.chat_of(chat_id, thread)
         let (anew, rest, rest_folder) = d.carry_out(q, chat, close_turn(std.path.join(turns_dir(d.home), entry.name)))
         if anew { d.forget(q, chat) }
         if !rest.is_empty() { d.feed(q, chat, .Message { text: rest }, rest_folder) }
@@ -1260,19 +873,11 @@ priv fn Daemon.request(d: Daemon, chat: u64, prompt: str, session: str) -> core.
     for p in d.plugins { manifests.push(p.manifest.clone()) }
     let c = d.state.chats[chat]
     let at = d.place(chat)
-    let channel_opt = d.channel_of_chat(chat)
-    let to = match channel_opt {
-        .Some(ch) => if ch.is_general() { "" } else if !ch.name.contains(" ") { ch.name.clone() } else { "${c.chat}/${c.thread}" }
-        .None => if at.chat == d.config.owner && at.thread is .None { "" } else { "${at.chat}/${at.thread ?? 0}" }
-    }
-    let channel_note = match channel_opt {
-        .Some(ch) => core.channel_prompt(d.bbot, ch, d.state.channels.channels.view_of())
-        .None => ""
-    }
+    let to = if at.chat == d.config.owner { "" } else { "${at.chat}/${at.thread ?? 0}" }
     let ready = core.ready_names()
     ready.retain { name => !d.plugins.any({ p => p.name == name }) }
     let notes = if d.plugins.is_empty() { core.starter_note() } else { d.notes() }
-    let system = core.system_prompt(d.home, d.bbot, core.describe_tools(manifests), to, notes, ready, channel_note)
+    let system = core.system_prompt(d.home, d.bbot, core.describe_tools(manifests), to, notes, ready, d.channel_note(chat))
     let knows = session.is_empty() || c.told == core.prompt_mark(system)
     core.TurnRequest {
         engine: d.engine(chat)
@@ -1295,7 +900,7 @@ priv fn Daemon.forget(mut d: Daemon, q: Queues, chat: u64) needs { std.sys.Clock
 }
 
 /// The owner began another conversation, and has not to give what the old one asked for.
-priv fn Daemon.start_over(mut d: Daemon, q: Queues, chat: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn Daemon.start_over(mut d: Daemon, q: Queues, chat: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let _ = d.step_secrets(.Drop { chat, by_owner: true })
     d.forget(q, chat)
 }
@@ -1306,7 +911,7 @@ priv fn Daemon.apply_secret_effects(mut d: Daemon, effects: [core.SecretEffect])
     for effect in effects {
         match effect {
             .Show { request } => d.show_secret(request)
-            .Prompt { request } => d.outbox.push(.Say { at: d.secret_place(request.chat), text: core.secret_prompt(request.ask), keyboard: [], wants_reply: true })
+            .Prompt { request } => d.outbox.push(.Say { note: Note { at: d.secret_place(request.chat), text: core.secret_prompt(request.ask), wants_reply: true } })
             .End { request, end } => d.say(d.secret_place(request.chat), core.secret_end_text(request.ask, end, d.bbot))
             _ => {}
         }
@@ -1324,7 +929,7 @@ priv fn Daemon.expire_secrets(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, 
 
 /// Steps the requests for secrets, saves them and tells the owner. What only the caller can do, which
 /// has the message or the button, is left in what this returns.
-priv fn Daemon.step_secrets(mut d: Daemon, input: core.SecretInput) -> Vec<core.SecretEffect>
+pub fn Daemon.step_secrets(mut d: Daemon, input: core.SecretInput) -> Vec<core.SecretEffect>
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     let before = d.state.secrets.clone()
@@ -1465,18 +1070,18 @@ priv fn Daemon.erase(mut d: Daemon, at: Place, update: core.Update, text: str) {
     }
 }
 
-priv fn Daemon.on_ticked(mut d: Daemon, plugin: str, error: str) {
+pub fn Daemon.on_ticked(mut d: Daemon, plugin: str, error: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     for i in 0..d.schedule.len() {
         if d.schedule[i].plugin != plugin { continue }
         d.schedule[i].busy = false
         // A plugin that keeps failing says so once, not on every tick.
         if d.schedule[i].error == error { return }
         d.schedule[i].error = error.clone()
-        if !error.is_empty() { d.say(d.plugin_place(plugin), "⚠️ $plugin: $error") }
+        if !error.is_empty() { d.tell_home(plugin, Note { at: d.general_place(), text: "⚠️ $plugin: $error" }) }
     }
 }
 
-priv fn Daemon.on_checked(mut d: Daemon, q: Queues, result: Result<app.update.UpdateCheck, app.update.UpdateError>, asked: Option<Place>)
+pub fn Daemon.on_checked(mut d: Daemon, result: Result<app.update.UpdateCheck, app.update.UpdateError>, asked: Option<Place>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     match result {
@@ -1487,29 +1092,28 @@ priv fn Daemon.on_checked(mut d: Daemon, q: Queues, result: Result<app.update.Up
         .Ok(check) => {
             let tag = check.latest.tag
             let is_new = check.available && d.state.announced != tag
-            let remind_due = check.available && d.state.update_remind_at > 0 && wall_seconds() >= d.state.update_remind_at
-            let skipped = d.state.update_skip == tag
+            let is_due = check.available && d.state.remind_at != 0 && wall_seconds() >= d.state.remind_at
             let news = "🚀 **bbot $tag**\n\n${check.latest.notes}"
             if is_new && d.config.channel != 0 { d.say(Place { chat: d.config.channel, thread: .None }, news) }
             if asked is .Some(at) {
-                if check.available {
-                    d.say(at, news, core.update_buttons(tag))
-                } else {
-                    d.say(at, "bbot ${core.VERSION} is the latest version.")
-                }
-            } else if check.available && ((is_new && !skipped) || remind_due) {
-                d.say_to_updates(q, news, core.update_buttons(tag))
-            }
-            if is_new || remind_due {
-                if is_new {
-                    d.state.announced = tag.clone()
-                    if d.state.update_skip != tag { d.state.update_skip = "" }
-                }
-                d.state.update_remind_at = 0
+                if check.available { d.say(at, news, update_buttons()) } else { d.say(at, "bbot ${core.VERSION} is the latest version.") }
+            } else if is_new || is_due { d.tell_updates(news, update_buttons()) }
+            if is_new || is_due || (!check.available && d.state.remind_at != 0) {
+                d.state.announced = tag.clone()
+                d.state.remind_at = 0
                 d.save()
             }
         }
     }
+}
+
+/// `later` and `skip` are words of their own, because a version from before them takes every button
+/// that begins with `update` for the first one.
+priv fn update_buttons() -> Vec<Vec<core.InlineButton>> {
+    [
+        [core.InlineButton { text: "Update", callback_data: "update" }]
+        [core.InlineButton { text: "Later", callback_data: "later" }, core.InlineButton { text: "Skip this version", callback_data: "skip" }]
+    ]
 }
 
 priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: str)
@@ -1517,23 +1121,8 @@ priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: s
 {
     // First of all, so that a secret gets nowhere else.
     if d.keep_secret(q, update, file) { return }
-    let at = Place { chat: update.chat_id, thread: update.thread_id }
-    // If the owner writes in an unknown topic in the private chat, adopt a crash-pending channel
-    // or route stray topics cleanly to BBOT.
-    let stray_tid: Option<i64> = .None
-    if update.chat_id == d.config.owner && update.thread_id is .Some(tid) && d.channels_active() {
-        if d.state.channels.find_by_thread(tid).is_none() {
-            for effect in d.state.channels.step(.IncomingTopic { thread: tid }) {
-                match effect {
-                    .Save => d.save()
-                    .RouteTo { adopted: true, .. } => q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-                    .StrayTopic { thread } => stray_tid = .Some(thread)
-                    _ => {}
-                }
-            }
-        }
-    }
-    let chat = if stray_tid.is_some() { d.chat_at(d.owner_place()) } else { d.chat_at(at) }
+    let at = d.arrive(Place { chat: update.chat_id, thread: update.thread_id })
+    let chat = d.chat_at(at)
     // It would wait behind the very work it is meant to stop.
     let is_plain = update.attachment is .None && !update.forwarded
     if is_plain && d.turns[chat].is_running() && core.is_stop_word(update.text) { return d.feed(q, chat, .Stop) }
@@ -1543,19 +1132,9 @@ priv fn Daemon.on_message(mut d: Daemon, q: Queues, update: core.Update, file: s
     }
     let prompt = core.owner_prompt(update, file)
     // A sticker or a failed download leaves nothing to ask.
-    if !prompt.trim().is_empty() {
-        // Never record anything that answered a secret card, as defense-in-depth.
-        if !core.answers_secret(update) {
-            d.record_history_at(at, "owner", update.forwarded, if !update.text.is_empty() { update.text.clone() } else { prompt.clone() })
-        }
-        d.reply_at[chat] = at
-        if stray_tid is .Some(tid) && d.state.channels.general() is .Some(g) && g.thread > 0 && g.thread != tid {
-            d.say(at, "This topic is no longer linked to a channel. Answering in **BBOT**.", [[
-                core.InlineButton { text: "Delete stray topic", callback_data: "ch:drop_orphan:$tid" }
-            ]])
-        }
-        d.feed(q, chat, .Message { text: prompt })
-    }
+    if prompt.trim().is_empty() { return }
+    d.keep_record(d.channel_at(at), "owner", prompt, update.forwarded)
+    d.feed(q, chat, .Message { text: prompt })
 }
 
 /// Runs a command. Returns false if neither bbot nor a plugin has it: the agents have slash commands
@@ -1574,14 +1153,14 @@ priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, comman
         "model" => { let _ = d.set_model(chat, at, args) }
         "effort" => { let _ = d.set_effort(chat, at, args) }
         "cd" => if d.set_folder(chat, at, args) is .Ended { d.start_over(q, chat) }
-        "channels" => d.handle_channels_command(q, at, args)
         "plugins" => d.list_plugins(at)
         "secret" => d.show_open_secret(at)
+        "channels" => d.on_channels(q, at, args)
         "update" => {
             let _ = q.tasks.send(.Check { asked: .Some(at) })
         }
         "status" => d.say(at, d.status(chat))
-        "start" if d.plugins.is_empty() => d.welcome(at)
+        "start" if d.plugins.is_empty() => d.outbox.push(.Say { note: welcome(at) })
         "help" | "start" => d.say(at, d.help())
         name => {
             // It may have been installed a moment ago from a terminal.
@@ -1589,7 +1168,7 @@ priv fn Daemon.on_command(mut d: Daemon, q: Queues, chat: u64, at: Place, comman
             for p in d.plugins {
                 if !p.manifest.commands.any({ c => c.name == name }) { continue }
                 d.calls += 1
-                let _ = q.tasks.send(.Command { plugin: p.clone(), name: name.clone(), text: args.clone(), chat, at })
+                let _ = q.tasks.send(.Command { plugin: p.clone(), name: name.clone(), text: args.clone(), at })
                 return true
             }
             return false
@@ -1602,32 +1181,24 @@ priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     d.outbox.push(.Pressed { callback: update.callback_id.clone() })
-    let at = Place { chat: update.chat_id, thread: update.thread_id }
+    let at = d.answer_place(Place { chat: update.chat_id, thread: update.thread_id })
     let chat = d.chat_at(at)
     let parts = update.callback_data.split(":")
     match parts.get_cloned(0) ?? "" {
         "engine" => if d.set_engine(chat, at, parts.get_cloned(1) ?? "") is .Ended { d.start_over(q, chat) }
         "effort" => { let _ = d.set_effort(chat, at, parts.get_cloned(1) ?? "") }
-        "update" => match parts.get_cloned(1) {
-            .None => d.update(q, at)
-            .Some("later") => {
-                let tag = parts.get_cloned(2) ?? ""
-                d.state.update_remind_at = std.i64.saturating_add(wall_seconds(), core.UPDATE_LATER_DAYS * 86_400)
-                d.save()
-                let label = if tag.is_empty() { "the update" } else { "**$tag**" }
-                d.say(at, "Okay, I will remind you about $label in ${core.UPDATE_LATER_DAYS} days.")
-            }
-            .Some("skip") => {
-                let tag = parts.get_cloned(2) ?? ""
-                d.state.update_skip = tag.clone()
-                d.state.update_remind_at = 0
-                d.save()
-                let label = if tag.is_empty() { "this version" } else { "**$tag**" }
-                d.say(at, "Skipped $label. I will let you know when the next version is out. `/update` still installs it.")
-            }
-            _ => d.update(q, at)
+        "update" => d.update(q, at)
+        "later" => {
+            d.state.remind_at = wall_seconds() + REMIND_SECONDS
+            d.save()
+            d.say(at, "OK, I will tell you again in ${REMIND_SECONDS / 86_400} days. /update installs it before.")
         }
-        "ch" => d.on_channel_button(q, at, parts)
+        "skip" => {
+            d.state.remind_at = 0
+            d.save()
+            d.say(at, "OK, I will tell you about the next version. /update still installs this one.")
+        }
+        "ch" => d.on_channel_button(q, chat, at, parts)
         "plugins" => {
             d.say(at, "⏳ Updating your plugins…")
             d.calls += 1
@@ -1827,573 +1398,4 @@ priv fn Daemon.help(d: Daemon) -> str {
         for c in p.manifest.commands { out.push("\n/${c.name} ${c.description}") }
     }
     out
-}
-
-// --- Channel commands, buttons, queued turn ops and worker callbacks ---
-
-priv fn Daemon.handle_channels_command(mut d: Daemon, q: Queues, at: Place, args: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
-{
-    let arg = std.text.lower(args.trim())
-    if arg == "off" { return d.turn_channels_off(q, at) }
-    if arg == "on" { return d.turn_channels_on(q, at) }
-    if d.channels_unsupported {
-        return d.say(at, "This Telegram server does not support channels yet.")
-    }
-    if d.state.channels.is_off() {
-        return d.say(
-            at,
-            "Channels are off. Your channel list is kept for when you turn them back on.",
-            [[core.InlineButton { text: "Turn channels on", callback_data: "ch:on" }]],
-        )
-    }
-    if d.state.channels.channels.is_empty() {
-        return d.say(at, "No channels yet. Turn them on to create **BBOT**.", [[core.InlineButton { text: "Turn channels on", callback_data: "ch:on" }]])
-    }
-    let out = "**Channels**"
-    let buttons: Vec<Vec<core.InlineButton>> = []
-    for c in d.state.channels.channels {
-        out.push("\n- **${c.label()}**")
-        if c.is_general() {
-            out.push(" — general channel")
-            if c.thread == 0 && c.creating {
-                out.push(" (pending)")
-                buttons.push([core.InlineButton { text: "Create BBOT", callback_data: "ch:ensure_bbot" }])
-            }
-        } else {
-            if !c.plugins.is_empty() { out.push(" [${std.text.join(c.plugins, ", ")}]") }
-            if !c.purpose.is_empty() { out.push(" — ${core.clip(c.purpose, 60)}") }
-            buttons.push([core.InlineButton { text: "Delete ${c.name}", callback_data: "ch:askdel:${c.id}" }])
-        }
-    }
-    out.push("\n\nAsk me in plain words to create, rename or arrange channels.")
-    buttons.push([core.InlineButton { text: "Turn channels off", callback_data: "ch:off" }])
-    d.say(at, out, buttons)
-}
-
-priv fn Daemon.turn_channels_off(mut d: Daemon, q: Queues, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    for effect in d.state.channels.step(.TurnOff) {
-        if effect is .Save { d.save() }
-    }
-    q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-    d.calls += 1
-    let _ = q.tasks.send(.SetMySettings { enabled: false, reply_at: d.owner_place() })
-    if at.chat != d.config.owner { d.say(at, "Channels are now off in your private chat.") }
-}
-
-priv fn Daemon.turn_channels_on(mut d: Daemon, q: Queues, at: Place) {
-    d.channels_unsupported = false
-    d.calls += 1
-    let _ = q.tasks.send(.SetMySettings { enabled: true, reply_at: at })
-}
-
-priv fn Daemon.on_channel_settings_set(mut d: Daemon, q: Queues, enabled: bool, result: Result<(), str>, reply_at: Place)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
-{
-    if !enabled {
-        d.say(d.owner_place(), "Channels are off. Everything stays in this chat, and your channels are kept for later.")
-        return
-    }
-    if result is .Err(why) {
-        d.channels_unsupported = true
-        q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-        d.say(reply_at, "⚠️ Could not turn channels on: $why")
-        return
-    }
-    let creating = false
-    for effect in d.state.channels.step(.TurnOn) {
-        match effect {
-            .Save => d.save()
-            .CreateTopic { channel_id, name, color, icon } => {
-                creating = true
-                d.calls += 1
-                let _ = q.tasks.send(.CreateTopic {
-                    channel_id
-                    owner: d.config.owner
-                    name: name.clone()
-                    color
-                    icon: icon.clone()
-                    picture: default_channel_picture("general")
-                    caption: core.GENERAL_CAPTION
-                    reply_at: .Some(reply_at)
-                })
-            }
-            _ => {}
-        }
-    }
-    q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-    if !creating { d.say(d.general_place(), "Channels are back on.") }
-}
-
-priv fn Daemon.on_channel_button(mut d: Daemon, q: Queues, at: Place, parts: Vec<str>)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
-{
-    match parts.get_cloned(1) ?? "" {
-        "on" => d.turn_channels_on(q, at)
-        "off" => d.turn_channels_off(q, at)
-        "cancel" => d.say(at, "Cancelled.")
-        "ensure_bbot" => {
-            for effect in d.state.channels.step(.ForceCreateGeneral) {
-                match effect {
-                    .Save => d.save()
-                    .CreateTopic { channel_id, name, color, icon } => {
-                        d.calls += 1
-                        let _ = q.tasks.send(.CreateTopic {
-                            channel_id
-                            owner: d.config.owner
-                            name: name.clone()
-                            color
-                            icon: icon.clone()
-                            picture: default_channel_picture("general")
-                            caption: core.GENERAL_CAPTION
-                            reply_at: .Some(at)
-                        })
-                    }
-                    _ => {}
-                }
-            }
-            q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-        }
-        "askdel" => {
-            let id = (try std.num.parse_u64(parts.get_cloned(2) ?? "")).ok() ?? 0
-            let .Some(ch) = d.state.channels.find_by_id(id) else { return d.say(at, "That channel is already gone.") }
-            if ch.is_general() { return d.say(at, "**${ch.name}** cannot be deleted.") }
-            d.say(
-                at,
-                "Delete **${ch.name}** and all its messages? Its plugins will speak in **BBOT**.",
-                [[
-                    core.InlineButton { text: "Yes, delete ${ch.name}", callback_data: "ch:del:${ch.id}" }
-                    core.InlineButton { text: "Cancel", callback_data: "ch:cancel" }
-                ]],
-            )
-        }
-        "del" => {
-            let id = (try std.num.parse_u64(parts.get_cloned(2) ?? "")).ok() ?? 0
-            d.delete_channel_by_id(q, id, at, true)
-        }
-        "drop_orphan" => {
-            let tid = (try std.num.parse_i64(parts.get_cloned(2) ?? "")).ok() ?? 0
-            if tid > 0 {
-                d.calls += 1
-                let _ = q.tasks.send(.DeleteTopic { owner: d.config.owner, thread: tid })
-                d.say(d.general_place(), "Deleted the stray topic.")
-            }
-        }
-        "plug" => {
-            let choice = parts.get_cloned(2) ?? ""
-            let plugin_name = parts.get_cloned(3) ?? ""
-            if plugin_name.is_empty() { return }
-            if choice == "bbot" {
-                if d.state.channels.general() is .Some(g) {
-                    let _ = d.state.channels.step(.SetPlugins { channel_id: g.id, plugins: [plugin_name.clone()] })
-                    d.save()
-                    q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-                }
-                return d.say(at, "**$plugin_name** stays in **BBOT**.")
-            }
-            if choice == "own" {
-                let installed = (try d.store.get(plugin_name)).ok()
-                let .Some(p) = installed else { return d.say(at, "Plugin **$plugin_name** is no longer installed.") }
-                let .Some(hint) = p.manifest.channel else { return d.say(at, "**$plugin_name** has no suggested channel.") }
-                if d.state.channels.find_by_name(hint.name) is .Some(existing) {
-                    let next = existing.plugins.clone()
-                    if !next.contains(plugin_name) { next.push(plugin_name.clone()) }
-                    let _ = d.state.channels.step(.SetPlugins { channel_id: existing.id, plugins: next })
-                    d.save()
-                    q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-                    return d.say(at, "**$plugin_name** now speaks in **${existing.label()}**.")
-                }
-                let pic = default_channel_picture("", p.active_dir)
-                d.create_custom_channel(q, hint.name, hint.icon, hint.purpose, [plugin_name], move pic, .Some(at))
-            }
-        }
-        _ => {}
-    }
-}
-
-priv fn Daemon.create_custom_channel(
-    mut d: Daemon,
-    q: Queues,
-    name: str,
-    icon: str,
-    purpose: str,
-    plugins: Vec<str>,
-    move picture: PictureSource,
-    reply_at: Option<Place>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let pic = picture
-    for effect in d.state.channels.step(.CreateCustom { name: name.clone(), icon: icon.clone(), purpose: purpose.clone(), plugins: plugins.clone() }) {
-        match effect {
-            .Save => d.save()
-            .CreateTopic { channel_id, name: cname, color, icon: cicon } => {
-                let caption = match d.state.channels.find_by_id(channel_id) {
-                    .Some(ch) => core.channel_caption(ch)
-                    .None => cname.clone()
-                }
-                d.calls += 1
-                let _ = q.tasks.send(.CreateTopic {
-                    channel_id
-                    owner: d.config.owner
-                    name: cname.clone()
-                    color
-                    icon: cicon.clone()
-                    picture: std.mem.replace(mut pic, PictureSource.None)
-                    caption
-                    reply_at
-                })
-            }
-            .Refused { reason } => if reply_at is .Some(at) { d.say(at, "⚠️ $reason") }
-            _ => {}
-        }
-    }
-    q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-}
-
-priv fn Daemon.on_topic_created(
-    mut d: Daemon,
-    q: Queues,
-    channel_id: u64,
-    result: Result<(i64, str, i64), str>,
-    reply_at: Option<Place>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let pending = d.pending_channels.remove(channel_id) ?? []
-    match result {
-        .Ok((tid, icon_id, pinned_id)) => {
-            for effect in d.state.channels.step(.TopicCreated { channel_id, thread: tid }) {
-                if effect is .Save {
-                    for i in 0..d.state.channels.channels.len() {
-                        if d.state.channels.channels[i].id == channel_id {
-                            if !icon_id.is_empty() { d.state.channels.channels[i].icon_id = icon_id.clone() }
-                            if pinned_id > 0 { d.state.channels.channels[i].pinned_message_id = pinned_id }
-                        }
-                    }
-                    d.save()
-                }
-            }
-            q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-            let label = match d.state.channels.find_by_id(channel_id) {
-                .Some(ch) => ch.label()
-                .None => "channel"
-            }
-            if reply_at is .Some(at) { d.say(at, "✅ Created channel **$label**.") }
-            let target_place = Place { chat: d.config.owner, thread: .Some(tid) }
-            for action in move pending {
-                match move action {
-                    .Say { text, keyboard, from, external } => {
-                        d.say(target_place, text, keyboard)
-                        if !from.is_empty() { d.record_history_at(target_place, from, external, text) }
-                    }
-                    .Ask { from, text } => {
-                        let ch_idx = d.chat_at(target_place)
-                        d.reply_at[ch_idx] = target_place
-                        d.feed(q, ch_idx, .Message { text: core.channel_ask_prompt(from, text) })
-                    }
-                    .Picture { file, reply_at: pic_at } => {
-                        let caption = match d.state.channels.find_by_id(channel_id) {
-                            .Some(ch) => core.channel_caption(ch)
-                            .None => ""
-                        }
-                        d.calls += 1
-                        let _ = q.tasks.send(.SetPicture {
-                            channel_id
-                            owner: d.config.owner
-                            thread: tid
-                            source: picture_source_from_spec(file)
-                            caption
-                            old_pinned_id: pinned_id
-                            reply_at: pic_at
-                        })
-                    }
-                }
-            }
-        }
-        .Err(why) => {
-            let _ = d.state.channels.step(.TopicCreateFailed { channel_id })
-            d.save()
-            q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-            if reply_at is .Some(at) { d.say(at, "⚠️ Could not create channel: $why") }
-            // Never lose pending messages or notices silently: deliver them to BBOT / private chat.
-            let fallback = d.general_place()
-            for action in move pending {
-                match move action {
-                    .Say { text, keyboard, from, external } => {
-                        d.say(fallback, text, keyboard)
-                        if !from.is_empty() { d.record_history_at(fallback, from, external, text) }
-                    }
-                    .Ask { from, text } => d.say(fallback, "⚠️ Could not reach the new channel with request from $from: ${core.clip(text, 200)}")
-                    .Picture { reply_at: pic_at, .. } => d.say(pic_at, "⚠️ Could not set channel picture because the channel was not created.")
-                }
-            }
-        }
-    }
-}
-
-priv fn Daemon.on_topic_recovered(mut d: Daemon, q: Queues, channel_id: u64, old_thread: i64, new_thread: i64, icon_id: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
-{
-    let is_general = false
-    for i in 0..d.state.channels.channels.len() {
-        if d.state.channels.channels[i].id == channel_id {
-            d.state.channels.channels[i].thread = new_thread
-            d.state.channels.channels[i].creating = false
-            d.state.channels.channels[i].pinned_message_id = 0
-            if !icon_id.is_empty() { d.state.channels.channels[i].icon_id = icon_id.clone() }
-            is_general = d.state.channels.channels[i].is_general()
-        }
-    }
-    // Migrate the custom channel's chat entry so its conversation, model and folder survive recreation.
-    if !is_general && old_thread > 0 {
-        for i in 0..d.state.chats.len() {
-            if d.state.chats[i].chat == d.config.owner && d.state.chats[i].thread == old_thread {
-                d.state.chats[i].thread = new_thread
-                if i < d.reply_at.len() { d.reply_at[i] = Place { chat: d.config.owner, thread: .Some(new_thread) } }
-            }
-        }
-    }
-    d.save()
-    q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-}
-
-priv fn Daemon.on_picture_set(mut d: Daemon, channel_id: u64, result: Result<i64, str>, reply_at: Place)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
-{
-    let name = match d.state.channels.find_by_id(channel_id) { .Some(c) => c.name.clone(), .None => "channel" }
-    match result {
-        .Ok(mid) => {
-            for i in 0..d.state.channels.channels.len() {
-                if d.state.channels.channels[i].id == channel_id {
-                    d.state.channels.channels[i].pinned_message_id = mid
-                }
-            }
-            d.save()
-            d.say(reply_at, "🖼 Updated the picture of **$name**.")
-        }
-        .Err(why) => d.say(reply_at, "⚠️ Could not set the picture of **$name**: $why")
-    }
-}
-
-priv fn Daemon.delete_channel_by_id(mut d: Daemon, q: Queues, channel_id: u64, reply_at: Place, by_owner: bool)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
-{
-    let .Some(ch) = d.state.channels.find_by_id(channel_id) else {
-        return d.say(reply_at, "Channel not found.")
-    }
-    if ch.is_general() {
-        return d.say(reply_at, "**${ch.name}** cannot be deleted.")
-    }
-    // Stop any running agent, drop open secrets, and rescue queued messages so nothing is lost silently.
-    let rescued: Vec<str> = []
-    if ch.thread > 0 {
-        for i in 0..d.state.chats.len() {
-            if d.state.chats[i].chat == d.config.owner && d.state.chats[i].thread == ch.thread {
-                for queued in d.turns[i].queue { rescued.push(queued.clone()) }
-                let _ = d.step_secrets(.Drop { chat: i, by_owner })
-                d.forget(q, i)
-                break
-            }
-        }
-    }
-    let pending = d.pending_channels.remove(ch.id) ?? []
-    delete_channel_history(d.home, ch.id)
-
-    let deleted_thread: Option<i64> = .None
-    for effect in d.state.channels.step(.Delete { channel_id }) {
-        match effect {
-            .Save => d.save()
-            .DeleteTopic { thread, .. } => deleted_thread = .Some(thread)
-            .Refused { reason } => return d.say(reply_at, "⚠️ $reason")
-            _ => {}
-        }
-    }
-    q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-    if deleted_thread is .Some(tid) {
-        d.calls += 1
-        let _ = q.tasks.send(.DeleteTopic { owner: d.config.owner, thread: tid })
-    }
-    let confirm_at = if reply_at.chat == d.config.owner && reply_at.thread == .Some(ch.thread) {
-        d.general_place()
-    } else {
-        reply_at
-    }
-    let note = "🗑 Deleted channel **${ch.name}**."
-    if !ch.plugins.is_empty() {
-        note.push(" Its plugins (${std.text.join(ch.plugins, ", ")}) now speak in **BBOT**.")
-    }
-    if !rescued.is_empty() {
-        note.push("\n\nWaiting messages that were not sent:")
-        for m in rescued { note.push("\n- ${core.clip(m, 200)}") }
-    }
-    d.say(confirm_at, note)
-    let fallback = d.general_place()
-    for action in move pending {
-        if action is .Say { text, keyboard, .. } { d.say(fallback, text, keyboard) }
-    }
-}
-
-/// Executes queued `bbot channel` operations left in a turn folder, in exact order.
-priv fn Daemon.apply_channel_ops(mut d: Daemon, q: Queues, chat: u64, at: Place, folder: str, ops: Vec<(str, core.ChannelOp)>)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
-{
-    let from_name = match d.channel_of_chat(chat) { .Some(c) => c.name.clone(), .None => core.GENERAL_ALIAS }
-    for pair in ops {
-        let file_name = pair.0
-        let op = pair.1
-        match op.op {
-            "on" => d.turn_channels_on(q, at)
-            "off" => d.turn_channels_off(q, at)
-            "new" => {
-                let pic: PictureSource = if !op.file.is_empty() {
-                    picture_source_from_spec(op.file)
-                } else if op.plugins.len() == 1 {
-                    let pdir = match try d.store.get(op.plugins[0]) { .Ok(p) => p.active_dir, .Err(_) => "" }
-                    default_channel_picture("", pdir)
-                } else {
-                    .None
-                }
-                d.create_custom_channel(q, op.name, op.icon, op.purpose, op.plugins, move pic, .Some(at))
-            }
-            "rename" => {
-                let .Some(ch) = d.state.channels.find_by_name(op.name) else {
-                    d.say(at, "⚠️ Channel `${op.name}` not found.")
-                    withdraw(folder, file_name)
-                    continue
-                }
-                let old_name = ch.name.clone()
-                for effect in d.state.channels.step(.Rename { channel_id: ch.id, new_name: op.new_name.clone() }) {
-                    match effect {
-                        .Save => {
-                            d.save()
-                            d.say(at, "Renamed channel **$old_name** to **${op.new_name}**.")
-                        }
-                        .EditTopic { thread, name, .. } => {
-                            d.calls += 1
-                            let _ = q.tasks.send(.EditTopic { owner: d.config.owner, thread, name: name.clone(), icon: .None })
-                        }
-                        .Refused { reason } => d.say(at, "⚠️ $reason")
-                        _ => {}
-                    }
-                }
-                q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-            }
-            "icon" => {
-                let .Some(ch) = d.state.channels.find_by_name(op.name) else {
-                    d.say(at, "⚠️ Channel `${op.name}` not found.")
-                    withdraw(folder, file_name)
-                    continue
-                }
-                let clean = core.clean_channel_icon(op.icon) ?? ""
-                for effect in d.state.channels.step(.SetIcon { channel_id: ch.id, icon: clean.clone(), icon_id: "" }) {
-                    if effect is .Save { d.save() }
-                }
-                if ch.thread > 0 {
-                    d.calls += 1
-                    let _ = q.tasks.send(.EditTopic { owner: d.config.owner, thread: ch.thread, name: .None, icon: .Some(clean.clone()) })
-                }
-                q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-                let shown = if clean.is_empty() { "cleared the icon" } else { "updated the icon to $clean" }
-                d.say(at, "Updated **${ch.name}**: $shown.")
-            }
-            "purpose" => {
-                let .Some(ch) = d.state.channels.find_by_name(op.name) else {
-                    d.say(at, "⚠️ Channel `${op.name}` not found.")
-                    withdraw(folder, file_name)
-                    continue
-                }
-                for effect in d.state.channels.step(.SetPurpose { channel_id: ch.id, purpose: op.purpose.clone() }) {
-                    if effect is .Save { d.save() }
-                }
-                q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-                let msg = if op.purpose.is_empty() { "Cleared the purpose of **${ch.name}**." } else { "Updated the purpose of **${ch.name}**." }
-                d.say(at, msg)
-            }
-            "plugins" => {
-                let .Some(ch) = d.state.channels.find_by_name(op.name) else {
-                    d.say(at, "⚠️ Channel `${op.name}` not found.")
-                    withdraw(folder, file_name)
-                    continue
-                }
-                let next_plugins = compute_next_plugins(ch, op)
-                for effect in d.state.channels.step(.SetPlugins { channel_id: ch.id, plugins: next_plugins.clone() }) {
-                    if effect is .Save { d.save() }
-                }
-                q.sync_topics(d.config.owner, d.state.channels, d.channels_unsupported)
-                let desc = if ch.is_general() {
-                    if next_plugins.is_empty() { "Updated plugin routing." } else { "Moved ${std.text.join(next_plugins, ", ")} back to **BBOT**." }
-                } else if next_plugins.is_empty() {
-                    "Cleared plugins from **${ch.name}** (they now speak in **BBOT**)."
-                } else {
-                    "Plugins in **${ch.name}**: ${std.text.join(next_plugins, ", ")}."
-                }
-                d.say(at, desc)
-            }
-            "picture" => {
-                let .Some(ch) = d.state.channels.find_by_name(op.name) else {
-                    d.say(at, "⚠️ Channel `${op.name}` not found.")
-                    withdraw(folder, file_name)
-                    continue
-                }
-                if ch.thread > 0 {
-                    d.calls += 1
-                    let _ = q.tasks.send(.SetPicture {
-                        channel_id: ch.id
-                        owner: d.config.owner
-                        thread: ch.thread
-                        source: picture_source_from_spec(op.file)
-                        caption: core.channel_caption(ch)
-                        old_pinned_id: ch.pinned_message_id
-                        reply_at: at
-                    })
-                } else if ch.creating {
-                    d.queue_pending_channel(ch.id, .Picture { file: op.file.clone(), reply_at: at })
-                } else {
-                    d.say(at, "⚠️ Channel **${ch.name}** has no active topic yet.")
-                }
-            }
-            "delete" => {
-                let .Some(ch) = d.state.channels.find_by_name(op.name) else {
-                    d.say(at, "⚠️ Channel `${op.name}` not found.")
-                    withdraw(folder, file_name)
-                    continue
-                }
-                d.delete_channel_by_id(q, ch.id, at, false)
-            }
-            "send" => {
-                let .Some(ch) = d.state.channels.find_by_name(op.name) else {
-                    d.say(at, "⚠️ Channel `${op.name}` not found.")
-                    withdraw(folder, file_name)
-                    continue
-                }
-                if ch.thread > 0 {
-                    let dst = Place { chat: d.config.owner, thread: .Some(ch.thread) }
-                    d.say(dst, op.text)
-                    d.record_history_at(dst, "bbot", false, op.text)
-                } else if ch.creating {
-                    d.queue_pending_channel(ch.id, .Say { text: op.text.clone(), keyboard: [], from: "bbot", external: false })
-                } else {
-                    let fallback = d.general_place()
-                    d.say(fallback, op.text)
-                    d.record_history_at(fallback, "bbot", false, op.text)
-                }
-            }
-            "ask" => {
-                let .Some(ch) = d.state.channels.find_by_name(op.name) else {
-                    d.say(at, "⚠️ Channel `${op.name}` not found.")
-                    withdraw(folder, file_name)
-                    continue
-                }
-                if ch.thread > 0 {
-                    let dst = Place { chat: d.config.owner, thread: .Some(ch.thread) }
-                    let ch_idx = d.chat_at(dst)
-                    d.reply_at[ch_idx] = dst
-                    d.feed(q, ch_idx, .Message { text: core.channel_ask_prompt(from_name, op.text) })
-                } else if ch.creating {
-                    d.queue_pending_channel(ch.id, .Ask { from: from_name.clone(), text: op.text.clone() })
-                } else {
-                    d.say(at, "⚠️ Channel **${ch.name}** has no active topic yet.")
-                }
-            }
-            _ => {}
-        }
-        withdraw(folder, file_name)
-    }
 }

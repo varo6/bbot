@@ -37,12 +37,8 @@ pub struct State {
     pub version: str = ""
     /// The secrets that agents asked for, but never what the owner answered.
     pub secrets: core.SecretDesk = core.SecretDesk {}
-    /// Channels (topics) in the owner's private chat.
-    pub channels: core.ChannelDesk = core.ChannelDesk {}
-    /// Release tag the owner chose to skip with "Skip this version".
-    pub update_skip: str = ""
-    /// Unix seconds when "Later" should remind about an available update (0 = none).
-    pub update_remind_at: i64 = 0
+    /// When to tell of the same release again, because the owner pressed "Later". 0 is never.
+    pub remind_at: i64 = 0
 }
 
 @derive(Show)
@@ -76,6 +72,16 @@ pub fn load_state(home: str) -> State needs { std.sys.Fs } fails { ConfigError }
 
 pub fn save_state(home: str, state: State) needs { std.sys.Fs } fails { std.sys.IoError } {
     write_private(std.path.join(home, "state.json"), std.json.encode(state))?
+}
+
+/// The channels have a file of their own. A version of bbot from before them writes `state.json` without
+/// what it does not know, and going back to it and forward again would make every topic anew.
+pub fn load_channels(home: str) -> core.ChannelDesk needs { std.sys.Fs } fails { ConfigError } {
+    load_json<core.ChannelDesk>(std.path.join(home, "channels.json"))? ?? core.ChannelDesk {}
+}
+
+pub fn save_channels(home: str, desk: core.ChannelDesk) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_private(std.path.join(home, "channels.json"), std.json.encode(desk))?
 }
 
 /// The chat's entry, added on first use.

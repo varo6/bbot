@@ -12,9 +12,9 @@ usage: bbot COMMAND
   update [--check]                   install the latest release
   rollback                           go back to the version before the update
   chat [COMMAND]                     for an agent: change the chat it answers in
-  channel [COMMAND]                  for an agent: manage channels in the private chat
+  channel [COMMAND]                  for an agent: manage the channels of the private chat
   call PLUGIN TOOL [JSON]            call a plugin tool
-  send [--to CHAT/TOPIC|CHANNEL] [--file PATH] [TEXT]
+  send [--to CHANNEL|CHAT/TOPIC] [--file PATH] [TEXT]
                                      message the owner; no text reads stdin
   plugin new NAME                    write a starter plugin
   plugin install NAME                add or update a ready plugin; `plugin list` shows them
@@ -69,7 +69,7 @@ priv fn command_line(args: Vec<str>, telegram_api: str)
         "version" | "--version" => print("bbot ${core.VERSION}")
         // An agent that restarted bbot would cut itself short, so the daemon does it after the turn.
         "update" => if second != "--check" && is_in_turn() { chat_command(store, ["update"])? } else {
-            update_binary(store.bbot_bin, second == "--check")?
+            update_binary(store, second == "--check")?
         }
         "chat" => chat_command(store, args.view_of()[1..])?
         "channel" => channel_command(store, args.view_of()[1..])?
@@ -123,14 +123,14 @@ pub fn open_config(home: str) -> Config needs { std.sys.Fs } fails { Failure } {
     load_config(home) catch { e => fail Failure { message: e.describe() } }
 }
 
-priv fn update_binary(bbot: str, only_check: bool)
+priv fn update_binary(store: PluginStore, only_check: bool)
     needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Failure }
 {
-    let found = app.update.check() catch { e => fail Failure { message: e.describe() } }
+    let found = app.update.check(core.VERSION, store.latest_url) catch { e => fail Failure { message: e.describe() } }
     if !found.available { return print("bbot ${core.VERSION} is the latest version.") }
     if only_check { return print("bbot ${found.latest.tag} is available.\n\n${found.latest.notes}") }
-    let done = app.update.apply(bbot, found.latest) catch { e => fail Failure { message: e.describe() } }
+    let done = app.update.apply(store.bbot_bin, found.latest) catch { e => fail Failure { message: e.describe() } }
     print("Installed ${done.tag}. Restart the service to use it${restart_hint()}.")
 }
 
@@ -155,45 +155,26 @@ priv fn call_tool(store: PluginStore, plugin: str, tool: str, input: str)
     print(reply.text)
 }
 
-/// Reads a channel name or `CHAT/TOPIC`. Only a channel or chat in which the owner has talked to bbot
-/// is a place to send to. Returns `(chat_id, thread_id, channel_id)`.
-priv fn resolve_send_target(config: Config, state: State, to: str, plugin: str) -> (i64, Option<i64>, Option<u64>)
+priv fn topic_of(config: Config, desk: core.ChannelDesk, c: Option<core.Channel>) -> Place {
+    Place { chat: config.owner, thread: if desk.is_on() && c is .Some(found) && found.thread != 0 { .Some(found.thread) } else { .None } }
+}
+
+/// Where `bbot send` writes. `here` is the place of the turn or command that it runs in, if there is one:
+/// a plugin that answers there does not speak by itself, and only then is it sent to its own channel.
+priv fn send_place(config: Config, state: State, desk: core.ChannelDesk, to: str, here: str, plugin: str) -> Place
     fails { Failure }
 {
-    if !to.is_empty() {
-        if state.channels.is_on() {
-            if state.channels.find_by_name(to) is .Some(ch) {
-                let tid: Option<i64> = if ch.thread > 0 { .Some(ch.thread) } else {
-                    match state.channels.route_general() { .Topic { thread, .. } => .Some(thread), .NoTopic => .None }
-                }
-                return (config.owner, tid, .Some(ch.id))
-            }
-        }
-        for c in state.chats {
-            if "${c.chat}/${c.thread}" == to {
-                let ch_id: Option<u64> = if c.chat == config.owner && state.channels.is_on() {
-                    if c.thread == 0 {
-                        match state.channels.general() { .Some(g) => .Some(g.id), .None => .None }
-                    } else {
-                        match state.channels.find_by_thread(c.thread) { .Some(ch) => .Some(ch.id), .None => .None }
-                    }
-                } else { .None }
-                return (c.chat, if c.thread == 0 { .None } else { .Some(c.thread) }, ch_id)
-            }
-        }
-        fail Failure { message: "bbot has no channel or chat $to. Leave out --to to write to the owner" }
+    let wanted = if to.is_empty() { here } else { to }
+    if wanted.is_empty() { return topic_of(config, desk, desk.home_of(plugin)) }
+    if desk.by_name(wanted) is .Some(c) { return topic_of(config, desk, .Some(c)) }
+    // The daemon wrote it, and an agent may repeat it.
+    if wanted == here && core.read_place(here) is .Some((chat, thread)) { return Place { chat, thread: if thread == 0 { .None } else { .Some(thread) } } }
+    for c in state.chats {
+        if "${c.chat}/${c.thread}" != wanted { continue }
+        if c.chat == config.owner && desk.by_key(c.thread) is .Some(channel) && c.thread != 0 { return topic_of(config, desk, .Some(channel)) }
+        return Place { chat: c.chat, thread: if c.thread == 0 { .None } else { .Some(c.thread) } }
     }
-    if state.channels.is_on() {
-        let target = if !plugin.is_empty() { state.channels.route_plugin(plugin) } else { state.channels.route_general() }
-        return match target {
-            .Topic { channel_id, thread } => (config.owner, .Some(thread), .Some(channel_id))
-            .NoTopic => {
-                let gid: Option<u64> = match state.channels.general() { .Some(g) => .Some(g.id), .None => .None }
-                (config.owner, .None, gid)
-            }
-        }
-    }
-    (config.owner, .None, .None)
+    fail Failure { message: "bbot has no channel or chat $wanted. Leave out --to to write where you are" }
 }
 
 priv fn send_owner(home: str, args: Vec<str>, telegram_api: str)
@@ -202,7 +183,6 @@ priv fn send_owner(home: str, args: Vec<str>, telegram_api: str)
 {
     let config = open_config(home)?
     if config.owner == 0 { fail Failure { message: "no owner yet. Run `bbot setup`" } }
-    let state = load_state(home) catch { e => fail Failure { message: e.describe() } }
     let bot = Bot.new(config.token, telegram_api)
     let file = ""
     let to = ""
@@ -211,97 +191,35 @@ priv fn send_owner(home: str, args: Vec<str>, telegram_api: str)
         if arg(args, next) == "--file" { file = arg(args, next + 1) } else { to = arg(args, next + 1) }
         next += 2
     }
+    let (state, desk) = try { (load_state(home)?, load_channels(home)?) } catch { e => fail Failure { message: e.describe() } }
+    let plugin = std.sys.Env.var("BBOT_PLUGIN") ?? ""
+    let at = send_place(config, state, desk, to, std.sys.Env.var(HERE_VAR) ?? "", plugin)?
     let words: Vec<str> = []
     for i in next..args.len() { words.push(arg(args, i)) }
     let text = std.text.join(words, " ")
     if text.is_empty() && file.is_empty() { text = read_stdin()? }
-
-    // An agent that created a channel earlier in the same turn can also use `bbot send --to NAME`.
-    if !to.is_empty() && file.is_empty() && state.channels.find_by_name(to).is_none() {
-        let folder = std.sys.Env.var(TURN_VAR) ?? ""
-        if !folder.is_empty() && ((try std.sys.Fs.exists(folder)).ok() ?? false) {
-            let projected = project_channel_desk(state.channels, read_turn_channel_ops(folder).view_of())
-            if projected.find_by_name(to).is_some() {
-                let _ = append_turn_channel_op(folder, core.ChannelOp { op: "send", name: to, text }) catch {
-                    e => fail Failure { message: "could not queue send: $e" }
-                }
-                return ()
-            }
-        }
-    }
-
-    let plugin = std.sys.Env.var("BBOT_PLUGIN") ?? ""
-    let (chat, thread, channel_id) = resolve_send_target(config, state, to, plugin)?
-    let bbot_thread: Option<i64> = match state.channels.route_general() {
-        .Topic { thread: gt, .. } => .Some(gt)
-        .NoTopic => .None
-    }
-
-    let messages: Vec<str> = if text.trim().is_empty() { [] } else { core.split_message(text) }
-    let sent: Result<(), core.TelegramError> = try {
-        let cur_thread = thread
-        if !file.is_empty() {
-            // A longer text follows the file as a message of its own.
-            let fits = messages.len() == 1 && core.telegram_html_len(messages[0]) <= core.TELEGRAM_MAX_CAPTION_LEN
-            let caption = if fits { messages[0].clone() } else { "" }
-            cur_thread = send_file_with_fallback(bot, chat, file, caption, cur_thread, bbot_thread, chat == config.owner)?
-            if fits { messages.clear() }
-        }
-        for html in messages {
-            cur_thread = send_html_with_fallback(bot, chat, html, cur_thread, bbot_thread, chat == config.owner)?
-        }
-    }
+    let sent = try send_to(bot, at, file, text)
+    // Its topic is gone. The daemon makes another one for what it says itself, and this must arrive now.
+    if sent is .Err(e) && e.is_thread_not_found() && at.chat == config.owner { sent = try send_to(bot, Place { chat: at.chat, thread: .None }, file, text) }
     if sent is .Err(e) { fail Failure { message: e.describe() } }
-    if channel_id is .Some(cid) && !text.trim().is_empty() {
-        let from = if plugin.is_empty() { "bbot" } else { "plugin:$plugin" }
-        record_channel_history(home, cid, std.sys.Clock.wall().ns / 1_000_000_000, from, !plugin.is_empty(), text)
-    }
+    if at.chat != config.owner { return }
+    let channel = desk.by_thread(at.thread ?? 0) ?? desk.general() ?? return
+    let entry = core.Said { by: if plugin.is_empty() { "bbot" } else { plugin.clone() }, text, foreign: !plugin.is_empty() }
+    record(home, channel.id, entry) catch { e => log("could not keep what was said: $e") }
 }
 
-priv fn send_html_with_fallback(bot: Bot, chat: i64, html: str, thread: Option<i64>, bbot_thread: Option<i64>, is_owner: bool) -> Option<i64>
-    needs { http.Client, std.sys.Clock }
-    fails { core.TelegramError }
-{
-    let first = try bot.send(chat, html, .Some("HTML"), thread)
-    match first {
-        .Ok(_) => thread
-        .Err(e) if is_owner && e.is_thread_not_found() && thread.is_some() => {
-            let next_t: Option<i64> = if bbot_thread.is_some() && bbot_thread != thread { bbot_thread } else { .None }
-            let second = try bot.send(chat, html, .Some("HTML"), next_t)
-            match second {
-                .Ok(_) => next_t
-                .Err(e2) if e2.is_thread_not_found() && next_t.is_some() => {
-                    let _ = bot.send(chat, html, .Some("HTML"), .None)?
-                    .None
-                }
-                .Err(e2) => fail e2
-            }
-        }
-        .Err(e) => fail e
-    }
-}
-
-priv fn send_file_with_fallback(bot: Bot, chat: i64, file: str, caption: str, thread: Option<i64>, bbot_thread: Option<i64>, is_owner: bool) -> Option<i64>
+priv fn send_to(bot: Bot, at: Place, file: str, text: str)
     needs { http.Client, std.sys.Clock, std.sys.Fs }
     fails { core.TelegramError }
 {
-    let first = try bot.send_file(chat, file, caption, .Some("HTML"), thread)
-    match first {
-        .Ok(_) => thread
-        .Err(e) if is_owner && e.is_thread_not_found() && thread.is_some() => {
-            let next_t: Option<i64> = if bbot_thread.is_some() && bbot_thread != thread { bbot_thread } else { .None }
-            let second = try bot.send_file(chat, file, caption, .Some("HTML"), next_t)
-            match second {
-                .Ok(_) => next_t
-                .Err(e2) if e2.is_thread_not_found() && next_t.is_some() => {
-                    let _ = bot.send_file(chat, file, caption, .Some("HTML"), .None)?
-                    .None
-                }
-                .Err(e2) => fail e2
-            }
-        }
-        .Err(e) => fail e
+    let messages: Vec<str> = if text.trim().is_empty() { [] } else { core.split_message(text) }
+    if !file.is_empty() {
+        // A longer text follows the file as a message of its own.
+        let fits = messages.len() == 1 && core.telegram_html_len(messages[0]) <= core.TELEGRAM_MAX_CAPTION_LEN
+        let _ = bot.send_file(at.chat, file, if fits { messages[0].clone() } else { "" }, .Some("HTML"), at.thread)?
+        if fits { messages.clear() }
     }
+    for html in messages { let _ = bot.send(at.chat, html, .Some("HTML"), at.thread)? }
 }
 
 priv fn plugin_command(store: PluginStore, args: Vec<str>)

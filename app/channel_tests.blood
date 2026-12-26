@@ -1,92 +1,83 @@
 namespace app
 
-test "a burst of notices to a vanished topic creates exactly one replacement topic and loses no message" {
-    let gone = stub_ok_json(400, r#"{"ok":false,"error_code":400,"description":"Bad Request: message thread not found"}"#)
-    let created = stub_ok_json(200, r#"{"ok":true,"result":{"message_thread_id":99,"name":"Mail"}}"#)
-    let sent = stub_ok_json(200, r#"{"ok":true,"result":{"message_id":1}}"#)
-    let replies: Vec<http.StubReply> = [
-        gone,     // Notice 1 hits dead thread 20
-        created,  // Single createForumTopic -> thread 99
-        sent.clone(), // Notice 1 resent to thread 99
-        sent.clone(), // Notice 2 resolved straight to thread 99
-        sent,         // Notice 3 resolved straight to thread 99
-    ]
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
-        provide { ScriptedReplies(replies) } {
-            let bot = Bot.new("1:T").quick()
-            let desk = core.ChannelDesk {}
-            let _ = desk.step(.Start { supported: true })
-            let _ = desk.step(.TopicCreated { channel_id: 1, thread: 10 })
-            let _ = desk.step(.CreateCustom { name: "Mail", icon: "", purpose: "", plugins: [] })
-            let _ = desk.step(.TopicCreated { channel_id: 2, thread: 20 })
-            let dir = std.sync.Shared.new_mutex(TopicDirectory {})
-            let rl = std.sync.Shared.new_mutex(false)
-            let events = std.sync.Channel.unbounded<Event>()
-            std.sync.Shared.with_mutex(dir) { mut td => td.sync(42, desk, false) }
-
-            for text in ["notice 1", "notice 2", "notice 3"] {
-                let resolved = std.sync.Shared.with_mutex(dir) { mut td => td.resolve_place(Place { chat: 42, thread: .Some(20) }) }
-                say_with_recovery(bot, resolved, text, [], false) { old_tid =>
-                    recover_vanished_topic(bot, dir, rl, old_tid, events)
-                }
-            }
-
-            let create_calls: u64 = 0
-            for req in http.ClientStubCtrl.requests() {
-                if req.url.ends_with("/createForumTopic") { create_calls += 1 }
-            }
-            assert create_calls == 1
-            assert events.try_recv() is .Ok(.TopicRecovered { channel_id: 2, old_thread: 20, new_thread: 99, .. })
-            std.sync.Shared.release_mutex(move dir)
-            std.sync.Shared.release_mutex(move rl)
-            std.sync.Channel.release(move events)
-        }
-    }
+priv fn some_channels() -> core.ChannelDesk {
+    core.ChannelDesk { mode: "on", next_id: 3, channels: [
+        core.Channel { id: 1, kind: "general", name: core.GENERAL_NAME, thread: 10 }
+        core.Channel { id: 2, name: "Mail", thread: 21, key: 20, plugins: ["mail"] }
+    ] }
 }
 
-test "picture validation accepts stock words and valid WebP and falls back to plain text on failure" {
-    provide { std.sys.Host, http.Client.Stub(.empty()) } {
-        let dir = std.r#test.TempDir.with_prefix("bbot-pic-")?
+/// Where `bbot send` writes, as text.
+priv fn sent_to(desk: core.ChannelDesk, to: str, here: str, plugin: str) -> str {
+    let state = State { chats: [Chat { chat: 42 }, Chat { chat: 42, thread: 20 }, Chat { chat: -100, thread: 7 }] }
+    let at = send_place(Config { token: "1:T", owner: 42 }, state, desk, to, here, plugin) catch { Failure { .. } => return "nowhere" }
+    "${at.chat}/${at.thread ?? 0}"
+}
+
+test "bbot send writes where it runs, in the channel of the plugin, or in the one that is named" {
+    let desk = some_channels()
+    // A plugin by itself, and a terminal.
+    assert sent_to(desk, "", "", "mail") == "42/21" && sent_to(desk, "", "", "watch") == "42/10" && sent_to(desk, "", "", "") == "42/10"
+    // In a turn or in the command of a plugin.
+    assert sent_to(desk, "", "42/10", "mail") == "42/10" && sent_to(desk, "", "42/0", "") == "42/0" && sent_to(desk, "", "-100/7", "mail") == "-100/7"
+    assert sent_to(desk, "bbot", "42/21", "") == "42/10" && sent_to(desk, "MAIL", "", "") == "42/21"
+    // By the number of its first topic, which may be another one by now.
+    assert sent_to(desk, "42/20", "", "") == "42/21" && sent_to(desk, "-100/7", "", "") == "-100/7" && sent_to(desk, "-100/8", "", "") == "nowhere"
+    desk.mode = "off"
+    assert sent_to(desk, "", "", "mail") == "42/0" && sent_to(desk, "Mail", "", "") == "42/0"
+}
+
+test "what a turn is told of itself does not reach what it is not true for" {
+    let base = ["PATH=/bin", "BBOT_TURN=/x", "BBOT_HERE=1/2"]
+    assert outside_turns(base) == ["PATH=/bin"]
+    assert answering_env(base, Place { chat: 42, thread: .Some(7) }) == ["PATH=/bin", "BBOT_HERE=42/7"]
+    assert turn_env(base, "/t", Place { chat: 42, thread: .None }) == ["PATH=/bin", "BBOT_HERE=42/0", "BBOT_TURN=/t"]
+}
+
+test "the record of a channel is private, bounded and survives damage" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-record-")?
         defer dir.close() ?? ()
-        assert resolve_picture_arg("WORK", dir.path())? == "work"
-        let bad = dir.join("bad.txt")?
-        std.sys.write_text(bad, "not an image")?
-        assert (try resolve_picture_arg(bad, dir.path())).is_err()
-        let good = dir.join("ok.webp")?
-        std.sys.Fs.write(good, core.general_picture())?
-        assert resolve_picture_arg(good, dir.path())? == std.sys.Fs.resolve(good)?
-
-        // When sendPhoto fails, send_and_pin_picture falls back to plain caption and never blocks.
-        let replies: Vec<http.StubReply> = [
-            stub_ok_json(400, r#"{"ok":false,"error_code":400,"description":"Bad Request: wrong file identifier"}"#),
-            stub_ok_json(200, r#"{"ok":true,"result":{"message_id":7}}"#),
-        ]
-        provide { ScriptedReplies(replies) } {
-            let res = send_and_pin_picture(Bot.new("1:T").quick(), 42, 20, .Url { url: "https://bbot.ptylabs.dev/channels/work.webp" }, "Work stuff", 0, true)
-            assert res.is_err()
-            assert http.ClientStubCtrl.request_count() == 2
-        }
+        let home = dir.path()
+        for i in 0..50u64 { record(home, 2, core.Said { by: "owner", text: "m$i" })? }
+        assert read_history(home, 2).len() == core.MAX_HISTORY && read_history(home, 1).is_empty()
+        assert (std.sys.Fs.stat(history_path(home, 2))?.mode & 0o777) == 0o600
+        std.sys.write_text(history_path(home, 2), "{")?
+        assert read_history(home, 2).is_empty()
+        record(home, 2, core.Said { by: "owner", text: "again" })?
+        assert read_history(home, 2).len() == 1
+        forget_history(home, 2)
+        assert !std.sys.Fs.exists(history_path(home, 2))?
     }
 }
 
-test "bbot send routes by BBOT_PLUGIN env and --to channel name" {
-    let config = Config { token: "1:T", owner: 42 }
-    let desk = core.ChannelDesk {}
-    let _ = desk.step(.Start { supported: true })
-    let _ = desk.step(.TopicCreated { channel_id: 1, thread: 10 })
-    let _ = desk.step(.CreateCustom { name: "Mail", icon: "", purpose: "", plugins: ["mail"] })
-    let _ = desk.step(.TopicCreated { channel_id: 2, thread: 20 })
-    let state = State { channels: desk }
+test "commands that agents run side by side are all kept, in a row" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-asks-")?
+        defer dir.close() ?? ()
+        let folder = dir.path()
+        scope {
+            let agents: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..8u64 { agents.push(fork { assert (try leave_ask(folder, 0, core.ChannelAsk { what: "send", name: "Mail", text: "$i" })).is_ok() }) }
+            for a in move agents { a.join_ok() }
+        }
+        assert channel_asks(folder).len() == 8
+        // Whatever else is there does no harm.
+        std.sys.write_text(std.path.join(folder, "channel-0000"), "not json")?
+        std.sys.Fs.symlink("/etc/passwd", std.path.join(folder, "channel-0001"))?
+        std.sys.Fs.make_dir_all(std.path.join(folder, "channel-0002"))?
+        assert channel_asks(folder).len() == 8
+    }
+}
 
-    // Plugin env routes mail -> Mail (20), remind -> BBOT (10).
-    assert resolve_send_target(config, state, "", "mail")? == (42, .Some(20), .Some(2))
-    assert resolve_send_target(config, state, "", "remind")? == (42, .Some(10), .Some(1))
-    // Explicit --to accepts channel names (including BBOT alias, case-insensitively).
-    assert resolve_send_target(config, state, "mail", "")? == (42, .Some(20), .Some(2))
-    assert resolve_send_target(config, state, "BBOT", "")? == (42, .Some(10), .Some(1))
-    // Channels off falls back to single private chat.
-    let off_desk = state.channels.clone()
-    let _ = off_desk.step(.TurnOff)
-    let off_state = State { channels: off_desk }
-    assert resolve_send_target(config, off_state, "", "mail")? == (42, .None, .None)
+test "only an image is taken for a picture" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-picture-")?
+        defer dir.close() ?? ()
+        let good = dir.join("ok.webp")?
+        std.sys.Fs.write(good, core.GENERAL_PICTURE[..].to_vec())?
+        assert load_picture(good)?.len() == core.GENERAL_PICTURE.len()
+        std.sys.write_text(dir.join("bad")?, "root:x:0:0")?
+        for path in [dir.join("bad")?, dir.path(), "/dev/zero", dir.join("none")?] { assert (try load_picture(path)).is_err() }
+    }
 }

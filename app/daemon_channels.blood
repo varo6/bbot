@@ -1,0 +1,485 @@
+/// What the daemon does about channels. The loop alone changes them, and the sender alone talks to
+/// Telegram about them, so nothing here waits.
+namespace app
+
+/// Topics that a message may find gone before it goes to the chat outside of any.
+priv const MAX_LOST_TOPICS: u64 = 2
+
+/// What waits for the topic of a channel.
+priv enum Waiting {
+    Say { note: Note }
+    /// A turn there.
+    Ask { prompt: str }
+    /// The owner asked for the channel here, and hears when it is ready.
+    Ready { at: Place }
+}
+
+/// A damaged file is no reason not to answer: bbot goes on without channels and leaves it as it is.
+pub fn Daemon.load_channels(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.desk = load_channels(d.home) catch { e => {
+        log("channels are off: ${e.describe()}")
+        core.ChannelDesk { mode: "off" }
+    } }
+    let _ = d.desk.step(.Boot)
+}
+
+priv fn Daemon.save_channels(d: Daemon) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let saved = try save_channels(d.home, d.desk)
+    if saved is .Err(e) { log("could not save channels.json: $e") }
+    saved.is_ok()
+}
+
+pub fn Daemon.has_channels(d: Daemon) -> bool { d.desk.is_on() && !d.refused }
+
+// --- Places ---
+
+priv fn Daemon.owner_place(d: Daemon) -> Place { Place { chat: d.config.owner, thread: .None } }
+
+/// Where the owner hears what belongs nowhere else.
+pub fn Daemon.general_place(d: Daemon) -> Place { d.place_of(d.desk.general()) }
+
+/// The topic of a channel, or the chat outside of any.
+priv fn Daemon.place_of(d: Daemon, c: Option<core.Channel>) -> Place {
+    if d.has_channels() && c is .Some(channel) && channel.thread != 0 { Place { chat: d.config.owner, thread: .Some(channel.thread) } } else { d.owner_place() }
+}
+
+/// Where the answers of a conversation go.
+pub fn Daemon.place(d: Daemon, chat: u64) -> Place {
+    let c = d.state.chats[chat]
+    if c.chat == d.config.owner && d.desk.by_key(c.thread) is .Some(channel) {
+        if channel.is_general() && d.off_topic { return d.owner_place() }
+        return if channel.thread == 0 { d.general_place() } else { d.place_of(.Some(channel)) }
+    }
+    Place { chat: c.chat, thread: if c.thread == 0 { .None } else { .Some(c.thread) } }
+}
+
+/// The channel of a topic, also of one that is gone, or the general one outside of any topic.
+pub fn Daemon.channel_at(d: Daemon, at: Place) -> Option<core.Channel> {
+    if at.chat != d.config.owner { return .None }
+    let thread = at.thread ?? return d.desk.general()
+    if d.desk.by_thread(thread) is .Some(c) { return .Some(c) }
+    for (old, id) in d.gone { if old == thread { return d.desk.find(id) } }
+    .None
+}
+
+priv fn Daemon.channel_of(d: Daemon, chat: u64) -> Option<core.Channel> {
+    let c = d.state.chats[chat]
+    if c.chat == d.config.owner { d.desk.by_key(c.thread) } else { .None }
+}
+
+/// The conversation of a place.
+pub fn Daemon.chat_at(mut d: Daemon, at: Place) -> u64 {
+    let key = if d.channel_at(at) is .Some(c) { c.key } else { at.thread ?? 0 }
+    d.chat_of(at.chat, key)
+}
+
+/// Whether a topic is of no channel. One that had a conversation before there were channels keeps it.
+priv fn Daemon.is_stray(d: Daemon, at: Place) -> bool {
+    if at.chat != d.config.owner || !d.has_channels() || d.channel_at(at).is_some() { return false }
+    !d.state.chats.any({ c => c.chat == at.chat && c.thread == (at.thread ?? 0) && !c.session.is_empty() })
+}
+
+pub fn Daemon.answer_place(d: Daemon, at: Place) -> Place { if d.is_stray(at) { d.general_place() } else { at } }
+
+/// Where to answer what the owner wrote at `at`.
+pub fn Daemon.arrive(mut d: Daemon, at: Place) -> Place {
+    if d.is_stray(at) {
+        let button = core.InlineButton { text: "Remove this topic", callback_data: "ch:drop:${at.thread ?? 0}" }
+        d.say(at, "This topic is no channel of mine, so I answer in **BBOT**.", [[button]])
+    } else if d.channel_at(at) is .Some(c) && c.is_general() { d.off_topic = at.thread is .None }
+    d.answer_place(at)
+}
+
+// --- Saying something in a channel ---
+
+/// Says something in a channel, which first gets its topic if it has none. What cannot be said there is
+/// said in the general one, and what cannot be said in that one, outside of any topic.
+priv fn Daemon.tell(mut d: Daemon, id: u64, move note: Note) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if d.wants_topic(id) {
+        d.waiting.push((id, .Say { note }))
+        return
+    }
+    let c = d.desk.find(id)
+    if d.has_channels() && c is .Some(found) && found.thread == 0 && !found.is_general() {
+        if d.desk.general() is .Some(general) { return d.tell(general.id, move note) }
+    }
+    note.at = d.place_of(c)
+    d.outbox.push(.Say { note })
+}
+
+/// Whether something for a channel has to wait for its topic, which this asks for.
+priv fn Daemon.wants_topic(mut d: Daemon, id: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !d.has_channels() { return false }
+    d.step_channels(.Need { id })
+    d.desk.find(id) is .Some(c) && c.making
+}
+
+/// Says something that a plugin was not asked for.
+pub fn Daemon.tell_home(mut d: Daemon, plugin: str, move note: Note) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    match d.desk.home_of(plugin) {
+        .Some(c) => d.tell(c.id, move note)
+        .None => d.outbox.push(.Say { note })
+    }
+}
+
+/// News of versions.
+pub fn Daemon.tell_updates(mut d: Daemon, text: str, keyboard: Vec<Vec<core.InlineButton>> = []) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let note = Note { at: d.owner_place(), text: text.clone(), keyboard: keyboard.clone() }
+    if !d.has_channels() { return d.outbox.push(.Say { note }) }
+    d.tell(d.desk.updates(), move note)
+}
+
+/// Said where an update was asked for, because the rest comes after the restart.
+pub fn Daemon.pointer_to_updates(d: Daemon, at: Place) -> str {
+    if !d.has_channels() || d.channel_at(at) is .Some(c) && c.kind == "updates" { "" } else { " Then you hear from me in **${core.UPDATES_NAME}**." }
+}
+
+/// Starts a turn in a channel.
+pub fn Daemon.ask(mut d: Daemon, q: Queues, id: u64, prompt: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if d.wants_topic(id) { return d.waiting.push((id, .Ask { prompt: prompt.clone() })) }
+    let c = d.desk.find(id)
+    // One that never had a topic has no conversation either.
+    let key = if c is .Some(found) { found.key } else { 0 }
+    d.feed(q, d.chat_of(d.config.owner, key), .Message { text: prompt.clone() })
+}
+
+pub fn Daemon.on_plugin_said(mut d: Daemon, plugin: str, at: Option<Place>, text: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let note = Note { at: at ?? d.owner_place(), text: text.clone(), by: plugin.clone() }
+    if at is .Some(_) { d.outbox.push(.Say { note }) } else { d.tell_home(plugin, move note) }
+}
+
+pub fn Daemon.on_plugin_asked(mut d: Daemon, q: Queues, plugin: str, at: Option<Place>, prompt: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if at is .Some(place) { return d.feed(q, d.chat_at(place), .Message { text: prompt.clone() }) }
+    match d.desk.home_of(plugin) {
+        .Some(c) if d.has_channels() => d.ask(q, c.id, prompt)
+        _ => d.feed(q, d.chat_of(d.config.owner, 0), .Message { text: prompt.clone() })
+    }
+}
+
+/// Keeps what was said in a channel for `bbot channel read`.
+pub fn Daemon.keep_record(d: Daemon, channel: Option<core.Channel>, by: str, text: str, foreign: bool = false) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(c) = channel else { return }
+    if !d.has_channels() { return }
+    let entry = core.Said { by: by.clone(), text: text.clone(), foreign: foreign || (by != "bbot" && by != "owner") }
+    record(d.home, c.id, entry) catch { e => log("could not keep what was said: $e") }
+}
+
+pub fn Daemon.channel_note(d: Daemon, chat: u64) -> str {
+    if d.refused || d.state.chats[chat].chat != d.config.owner { return "" }
+    if !d.desk.is_on() { return core.channels_off_note(d.bbot) }
+    match d.channel_of(chat) { .Some(c) => core.channel_note(d.bbot, d.desk, c), .None => "" }
+}
+
+// --- What Telegram answers ---
+
+/// Steps the channels, saves them and asks for the topics that are missing.
+priv fn Daemon.step_channels(mut d: Daemon, input: core.ChannelInput) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let is_saved = true
+    for effect in d.desk.step(input) {
+        match effect {
+            .Save => is_saved = d.save_channels()
+            .Make { id } => {
+                // A topic that cannot be saved would be made again at every start.
+                if !is_saved {
+                    let _ = d.desk.step(.Failed { id, known: true })
+                    continue
+                }
+                if d.desk.find(id) is .Some(channel) {
+                    d.calls += 1
+                    d.outbox.push(.Make { channel })
+                }
+            }
+            .Drop { thread } => d.outbox.push(.Drop { thread })
+        }
+    }
+}
+
+pub fn Daemon.ask_topics(mut d: Daemon, on: bool, at: Option<Place>) {
+    d.calls += 1
+    d.outbox.push(.Topics { on, at })
+}
+
+pub fn Daemon.on_topics(mut d: Daemon, q: Queues, on: bool, at: Option<Place>, error: Option<core.TelegramError>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    d.calls -= 1
+    if error is .Some(e) { log("could not turn channels ${if on { "on" } else { "off" }}: ${e.describe()}") }
+    if !on {
+        if error is .Some(e) && !d.desk.is_on() { d.say(d.owner_place(), "⚠️ Telegram may still show the channels: ${e.describe()}. I answer here all the same.") }
+        return
+    }
+    // The owner has turned them off since.
+    if d.desk.mode != "off" {
+        // Without an answer they are most likely as they were.
+        d.refused = error is .Some(e) && (e.is_refusal() || d.desk.mode.is_empty())
+        if !d.refused { d.step_channels(.On { asked: at.is_some() }) }
+        if at is .Some(place) {
+            if error is .Some(e) { d.say(if d.refused { d.owner_place() } else { place }, "⚠️ Telegram did not turn channels on: ${e.describe()}") } else if d.desk.general() is .Some(c) {
+                d.tell(c.id, Note { at: place, text: "Channels are on. Tell me which ones you want." })
+            }
+        }
+        if d.refused { d.give_up_waiting(q) }
+    }
+    d.greet()
+}
+
+/// `before` is how the channel was when its topic was asked for.
+pub fn Daemon.on_made(mut d: Daemon, q: Queues, before: core.Channel, result: Result<i64, core.TelegramError>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    d.calls -= 1
+    let id = before.id
+    let error = match result {
+        .Ok(thread) => {
+            d.step_channels(.Made { id, thread })
+            let c = d.desk.find(id) ?? return
+            if c.name != before.name || c.icon != before.icon { d.outbox.push(.Edit { channel: c.clone(), at: .None }) }
+            d.show_picture(c, .None)
+            if before.tries > 1 { d.say(d.place_of(.Some(c.clone())), "I was interrupted while I made this channel. If you see a second ${c.bold()}, write in it and I can remove it.") }
+            return d.take_up_waiting(q, id)
+        }
+        .Err(e) => e
+    }
+    log("could not make the channel ${before.name}: ${error.describe()}")
+    d.step_channels(.Failed { id, known: error.is_refusal() })
+    let c = d.desk.find(id) ?? return
+    // Without the general one there is nothing to hold on to.
+    if c.is_general() && error.is_refusal() { d.refused = true }
+    // The owner asked for it a moment ago, and can ask again.
+    if c.kind.is_empty() && c.key == 0 {
+        d.desk.remove(id)
+        let _ = d.save_channels()
+        let at = d.general_place()
+        for (of, w) in d.waiting { if of == id && w is .Ready { at: asked } { at = asked } }
+        d.say(at, "⚠️ I could not make the channel ${c.bold()}: ${error.describe()}. Ask me again to have another try.")
+    }
+    if d.refused { d.give_up_waiting(q) } else { d.take_up_waiting(q, id) }
+}
+
+/// Goes on with what waited for a channel, there or where it goes without one.
+priv fn Daemon.take_up_waiting(mut d: Daemon, q: Queues, id: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let mine: Vec<Waiting> = []
+    let others: Vec<(u64, Waiting)> = []
+    for (of, w) in move std.mem.take(mut d.waiting) { if of == id { mine.push(move w) } else { others.push((of, move w)) } }
+    d.waiting = others
+    // A channel that is no more leaves what it had to the general one.
+    let to = if d.desk.find(id) is .None && d.desk.general() is .Some(general) { general.id } else { id }
+    for w in move mine {
+        match move w {
+            .Say { note } => d.tell(to, move note)
+            .Ask { prompt } => d.ask(q, to, prompt)
+            .Ready { at } => if d.desk.find(id) is .Some(c) && c.thread != 0 { d.say(at, "✅ ${c.bold()} is ready.${plugins_line(c)}${c.purpose_line()}") }
+        }
+    }
+}
+
+priv fn Daemon.give_up_waiting(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    while !d.waiting.is_empty() { d.take_up_waiting(q, d.waiting[0].0) }
+}
+
+priv fn plugins_line(c: core.Channel) -> str { if c.plugins.is_empty() { "" } else { " What ${std.text.join(c.plugins, " and ")} has to say comes there." } }
+
+priv fn Daemon.show_picture(mut d: Daemon, channel: core.Channel, at: Option<Place>) {
+    d.calls += 1
+    d.outbox.push(.Picture { channel: channel.clone(), at })
+}
+
+pub fn Daemon.on_pictured(mut d: Daemon, channel: core.Channel, result: Result<i64, Failure>, at: Option<Place>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.calls -= 1
+    match result {
+        .Ok(message) => {
+            for c in mut d.desk.channels { if c.id == channel.id && c.thread == channel.thread { c.pinned = message } }
+            let _ = d.save_channels()
+            if at is .Some(place) { d.say(place, "${channel.bold()} has its new picture.") }
+        }
+        .Err(e) => if at is .Some(place) { d.say(place, "⚠️ That picture did not work for ${channel.bold()}: ${e.message}") }
+    }
+}
+
+pub fn Daemon.on_no_icon(mut d: Daemon, channel: core.Channel, at: Option<Place>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for c in mut d.desk.channels { if c.id == channel.id && c.icon == channel.icon { c.icon = "" } }
+    let _ = d.save_channels()
+    d.say(at ?? d.general_place(), "Telegram has no icon ${channel.icon} for channels, so ${channel.bold()} shows its first letter. I can try another one.")
+}
+
+/// Telegram refused a message in a topic. If the topic is gone, its channel gets another one.
+pub fn Daemon.on_returned(mut d: Daemon, move note: Note, gone: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // In a group there is no other place where it could go.
+    if note.at.chat != d.config.owner { return }
+    note.tries += 1
+    if d.has_channels() && note.tries <= MAX_LOST_TOPICS {
+        if gone && d.lose_topic(note.at) is .Some(id) { return d.tell(id, move note) }
+        if d.desk.general() is .Some(general) && general.thread != (note.at.thread ?? 0) { return d.tell(general.id, move note) }
+    }
+    note.at = d.owner_place()
+    d.outbox.push(.Say { note })
+}
+
+/// Takes in that a topic is gone. Returns its channel.
+priv fn Daemon.lose_topic(mut d: Daemon, at: Place) -> Option<u64> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let thread = at.thread ?? return .None
+    let c = d.channel_at(at) ?? return .None
+    if c.thread == thread { d.gone.push((thread, c.id)) }
+    d.step_channels(.Gone { id: c.id, thread })
+    .Some(c.id)
+}
+
+/// The agent of a turn is done, and its answer is in the chat unless it was `lost`.
+pub fn Daemon.on_answered(mut d: Daemon, chat: u64, at: Place, reply: str, lost: Option<core.TelegramError>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if at.chat != d.config.owner { return }
+    if lost is .Some(e) && e.is_refusal() && at.thread is .Some(_) && !reply.is_empty() {
+        // A deleted channel took its conversation with it.
+        if d.channel_of(chat) is .Some(_) { d.on_returned(Note { at, text: reply.clone() }, e.is_thread_not_found()) }
+    }
+    d.keep_record(d.channel_of(chat), "bbot", reply)
+}
+
+// --- What the owner and agents ask for ---
+
+/// A plugin that suggests a channel gets it only if the owner wants it.
+pub fn Daemon.offer_channel(d: Daemon, p: InstalledPlugin, mut news: str, mut buttons: Vec<Vec<core.InlineButton>>) {
+    let hint = p.manifest.channel ?? return
+    if !d.has_channels() || d.desk.channels.any({ c => c.plugins.contains(p.name) }) { return }
+    let verb = if d.desk.by_name(hint.name).is_some() { "Use" } else { "Make" }
+    news.push("\n\nWhat it says by itself comes in **BBOT**. It can also have a channel of its own.")
+    buttons.push([
+        core.InlineButton { text: "$verb channel ${core.clip(hint.name, 24)}", callback_data: "ch:own:${p.name}" }
+        core.InlineButton { text: "Keep it in BBOT", callback_data: "ch:bbot:${p.name}" }
+    ])
+}
+
+/// `/channels`
+pub fn Daemon.on_channels(mut d: Daemon, q: Queues, at: Place, args: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if at.chat != d.config.owner { return d.say(at, "Channels are in your private chat with me.") }
+    match args {
+        "on" => d.turn_channels(q, at, true)
+        "off" => d.turn_channels(q, at, false)
+        _ => d.show_channels(at)
+    }
+}
+
+priv fn Daemon.show_channels(mut d: Daemon, at: Place) {
+    if d.refused { return d.say(at, "Telegram does not let me have channels, so everything is in this one chat.", [[core.InlineButton { text: "Try again", callback_data: "ch:on" }]]) }
+    if !d.desk.is_on() {
+        let list = if d.desk.channels.is_empty() { "Channels are off, so everything is in this one chat." } else { core.list_channels(d.desk) }
+        return d.say(at, list, [[core.InlineButton { text: "Turn channels on", callback_data: "ch:on" }]])
+    }
+    let buttons: Vec<Vec<core.InlineButton>> = []
+    let row: Vec<core.InlineButton> = []
+    for c in d.desk.channels {
+        if c.is_general() { continue }
+        row.push(core.InlineButton { text: "Delete ${core.clip(c.name, 20)}", callback_data: "ch:ask:${c.id}" })
+        if row.len() == 2 { buttons.push(std.mem.take(mut row)) }
+    }
+    if !row.is_empty() { buttons.push(row) }
+    if d.desk.channels.any({ c => c.thread == 0 }) { buttons.push([core.InlineButton { text: "Try again", callback_data: "ch:on" }]) }
+    buttons.push([core.InlineButton { text: "Turn channels off", callback_data: "ch:off" }])
+    d.say(at, "${core.list_channels(d.desk)}\n\nTell me what you want in your own words: “make a channel for my trips”, “rename this one”, “tell me about mail in BBOT”.", buttons)
+}
+
+/// The wish counts at once, so that the next thing the owner or an agent asks for finds it done.
+priv fn Daemon.turn_channels(mut d: Daemon, q: Queues, at: Place, on: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if on {
+        if d.has_channels() && !d.desk.channels.any({ c => c.thread == 0 }) { return d.say(at, "Channels are on already.") }
+        d.desk.mode = "on"
+        d.refused = false
+        let _ = d.save_channels()
+        return d.ask_topics(true, .Some(at))
+    }
+    if !d.desk.is_on() { return d.say(at, "Channels are off already.") }
+    d.step_channels(.Off)
+    d.ask_topics(false, .Some(at))
+    d.say(d.owner_place(), "Channels are off, and everything is in this one chat again. I keep your channels: /channels turns them on.")
+    d.give_up_waiting(q)
+}
+
+pub fn Daemon.on_channel_button(mut d: Daemon, q: Queues, chat: u64, at: Place, parts: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // Only what bbot itself wrote in the private chat has these buttons.
+    if at.chat != d.config.owner { return }
+    let what = parts.get_cloned(2) ?? ""
+    let number = (try std.num.parse_i64(what)).ok() ?? 0
+    let channel = if number > 0 { d.desk.find(number.to_u64()) } else { Option<core.Channel>.None }
+    match parts.get_cloned(1) ?? "" {
+        "on" => d.turn_channels(q, at, true)
+        "off" => d.turn_channels(q, at, false)
+        "ask" => if channel is .Some(c) { d.confirm_delete(at, c) } else { d.say(at, "That channel is gone already.") }
+        "del" => if channel is .Some(c) { d.delete_channel(q, at, c) } else { d.say(at, "That channel is gone already.") }
+        "keep" => d.say(at, "OK, it stays.")
+        "drop" => if number != 0 && d.is_stray(Place { chat: at.chat, thread: .Some(number) }) {
+            d.outbox.push(.Drop { thread: number })
+            d.say(at, "I removed the topic.")
+        }
+        "own" => {
+            let hint: Option<core.ChannelHint> = .None
+            for p in d.plugins { if p.name == what { hint = p.manifest.channel.clone() } }
+            let wish = hint ?? {
+                return d.say(at, "**$what** has changed since then. See /plugins.")
+            }
+            let plugins: Vec<str> = [what.clone()]
+            if d.desk.by_name(wish.name) is .Some(c) { return d.do_channel_ask(q, chat, core.ChannelAsk { what: "plugins", name: c.name, plugins }) }
+            let picture = std.path.join(d.home, "plugins/$what/current/channel.webp")
+            d.do_channel_ask(q, chat, core.ChannelAsk { what: "new", name: wish.name, text: wish.purpose, icon: wish.icon, picture, plugins })
+        }
+        "bbot" => d.do_channel_ask(q, chat, core.ChannelAsk { what: "plugins", name: "BBOT", plugins: [what] })
+        _ => {}
+    }
+}
+
+/// Does what the agent of a finished turn asked for, or a button, and says so in the chat.
+pub fn Daemon.do_channel_ask(mut d: Daemon, q: Queues, chat: u64, ask: core.ChannelAsk) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let at = d.place(chat)
+    if at.chat != d.config.owner { return }
+    if ask.what == "on" || ask.what == "off" { return d.turn_channels(q, at, ask.what == "on") }
+    let old = d.desk.by_name(ask.name)
+    let said = match d.desk.apply(ask) { .Ok(text) => text, .Err(why) => return d.say(at, "⚠️ $why") }
+    let _ = d.save_channels()
+    // A renamed channel is found by its number.
+    let c = (if old is .Some(o) { d.desk.find(o.id) } else { d.desk.by_name(ask.name) }) ?? return
+    if !said.is_empty() { d.say(at, said) }
+    match ask.what {
+        "new" => {
+            if d.wants_topic(c.id) { return d.waiting.push((c.id, .Ready { at })) }
+            d.say(at, "I keep ${c.bold()} for when Telegram lets me have channels.")
+        }
+        "rename" => if c.thread != 0 { d.outbox.push(.Edit { channel: c, at: .None }) }
+        "icon" => if c.thread != 0 { d.outbox.push(.Edit { channel: c, at: .Some(at) }) }
+        "picture" => if c.thread != 0 { d.show_picture(c, .Some(at)) }
+        "delete" => d.confirm_delete(at, c)
+        "send" => d.tell(c.id, Note { at, text: ask.text.clone() })
+        "ask" => {
+            let from = match d.channel_of(chat) { .Some(own) => own, .None => return }
+            d.say(at, "▶️ I asked ${c.bold()}. The answer comes there.")
+            d.tell(c.id, Note { at, text: "▶️ From ${from.bold()}: ${core.literal(core.clip(ask.text, 300))}" })
+            d.ask(q, c.id, core.channel_ask_prompt(from.name, ask.text))
+        }
+        _ => {}
+    }
+}
+
+priv fn Daemon.confirm_delete(mut d: Daemon, at: Place, c: core.Channel) {
+    let plugins = if c.plugins.is_empty() { "" } else { " What ${std.text.join(c.plugins, " and ")} has to say comes in **BBOT** again." }
+    d.say(at, "Delete ${c.bold()}? Its messages and its conversation go for good.$plugins", [[
+        core.InlineButton { text: "Delete ${core.clip(c.name, 20)}", callback_data: "ch:del:${c.id}" }
+        core.InlineButton { text: "Keep it", callback_data: "ch:keep" }
+    ]])
+}
+
+priv fn Daemon.delete_channel(mut d: Daemon, q: Queues, at: Place, c: core.Channel) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if c.is_general() { return }
+    let unread: Vec<str> = []
+    if c.key != 0 {
+        let chat = d.chat_of(d.config.owner, c.key)
+        unread = std.mem.take(mut d.turns[chat].queue)
+        d.start_over(q, chat)
+        d.state.chats[chat] = Chat { chat: d.config.owner, thread: c.key }
+        d.save()
+    }
+    d.desk.remove(c.id)
+    let _ = d.save_channels()
+    forget_history(d.home, c.id)
+    if c.thread != 0 { d.outbox.push(.Drop { thread: c.thread }) }
+    let to = if at.thread == .Some(c.thread) { d.general_place() } else { at }
+    d.say(to, "🗑 ${c.bold()} is deleted.")
+    for text in unread { d.say(to, "Nobody got to this message in it: ${core.literal(core.clip(text, 1_000))}") }
+    d.take_up_waiting(q, c.id)
+}

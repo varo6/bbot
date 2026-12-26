@@ -1,0 +1,114 @@
+namespace app
+
+priv const TOPIC: str = r#"{"ok":true,"result":{"message_thread_id":77,"name":"Mail"}}"#
+priv const NO_TOPIC: str = r#"{"ok":false,"error_code":400,"description":"Bad Request: message thread not found"}"#
+priv const REFUSED: str = r#"{"ok":false,"error_code":400,"description":"Bad Request: wrong file identifier"}"#
+priv const ICONS: str = r#"{"ok":true,"result":[{"emoji":"💬","custom_emoji_id":"532"}]}"#
+
+/// Has the sender bring `list` to a Telegram that answers with `replies`. Returns the methods called and
+/// what the loop hears.
+priv fn sent_with(move list: Vec<Post>, replies: Vec<http.StubReply>) -> (str, Vec<Event>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client, http.ClientStubCtrl }
+{
+    let (posts, turns, events) = (std.sync.Channel.unbounded<Post>(), std.sync.Channel.unbounded<TurnJob>(), std.sync.Channel.unbounded<Event>())
+    for p in move list { let _ = posts.send(move p) }
+    posts.close()
+    provide { ScriptedReplies(replies) } { send_posts(Bot.new("1:T").quick(), 42, posts, turns, events) }
+    let heard: Vec<Event> = []
+    while events.try_recv() is .Ok(e) { heard.push(move e) }
+    std.sync.Channel.release(move posts)
+    std.sync.Channel.release(move turns)
+    std.sync.Channel.release(move events)
+    (calls().0, heard)
+}
+
+priv fn mail(icon: str = "", picture: str = "") -> core.Channel { core.Channel { id: 2, name: "Mail", thread: 77, icon: icon.clone(), picture: picture.clone(), purpose: "Your *mail*" } }
+
+test "a topic is asked for again only if Telegram never heard of it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let down: http.StubReply = .Err { kind: .Connect { detail: "refused" } }
+        let (methods, heard) = sent_with([.Make { channel: mail() }], [down, stub_ok_json(429, LATER), stub_ok_json(200, TOPIC)])
+        assert methods == "createForumTopic createForumTopic createForumTopic "
+        assert heard.len() == 1 && heard[0] is .Made { result: .Ok(77), .. }
+    }
+    // An answer that got lost may mean that there is a topic.
+    for lost in [stub_ok_json(502, "bad gateway"), http.StubReply.Err { kind: .Timeout { phase: .Header } }] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+            let (methods, heard) = sent_with([.Make { channel: mail() }], [lost.clone(), stub_ok_json(200, TOPIC)])
+            assert methods == "createForumTopic "
+            assert heard.len() == 1 && heard[0] is .Made { result: .Err(e), .. } && !e.is_refusal()
+        }
+    }
+}
+
+test "an icon that Telegram does not have does not keep a channel from being made" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let (methods, heard) = sent_with([.Make { channel: mail("🦖") }, .Make { channel: mail("💬") }], [stub_ok_json(200, ICONS), stub_ok_json(200, TOPIC), stub_ok_json(200, TOPIC)])
+        // The list is read once.
+        assert methods == "getForumTopicIconStickers createForumTopic createForumTopic "
+        assert heard.len() == 3 && heard[0] is .NoIcon { .. } && heard[1] is .Made { result: .Ok(_), .. } && heard[2] is .Made { result: .Ok(_), .. }
+    }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let (methods, heard) = sent_with([.Make { channel: mail("💬") }], [stub_ok_json(500, "x"), stub_ok_json(200, TOPIC)])
+        assert methods == "getForumTopicIconStickers createForumTopic " && heard.len() == 1
+    }
+}
+
+test "a picture is pinned for the old one, and a channel without it opens with a line" {
+    let ok = stub_ok_json(200, OK)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let old = core.Channel { pinned: 5, ..mail("", "work") }
+        let (methods, heard) = sent_with([.Picture { channel: old, at: .None }], [stub_ok_json(200, SENT), ok.clone(), ok.clone()])
+        assert methods == "sendPhoto pinChatMessage unpinChatMessage "
+        assert heard.len() == 1 && heard[0] is .Pictured { result: .Ok(7), .. }
+    }
+    for picture in ["work", "/nowhere/x.webp", ""] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+            let replies: Vec<http.StubReply> = [stub_ok_json(200, SENT)]
+            if picture == "work" { replies.insert(0, stub_ok_json(400, REFUSED))? }
+            let (methods, _) = sent_with([.Picture { channel: mail("", picture), at: .None }], replies)
+            assert methods == "${if picture == "work" { "sendPhoto " } else { "" }}sendMessage "
+            assert calls().1.contains("Your *mail*") && calls().1.contains("\"message_thread_id\":77")
+        }
+    }
+    // The two of bbot come with it, and need no file.
+    for kind in ["general", "updates"] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+            let (methods, _) = sent_with([.Picture { channel: core.Channel { id: 1, kind: kind.clone(), name: "x", thread: 10 }, at: .None }], [stub_ok_json(200, SENT), ok.clone()])
+            assert methods == "sendPhoto pinChatMessage "
+        }
+    }
+}
+
+test "a message for a topic that is gone comes back, and one for a chat does not" {
+    let gone = stub_ok_json(400, NO_TOPIC)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let there = Note { at: Place { chat: 42, thread: .Some(7) }, text: "news", by: "mail" }
+        let (_, heard) = sent_with([.Say { note: there }, .Say { note: Note { at: Place { chat: 42, thread: .None }, text: "news" } }], [gone.clone(), gone])
+        assert heard.len() == 1 && heard[0] is .Returned { gone: true, note } && note.text == "news" && note.by == "mail"
+    }
+}
+
+test "an answer that a topic does not take comes back" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies([stub_ok_json(200, OK), stub_ok_json(400, NO_TOPIC), stub_ok_json(400, NO_TOPIC)]) } {
+            let draft = std.sync.Mutex.new(Draft.new())
+            let over = std.sync.WaitFlag.new()
+            draft.with { mut d => d.apply(.Message { text: "The answer" }) }
+            over.notify_all()
+            let lost = show_turn(Bot.new("1:T").quick(), Place { chat: 42, thread: .Some(7) }, draft, over)
+            assert lost is .Some(e) && e.is_thread_not_found()
+            std.sync.WaitFlag.close(move over)
+            assert std.sync.Mutex.into_inner(move draft).reply.text() == "The answer"
+        }
+    }
+}
+
+test "a topic that Telegram does not delete is told of, and one that is gone is not" {
+    for (reply, count) in [(stub_ok_json(400, r#"{"ok":false,"error_code":400,"description":"Bad Request: TOPIC_ID_INVALID"}"#), 1u64), (stub_ok_json(400, REFUSED), 2u64)] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+            let _ = sent_with([.Drop { thread: 9 }], [reply.clone(), stub_ok_json(200, SENT)])
+            assert http.ClientStubCtrl.request_count() == count
+        }
+    }
+}

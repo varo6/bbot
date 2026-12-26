@@ -22,7 +22,7 @@ test "a message is sent again until Telegram takes it" {
     let replies: Vec<http.StubReply> = [down, cut, stub_ok_json(502, "bad gateway"), stub_ok_json(429, LATER), stub_ok_json(200, SENT)]
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         provide { ScriptedReplies(replies) } {
-            say_with_recovery(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, "hello", [], false) { _ => .None }
+            say(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, "hello")
             assert http.ClientStubCtrl.request_count() == 5
         }
     }
@@ -31,7 +31,7 @@ test "a message is sent again until Telegram takes it" {
 test "a message Telegram refuses is not sent again" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         provide { ScriptedReplies([stub_ok_json(403, r#"{"ok":false,"error_code":403,"description":"blocked"}"#)]) } {
-            say_with_recovery(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, "hello", [], false) { _ => .None }
+            say(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, "hello")
             assert http.ClientStubCtrl.request_count() == 1
         }
     }
@@ -94,7 +94,7 @@ priv fn show_short_turn() needs { http.Client, std.sys.Clock, std.sys.Stdio, std
         d.apply(.Tool { name: "Bash", detail: "" })
     }
     over.notify_all()
-    show_turn_with_recovery(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, draft, over) { _ => .None }
+    show_turn(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, draft, over)
     std.sync.WaitFlag.close(move over)
     let _ = std.sync.Mutex.into_inner(move draft)
 }
@@ -127,10 +127,10 @@ test "the final answer outlives an outage" {
 test "the owner hears whether the message with a secret is gone" {
     for (reply, told) in [(stub_ok_json(200, OK), "Saved. I deleted your message."), (stub_ok_json(400, GONE), "I could not delete your message.")] {
         provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
-            provide { ScriptedReplies([reply.clone(), stub_ok_json(200, SENT)]) } {
-                erase_with_recovery(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, 7, "Saved.") { _ => .None }
-                let (methods, last) = calls()
-                assert methods == "deleteMessage sendMessage " && last.contains(told)
+            provide { ScriptedReplies([reply.clone()]) } {
+                let said = erase(Bot.new("1:T").quick(), Place { chat: 42, thread: .None }, 7, "Saved.")
+                let (methods, _) = calls()
+                assert methods == "deleteMessage " && said.starts_with("Saved. ") && said.contains(told)
             }
         }
     }

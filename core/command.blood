@@ -107,6 +107,13 @@ pub fn turn_folder_chat(name: str) -> Option<(i64, i64)> {
     .Some((chat, thread))
 }
 
+/// Reads `CHAT/TOPIC`.
+pub fn read_place(text: str) -> Option<(i64, i64)> {
+    let parts = text.split("/")
+    if parts.len() != 2 { return .None }
+    .Some(((try std.num.parse_i64(parts[0])).ok() ?? return .None, (try std.num.parse_i64(parts[1])).ok() ?? return .None))
+}
+
 /// The core's entries in Telegram's command menu.
 pub fn core_menu() -> Vec<BotCommand> {
     [
@@ -116,7 +123,7 @@ pub fn core_menu() -> Vec<BotCommand> {
         BotCommand { command: "model", description: "Choose the model" }
         BotCommand { command: "effort", description: "Choose the reasoning effort" }
         BotCommand { command: "cd", description: "Choose the working folder" }
-        BotCommand { command: "channels", description: "Manage channels in this chat" }
+        BotCommand { command: "channels", description: "Show your channels, delete one, or turn them off" }
         BotCommand { command: "plugins", description: "Add, update and list plugins, or undo a change" }
         BotCommand { command: "secret", description: "Show the secret bbot asks you for, if any" }
         BotCommand { command: "update", description: "Update bbot" }

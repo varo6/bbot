@@ -1,311 +1,312 @@
 namespace core
 
-// Exhaustive verification of `ChannelDesk.step` and routing:
-// Models BBOT + one custom channel (bound to plugin `p`), Telegram's live topics, crashes between
-// `createForumTopic` and saving `state.json`, bursts of vanished-topic errors, orphan adoption,
-// turning channels off/on, and deletion. Drives the real `ChannelDesk.step` function.
+// Exhaustive verification of `ChannelDesk.step`: the general channel and one of the owner's, a Telegram
+// that answers, refuses, loses the answer or the topic, and a daemon that dies at any moment. Every
+// transition drives the real function, on a desk made anew from the state.
 
-priv const CH_VIOL_DUP_TOPIC: u8 = 1
-priv const CH_VIOL_DELETED_BBOT: u8 = 2
-priv const CH_VIOL_UNSAVED_CREATE: u8 = 4
-priv const CH_VIOL_BAD_ROUTE: u8 = 8
-priv const CH_VIOL_BURST_DUP: u8 = 16
+priv const GENERAL: u8 = 0
+priv const OWN: u8 = 1
 
-/// Topic status in the channel desk (0 = none, 1 = creating/pending, 2 = active thread A, 3 = active thread B).
+priv const VIOL_UNSAVED: u8 = 1
+priv const VIOL_TWICE: u8 = 2
+priv const VIOL_COPIES: u8 = 4
+priv const VIOL_LOST_LIVE: u8 = 8
+priv const VIOL_KEY: u8 = 16
+priv const VIOL_GIVEN_UP: u8 = 32
+priv const VIOL_OFF: u8 = 64
+priv const VIOL_LEFT_OVER: u8 = 128
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct ChannelSlot {
+    pub is_there: bool
+    /// Which of its topics it has: none, or one of two that take turns.
+    pub topic: u8
+    pub has_key: bool
+    pub making: bool
+    pub tries: u8
+    /// Telegram has the request, and its answer is on the way.
+    pub asked: bool
+    /// Telegram still has the topic.
+    pub is_alive: bool
+    /// Topics nobody knows of, since the last answer or since the owner last wanted channels.
+    pub copies: u8
+}
+
 @derive(Copy, Eq, Ord, Hash)
 pub struct ChannelModelState {
-    /// 0 = unset, 1 = on, 2 = off
     pub mode: u8
-    /// BBOT state: 0 = absent, 1 = thread=0 & creating, 2 = thread=10, 3 = thread=11, 4 = thread=0 & !creating
-    pub bbot: u8
-    /// Custom channel state: 0 = absent, 1 = thread=0 & creating, 2 = thread=20, 3 = thread=21, 4 = thread=0 & !creating
-    pub custom: u8
-    /// Whether plugin `p` is bound to the custom channel.
-    pub bound: bool
-    /// Whether Telegram has an orphan BBOT topic created before a crash (thread 10 or 11).
-    pub orphan_bbot: u8
-    /// How many `CreateTopic` calls were emitted for the current vanished-topic burst on custom.
-    pub burst_creates: u8
-    /// Whether a `CreateTopic` for BBOT is currently in flight on Telegram.
-    pub inflight_bbot: bool
-    /// Whether a `CreateTopic` for custom is currently in flight on Telegram.
-    pub inflight_custom: bool
+    pub general: ChannelSlot
+    pub own: ChannelSlot
+    /// A channel was deleted while its topic was on its way.
+    pub ghost: bool
     pub violation: u8
 }
 
 @derive(Copy, Eq, Ord, Hash)
 pub enum ChannelModelAct {
-    StartSupported
-    StartUnsupported
-    TurnOff
+    Start
+    /// bbot dies with the request for a topic at Telegram, before or after there is one.
+    Die { made: bool }
     TurnOn
-    FinishCreateBbot
-    FailCreateBbot
-    CrashAfterCreateBbot
-    CreateCustom
-    FinishCreateCustom
-    FailCreateCustom
-    VanishBbot
-    VanishCustomBurst
-    IncomingOrphan
-    DeleteBbot
-    DeleteCustom
+    TurnOff
+    New
+    Delete
+    Need { c: u8 }
+    Answer { c: u8 }
+    Refuse { c: u8 }
+    /// No answer comes.
+    Silence { c: u8, made: bool }
+    /// The topic goes away, and only a message finds that out.
+    Vanish { c: u8 }
+    Find { c: u8 }
+    /// A message that was on its way to the topic before this one.
+    FindOld { c: u8 }
+    AnswerGhost
 }
 
 @derive(Copy, Eq)
 pub enum ChannelMutant {
     None
-    /// Crash loop creates a second BBOT on restart even though `creating` was persisted.
-    CrashLoopCreatesDup
-    /// Allows deleting BBOT.
-    AllowsDeleteBbot
-    /// Emits `CreateTopic` without `Save` first.
-    NoSaveBeforeCreate
-    /// Vanished-topic burst emits `CreateTopic` on every notice.
-    BurstCreatesTwice
-    /// Routing ignores `off` mode and still returns a topic.
-    RoutesWhenOff
+    /// The tries are not in the file.
+    ForgetsTries
+    /// The file is written later.
+    SavesLate
+    /// A topic is asked for although one is on its way.
+    AsksTwice
+    /// Any topic that is gone counts as the present one.
+    BelievesOld
+    /// A new topic begins a new conversation.
+    NewKey
+    MakesWhileOff
+    KeepsGhosts
+    /// A channel whose creation was cut short is never made.
+    GivesUp
 }
 
 @derive(Copy)
 pub struct ChannelModel { pub mutant: ChannelMutant }
 
-priv fn thread_of_slot(slot: u8, base: i64) -> i64 {
-    if slot == 2 { base } else if slot == 3 { base + 1 } else { 0 }
+priv fn no_slot() -> ChannelSlot { ChannelSlot { is_there: false, topic: 0, has_key: false, making: false, tries: 0, asked: false, is_alive: false, copies: 0 } }
+
+priv fn thread_in(c: u8, topic: u8) -> i64 { if topic == 0 { 0 } else { (c * 10u8 + topic).to_i64() } }
+
+priv fn key_in(c: u8, s: ChannelSlot) -> i64 { if s.has_key { (c * 10u8 + 9u8).to_i64() } else { 0 } }
+
+priv fn slot_channel(c: u8, s: ChannelSlot) -> Channel {
+    Channel { id: c.to_u64() + 1, kind: if c == GENERAL { "general" } else { "" }, name: if c == GENERAL { GENERAL_NAME } else { "Mail" }, thread: thread_in(c, s.topic), key: key_in(c, s), making: s.making, tries: s.tries.to_u64() }
 }
 
-priv fn to_channel_desk(s: ChannelModelState) -> ChannelDesk {
-    let mode = if s.mode == 1 { "on" } else if s.mode == 2 { "off" } else { "" }
-    let channels: Vec<Channel> = []
-    if s.bbot != 0 {
-        channels.push(Channel {
-            id: 1
-            thread: thread_of_slot(s.bbot, 10)
-            creating: s.bbot == 1
-            name: GENERAL_NAME
-            kind: "general"
-            color: COLOR_RED
-        })
-    }
-    if s.custom != 0 {
-        let plugins: Vec<str> = if s.bound { ["p"] } else { [] }
-        channels.push(Channel {
-            id: 2
-            thread: thread_of_slot(s.custom, 20)
-            creating: s.custom == 1
-            name: "Mail"
-            kind: ""
-            color: COLOR_BLUE
-            plugins
-        })
-    }
-    ChannelDesk { mode, next_id: if s.custom != 0 { 3 } else if s.bbot != 0 { 2 } else { 1 }, channels }
+priv fn model_desk(s: ChannelModelState) -> ChannelDesk {
+    let d = ChannelDesk { mode: if s.mode == 0 { "" } else if s.mode == 1 { "on" } else { "off" }, next_id: if s.general.is_there { 2 } else { 1 } }
+    if s.general.is_there { d.channels.push(slot_channel(GENERAL, s.general)) }
+    if s.own.is_there { d.channels.push(slot_channel(OWN, s.own)) }
+    d
 }
 
-priv fn encode_slot(ch: Option<Channel>, base: i64) -> u8 {
-    let .Some(c) = ch else { return 0 }
-    if c.thread == base { 2 }
-    else if c.thread == base + 1 { 3 }
-    else if c.creating { 1 }
-    else { 4 }
-}
+priv fn ChannelModelState.slot(s: ChannelModelState, c: u8) -> ChannelSlot { if c == GENERAL { s.general } else { s.own } }
 
-priv fn step_desk(m: ChannelModel, mut d: ChannelDesk, input: ChannelInput) -> Vec<ChannelEffect> {
+priv fn ChannelModelState.set(mut s: ChannelModelState, c: u8, to: ChannelSlot) { if c == GENERAL { s.general = to } else { s.own = to } }
+
+priv fn run_channels(m: ChannelModel, mut d: ChannelDesk, input: ChannelInput) -> Vec<ChannelEffect> {
     match m.mutant {
-        .CrashLoopCreatesDup => {
-            if input is .Start { supported: true } && d.general() is .Some(g) && g.thread == 0 && g.creating {
-                return [.Save, .CreateTopic { channel_id: g.id, name: g.name, color: g.color, icon: g.icon }]
-            }
-            d.step(input)
+        .ForgetsTries => if input is .Boot { for c in mut d.channels { c.tries = 0 } }
+        .AsksTwice => if input is .Need { .. } { for c in mut d.channels { c.making = false } }
+        .MakesWhileOff => if input is .Need { .. } && !d.is_on() {
+            d.mode = "on"
+            let out = d.step(input)
+            d.mode = "off"
+            return out
         }
-        .AllowsDeleteBbot => {
-            if input is .Delete { channel_id: 1 } {
-                d.channels.retain { c => c.id != 1 }
-                return [.Save]
-            }
-            d.step(input)
-        }
-        .NoSaveBeforeCreate => {
-            let fx = d.step(input)
-            fx.retain { e => !(e is .Save) }
-            fx
-        }
-        .BurstCreatesTwice => {
-            let fx = d.step(input)
-            if input is .TopicVanished { thread } && fx.is_empty() && (thread == 20 || thread == 21) {
-                return [.CreateTopic { channel_id: 2, name: "Mail", color: COLOR_BLUE, icon: "" }]
-            }
-            fx
-        }
-        .None | .RoutesWhenOff => d.step(input)
+        .GivesUp => if input is .Boot { return [] }
+        .BelievesOld => if input is .Gone { id, .. } { return d.step(.Gone { id, thread: (d.find(id) ?? return []).thread }) }
+        .NewKey => if input is .Made { .. } { for c in mut d.channels { c.key = 0 } }
+        _ => {}
     }
+    let out = d.step(input)
+    if m.mutant is .SavesLate { out.retain { e => !(e is .Save) } }
+    if m.mutant is .KeepsGhosts { out.retain { e => !(e is .Drop { .. }) } }
+    out
 }
 
-priv fn model_route_plugin(m: ChannelModel, d: ChannelDesk) -> ChannelTarget {
-    if m.mutant is .RoutesWhenOff {
-        if d.channel_for_plugin("p") is .Some(c) && c.thread > 0 { return .Topic { channel_id: c.id, thread: c.thread } }
-        if d.general() is .Some(g) && g.thread > 0 { return .Topic { channel_id: g.id, thread: g.thread } }
-        return .NoTopic
+priv fn start_channels(m: ChannelModel, mut next: ChannelModelState) {
+    let d = model_desk(next)
+    let _ = run_channels(m, mut d, .Boot)
+    for c in [GENERAL, OWN] {
+        let s = next.slot(c)
+        s.asked = false
+        if d.find(c.to_u64() + 1) is .Some(now) {
+            s.making = now.making
+            s.tries = now.tries.to_u8()
+        }
+        next.set(c, s)
     }
-    d.route_plugin("p")
+    next.ghost = false
+    // What the start does once Telegram has said that it shows topics.
+    if next.mode != 2 { feed_channels(m, mut next, .On { asked: false }) }
 }
 
-impl verify.Named<ChannelModelAct> for ChannelModel {
-    fn action_name(_m: Self, a: ChannelModelAct) -> str {
-        match a {
-            .StartSupported => "start_ok"
-            .StartUnsupported => "start_unsupported"
-            .TurnOff => "turn_off"
-            .TurnOn => "turn_on"
-            .FinishCreateBbot => "finish_bbot"
-            .FailCreateBbot => "fail_bbot"
-            .CrashAfterCreateBbot => "crash_after_bbot"
-            .CreateCustom => "create_custom"
-            .FinishCreateCustom => "finish_custom"
-            .FailCreateCustom => "fail_custom"
-            .VanishBbot => "vanish_bbot"
-            .VanishCustomBurst => "vanish_custom_burst"
-            .IncomingOrphan => "incoming_orphan"
-            .DeleteBbot => "delete_bbot"
-            .DeleteCustom => "delete_custom"
+/// Steps the desk, checks what it did and takes over the outcome.
+priv fn feed_channels(m: ChannelModel, mut next: ChannelModelState, input: ChannelInput) {
+    let before = model_desk(next)
+    let d = before.clone()
+    let is_saved = false
+    let is_dropped = false
+    for e in run_channels(m, mut d, input) {
+        match e {
+            .Save => is_saved = true
+            .Make { id } => {
+                let c = id.to_u8() - 1u8
+                let s = next.slot(c)
+                if !is_saved { next.violation = next.violation | VIOL_UNSAVED }
+                if s.asked { next.violation = next.violation | VIOL_TWICE }
+                if before.mode == "off" && !(input is .On { asked: true }) { next.violation = next.violation | VIOL_OFF }
+                s.asked = true
+                next.set(c, s)
+            }
+            .Drop { .. } => is_dropped = true
         }
+    }
+    if d != before && !is_saved { next.violation = next.violation | VIOL_UNSAVED }
+    if input is .Made { id, .. } && before.find(id).is_none() && !is_dropped { next.violation = next.violation | VIOL_LEFT_OVER }
+    next.mode = if d.mode == "on" { 1 } else if d.mode == "off" { 2 } else { 0 }
+    for c in [GENERAL, OWN] {
+        let s = next.slot(c)
+        let .Some(now) = d.find(c.to_u64() + 1) else { continue }
+        if s.topic != 0 && now.thread == 0 && s.is_alive { next.violation = next.violation | VIOL_LOST_LIVE }
+        if s.has_key && now.key != key_in(c, s) { next.violation = next.violation | VIOL_KEY }
+        s.is_there = true
+        if now.thread == 0 {
+            s.topic = 0
+            s.is_alive = false
+        } else {
+            s.topic = (now.thread % 10).to_u8()
+        }
+        if now.key != 0 { s.has_key = true }
+        s.making = now.making
+        s.tries = now.tries.to_u8()
+        next.set(c, s)
     }
 }
 
 impl verify.Model<ChannelModelState, ChannelModelAct> for ChannelModel {
     fn init(_m: Self, mut out: Vec<ChannelModelState>) {
-        out.push(ChannelModelState {
-            mode: 0
-            bbot: 0
-            custom: 0
-            bound: false
-            orphan_bbot: 0
-            burst_creates: 0
-            inflight_bbot: false
-            inflight_custom: false
-            violation: 0
-        })
+        out.push(ChannelModelState { mode: 0, general: no_slot(), own: no_slot(), ghost: false, violation: 0 })
     }
 
     fn actions(_m: Self, s: ChannelModelState, mut out: Vec<ChannelModelAct>) {
         if s.violation != 0 { return }
-        out.push(.StartSupported)
-        out.push(.StartUnsupported)
-        out.push(.TurnOff)
+        out.push(.Start)
+        if s.mode == 0 { return }
+        if s.general.asked || s.own.asked {
+            out.push(.Die { made: false })
+            out.push(.Die { made: true })
+        }
         out.push(.TurnOn)
-        if s.inflight_bbot {
-            out.push(.FinishCreateBbot)
-            out.push(.FailCreateBbot)
-            out.push(.CrashAfterCreateBbot)
+        out.push(.TurnOff)
+        if !s.own.is_there && !s.ghost && s.mode == 1 { out.push(.New) }
+        if s.own.is_there { out.push(.Delete) }
+        if s.ghost { out.push(.AnswerGhost) }
+        for c in [GENERAL, OWN] {
+            let one = s.slot(c)
+            if !one.is_there { continue }
+            out.push(.Need { c })
+            if one.asked {
+                out.push(.Answer { c })
+                out.push(.Refuse { c })
+                out.push(.Silence { c, made: false })
+                out.push(.Silence { c, made: true })
+            }
+            if one.is_alive { out.push(.Vanish { c }) }
+            if one.topic != 0 && !one.is_alive { out.push(.Find { c }) }
+            if one.has_key || c == GENERAL { out.push(.FindOld { c }) }
         }
-        if s.mode == 1 && s.custom == 0 { out.push(.CreateCustom) }
-        if s.inflight_custom {
-            out.push(.FinishCreateCustom)
-            out.push(.FailCreateCustom)
-        }
-        if s.bbot == 2 { out.push(.VanishBbot) }
-        if s.custom == 2 { out.push(.VanishCustomBurst) }
-        if s.orphan_bbot != 0 { out.push(.IncomingOrphan) }
-        if s.bbot != 0 { out.push(.DeleteBbot) }
-        if s.custom != 0 { out.push(.DeleteCustom) }
     }
 
     fn step(m: Self, s: ChannelModelState, a: ChannelModelAct) -> Option<ChannelModelState> {
         let next = s
-        let d = to_channel_desk(s)
-
-        if a is .CrashAfterCreateBbot {
-            // Telegram created topic 10, daemon crashed before calling TopicCreated / saving it.
-            // Saved state still has bbot.creating == true and thread == 0.
-            next.inflight_bbot = false
-            next.orphan_bbot = 10
-            return .Some(next)
-        }
-
-        if a is .VanishCustomBurst {
-            // Two back-to-back notices hit vanished thread 20 before replacement completes.
-            let fx1 = step_desk(m, mut d, .TopicVanished { thread: 20 })
-            let fx2 = step_desk(m, mut d, .TopicVanished { thread: 20 })
-            let creates: u8 = 0
-            for e in fx1 { if e is .CreateTopic { .. } { creates += 1 } }
-            for e in fx2 { if e is .CreateTopic { .. } { creates += 1 } }
-            if creates > 1 { next.violation = next.violation | CH_VIOL_BURST_DUP }
-            if creates == 1 { next.inflight_custom = true }
-            next.burst_creates = creates
-            next.custom = encode_slot(d.find_by_id(2), 20)
-            return .Some(next)
-        }
-
-        let input: ChannelInput = match a {
-            .StartSupported => .Start { supported: true }
-            .StartUnsupported => .Start { supported: false }
-            .TurnOff => .TurnOff
-            .TurnOn => .TurnOn
-            .FinishCreateBbot => .TopicCreated { channel_id: 1, thread: if s.bbot == 2 { 11 } else { 10 } }
-            .FailCreateBbot => .TopicCreateFailed { channel_id: 1 }
-            .CreateCustom => .CreateCustom { name: "Mail", icon: "💬", purpose: "Inbox", plugins: ["p"] }
-            .FinishCreateCustom => .TopicCreated { channel_id: 2, thread: if s.custom == 2 { 21 } else { 20 } }
-            .FailCreateCustom => .TopicCreateFailed { channel_id: 2 }
-            .VanishBbot => .TopicVanished { thread: 10 }
-            .IncomingOrphan => .IncomingTopic { thread: s.orphan_bbot.to_i64() }
-            .DeleteBbot => .Delete { channel_id: 1 }
-            .DeleteCustom => .Delete { channel_id: 2 }
-            .CrashAfterCreateBbot | .VanishCustomBurst => .Start { supported: false }
-        }
-
-        let fx = step_desk(m, mut d, input)
-        let saw_save = false
-        for e in fx {
-            match e {
-                .Save => saw_save = true
-                .CreateTopic { channel_id, .. } => {
-                    if !saw_save { next.violation = next.violation | CH_VIOL_UNSAVED_CREATE }
-                    if channel_id == 1 {
-                        // A crash left orphan_bbot on Telegram; restarting must NOT create another BBOT.
-                        if a is .StartSupported && s.orphan_bbot != 0 {
-                            next.violation = next.violation | CH_VIOL_DUP_TOPIC
-                        }
-                        next.inflight_bbot = true
-                    } else if channel_id == 2 {
-                        next.inflight_custom = true
-                    }
+        match a {
+            .Start => start_channels(m, mut next)
+            .Die { made } => {
+                for c in [GENERAL, OWN] {
+                    let one = next.slot(c)
+                    if made && one.asked { one.copies += 1 }
+                    next.set(c, one)
                 }
-                .RouteTo { adopted: true, .. } => next.orphan_bbot = 0
-                _ => {}
+                start_channels(m, mut next)
             }
+            .TurnOn => {
+                for c in [GENERAL, OWN] {
+                    let one = next.slot(c)
+                    one.copies = 0
+                    next.set(c, one)
+                }
+                feed_channels(m, mut next, .On { asked: true })
+            }
+            .TurnOff => feed_channels(m, mut next, .Off)
+            .New => {
+                next.own = ChannelSlot { is_there: true, ..no_slot() }
+                feed_channels(m, mut next, .Need { id: 2 })
+            }
+            .Delete => {
+                next.ghost = next.ghost || next.own.asked
+                next.own = no_slot()
+            }
+            .AnswerGhost => {
+                next.ghost = false
+                feed_channels(m, mut next, .Made { id: 3, thread: 31 })
+            }
+            .Need { c } => {
+                feed_channels(m, mut next, .Need { id: c.to_u64() + 1 })
+                let one = next.slot(c)
+                // Either it has one, or one is on its way, or there was reason to stop trying.
+                if next.mode == 1 && one.topic == 0 && !one.asked && one.tries < 2 { next.violation = next.violation | VIOL_GIVEN_UP }
+            }
+            .Answer { c } => {
+                let one = next.slot(c)
+                // The desk does not know yet, so `topic` still says which one it had last.
+                let topic: u8 = if one.copies % 2u8 == 0 { 1 } else { 2 }
+                one.asked = false
+                one.is_alive = true
+                one.copies = 0
+                next.set(c, one)
+                feed_channels(m, mut next, .Made { id: c.to_u64() + 1, thread: thread_in(c, topic) })
+            }
+            .Refuse { c } => {
+                let one = next.slot(c)
+                one.asked = false
+                one.copies = 0
+                next.set(c, one)
+                feed_channels(m, mut next, .Failed { id: c.to_u64() + 1, known: true })
+            }
+            .Silence { c, made } => {
+                let one = next.slot(c)
+                one.asked = false
+                if made { one.copies += 1 }
+                next.set(c, one)
+                feed_channels(m, mut next, .Failed { id: c.to_u64() + 1, known: false })
+            }
+            .Vanish { c } => {
+                let one = next.slot(c)
+                one.is_alive = false
+                next.set(c, one)
+            }
+            .Find { c } => feed_channels(m, mut next, .Gone { id: c.to_u64() + 1, thread: thread_in(c, next.slot(c).topic) })
+            .FindOld { c } => feed_channels(m, mut next, .Gone { id: c.to_u64() + 1, thread: thread_in(c, 3) })
         }
-
-        if a is .FinishCreateBbot || a is .FailCreateBbot { next.inflight_bbot = false }
-        if a is .FinishCreateCustom || a is .FailCreateCustom || a is .DeleteCustom { next.inflight_custom = false }
-        if a is .DeleteBbot && d.general().is_none() { next.violation = next.violation | CH_VIOL_DELETED_BBOT }
-
-        next.mode = if d.mode == "on" { 1 } else if d.mode == "off" { 2 } else { 0 }
-        next.bbot = encode_slot(d.general(), 10)
-        next.custom = encode_slot(d.find_by_id(2), 20)
-        next.bound = d.channel_for_plugin("p").is_some()
-
-        // Verify routing invariant in every reachable state.
-        let route = model_route_plugin(m, d)
-        let expected: ChannelTarget = if next.mode != 1 {
-            .NoTopic
-        } else if next.bound && (next.custom == 2 || next.custom == 3) {
-            .Topic { channel_id: 2, thread: thread_of_slot(next.custom, 20) }
-        } else if next.bbot == 2 || next.bbot == 3 {
-            .Topic { channel_id: 1, thread: thread_of_slot(next.bbot, 10) }
-        } else {
-            .NoTopic
-        }
-        if route != expected { next.violation = next.violation | CH_VIOL_BAD_ROUTE }
-
+        for c in [GENERAL, OWN] { if next.slot(c).copies > MAX_TOPIC_TRIES.to_u8() { next.violation = next.violation | VIOL_COPIES } }
         .Some(next)
     }
 
     fn check(_m: Self, s: ChannelModelState, mut broken: Vec<verify.FailureId>) {
-        if (s.violation & CH_VIOL_DUP_TOPIC) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("dup-topic-after-crash"))) }
-        if (s.violation & CH_VIOL_DELETED_BBOT) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("deleted-bbot"))) }
-        if (s.violation & CH_VIOL_UNSAVED_CREATE) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("unsaved-before-create"))) }
-        if (s.violation & CH_VIOL_BAD_ROUTE) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("bad-routing"))) }
-        if (s.violation & CH_VIOL_BURST_DUP) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("burst-dup-topic"))) }
+        if (s.violation & VIOL_UNSAVED) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("not-saved"))) }
+        if (s.violation & VIOL_TWICE) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("asked-twice"))) }
+        if (s.violation & VIOL_COPIES) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("too-many-copies"))) }
+        if (s.violation & VIOL_LOST_LIVE) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("lost-a-living-topic"))) }
+        if (s.violation & VIOL_KEY) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("lost-its-conversation"))) }
+        if (s.violation & VIOL_GIVEN_UP) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("given-up"))) }
+        if (s.violation & VIOL_OFF) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("made-while-off"))) }
+        if (s.violation & VIOL_LEFT_OVER) != 0 { broken.push(verify.FailureId.invariant("channel", .Custom("left-over"))) }
+        if s.mode != 0 && !s.general.is_there { broken.push(verify.FailureId.invariant("channel", .Custom("no-general"))) }
     }
 }
 
@@ -313,16 +314,19 @@ priv fn explore_channels(mutant: ChannelMutant) -> verify.Proof<ChannelModelAct>
     verify.spec<ChannelModel, ChannelModelState, ChannelModelAct>(ChannelModel { mutant }).try_explore(.{ name: "channel", deadlock: false }).verdict
 }
 
-test "exhaustive model: channel desk keeps BBOT, avoids crash/burst duplicates and routes safely" {
+test "whatever Telegram and a crash do, a channel keeps its conversation and few copies are made" {
     explore_channels(.None).assert_proved()
 }
 
-test "exhaustive model: channel model catches every planted bug" {
+test "the model of the channels catches every planted bug" {
     verify.assert_all_break([
-        verify.breaks("crash_loop_dup", explore_channels(.CrashLoopCreatesDup), op: .Some("channel"), kind: .Some(.Custom("dup-topic-after-crash"))),
-        verify.breaks("allows_delete_bbot", explore_channels(.AllowsDeleteBbot), op: .Some("channel"), kind: .Some(.Custom("deleted-bbot"))),
-        verify.breaks("no_save_before_create", explore_channels(.NoSaveBeforeCreate), op: .Some("channel"), kind: .Some(.Custom("unsaved-before-create"))),
-        verify.breaks("burst_creates_twice", explore_channels(.BurstCreatesTwice), op: .Some("channel"), kind: .Some(.Custom("burst-dup-topic"))),
-        verify.breaks("routes_when_off", explore_channels(.RoutesWhenOff), op: .Some("channel"), kind: .Some(.Custom("bad-routing"))),
+        verify.breaks("forgets_tries", explore_channels(.ForgetsTries), op: .Some("channel"), kind: .Some(.Custom("too-many-copies"))),
+        verify.breaks("saves_late", explore_channels(.SavesLate), op: .Some("channel"), kind: .Some(.Custom("not-saved"))),
+        verify.breaks("asks_twice", explore_channels(.AsksTwice), op: .Some("channel"), kind: .Some(.Custom("asked-twice"))),
+        verify.breaks("believes_old", explore_channels(.BelievesOld), op: .Some("channel"), kind: .Some(.Custom("lost-a-living-topic"))),
+        verify.breaks("new_key", explore_channels(.NewKey), op: .Some("channel"), kind: .Some(.Custom("lost-its-conversation"))),
+        verify.breaks("makes_while_off", explore_channels(.MakesWhileOff), op: .Some("channel"), kind: .Some(.Custom("made-while-off"))),
+        verify.breaks("keeps_ghosts", explore_channels(.KeepsGhosts), op: .Some("channel"), kind: .Some(.Custom("left-over"))),
+        verify.breaks("gives_up", explore_channels(.GivesUp), op: .Some("channel"), kind: .Some(.Custom("given-up"))),
     ])
 }

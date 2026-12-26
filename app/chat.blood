@@ -7,11 +7,12 @@ namespace app
 /// Tells an agent, and whatever it starts, which folder is that of its turn.
 priv const TURN_VAR: str = "BBOT_TURN"
 
-/// Marks the folder of a turn that is the rest of another one.
-priv const NO_REST: str = "no-rest"
+/// Where `bbot send` writes by itself, as `CHAT/TOPIC`: the topic in which a turn or a command began.
+priv const HERE_VAR: str = "BBOT_HERE"
 
-/// Marks the folder of a turn started by `bbot channel ask` so channels cannot chain forever.
-priv const NO_ASK: str = "no-ask"
+/// Marks the folder of a turn that an agent started, with `--then` or from another channel. It cannot
+/// start one more.
+priv const NO_REST: str = "no-rest"
 
 /// What a folder is called from the moment nothing more can be left in it.
 priv const OVER: str = "_over"
@@ -49,28 +50,36 @@ pub fn check_setting(name: str, value: str, base: str, user_home: str) -> str ne
 
 pub fn turns_dir(home: str) -> str { std.path.join(home, "turns") }
 
-/// The environment of the agent of a turn.
-pub fn turn_env(base: [str], folder: str) -> Vec<str> {
+/// `base` without what is only true for one turn. bbot itself may have been started by an agent.
+pub fn outside_turns(base: [str]) -> Vec<str> {
     let out: Vec<str> = []
-    // bbot itself may have been started by an agent.
-    for entry in base { if !entry.starts_with("$TURN_VAR=") { out.push(entry.clone()) } }
+    for entry in base { if !entry.starts_with("$TURN_VAR=") && !entry.starts_with("$HERE_VAR=") { out.push(entry.clone()) } }
+    out
+}
+
+/// The environment of what answers in one place.
+pub fn answering_env(base: [str], at: Place) -> Vec<str> {
+    let out = outside_turns(base)
+    out.push("$HERE_VAR=${at.chat}/${at.thread ?? 0}")
+    out
+}
+
+/// The environment of the agent of a turn.
+pub fn turn_env(base: [str], folder: str, at: Place) -> Vec<str> {
+    let out = answering_env(base, at)
     out.push("$TURN_VAR=$folder")
     out
 }
 
-pub fn open_turn(folder: str, may_chain: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn open_turn(folder: str, may_start_another: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(folder) catch { NotFound {} => "." })?
     std.sys.Fs.create_dir_mode(folder, 0o700)?
-    if !may_chain {
-        write_private(std.path.join(folder, NO_REST), "")?
-        write_private(std.path.join(folder, NO_ASK), "")?
-    }
+    if !may_start_another { write_private(std.path.join(folder, NO_REST), "")? }
 }
 
-/// Whether this turn is already chained (from `--then` or `bbot channel ask`) and cannot ask another channel.
-pub fn is_no_ask(folder: str) -> bool needs { std.sys.Fs } {
-    ((try std.sys.Fs.exists(std.path.join(folder, NO_ASK))).ok() ?? false)
-        || ((try std.sys.Fs.exists(std.path.join(folder, NO_REST))).ok() ?? false)
+/// Whether the turn of this folder may start another one.
+pub fn may_start_another(folder: str) -> bool needs { std.sys.Fs } {
+    !((try std.sys.Fs.exists(std.path.join(folder, NO_REST))).ok() ?? false)
 }
 
 /// What a turn asked for, in the order in which it is to be done.
@@ -78,7 +87,8 @@ pub struct Asked {
     pub folder: str
     pub asks: Vec<core.ChatAsk> = []
     pub secrets: Vec<core.SecretAsk> = []
-    pub channels: Vec<(str, core.ChannelOp)> = []
+    /// With the names of their files.
+    pub channels: Vec<(str, core.ChannelAsk)> = []
 }
 
 /// Closes the folder of a turn. What is in it stays until [[Asked.discard]], so that a daemon killed
@@ -100,8 +110,7 @@ pub fn close_turn(folder: str) -> Asked needs { std.sys.Fs } {
         let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(over, entry.name), core.MAX_ASK_BYTES)).ok() ?? continue
         if core.SecretAsk.decode(entry.name, bytes.view_of()) is .Some(ask) { secrets.push(ask) }
     }
-    let channels = read_turn_channel_ops(over)
-    Asked { folder: over, asks, secrets, channels }
+    Asked { folder: over, asks, secrets, channels: channel_asks(over) }
 }
 
 pub fn Asked.discard(a: Asked) needs { std.sys.Fs } { discard_tree(a.folder) }
@@ -151,14 +160,14 @@ pub fn chat_command(store: PluginStore, args: [str])
     }
     if args.len == 1 && args[0] == "status" { return print_status(store, chat, thread)? }
     let .Some(ask) = core.ChatAsk.parse(args) else { fail Failure { message: core.chat_guide(store.bbot_bin) } }
-    if !ask.rest.is_empty() && ((try std.sys.Fs.exists(std.path.join(folder, NO_REST))).ok() ?? false) {
-        fail Failure { message: "Nothing was changed: this turn already is what came after --then. Do the work now, without --then" }
+    if !ask.rest.is_empty() && !may_start_another(folder) {
+        fail Failure { message: "Nothing was changed: another turn asked for this one, so it cannot leave a rest. Do the work now, without --then" }
     }
     ask.value = check_setting(ask.name, ask.value, ".", std.sys.Env.var("HOME") ?? "/") catch {
         Refused { why } => fail Failure { message: "Nothing was changed. $why" }
     }
     if ask.name == "update" {
-        let found = app.update.check() catch { e => fail Failure { message: "Nothing was changed: ${e.describe()}" } }
+        let found = app.update.check(core.VERSION, store.latest_url) catch { e => fail Failure { message: "Nothing was changed: ${e.describe()}" } }
         if !found.available { return print("bbot ${core.VERSION} is the latest version, so there is nothing to do.") }
     }
     // As if they had been typed in this order: a model and an effort belong to one agent.

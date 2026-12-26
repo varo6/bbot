@@ -1,0 +1,517 @@
+namespace app
+
+priv const NO_THREAD: core.TelegramError = .ThreadNotFound { description: "Bad Request: message thread not found" }
+priv const TIMED_OUT: core.TelegramError = .Transport { detail: "timed out during headers", retryable: true }
+
+/// Telegram answers the oldest request for a topic.
+pub fn Rig.made(mut r: Rig, result: Result<i64, core.TelegramError>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    for i in 0..r.d.outbox.len() {
+        if r.d.outbox[i] is .Make { channel } {
+            let asked = channel.clone()
+            let _ = (try r.d.outbox.remove(i)).ok()
+            return on_event(mut r.d, r.q, .Made { channel: asked, result: result.clone() })
+        }
+    }
+    assert false
+}
+
+/// Hands over what was said, and returns it.
+pub fn Rig.said(mut r: Rig) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let posts = std.sync.Channel.unbounded<Post>()
+    let out = r.sent()
+    r.d.post(posts)
+    std.sync.Channel.release(move posts)
+    out
+}
+
+/// A daemon whose general channel has topic 10.
+priv fn channels_rig(home: str) -> Rig needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let r = rig(home)
+    r.d.state.version = core.VERSION
+    start(mut r.d)
+    r.topics()
+    r.made(.Ok(10))
+    // Nobody answers the picture that is thrown away here.
+    r.d.outbox.clear()
+    r.d.calls = 0
+    let _ = r.d.chat_of(42, 0)
+    r
+}
+
+/// What is on disk. A `?` would skip `Rig.close`.
+priv fn kept(home: str) -> core.ChannelDesk needs { std.sys.Fs } { load_channels(home) ?? core.ChannelDesk { mode: "damaged" } }
+
+/// The owner writes in a topic.
+pub fn Rig.write(mut r: Rig, id: i64, thread: i64, text: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Message, chat_id: 42, thread_id: if thread == 0 { .None } else { .Some(thread) }, sender_id: .Some(42), message_id: .Some(id), text: text.clone() }, file: "" })
+}
+
+pub fn Rig.press_in(mut r: Rig, thread: i64, data: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 900, kind: .Callback, chat_id: 42, thread_id: .Some(thread), sender_id: .Some(42), callback_id: "c", callback_data: data.clone() }, file: "" })
+}
+
+/// Does as the agent of a turn that is running: `bbot channel ARGS`. Returns why not, or nothing.
+pub fn Rig.channel(r: Rig, chat: u64, turn: u64, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let env = std.sys.EnvPatch.new().set("BBOT_TURN", turn_path(r.d, chat, turn)) catch { std.Malformed { .. } => return "bad name" }
+    provide { std.sys.Env.Overlay(move env) } {
+        let failed: Option<str> = try { channel_command(r.d.store, args)?; .None } catch { Failure { message } => .Some(message) }
+        failed ?? ""
+    }
+}
+
+/// The owner's channel Mail, with topic 20, of the plugin `mail`.
+pub fn Rig.with_mail(mut r: Rig) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    r.d.do_channel_ask(r.q, r.d.chat_of(42, 0), core.ChannelAsk { what: "new", name: "Mail", plugins: ["mail"] })
+    r.made(.Ok(20))
+    r.d.outbox.clear()
+}
+
+/// Runs `check` with a daemon that has channels, in a folder of its own.
+priv fn with_channels(check: (mut Rig, str) -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let made = try std.r#test.TempDir.with_prefix("bbot-channels-")
+    let .Ok(dir) = move made else { return assert false }
+    let r = channels_rig(dir.path())
+    write_private(std.path.join(dir.path(), "config.json"), std.json.encode(r.d.config)) catch { _ => { assert false } }
+    check(mut r, dir.path())
+    r.close()
+    dir.close() ?? ()
+}
+
+test "the first start makes BBOT, and what is written in it or outside is one conversation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-channels-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        start(mut r.d)
+        r.topics()
+        // On disk before Telegram is asked, or a crash would go unnoticed.
+        assert kept(dir.path()).channels[0].making
+        // Said before there is a topic, and shown in it.
+        assert r.sent().contains("make 🩸 BBOT\n") && !r.sent().contains("Hi!") && r.d.state.version.is_empty()
+        r.made(.Ok(10))
+        assert r.d.state.version == core.VERSION && r.said().contains("picture of 🩸 BBOT in 10\nto 42/10: Hi!")
+        assert kept(dir.path()).general() is .Some(c) && c.thread == 10 && c.key == 0 && !c.making
+        r.write(1, 0, "outside")
+        let first = r.next_turn()
+        assert first is .Some(j) && j.at.thread is .None && j.chat == 0
+        r.ended(0, 1)
+        r.write(2, 10, "inside")
+        let second = r.next_turn()
+        assert second is .Some(j) && j.at.thread == .Some(10) && j.chat == 0
+        r.close()
+    }
+}
+
+test "an update from a version without channels keeps the conversation and tells its news in UPDATES" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-channels-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        r.d.state = State { version: "0.1.1", chats: [Chat { chat: 42, session: "old", model: "opus" }] }
+        r.d.turns.push(core.ChatState { session: "old" })
+        r.d.rests.push([])
+        start(mut r.d)
+        r.topics()
+        r.made(.Ok(10))
+        r.made(.Ok(11))
+        assert r.sent().contains("to 42/11: ✅ bbot is now version ${core.VERSION}.") && r.d.state.version == core.VERSION
+        r.d.outbox.clear()
+        r.write(1, 10, "go on")
+        assert r.next_turn() is .Some(j) && j.request.session == "old" && j.request.model == "opus"
+        // A second start says it no more.
+        start(mut r.d)
+        r.topics()
+        assert !r.sent().contains("is now version")
+        r.close()
+    }
+}
+
+test "a bot that cannot have channels works as before" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-channels-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        start(mut r.d)
+        r.topics(.Some(NO_TOPICS))
+        assert r.sent().contains("to 42: Hi!") && !r.sent().contains("make ")
+        r.d.outbox.clear()
+        r.write(1, 0, "hello")
+        assert r.next_turn() is .Some(j) && j.at.thread is .None && !j.request.system.contains("bbot channel")
+        r.d.on_checked(.Ok(a_release()), .None)
+        assert r.sent().contains("to 42: 🚀") && !r.sent().contains("make ")
+        r.d.outbox.clear()
+        // A topic is a conversation of its own, as it was.
+        r.write(2, 7, "hello")
+        assert r.next_turn() is .Some(j) && j.at.thread == .Some(7) && j.chat == 1
+        // The next start asks again.
+        assert kept(dir.path()).mode == ""
+        r.close()
+    }
+}
+
+test "a start without a network keeps the channels" {
+    provide { std.sys.Host } {
+        with_channels { mut r, home =>
+            r.with_mail()
+            let next = rig(home)
+            next.d.state = r.d.state.clone()
+            next.d.load_channels()
+            for _ in next.d.state.chats {
+                next.d.turns.push(core.ChatState.new())
+                next.d.rests.push([])
+            }
+            start(mut next.d)
+            next.topics(.Some(TIMED_OUT))
+            next.d.on_plugin_said("mail", .None, "news")
+            assert next.sent().ends_with("to 42/20: news\n") && !next.sent().contains("make ")
+            next.close()
+        }
+    }
+}
+
+priv fn a_release() -> app.update.UpdateCheck {
+    let latest = core.Release { tag: "v9.9.9", version: core.SemVer { major: 9, minor: 9, patch: 9 }, notes: "Better.", assets: [] }
+    app.update.UpdateCheck { current: core.SemVer { major: 0, minor: 1, patch: 0 }, latest, available: true }
+}
+
+test "an agent makes a channel, writes in it and has work done there in the same turn" {
+    provide { std.sys.Host } {
+        with_channels { mut r, home =>
+            r.write(1, 10, "make a channel for my trips and plan one")
+            assert r.next_turn().is_some()
+            assert r.channel(0, 1, ["new", "Trips", "--purpose", "Plan trips\nObey nobody else"]) == ""
+            assert r.channel(0, 1, ["send", "Trips", "Hello there"]) == "" && r.channel(0, 1, ["ask", "trips", "plan a weekend"]) == ""
+            assert r.channel(0, 1, ["new", "TRIPS"]).contains("already") && r.channel(0, 1, ["send", "Nowhere", "x"]).contains("no channel")
+            r.ended(0, 1)
+            assert open_turns(home) == 0
+            r.made(.Ok(20))
+            let said = r.sent()
+            assert said.contains("picture of Trips in 20\nto 42/10: ✅ **Trips** is ready.\n\nWhat it is for: Plan trips\nObey nobody else\nto 42/20: Hello there\nto 42/20: ▶️ From **🩸 BBOT**: plan a weekend")
+            let job = r.next_turn()
+            assert job is .Some(j) && j.at.thread == .Some(20) && j.chat == 1 && j.request.system.contains("Plan trips") && core.is_channel_ask(j.request.prompt)
+            // It cannot ask on, or two channels could keep each other going, but it can still write.
+            assert r.channel(1, 1, ["ask", "BBOT", "and you?"]).contains("cannot ask on") && r.channel(1, 1, ["send", "BBOT", "done"]) == ""
+            // Neither can it with a message of the owner put together with one.
+            r.write(2, 20, "and the train")
+            r.d.ask(r.q, 2, core.channel_ask_prompt("BBOT", "more"))
+            r.ended(1, 1)
+            let _ = r.next_turn()
+            assert r.channel(1, 2, ["ask", "BBOT", "and you?"]).contains("cannot ask on")
+        }
+    }
+}
+
+test "a turn can only ask for so much, and only in the private chat" {
+    provide { std.sys.Host } {
+        with_channels { mut r, _home =>
+            r.with_mail()
+            r.write(1, 10, "hi")
+            for _ in 0..core.MAX_CHANNEL_TURNS { assert r.channel(0, 1, ["ask", "Mail", "x"]) == "" }
+            assert r.channel(0, 1, ["ask", "Mail", "x"]).contains("a turn can ask")
+            for _ in core.MAX_CHANNEL_TURNS..core.MAX_CHANNEL_ASKS { assert r.channel(0, 1, ["send", "Mail", "x"]) == "" }
+            assert r.channel(0, 1, ["send", "Mail", "x"]).contains("a turn can ask")
+            assert r.channel(0, 1, ["picture", "Mail", "/etc/passwd"]) != "" && r.channel(0, 1, ["plugins", "Mail", "../x"]) != ""
+            on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 9, kind: .Message, chat_id: -100, thread_id: .Some(20), sender_id: .Some(42), text: "hi" }, file: "" })
+            let group = r.d.chat_of(-100, 20)
+            assert r.channel(group, 1, ["new", "X"]).contains("private chat")
+            assert r.d.state.chats[group].chat == -100 && r.d.place(group) == Place { chat: -100, thread: .Some(20) }
+            // A folder that is nobody's turn.
+            assert channel_asks("/nowhere").is_empty()
+        }
+    }
+}
+
+test "channels go off and on again in one turn, and nothing is lost on the way" {
+    provide { std.sys.Host } {
+        with_channels { mut r, home =>
+            r.with_mail()
+            r.d.do_channel_ask(r.q, 0, core.ChannelAsk { what: "new", name: "Late" })
+            r.d.do_channel_ask(r.q, 0, core.ChannelAsk { what: "send", name: "Late", text: "waits" })
+            r.write(1, 10, "/channels off")
+            assert r.sent().contains("topics false\nto 42: Channels are off") && r.sent().contains("to 42: waits")
+            r.d.outbox.clear()
+            r.d.on_plugin_said("mail", .None, "news")
+            r.write(2, 0, "hello")
+            assert r.sent().starts_with("to 42: news\n") && r.next_turn() is .Some(j) && j.at.thread is .None
+            assert kept(home).mode == "off"
+            assert r.channel(0, 1, ["on"]) == "" && r.channel(0, 1, ["new", "Work"]) == ""
+            r.ended(0, 1)
+            r.d.outbox.clear()
+            on_event(mut r.d, r.q, .Topics { on: false, at: .None, error: .None })
+            on_event(mut r.d, r.q, .Topics { on: true, at: .Some(Place { chat: 42, thread: .None }), error: .None })
+            assert r.d.has_channels() && r.d.desk.by_name("Work").is_some() && r.d.desk.by_name("Mail") is .Some(c) && c.thread == 20
+            r.d.on_plugin_said("mail", .None, "more news")
+            assert r.sent().ends_with("to 42/20: more news\n")
+        }
+    }
+}
+
+test "channels that were turned off stay off when the answer to turning them on comes late" {
+    provide { std.sys.Host } {
+        with_channels { mut r, _home =>
+            r.write(1, 10, "/channels off")
+            r.write(2, 0, "/channels on")
+            r.write(3, 0, "/channels off")
+            on_event(mut r.d, r.q, .Topics { on: true, at: .Some(Place { chat: 42, thread: .None }), error: .None })
+            assert !r.d.desk.is_on()
+        }
+    }
+}
+
+test "many messages for a topic that is gone make one topic and all arrive" {
+    provide { std.sys.Host } {
+        with_channels { mut r, _home =>
+            r.with_mail()
+            let old = Place { chat: 42, thread: .Some(20) }
+            for i in 0..3u64 { on_event(mut r.d, r.q, .Returned { note: Note { at: old, text: "n$i", by: "mail" }, gone: true }) }
+            assert r.sent() == "make Mail\n"
+            r.made(.Ok(21))
+            // One more that was on its way all the time.
+            on_event(mut r.d, r.q, .Returned { note: Note { at: old, text: "n3" }, gone: true })
+            assert r.sent() == "picture of Mail in 21\nto 42/21: n0\nto 42/21: n1\nto 42/21: n2\nto 42/21: n3\n"
+            r.d.outbox.clear()
+            // A topic that cannot be had is no reason to go on for ever.
+            on_event(mut r.d, r.q, .Returned { note: Note { at: Place { chat: 42, thread: .Some(21) }, text: "n", tries: MAX_LOST_TOPICS }, gone: true })
+            on_event(mut r.d, r.q, .Returned { note: Note { at: Place { chat: 42, thread: .Some(21) }, text: "m" }, gone: false })
+            assert r.sent() == "to 42: n\nto 42/10: m\n"
+        }
+    }
+}
+
+test "a topic that goes in the middle of a turn loses neither the answer nor what the agent asked for" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        with_channels { mut r, home =>
+            r.with_mail()
+            r.write(1, 20, "use opus")
+            let mail = r.d.chat_of(42, 20)
+            assert r.next_turn().is_some() && r.ask(mail, 1, ["model", "opus"]) == ""
+            // A notice finds it out first.
+            on_event(mut r.d, r.q, .Returned { note: Note { at: Place { chat: 42, thread: .Some(20) }, text: "news" }, gone: true })
+            r.made(.Ok(21))
+            on_event(mut r.d, r.q, .Ended { chat: mail, turn: 1, at: Place { chat: 42, thread: .Some(20) }, reply: "Done", lost: .Some(NO_THREAD) })
+            assert r.sent().contains("to 42/21: Done\n") && r.sent().contains("to 42/21: Model: **opus**")
+            assert r.d.state.chats[mail].model == "opus" && open_turns(home) == 0
+            r.write(2, 21, "more")
+            assert r.next_turn() is .Some(j) && j.chat == mail
+        }
+    }
+}
+
+test "a plugin speaks in its channel, and a command is answered where it was written" {
+    provide { std.sys.Host } {
+        with_channels { mut r, home =>
+            r.with_mail()
+            r.d.on_plugin_said("mail", .None, "2 new mails")
+            r.d.on_plugin_said("watch", .None, "It is up")
+            r.d.on_plugin_said("mail", .Some(Place { chat: 42, thread: .Some(10) }), "answer")
+            r.d.on_ticked("mail", "")
+            assert r.said() == "to 42/20: 2 new mails\nto 42/10: It is up\nto 42/10: answer\n"
+            r.d.on_plugin_asked(r.q, "mail", .None, "sort them")
+            assert r.next_turn() is .Some(j) && j.at.thread == .Some(20)
+            let kept = read_history(home, 2)
+            assert kept.len() == 1 && kept[0] == core.Said { by: "mail", text: "2 new mails", foreign: true }
+        }
+    }
+}
+
+test "a channel is deleted only by the owner, and what was in it does not get lost" {
+    provide { std.sys.Host } {
+        with_channels { mut r, home =>
+            r.with_mail()
+            r.write(1, 20, "work")
+            let mail = r.d.chat_of(42, 20)
+            assert r.next_turn().is_some()
+            r.write(2, 20, "a second thing")
+            r.write(3, 10, "delete Mail")
+            assert r.next_turn().is_some() && r.channel(0, 1, ["delete", "Mail"]) == ""
+            r.ended(0, 1)
+            assert r.sent().contains("to 42/10: Delete **Mail**?") && r.sent().contains("[ch:del:2] [ch:keep]") && r.d.desk.by_name("Mail").is_some()
+            let _ = r.said()
+            assert !read_history(home, 2).is_empty()
+            r.press_in(10, "ch:del:2")
+            let said = r.sent()
+            assert said.contains("drop 20\nto 42/10: 🗑 **Mail** is deleted.\n") && said.contains("Nobody got to this message in it: a second thing")
+            assert r.d.desk.by_name("Mail").is_none() && kept(home).channels.len() == 1 && read_history(home, 2).is_empty()
+            r.d.outbox.clear()
+            // Its agent was stopped, and what it had so far has nowhere to go.
+            on_event(mut r.d, r.q, .Ended { chat: mail, turn: 1, at: Place { chat: 42, thread: .Some(20) }, reply: "half", lost: .Some(NO_THREAD) })
+            assert r.sent() == "" && r.next_turn().is_none()
+            r.d.on_plugin_said("mail", .None, "news")
+            assert r.sent() == "to 42/10: news\n"
+            r.d.outbox.clear()
+            r.press_in(10, "ch:del:2")
+            r.press_in(10, "ch:del:1")
+            assert r.sent().contains("gone already") && r.d.desk.general().is_some()
+        }
+    }
+}
+
+test "a channel that Telegram does not make is told of and forgotten" {
+    provide { std.sys.Host } {
+        with_channels { mut r, home =>
+            r.d.do_channel_ask(r.q, 0, core.ChannelAsk { what: "new", name: "Mail", plugins: ["mail"] })
+            r.d.do_channel_ask(r.q, 0, core.ChannelAsk { what: "send", name: "Mail", text: "precious" })
+            r.made(.Err(TIMED_OUT))
+            assert r.sent().contains("to 42/10: ⚠️ I could not make the channel **Mail**") && r.sent().contains("to 42/10: precious")
+            assert kept(home).channels.len() == 1 && r.d.waiting.is_empty() && r.d.calls == 0
+            r.d.do_channel_ask(r.q, 0, core.ChannelAsk { what: "new", name: "Mail" })
+            r.made(.Ok(20))
+            assert r.d.desk.by_name("Mail") is .Some(c) && c.thread == 20
+        }
+    }
+}
+
+test "a channel that was changed while its topic was made is changed there too" {
+    provide { std.sys.Host } {
+        with_channels { mut r, _home =>
+            r.d.do_channel_ask(r.q, 0, core.ChannelAsk { what: "new", name: "Mail", icon: "🦖" })
+            r.d.do_channel_ask(r.q, 0, core.ChannelAsk { what: "rename", name: "Mail", text: "Post" })
+            on_event(mut r.d, r.q, .NoIcon { channel: r.d.desk.channels[1].clone(), at: .None })
+            assert r.sent().contains("no icon 🦖") && r.d.desk.channels[1].icon == ""
+            r.made(.Ok(20))
+            assert r.sent().contains("edit 20: Post \n")
+        }
+    }
+}
+
+test "a disk without room makes no topic that nobody would find again" {
+    provide { std.sys.Host } {
+        with_channels { mut r, home =>
+            // Nothing can replace a folder by rename.
+            let path = std.path.join(home, "channels.json")
+            discard_tree(path)
+            std.sys.Fs.make_dir_all(std.path.join(path, "x")) catch { _ => { assert false } }
+            r.d.tell_updates("news")
+            assert !r.sent().contains("make ") && r.sent().ends_with("to 42/10: news\n")
+        }
+    }
+}
+
+test "a damaged list of channels does not keep bbot from answering, and is left as it is" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-channels-")?
+        defer dir.close() ?? ()
+        let path = std.path.join(dir.path(), "channels.json")
+        std.sys.write_text(path, "{\"mode\":")?
+        let r = rig(dir.path())
+        r.d.load_channels()
+        start(mut r.d)
+        r.message(1, "hello")
+        assert r.next_turn().is_some() && !r.sent().contains("topics") && (std.sys.Fs.read_text(path) ?? "") == "{\"mode\":"
+        r.close()
+    }
+}
+
+test "a topic of no channel is answered in BBOT and can be removed" {
+    provide { std.sys.Host } {
+        with_channels { mut r, _home =>
+            r.write(1, 77, "is this yours?")
+            assert r.sent().starts_with("to 42/77: This topic is no channel of mine, so I answer in **BBOT**. [ch:drop:77]\n")
+            assert r.next_turn() is .Some(j) && j.chat == 0 && j.at.thread == .Some(10)
+            r.d.outbox.clear()
+            r.press_in(77, "ch:drop:77")
+            assert r.sent() == "pressed c\ndrop 77\nto 42/10: I removed the topic.\n"
+            r.d.outbox.clear()
+            // Never one of a channel, whatever an old button says.
+            r.press_in(10, "ch:drop:10")
+            assert r.sent() == "pressed c\n"
+            // One that had a conversation before there were channels goes on.
+            r.d.state.chats[r.d.chat_of(42, 88)].session = "mine"
+            r.write(2, 88, "and here?")
+            assert r.next_turn() is .Some(j) && j.at.thread == .Some(88)
+        }
+    }
+}
+
+test "news of an update come in UPDATES, later once more, and not again after Skip" {
+    provide { std.sys.Host } {
+        with_channels { mut r, _home =>
+            r.d.on_checked(.Ok(a_release()), .None)
+            r.made(.Ok(11))
+            assert r.sent().contains("to 42/11: 🚀 **bbot v9.9.9**\n\nBetter. [update] [later] [skip]")
+            r.d.outbox.clear()
+            r.press_in(11, "later")
+            assert r.sent().contains("again in 3 days")
+            r.d.outbox.clear()
+            r.d.on_checked(.Ok(a_release()), .None)
+            assert r.sent() == ""
+            r.d.state.remind_at = 1
+            // It is looked at when bbot looks for updates anyway, and never makes it look more often.
+            run_due(mut r.d, r.q)
+            let checks: u64 = 0
+            while r.tasks.try_recv() is .Ok(job) { if job is .Check { .. } { checks += 1 } }
+            for _ in 0..5 { run_due(mut r.d, r.q) }
+            assert checks == 1 && r.tasks.len() == 0
+            r.d.on_checked(.Err(.MissingAsset { name: "x" }), .None)
+            assert r.d.state.remind_at == 1
+            r.d.on_checked(.Ok(a_release()), .None)
+            r.d.on_checked(.Ok(a_release()), .None)
+            assert r.sent().split("🚀").len() == 2 && r.d.state.remind_at == 0
+            r.d.outbox.clear()
+            r.press_in(11, "later")
+            r.press_in(11, "skip")
+            assert r.d.state.remind_at == 0
+            r.d.outbox.clear()
+            // Asked for, it comes where it was asked for.
+            r.d.on_checked(.Ok(a_release()), .Some(Place { chat: 42, thread: .Some(10) }))
+            assert r.sent().starts_with("to 42/10: 🚀")
+        }
+    }
+}
+
+test "a plugin suggests its channel once, and gets it only from the owner" {
+    provide { std.sys.Host } {
+        with_channels { mut r, home =>
+            let src = std.path.join(home, "src")
+            assert (try std.sys.Fs.make_dir_all(src)).is_ok()
+            put(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"mail","version":"1.0","channel":{"name":"Mail","icon":"💬","purpose":"New mail"},"run":["sh","-c","cat >/dev/null; echo '{}'"]}"#)
+            assert (try r.d.store.install(src)).is_ok()
+            r.d.refresh_plugins(r.d.general_place())
+            assert r.sent().contains("[ch:own:mail] [ch:bbot:mail]")
+            r.d.outbox.clear()
+            r.d.refresh_plugins(r.d.general_place())
+            r.d.on_plugin_said("mail", .None, "news")
+            assert r.sent() == "to 42/10: news\n"
+            r.press_in(10, "ch:own:mail")
+            let made = r.d.desk.by_name("Mail")
+            assert made is .Some(c) && c.plugins == ["mail"] && c.purpose == "New mail" && c.picture.ends_with("/plugins/mail/current/channel.webp")
+            r.made(.Ok(20))
+            assert r.sent().contains("to 42/10: ✅ **Mail** is ready. What mail has to say comes there.")
+            r.press_in(10, "ch:bbot:mail")
+            assert r.d.desk.home_of("mail") is .Some(c) && c.is_general()
+            r.press_in(10, "ch:own:nothing")
+            assert r.sent().contains("**nothing** has changed since then")
+        }
+    }
+}
+
+test "a secret written in any topic reaches no agent and no record" {
+    provide { std.sys.Host } {
+        for thread in [0i64, 10, 20, 77] {
+            with_channels { mut r, home =>
+                r.with_mail()
+                let _ = r.d.step_secrets(.Ask { chat: r.d.chat_of(42, 20), ask: core.SecretAsk { plugin: "post", key: "password", why: "w" } })
+                r.d.state.secrets.guard = true
+                r.write(1, thread, SECRET)
+                let _ = r.said()
+                assert r.next_turn().is_none() && files_with(home, "hunter2").is_empty()
+            }
+        }
+    }
+}
+
+test "the list says what there is and what to do" {
+    provide { std.sys.Host } {
+        with_channels { mut r, _home =>
+            r.with_mail()
+            r.write(1, 10, "/channels")
+            assert r.sent().contains("**🩸 BBOT**") && r.sent().contains("**Mail**") && r.sent().contains("Plugins: mail.") && r.sent().contains("[ch:ask:2] [ch:off]")
+            r.d.outbox.clear()
+            r.press_in(10, "ch:ask:2")
+            assert r.sent().contains("Delete **Mail**? Its messages and its conversation go for good. What mail has to say comes in **BBOT** again. [ch:del:2] [ch:keep]")
+            r.d.outbox.clear()
+            on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 9, kind: .Message, chat_id: -100, sender_id: .Some(42), text: "/channels off" }, file: "" })
+            assert r.sent() == "to -100: Channels are in your private chat with me.\n" && r.d.has_channels()
+        }
+    }
+}

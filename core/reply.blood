@@ -61,14 +61,12 @@ pub fn Reply.parts(mut r: Reply, streaming: bool) -> Vec<str> {
     parts
 }
 
-/// The plain Markdown text accumulated so far, for channel history recording.
-pub fn Reply.plain_text(r: Reply) -> str {
-    let text = std.text.join(r.finished, "\n\n")
-    if !r.partial.trim().is_empty() {
-        if !text.is_empty() { text.push("\n\n") }
-        text.push(r.partial)
-    }
-    text.trim()
+/// What was said, as Markdown, without what the agent was doing.
+pub fn Reply.text(r: Reply) -> str {
+    let all = r.finished.clone()
+    if !r.partial.trim().is_empty() { all.push(r.partial.clone()) }
+    if !r.failure.is_empty() { all.push("⚠️ ${clip(r.failure, 200)}") }
+    std.text.join(all, "\n\n")
 }
 
 /// The first `max` characters of `text`, with an ellipsis if some were cut.

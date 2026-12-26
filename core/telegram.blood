@@ -77,9 +77,6 @@ pub struct BotUser {
     pub id: i64
     pub username: str = ""
     pub first_name: str = ""
-    pub has_topics_enabled: bool = false
-    pub has_topic_sidebar: bool = false
-    pub allows_users_to_create_topics: bool = false
 }
 
 /// One allowed forum topic icon sticker returned by `getForumTopicIconStickers`.
@@ -115,7 +112,8 @@ pub enum TelegramError {
     /// Invalid or unexpected JSON/UTF-8 response payload.
     Decode { detail: str }
     /// Sanitized network/transport/timeout failure.
-    Transport { detail: str, retryable: bool }
+    /// `unsent` if the request never left, so that Telegram did nothing.
+    Transport { detail: str, retryable: bool, unsent: bool = false }
     /// File exceeds Telegram's 20 MiB download limit.
     FileTooLarge { size: u64, limit: u64 }
     /// Local filesystem error during download or upload.
@@ -143,6 +141,15 @@ pub fn TelegramError.is_bad_html(err: TelegramError) -> bool {
 /// Whether `err` means the target forum topic no longer exists.
 pub fn TelegramError.is_thread_not_found(err: TelegramError) -> bool {
     err is .ThreadNotFound { .. }
+}
+
+/// Whether Telegram heard the request and will not do it, now or later.
+pub fn TelegramError.is_refusal(err: TelegramError) -> bool {
+    match err {
+        .BadHtml { .. } | .ThreadNotFound { .. } | .Unauthorized { .. } => true
+        .Api { code, .. } => code >= 400u16 && code < 500u16
+        _ => false
+    }
 }
 
 /// Human-readable description of `err`.
@@ -212,13 +219,6 @@ priv fn json_field_u64(obj: view std.json.Value, key: str) -> Option<u64> {
     match obj.get_view(key) {
         .Some(v) => v.as_u64()
         .None => .None
-    }
-}
-
-priv fn json_field_bool(obj: view std.json.Value, key: str) -> bool {
-    match obj.get_view(key) {
-        .Some(v) => v.as_bool() ?? false
-        .None => false
     }
 }
 
@@ -555,9 +555,6 @@ pub fn decode_bot_user(body: [u8]) -> BotUser fails { TelegramError } {
         id
         username: json_field_str(res, "username")
         first_name: json_field_str(res, "first_name")
-        has_topics_enabled: json_field_bool(res, "has_topics_enabled")
-        has_topic_sidebar: json_field_bool(res, "has_topic_sidebar")
-        allows_users_to_create_topics: json_field_bool(res, "allows_users_to_create_topics")
     }
 }
 
@@ -809,70 +806,45 @@ pub fn build_delete_message(chat_id: i64, message_id: i64) -> str {
     w.finish()
 }
 
-/// Settings passed to `setMySettings` (Bot API 10.5).
-@derive(Copy, Eq, Show)
-pub struct BotSettings {
-    pub has_topics_enabled: bool
-    pub has_topic_sidebar: bool
-    pub allows_users_to_create_topics: bool
-}
-
-/// Builds the JSON request body for `setMySettings` (Bot API 10.5).
-pub fn build_set_my_settings(settings: BotSettings) -> str {
+/// Builds the JSON request body for `setMySettings`. The owner cannot make topics: a client that can
+/// opens a new one for every message written outside of them.
+pub fn build_topic_settings(on: bool) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.object { mut w =>
-        w.field_bool("has_topics_enabled", settings.has_topics_enabled)
-        w.field_bool("has_topic_sidebar", settings.has_topic_sidebar)
-        w.field_bool("allows_users_to_create_topics", settings.allows_users_to_create_topics)
+        w.field_bool("has_topics_enabled", on)
+        w.field_bool("has_topic_sidebar", on)
+        w.field_bool("allows_users_to_create_topics", false)
     }
     w.finish()
 }
 
-/// Builds the JSON request body for `createForumTopic`.
-pub fn build_create_forum_topic(
-    chat_id: i64,
-    name: str,
-    icon_color: Option<i64> = .None,
-    icon_custom_emoji_id: str = "",
-) -> str {
+/// Builds the JSON request body for `createForumTopic`. Without an icon, the topic shows its first
+/// letter on `color`.
+pub fn build_create_topic(chat_id: i64, name: str, color: i64, icon_id: str) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.object { mut w =>
         w.field_i64("chat_id", chat_id)
         w.field_str("name", name)
-        if icon_color is .Some(color) {
-            w.field_i64("icon_color", color)
-        }
-        if !icon_custom_emoji_id.is_empty() {
-            w.field_str("icon_custom_emoji_id", icon_custom_emoji_id)
-        }
+        w.field_i64("icon_color", color)
+        if !icon_id.is_empty() { w.field_str("icon_custom_emoji_id", icon_id) }
     }
     w.finish()
 }
 
-/// Builds the JSON request body for `editForumTopic`.
-/// `icon_custom_emoji_id: .Some("")` clears the custom emoji; `.None` leaves it unchanged.
-pub fn build_edit_forum_topic(
-    chat_id: i64,
-    thread_id: i64,
-    name: Option<str> = .None,
-    icon_custom_emoji_id: Option<str> = .None,
-) -> str {
+/// Builds the JSON request body for `editForumTopic`. An empty `icon_id` takes the icon away.
+pub fn build_edit_topic(chat_id: i64, thread_id: i64, name: str, icon_id: str) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.object { mut w =>
         w.field_i64("chat_id", chat_id)
         w.field_i64("message_thread_id", thread_id)
-        if name is .Some(n) && !n.is_empty() {
-            w.field_str("name", n)
-        }
-        if icon_custom_emoji_id is .Some(eid) {
-            w.field_str("icon_custom_emoji_id", eid)
-        }
+        w.field_str("name", name)
+        w.field_str("icon_custom_emoji_id", icon_id)
     }
     w.finish()
 }
 
 /// Builds the JSON request body for `deleteForumTopic`.
-pub fn build_delete_forum_topic(chat_id: i64, thread_id: i64) -> str {
+pub fn build_delete_topic(chat_id: i64, thread_id: i64) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.object { mut w =>
         w.field_i64("chat_id", chat_id)
@@ -881,50 +853,27 @@ pub fn build_delete_forum_topic(chat_id: i64, thread_id: i64) -> str {
     w.finish()
 }
 
-/// Builds the JSON request body for `pinChatMessage`.
-pub fn build_pin_chat_message(chat_id: i64, message_id: i64, disable_notification: bool = true) -> str {
+/// Builds the JSON request body for `pinChatMessage`, without a sound, and for `unpinChatMessage`,
+/// which has no such field and ignores it.
+pub fn build_pin_message(chat_id: i64, message_id: i64) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.object { mut w =>
         w.field_i64("chat_id", chat_id)
         w.field_i64("message_id", message_id)
-        if disable_notification {
-            w.field_bool("disable_notification", true)
-        }
+        w.field_bool("disable_notification", true)
     }
     w.finish()
 }
 
-/// Builds the JSON request body for `unpinChatMessage`.
-pub fn build_unpin_chat_message(chat_id: i64, message_id: i64) -> str {
+/// Builds the JSON request body for `sendPhoto` with an address that Telegram fetches by itself.
+pub fn build_send_photo(chat_id: i64, thread_id: i64, url: str, caption_html: str) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.object { mut w =>
         w.field_i64("chat_id", chat_id)
-        w.field_i64("message_id", message_id)
-    }
-    w.finish()
-}
-
-/// Builds the JSON request body for `sendPhoto` with a remote URL (Telegram fetches it itself).
-pub fn build_send_photo_url(
-    chat_id: i64,
-    photo_url: str,
-    caption: str = "",
-    parse_mode: Option<str> = .Some("HTML"),
-    thread_id: Option<i64> = .None,
-) -> str {
-    let w: std.json.Writer = std.json.Writer.new()
-    w.object { mut w =>
-        w.field_i64("chat_id", chat_id)
-        w.field_str("photo", photo_url)
-        if thread_id is .Some(tid) {
-            w.field_i64("message_thread_id", tid)
-        }
-        if !caption.is_empty() {
-            w.field_str("caption", caption)
-            if parse_mode is .Some(mode) && !mode.is_empty() {
-                w.field_str("parse_mode", mode)
-            }
-        }
+        w.field_i64("message_thread_id", thread_id)
+        w.field_str("photo", url)
+        w.field_str("caption", caption_html)
+        w.field_str("parse_mode", "HTML")
     }
     w.finish()
 }

@@ -68,7 +68,7 @@ pub struct ConfigSpec {
     pub required: bool = false
 }
 
-/// Optional channel suggestion declared in `plugin.json`.
+/// The channel that a plugin would like to have. Only the owner gives it one.
 @derive(Eq, Show)
 pub struct ChannelHint {
     pub name: str
@@ -561,10 +561,10 @@ priv fn parse_channel_hint(v: std.json.Value) -> ChannelHint fails { ManifestErr
                 let .Str { value } = val else {
                     fail manifest_err("channel.name", "expected string, got ${value_kind_name(val)}")
                 }
-                let .Some(clean) = clean_channel_name(value) else {
+                let .Some(clean) = channel_name(value) else {
                     fail manifest_err("channel.name", "invalid channel name '${value}'")
                 }
-                if is_reserved_channel_name(clean) {
+                if is_built_in(clean) {
                     fail manifest_err("channel.name", "channel name '${clean}' is reserved")
                 }
                 name = .Some(clean)
@@ -573,7 +573,7 @@ priv fn parse_channel_hint(v: std.json.Value) -> ChannelHint fails { ManifestErr
                 let .Str { value } = val else {
                     fail manifest_err("channel.icon", "expected string, got ${value_kind_name(val)}")
                 }
-                let .Some(clean) = clean_channel_icon(value) else {
+                let .Some(clean) = channel_icon(value) else {
                     fail manifest_err("channel.icon", "invalid channel icon")
                 }
                 icon = clean
@@ -582,10 +582,7 @@ priv fn parse_channel_hint(v: std.json.Value) -> ChannelHint fails { ManifestErr
                 let .Str { value } = val else {
                     fail manifest_err("channel.purpose", "expected string, got ${value_kind_name(val)}")
                 }
-                if has_nul_byte(value) {
-                    fail manifest_err("channel.purpose", "purpose must not contain NUL bytes")
-                }
-                purpose = clean_channel_purpose(value)
+                purpose = channel_purpose(value)
             }
             _ => fail manifest_err("channel.${k}", "unknown field '${k}' in channel hint (allowed: name, icon, purpose)")
         }
