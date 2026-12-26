@@ -275,7 +275,7 @@ priv fn bootstrap_channels(bot: Bot, mut d: Daemon, q: Queues)
         q.sync_topics(d.config.owner, d.state.channels, false)
         return
     }
-    let supported = match try bot.set_my_settings(true, true, false) {
+    let supported = match try bot.set_my_settings(core.BotSettings { has_topics_enabled: true, has_topic_sidebar: true, allows_users_to_create_topics: false }) {
         .Ok(_) => true
         .Err(e) => {
             log("channels disabled for this run: ${e.describe()}")
@@ -561,11 +561,11 @@ priv fn work_tasks_with_bot(
                 let _ = events.send(.Ticked { plugin: plugin.name, error })
             }
             .Check { asked } => {
-                let result = try app.update.check()
+                let result = try app.update.check(core.VERSION, store.latest_url)
                 let _ = events.send(.Checked { result, asked })
             }
             .Update { at } => {
-                let found = try app.update.check()
+                let found = try app.update.check(core.VERSION, store.latest_url)
                 if found is .Ok(c) && !c.available {
                     // The button of an old message, which must not bring an old version back.
                     let _ = events.send(.Checked { result: found, asked: .Some(at) })
@@ -632,7 +632,7 @@ priv fn work_tasks_with_bot(
                 let _ = events.send(.Answered)
             }
             .SetMySettings { enabled, reply_at } => {
-                let res = (try bot.set_my_settings(enabled, enabled, false)).map_err { move e => e.describe() }
+                let res = (try bot.set_my_settings(core.BotSettings { has_topics_enabled: enabled, has_topic_sidebar: enabled, allows_users_to_create_topics: false })).map_err { move e => e.describe() }
                 let _ = events.send(.ChannelSettingsSet { enabled, result: res, reply_at })
                 let _ = events.send(.Answered)
             }
@@ -1125,7 +1125,7 @@ priv fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput, 
                 let folder = turn_path(d, chat, id)
                 // Without it the agent works as always, and only `bbot chat` / `bbot channel` fails.
                 let may_chain = !core.is_rest_prompt(prompt) && !core.is_channel_ask_prompt(prompt)
-                open_turn(folder, may_chain, may_chain) catch { e => log("could not make ${e.path}: ${e.kind}") }
+                open_turn(folder, may_chain) catch { e => log("could not make ${e.path}: ${e.kind}") }
                 d.active += 1
                 let job = TurnJob { chat, turn: id, at: d.place(chat), request, folder, rest_of: std.mem.take(mut d.rests[chat]) }
                 if d.outbox.is_empty() { let _ = q.turns.send(job) } else { d.outbox.push(.Start { job }) }
@@ -1881,7 +1881,7 @@ priv fn Daemon.turn_channels_off(mut d: Daemon, q: Queues, at: Place) needs { st
     if at.chat != d.config.owner { d.say(at, "Channels are now off in your private chat.") }
 }
 
-priv fn Daemon.turn_channels_on(mut d: Daemon, q: Queues, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn Daemon.turn_channels_on(mut d: Daemon, q: Queues, at: Place) {
     d.channels_unsupported = false
     d.calls += 1
     let _ = q.tasks.send(.SetMySettings { enabled: true, reply_at: at })

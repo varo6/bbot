@@ -251,7 +251,7 @@ test "topic API decoders, builders, icon lookup and ThreadNotFound errors" {
     let e_inv = decode_api_error(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: TOPIC_ID_INVALID"}"#)
     assert e_inv.is_thread_not_found()
 
-    let settings_v = std.json.Value.parse(build_set_my_settings(true, true, false))?
+    let settings_v = std.json.Value.parse(build_set_my_settings(BotSettings { has_topics_enabled: true, has_topic_sidebar: true, allows_users_to_create_topics: false }))?
     assert settings_v.get_view("has_topics_enabled") is .Some(v) && v.as_bool() == .Some(true)
     assert settings_v.get_view("has_topic_sidebar") is .Some(v) && v.as_bool() == .Some(true)
     assert settings_v.get_view("allows_users_to_create_topics") is .Some(v) && v.as_bool() == .Some(false)

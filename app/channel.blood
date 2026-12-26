@@ -28,14 +28,14 @@ pub fn record_channel_history(home: str, channel_id: u64, at: i64, from: str, ex
     defer std.sys.Fs.Lock.release(move lk)
     let entries = read_channel_history(home, channel_id)
     core.append_history(mut entries, at, from, external, text)
-    let _ = try write_private(path, core.encode_history(entries.view_of()))
+    if (try write_private(path, core.encode_history(entries.view_of()))) is .Err(_) { return }
 }
 
 /// Deletes the history file (and its lock file) for a deleted channel.
 pub fn delete_channel_history(home: str, channel_id: u64) needs { std.sys.Fs } {
     let path = channel_history_path(home, channel_id)
-    let _ = try std.sys.Fs.remove(path)
-    let _ = try std.sys.Fs.remove("${path}.lock")
+    if (try std.sys.Fs.remove(path)) is .Err(_) {}
+    if (try std.sys.Fs.remove("${path}.lock")) is .Err(_) {}
 }
 
 // --- Ordered queued channel ops inside a turn folder (`ch-0001`, `ch-0002`, ...) ---
@@ -256,7 +256,9 @@ pub fn send_and_pin_picture(
         }
         .Err(why) => {
             if fallback_plain && !cap_html.is_empty() {
-                let _ = try bot.send(chat_id, cap_html, .Some("HTML"), .Some(thread_id))
+                if (try bot.send(chat_id, cap_html, .Some("HTML"), .Some(thread_id))) is .Err(e) {
+                    log("could not send channel caption fallback: ${e.describe()}")
+                }
             }
             .Err(why)
         }
@@ -639,7 +641,7 @@ priv fn queue_channel_op(store: PluginStore, config: Config, state: State, folde
         _ => fail Failure { message: "unknown channel operation" }
     }
 
-    let _ = append_turn_channel_op(folder, op.clone()) catch {
+    let _ = append_turn_channel_op(folder, op) catch {
         e => fail Failure { message: if e.kind is .NotFound { "Nothing was changed: the turn of this agent is over" } else { "Nothing was changed: $e" } }
     }
     print("Noted: channel ${op.op} ${op.name}. bbot will carry it out when your turn ends and confirm in the chat.".trim())

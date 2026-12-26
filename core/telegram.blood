@@ -809,17 +809,21 @@ pub fn build_delete_message(chat_id: i64, message_id: i64) -> str {
     w.finish()
 }
 
+/// Settings passed to `setMySettings` (Bot API 10.5).
+@derive(Copy, Eq, Show)
+pub struct BotSettings {
+    pub has_topics_enabled: bool
+    pub has_topic_sidebar: bool
+    pub allows_users_to_create_topics: bool
+}
+
 /// Builds the JSON request body for `setMySettings` (Bot API 10.5).
-pub fn build_set_my_settings(
-    has_topics_enabled: bool,
-    has_topic_sidebar: bool,
-    allows_users_to_create_topics: bool,
-) -> str {
+pub fn build_set_my_settings(settings: BotSettings) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.object { mut w =>
-        w.field_bool("has_topics_enabled", has_topics_enabled)
-        w.field_bool("has_topic_sidebar", has_topic_sidebar)
-        w.field_bool("allows_users_to_create_topics", allows_users_to_create_topics)
+        w.field_bool("has_topics_enabled", settings.has_topics_enabled)
+        w.field_bool("has_topic_sidebar", settings.has_topic_sidebar)
+        w.field_bool("allows_users_to_create_topics", settings.allows_users_to_create_topics)
     }
     w.finish()
 }

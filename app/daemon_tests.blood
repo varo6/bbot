@@ -1327,7 +1327,7 @@ priv fn Rig.run_channel(r: Rig, chat: u64, turn: u64, args: [str]) -> str
     }
 }
 
-priv fn channel_rig(home: str) -> Rig needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn channel_rig(home: str) -> Rig needs { std.sys.Fs } {
     let r = rig(home)
     let _ = r.d.state.channels.step(.Start { supported: true })
     let _ = r.d.state.channels.step(.TopicCreated { channel_id: 1, thread: 10 })

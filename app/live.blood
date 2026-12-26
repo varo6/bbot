@@ -26,14 +26,8 @@ pub struct Place { pub chat: i64, pub thread: Option<i64> }
 
 /// Sends Markdown, in as many messages as it takes. The buttons go under the last one. With
 /// `wants_reply` the phone gets ready to answer it. `bot` must be a `quick` one.
-pub fn say(bot: Bot, at: Place, markdown: str, keyboard: Vec<Vec<core.InlineButton>> = [], wants_reply: bool = false)
-    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
-{
-    say_with_recovery(bot, at, markdown, keyboard, wants_reply) { _ => .None }
-}
-
-/// Like [[say]], but when Telegram answers `message thread not found`, calls `on_vanished(old_thread)`
-/// to recreate or fall back and immediately retries so no message is lost.
+/// When Telegram answers `message thread not found`, calls `on_vanished(old_thread)` to recreate
+/// or fall back and immediately retries so no message is lost.
 pub fn say_with_recovery(
     bot: Bot,
     at: Place,
@@ -47,13 +41,14 @@ pub fn say_with_recovery(
     let target = at
     let parts = core.split_message(markdown)
     let left = parts.len()
+    let empty_kb: Vec<Vec<core.InlineButton>> = []
     for html in parts {
         left -= 1
-        let kb = if left == 0 { keyboard.clone() } else { [] }
         let recoveries: u64 = 0
         loop {
             let sent: Result<(), core.TelegramError> = try deliver() {
-                (try bot.send(target.chat, html, .Some("HTML"), target.thread, kb.clone(), wants_reply)).map { move _ => () }
+                let kb_ref = if left == 0 { keyboard } else { empty_kb }
+                (try bot.send(target.chat, html, .Some("HTML"), target.thread, kb_ref, wants_reply)).map { move _ => () }
             }
             match sent {
                 .Ok(_) => break
@@ -74,11 +69,7 @@ pub fn say_with_recovery(
 }
 
 /// Deletes a message of the owner that was, or may have been, a secret. Says `text` and whether it is gone.
-pub fn erase(bot: Bot, at: Place, message: i64, text: str) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    erase_with_recovery(bot, at, message, text) { _ => .None }
-}
-
-/// Like [[erase]], recovering if the topic where the confirmation goes vanished.
+/// Recovers if the topic where the confirmation goes vanished.
 pub fn erase_with_recovery(bot: Bot, at: Place, message: i64, text: str, on_vanished: (i64) -> Option<i64>)
     needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -142,15 +133,8 @@ pub fn Draft.apply(mut d: Draft, event: core.EngineEvent) {
 
 pub fn Draft.plain_text(d: Draft) -> str { d.reply.plain_text() }
 
-/// Keeps the chat up to date with `draft` until `over`, and then leaves the final answer there. `bot`
-/// must be a `quick` one.
-pub fn show_turn(bot: Bot, at: Place, draft: std.sync.Mutex<Draft>, over: std.sync.WaitFlag)
-    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
-{
-    show_turn_with_recovery(bot, at, draft, over) { _ => .None }
-}
-
-/// Like [[show_turn]], recovering if the topic vanishes mid-turn.
+/// Keeps the chat up to date with `draft` until `over`, and then leaves the final answer there.
+/// `bot` must be a `quick` one. Recovers if the topic vanishes mid-turn.
 pub fn show_turn_with_recovery(
     bot: Bot,
     at: Place,

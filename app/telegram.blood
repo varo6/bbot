@@ -376,16 +376,11 @@ pub fn Bot.delete_message(b: Bot, chat_id: i64, message_id: i64)
 }
 
 /// Configures bot topic settings (`setMySettings`, Bot API 10.5).
-pub fn Bot.set_my_settings(
-    b: Bot,
-    has_topics_enabled: bool,
-    has_topic_sidebar: bool,
-    allows_users_to_create_topics: bool,
-)
+pub fn Bot.set_my_settings(b: Bot, settings: core.BotSettings)
     needs { http.Client, std.sys.Clock }
     fails { core.TelegramError }
 {
-    let body: str = core.build_set_my_settings(has_topics_enabled, has_topic_sidebar, allows_users_to_create_topics)
+    let body: str = core.build_set_my_settings(settings)
     let raw: Vec<u8> = post_json(b, "setMySettings", body, default_api_timeout(), true)?
     try {
         core.decode_ok(raw.view_of())?

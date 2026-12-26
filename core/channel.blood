@@ -537,9 +537,11 @@ pub fn ChannelDesk.step(mut d: ChannelDesk, input: ChannelInput) -> Vec<ChannelE
                 out.push(.Refused { reason: "`$clean_name` is a reserved channel name." })
                 return out
             }
-            if d.find_by_name(clean_name) is .Some(other) && other.id != channel_id {
-                out.push(.Refused { reason: "Channel **$clean_name** already exists." })
-                return out
+            if d.find_by_name(clean_name) is .Some(other) {
+                if other.id != channel_id {
+                    out.push(.Refused { reason: "Channel **$clean_name** already exists." })
+                    return out
+                }
             }
             d.channels[i].name = clean_name.clone()
             out.push(.Save)
@@ -875,16 +877,14 @@ pub fn append_history(mut entries: Vec<HistoryEntry>, at: i64, from: str, extern
         "${trimmed[0..cut]}…"
     }
     entries.push(HistoryEntry { at, from: from.clone(), external, text: kept })
-    while entries.len() > MAX_HISTORY_ENTRIES {
-        let _ = (try entries.remove(0)).ok()
-    }
+    let drop: u64 = if entries.len() > MAX_HISTORY_ENTRIES { entries.len() - MAX_HISTORY_ENTRIES } else { 0 }
     let total: u64 = 0
-    for e in entries { total += e.text.len() + e.from.len() + 64 }
-    while total > MAX_HISTORY_FILE_BYTES && entries.len() > 1 {
-        if (try entries.remove(0)).ok() is .Some(dropped) {
-            total = total.saturating_sub(dropped.text.len() + dropped.from.len() + 64)
-        } else { break }
+    for i in drop..entries.len() { total += entries[i].text.len() + entries[i].from.len() + 64 }
+    while total > MAX_HISTORY_FILE_BYTES && drop + 1 < entries.len() {
+        total = total.saturating_sub(entries[drop].text.len() + entries[drop].from.len() + 64)
+        drop += 1
     }
+    if drop > 0 { entries = entries.slice(drop, entries.len()) }
 }
 
 pub fn encode_history(entries: [HistoryEntry]) -> str {

@@ -49,6 +49,7 @@ pub struct PluginStore {
     /// Git repository the starters take the `sdk` package from, at the tag of this version of bbot.
     pub sdk_url: str = DEFAULT_SDK_GIT_URL
     pub releases_url: str = core.RELEASES_URL
+    pub latest_url: str = core.LATEST_RELEASE_URL
 }
 
 priv fn capture_host_env() -> Vec<str> needs { std.sys.Env } {
@@ -92,7 +93,11 @@ pub fn PluginStore.from_env() -> PluginStore needs { std.sys.Env, std.sys.Proces
         .Some(api) => "$api/releases"
         .None => core.RELEASES_URL
     }
-    PluginStore { home, bbot_bin, base_env: capture_host_env(), sdk_url, releases_url }
+    let latest_url = match std.sys.Env.var("BBOT_TELEGRAM_API") {
+        .Some(api) => "$api/latest"
+        .None => core.LATEST_RELEASE_URL
+    }
+    PluginStore { home, bbot_bin, base_env: capture_host_env(), sdk_url, releases_url, latest_url }
 }
 
 /// Metadata for one installed and active plugin discovered under `<home>/plugins/`.
