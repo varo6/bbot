@@ -11,7 +11,7 @@ bbot is a small Telegram front end for coding agents that are already installed 
 
 There is no resident agent process, so an idle bbot is a single process waiting on a socket.
 
-One loop owns all the state and never touches the network. A poller feeds it updates, a fixed set of workers runs agents and plugins, and one sender delivers what the loop says, in order. While a turn runs, a second task shows its progress, so a slow Telegram does not hold up the agent or `/stop`.
+One loop owns all the state and never touches the network. A poller feeds it updates, a fixed set of workers runs agents and plugins, two more run the turns that plugins ask for, and one sender delivers what the loop says, in order. While a turn runs, a second task shows its progress, so a slow Telegram does not hold up the agent or `/stop`.
 
 Set `BBOT_TELEGRAM_API` to try the daemon against a fake Bot API on the same machine. Plain HTTP and private addresses are allowed only then, ready plugins come from `/releases` on that server, and the news of updates from `/latest`.
 
@@ -79,6 +79,26 @@ A plugin speaks in the channel that has it on its list, or else in `BBOT`: with 
 
 The pictures of the two built-in channels are constants in `core/pictures.blood`, made from `core/assets`, because Blood cannot embed a file.
 
+### What plugins say and ask for
+
+The `say` of a reply is a list of texts, with buttons, and of turns for the agents. [Writing plugins](plugins.md#say-in-channels-with-buttons-and-turns) has the contract. `app/daemon_plugins.blood` does it, in the loop.
+
+A turn that a plugin asks for has a `ref`, and the plugin hears its end once:
+
+1. `AskDesk` in `core/ask.blood` notes all the asks of a reply down in `asks.json`, before any of them begins or anything is said.
+2. `AskLine` holds those that wait, in memory, in one line for all chats. The first one whose chat is idle begins, as long as fewer than two run. So a chat is never taken by an ask that has not begun, and what the owner writes there goes first.
+3. The two have workers of their own. With the workers of the owner, ten turns of two seconds in five channels made the owner wait two seconds in any other channel, and real turns take minutes. Now a message in another channel starts at once, and one in the channel that is at work waits for that turn alone.
+4. However the turn ends, `AskDesk.step_chat` writes the end down: it steps the state machine of the chat, whose effect `Over` names the ask.
+5. The plugin gets its `answer`, and the record goes when its program has run. What the plugin asks for in reply is saved in the same write.
+
+A bbot that starts takes what was open as `restarted`, and gives again an answer that it was just giving. The model in `core/ask_model_tests.blood` checks all of this with two chats, room for one ask, an owner who writes and stops, and a bbot that dies at any moment.
+
+The message of an ask is never put together with those of the owner, or the answer would be to both. A `quiet` turn differs only in what is shown.
+
+The callback data of a button is `p:PLUGIN:CHANNEL:DATA`. The channel is in it because Telegram does not say in which topic an old message is. `Presses` in `core/say.blood` lets one press of a message through at a time, and after the message is replaced only what is on it now. It is in memory only, so that a press that got lost with bbot can be made again.
+
+A tool runs in a process of the agent and not in the daemon. What it says is left as a file in the folder of the turn, as `bbot channel` does, and said when the turn ends.
+
 ### Asking for a secret
 
 An agent never asks for a password, a token or an API key in words, because the answer would go to the model. It has bbot ask:
@@ -119,6 +139,7 @@ The other ways were left out for what they need. A page served by bbot needs an 
 config.json                 0600: token, owner id, channel id, default engine
 state.json                  per-chat session, engine, model; Telegram offset; open requests for secrets, without values
 channels.json               0600: the channels of the private chat
+asks.json                   0600: the turns that plugins asked for and have not heard the end of
 channels/<id>.json          0600: what was last said in a channel, deleted with it
 bin/bbot                    the running binary; bin/bbot.previous after an update
 bbot.log                    0600, macOS only: what the daemon printed; bbot.log.old before that
@@ -134,7 +155,7 @@ plugins/<name>/config.json     0600: settings and secrets
 plugins/<name>/data/           the plugin's own files, kept across versions
 ```
 
-Every write to `config.json`, `state.json`, `channels.json` and the symlinks goes to a temporary name in the same folder, followed by a rename. A crash leaves the old file or the new one, never half of one.
+Every write to `config.json`, `state.json`, `channels.json`, `asks.json` and the symlinks goes to a temporary name in the same folder, followed by a rename. A crash leaves the old file or the new one, never half of one.
 
 ## Plugins
 
@@ -157,6 +178,7 @@ A plugin is a folder with a `plugin.json` and a program in any language. bbot st
 ```
 
 - `name` matches `[a-z][a-z0-9-]{0,31}`. Command and tool names match `[a-z][a-z0-9_]{0,31}`.
+- `needs_bbot` names what the plugin uses of the pieces that came after `api` 1: `say`, `channel` and `silent`. A plugin gets only what it names, and a bbot that lacks one refuses to install it.
 - `run` is required. `build`, `test`, `commands`, `tools`, `every` and `config` are optional.
 - `every` is a period in seconds for a `tick` event. `0` means never, and the minimum is 15.
 - `input` describes the tool's arguments, one entry per argument.
@@ -167,7 +189,7 @@ Request, on stdin:
 { "api": 1, "kind": "command", "name": "weather", "text": "Madrid", "chat": 42, "input": {} }
 ```
 
-`kind` is `check`, `command`, `tool` or `tick`. `text` holds what followed a command. `input` holds a tool's arguments.
+`kind` is `check`, `command`, `tool`, `tick`, `button` or `answer`. `text` holds what followed a command. `input` holds a tool's arguments.
 
 Reply, on stdout:
 
@@ -178,6 +200,7 @@ Reply, on stdout:
 - `text` is Markdown for the owner, or the result of a tool call. Empty means there is nothing to say.
 - `ask` starts an agent turn with this prompt.
 - `error` reports a failure.
+- `say` is a list of [things to say and to ask for](#what-plugins-say-and-ask-for) in channels.
 
 The program runs with its version folder as the working directory and with `BBOT_PLUGIN` (its name), `BBOT_PLUGIN_CONFIG` (path of its config file), `BBOT_PLUGIN_DATA` (path of its data folder) and `BBOT_BIN`. It has 60 seconds to answer.
 
@@ -248,13 +271,15 @@ Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64
 | `core/plugin.blood`, `app/plugins.blood`, `sdk/` | Manifest, protocol, install and rollback |
 | `core/ready.blood`, `app/ready.blood` | The plugins that a release carries, their archives, where an installed version came from |
 | `core/turn.blood` | The per-chat turn state machine |
+| `core/say.blood` | What a plugin says: its limits, its buttons and their presses |
+| `core/ask.blood` | The turns that plugins ask for, until they have heard the end |
 | `core/channel.blood` | Channels: which there are, when one gets its topic, what agents ask about them, their record |
 | `core/secret.blood` | Requests for secrets: their state machine and what the owner reads |
 | `core/release.blood`, `app/update.blood` | Versions, checksums, self-update |
 | `core/platform.blood` | What differs between Linux and macOS |
 | `core/reply.blood`, `core/command.blood`, `core/prompt.blood` | The answer being written, slash commands, what agents are told |
 | `app/config.blood` | Config and saved state |
-| `app/daemon.blood`, `app/daemon_channels.blood` | The daemon loop and its workers, what it does about channels |
+| `app/daemon.blood`, `app/daemon_channels.blood`, `app/daemon_plugins.blood` | The daemon loop and its workers, what it does about channels and for plugins |
 | `app/sender.blood`, `app/live.blood` | What leaves for Telegram, a running turn's messages |
 | `app/chat.blood`, `app/channel.blood` | `bbot chat`, `bbot channel` and `bbot plugin config NAME ask`, and the folders in which they leave requests for the daemon |
 | `app/main.blood`, `app/setup.blood` | The command line, pairing and `doctor` |

@@ -12,7 +12,7 @@ bbot runs one process per event, writes one JSON object to stdin, reads one JSON
   - `BBOT_PLUGIN_DATA` — path to `$BBOT_HOME/plugins/<name>/data/` (persists across upgrades and rollbacks).
   - `BBOT_BIN` — path to the `bbot` binary.
 - **Channel picture:** a plugin that suggests a channel may have a `channel.webp` beside `plugin.json`. The channel opens with it, and with the first line of the purpose under it.
-- **Note for the agents:** what a plugin writes to `prompt.md` in its data folder is added to the instructions of every conversation, up to 1,200 bytes. It costs tokens in all of them, so keep it for what must always count, and never put text from outside in it.
+- **Note for the agents:** what a plugin writes to `prompt.md` in its data folder is added to the instructions of every conversation, up to 1,200 bytes. It costs tokens in all of them, so keep it for what must always count, and never put text from outside in it. For one channel only there is [`notes/ID.md`](#notes-for-one-channel).
 - **Limits:** 60 seconds per invocation, 1 MiB maximum stdout reply. On timeout, oversized reply, or exit, bbot kills the entire process group. The reply counts when the program exits, so a child left in the background does not delay it, but does not survive either.
 - **Systems:** bbot runs on Linux and macOS. A plugin that cannot work on one of them, or lacks a program it needs, says so in its answer to `check`, and is then not installed.
 - **Secrets:** never print or log secret config values. bbot masks keys marked `"secret": true` whenever config is listed. Mark every password, token and API key so: an agent can then have the owner give it with `bbot plugin config NAME ask KEY --why TEXT`, and [never sees the value](architecture.md#asking-for-a-secret). The owner reads the `description` of the key there, so say what it is and where to get it. If there can be several, such as a password for each account, declare `password` and keep the others as `password.NAME`: they can be asked for too.
@@ -49,6 +49,7 @@ bbot runs one process per event, writes one JSON object to stdin, reads one JSON
 Validation rules:
 
 - `api`: required, must be `1`.
+- `needs_bbot`: optional array with the [pieces of bbot](#what-a-plugin-needs-of-bbot) that the plugin uses: `say`, `channel`, `silent`.
 - `name`: required, matches `[a-z][a-z0-9-]{0,31}`.
 - `version`: required, non-empty string without control characters.
 - `run`: required, non-empty array of strings (`run[0]` is the executable).
@@ -57,7 +58,7 @@ Validation rules:
 - `tools`: optional array of `{ "name", "description", "input" }`. Names match `[a-z][a-z0-9_]{0,31}`. `input` maps argument names to plain-text descriptions; agents call tools via `bbot call <plugin> <tool> '<json>'`.
 - `every`: optional integer seconds for periodic `tick` events. `0` disables ticks; any nonzero value must be `>= 15`.
 - `config`: optional array of `{ "key", "description", "secret", "required" }`. Keys match `[a-zA-Z_][a-zA-Z0-9_.-]{0,63}`.
-- `channel`: optional `{ "name", "icon", "purpose" }`, a channel that the plugin would like to speak in. bbot offers it to the owner, and the plugin speaks in BBOT until they accept. `name` is required and cannot be `BBOT` or `UPDATES`. `icon` is one of the emoji that Telegram has for topics; any other is left out. `purpose` tells the agent of that channel what to do there. A bbot from before 0.1.16 refuses a manifest with this field.
+- `channel`: optional `{ "name", "icon", "purpose" }`, a channel that the plugin would like to speak in. bbot offers it to the owner, and the plugin speaks in BBOT until they accept. `name` is required and cannot be `BBOT` or `UPDATES`. `icon` is one of the emoji that Telegram has for topics; any other is left out. `purpose` tells the agent of that channel what to do there. A bbot from before 0.2.0 refuses a manifest with this field.
 - Unknown fields and duplicate keys are rejected.
 
 ## Wire protocol
@@ -73,7 +74,11 @@ Validation rules:
 | `check` | During `bbot plugin install` before activation | None; reply with empty `error` to pass |
 | `command` | Owner sent `/<name> <text>` in Telegram | `name`, `text`, `chat` |
 | `tool` | Agent ran `bbot call <plugin> <name> '<json>'` | `name`, `input`, `chat` |
-| `tick` | Every `every` seconds in the daemon | None |
+| `tick` | Every `every` seconds in the daemon | `silent` |
+| `button` | The owner pressed a button of the plugin | `name` (the `data` of the button), `chat`, `channel` |
+| `answer` | A turn that the plugin asked for with a `ref` is over | `name` (the `ref`), `text`, `error`, `channel` |
+
+`channel` and `silent` are there only for a plugin that names them in `needs_bbot`, `button` and `answer` come only to one that names `say`.
 
 **Reply on stdout** (one JSON object; omitted fields default to `""`):
 
@@ -84,7 +89,113 @@ Validation rules:
 - `text`: Markdown sent to the owner (for `command`/`tick`) or returned to the agent (for `tool`). Empty means nothing to send.
 - `ask`: starts an agent turn with this prompt. Ignored for `tool`, where an agent is already asking.
 - `error`: reports a failure. A non-empty `error` during `check` aborts installation.
+- `say`: several things to say, in one channel or several. See [below](#say-in-channels-with-buttons-and-turns).
 - Exit status must be `0`. Any non-zero exit, signal, timeout, oversized stdout, or invalid JSON is treated as an error.
+
+## What a plugin needs of bbot
+
+A plugin that uses one of these pieces names it in `plugin.json`, best right after `api`:
+
+```json
+{ "api": 1, "needs_bbot": ["say", "channel", "silent"], "name": "notices" }
+```
+
+| Piece | What it gives |
+|---|---|
+| `say` | `say` in replies, and the events `button` and `answer` |
+| `channel` | `"channel": {"id": 4, "name": "Nora"}` in the requests, and `notes/ID.md` |
+| `silent` | `"silent": 7200` in a `tick`: the seconds since the owner last wrote or pressed something |
+
+A plugin gets only what it names, so one without `needs_bbot` gets the same requests as before these pieces were there.
+A bbot that lacks a piece refuses to install the plugin: "this plugin needs 'x', which this bbot does not have. Update bbot first". bbot 0.2.0 and older do not know the field and say `unknown field 'needs_bbot'`.
+
+The `id` of a channel never changes and is never used for another one. Its name is what the owner calls it now. `channel` is left out where there is none: in a group, with channels off, in an `answer` whose channel is deleted, and in a `tick`.
+A plugin sees all channels with `"$BBOT_BIN" channel list --json`: `{"on":true,"channels":[{"id":1,"name":"🩸 BBOT","kind":"general","purpose":"","plugins":[]}]}`.
+
+`silent` counts from the first start of bbot if the owner has not written since, and goes on over a restart.
+
+## Say: in channels, with buttons and turns
+
+```json
+{
+  "say": [
+    {
+      "channel": 4,
+      "text": "Publish this?\n\nWe are back on Monday.",
+      "buttons": [[{ "text": "Publish", "data": "yes:17" }, { "text": "No", "data": "no:17" }]]
+    },
+    { "channel": 5, "ask": "Write the text for Tuesday.", "ref": "text-18", "quiet": true }
+  ]
+}
+```
+
+bbot does the entries in their order. Each has a `text`, an `ask` or both:
+
+- `channel`: the `id` of a channel. Without it, the entry goes where the command or the button was, or where the plugin speaks by itself. What is for a deleted channel goes to BBOT, and with channels off all goes to the one chat.
+- `text`: Markdown for the owner.
+- `buttons`: rows of `{ "text", "data" }` under the text.
+- `replace`: `true` puts this text and its buttons in the place of the message whose button was pressed. Not together with `channel`.
+- `ask`, `ref`, `quiet`: [a turn of an agent](#turns-of-its-own).
+
+Limits: 16 entries, 65,536 bytes in all their texts together, 3,000 bytes in a text with buttons, 8 rows of 1 to 4 buttons. A label is cut at 40 characters, `data` has 1 to 24 bytes and `ref` 1 to 64. A reply over a limit or with a field that bbot does not know is refused whole, and the owner sees why. A plugin can say 30 messages a minute. bbot leaves out the rest and tells the owner so once.
+
+What a tool says is said when the turn of its agent ends, and not at all if the owner stops it. In one turn, 16 calls can do that. A tool that is called outside of a turn gets an error.
+
+### Buttons
+
+```json
+{"api":1,"kind":"button","name":"yes:17","text":"","chat":42,"input":{},"channel":{"id":4,"name":"Nora"}}
+```
+
+The reply is like any other. Usually it replaces the message, so that nothing is left to press:
+
+```json
+{ "say": [{ "text": "✅ Published.", "replace": true }] }
+```
+
+- Only what the owner presses arrives.
+- While the plugin works on a press, other presses on that message do not arrive. Once the plugin has replaced the message, only the buttons that it has now count.
+- bbot forgets this when it restarts, and after 64 other messages. So put a number of your own in `data`, and look in your data folder whether it is already decided before you do what cannot be undone.
+- A button of a plugin that is off or removed, or of a deleted channel, does nothing and says so. After an update of the plugin, old buttons still arrive: answer `data` that you do not know with an `error`.
+- Text with buttons begins with "From the plugin **NAME**:", so nobody can take it for a question of bbot.
+
+### Turns of its own
+
+`ask` starts a turn, and `ref` is the name by which the plugin knows its end:
+
+```json
+{"api":1,"kind":"answer","name":"text-18","text":"Tuesday is market day.","chat":0,"input":{},"channel":{"id":5,"name":"Ada"},"error":""}
+```
+
+`text` is the last message of the agent, cut at 65,536 bytes. If there is none, `error` says why:
+
+| `error` | |
+|---|---|
+| `stopped` | The owner stopped it, began a new conversation, changed the agent or folder or deleted the channel, or the plugin was turned off before it began |
+| `restarted` | bbot ended while the turn waited or ran. What the agent had done by then is done |
+| `busy` | 32 turns of the plugin already ran or waited. This comes when there is room again |
+| `no channel` | There is no such channel, or not any more |
+| `failed: …` | The agent failed |
+
+What bbot promises:
+
+- A `ref` that bbot has noted down gets exactly one `answer`, also after a restart or an update. Only if bbot dies while the plugin runs with an `answer`, the same one comes again.
+- Answers come one at a time for each plugin. One that is off gets them once it is on again.
+- As long as a `ref` has not had its answer, asking with it again does nothing. So it is safe to repeat an `ask` after a doubt.
+- A plugin whose program fails on an `answer` does not get it again. The owner sees the error.
+- An `ask` is lost without an answer if bbot dies before it has read the whole reply of the plugin, if the disk cannot save it, or if 64 of the plugin have had no answer yet. The owner is told of the last. Note what you ask for in your data folder, and ask again if nothing comes.
+
+The turn runs in the conversation of its channel, one at a time there. bbot runs two such turns at once for all plugins, with agents of their own, so the owner never waits for one in another channel. What the owner writes in the channel where one runs is next after it, before all that plugins wait for. `/stop` ends that turn, and then what the owner wrote begins.
+
+With `quiet`, the chat shows nothing of the turn, not even that it failed: say what matters when the `answer` comes. Requests for secrets, and what the agent did with `bbot chat` or `bbot channel`, are still shown. `/status` and `/channels` show the turn, and a message of the owner that has to wait for it is told so.
+
+The older `ask` beside `text` stays: it shows in the chat, and the plugin does not hear its end.
+
+### Notes for one channel
+
+What a plugin writes to `notes/ID.md` in its data folder, with the `id` of a channel, is added to the instructions of that channel only, up to 1,200 bytes. It needs `channel`.
+
+An agent keeps the instructions that its conversation began with. When they change, bbot repeats all of them once in the next message of that conversation, which costs their tokens again and makes the conversation longer. So write there what changes every few days, and put what changes with every turn in the `ask`. Writing the same text again costs nothing.
 
 ## Example 1: Blood plugin (using `sdk`)
 
@@ -203,6 +314,35 @@ test "hello handles check, command and tool" {
 ```
 
 To read or write files in `BBOT_PLUGIN_DATA`, resolve paths with `ctx.data_path("notes.json")?` (which rejects `..` escapes) and use `std.sys.Fs` together with `sdk.decode_data<T>` / `sdk.encode_data`.
+
+### Buttons and turns with the `sdk`
+
+This one asks the owner before it publishes a text, and has an agent write one after a day of silence. Its `plugin.json` has `"needs_bbot": ["say", "channel", "silent"]`:
+
+```blood
+priv layer Publisher: sdk.Plugin {
+    fn command(_ctx: sdk.Context, _name: str, text: str) -> sdk.Reply {
+        sdk.Reply.say([sdk.Say { text: "Publish this?\n\n$text", buttons: [[sdk.Button { text: "Publish", data: "yes" }, sdk.Button { text: "No", data: "no" }]] }])
+    }
+
+    fn button(ctx: sdk.Context, data: str) -> sdk.Reply {
+        let place = if ctx.channel is .Some(c) { " in ${c.name}" } else { "" }
+        sdk.Reply.say([sdk.Say { text: if data == "yes" { "✅ Published$place." } else { "Not published." }, replace: true }])
+    }
+
+    fn tick(ctx: sdk.Context) -> sdk.Reply {
+        if (ctx.silent ?? 0) < 86_400 { return sdk.Reply.ok() }
+        sdk.Reply.say([sdk.Say { channel: .Some(4), ask: "Write a short text", ref: "daily", quiet: true }])
+    }
+
+    fn answer(_ctx: sdk.Context, ref: str, text: str, error: str) -> sdk.Reply {
+        if !error.is_empty() { return sdk.Reply.err("$ref: $error") }
+        sdk.Reply.say([sdk.Say { channel: .Some(4), text: text.clone() }])
+    }
+}
+```
+
+Tests make the events with `sdk.Request.button("yes")` and `sdk.Request.answer("daily", "A text")`.
 
 ### Where the `sdk` package comes from
 
