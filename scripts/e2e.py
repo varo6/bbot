@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -62,6 +63,9 @@ if "WORK" in prompt:
     (root / "tree").write_text(f"{os.getpid()} {child.pid} {(root / 'grandchild').read_text()}")
     text("working")
     time.sleep(300)
+elif "SLOW" in prompt:
+    time.sleep(2)
+    text("slow answer")
 elif "INSTALL" in prompt:
     bbot = str(root / ".bbot/bin/bbot")
     for args in (["plugin", "install", str(root / "echo")], ["call", "echo", "shout", '{"text":"hi"}']):
@@ -120,6 +124,18 @@ class World:
         self.msg_threads = {}  # message_id -> thread_id (or None)
         self.updates, self.said, self.said_items, self.deleted, self.files = [], [], [], [], {}
         self.photos, self.pinned, self.unpinned = [], [], []
+        self.calls = []
+        # Is asked before every call to Telegram, with its method and how many of them there were. It can
+        # return (code, description, seconds to wait) to refuse it, or do harm of its own.
+        self.trouble = lambda method, count: None
+
+    def texts(self, thread=None):
+        with self.seen:
+            return [i["text"] for i in self.said_items if i["thread_id"] == thread]
+
+    def named(self, name):
+        with self.seen:
+            return [t for t, info in self.topics.items() if name in info["name"]]
 
 
 def parse_multipart_fields(raw, content_type):
@@ -158,8 +174,9 @@ def serve(world):
             except BrokenPipeError:
                 pass
 
-        def fail(self, code, description):
-            self.answer(json.dumps({"ok": False, "error_code": code, "description": description}).encode(), code)
+        def fail(self, code, description, wait=0):
+            extra = {"parameters": {"retry_after": wait}} if wait else {}
+            self.answer(json.dumps({"ok": False, "error_code": code, "description": description, **extra}).encode(), code)
 
         def do_GET(self):
             method = self.path.rsplit("/", 1)[1]
@@ -181,6 +198,12 @@ def serve(world):
             method = self.path.rsplit("/", 1)[1]
             result = True
             with world.seen:
+                world.calls.append(method)
+                count = world.calls.count(method)
+            # Not under the lock, so that one call can hang while others go on.
+            if trouble := world.trouble(method, count):
+                return self.fail(*trouble)
+            with world.seen:
                 match method:
                     case "getMe":
                         result = {"id": 9, "username": "test_bot", "first_name": "T", **world.settings}
@@ -195,6 +218,8 @@ def serve(world):
                     case "createForumTopic":
                         if world.refuse_topics:
                             return self.fail(400, "Bad Request: FORUM_NOT_SUPPORTED")
+                        if not world.settings["has_topics_enabled"]:
+                            return self.fail(400, "Bad Request: the chat is not a forum")
                         name = data.get("name", "")
                         if not name or len(name) > 128:
                             return self.fail(400, "Bad Request: TOPIC_NAME_INVALID")
@@ -209,6 +234,9 @@ def serve(world):
                         world.topics[tid] = {"name": name, "icon_color": color, "icon_custom_emoji_id": eid}
                         world.seen.notify_all()
                         result = {"message_thread_id": tid, "name": name}
+                        # As if the answer got lost: the topic is there.
+                        if trouble := world.trouble("after createForumTopic", tid):
+                            return self.fail(*trouble)
                     case "editForumTopic":
                         tid = int(data.get("message_thread_id", 0))
                         if tid not in world.topics:
@@ -388,64 +416,164 @@ def service_pid():
     return int(found[1]) if found else 0
 
 
-def find_topic_by_name(world, substr):
-    with world.seen:
-        for tid, info in world.topics.items():
-            if substr in info["name"]:
-                return tid
-    return None
+class Small:
+    """A daemon of its own with a fake Telegram, for one thing that can go wrong."""
+
+    def __init__(self, built, state=None, refuse=False):
+        self.root = Path(tempfile.mkdtemp(prefix="bbot-small-")).resolve()
+        self.home, self.world, self.built, self.daemon = self.root / ".bbot", World(refuse), built, None
+        claude = self.root / ".local/bin/claude"
+        claude.parent.mkdir(parents=True)
+        claude.write_text(CLAUDE)
+        claude.chmod(0o755)
+        (self.home / "bin").mkdir(parents=True)
+        (self.home / "bin/bbot").symlink_to(built)
+        (self.home / "config.json").write_text(json.dumps({"token": TOKEN, "owner": OWNER}))
+        if state:
+            (self.home / "state.json").write_text(json.dumps(state))
+        self.env = {**os.environ, "HOME": str(self.root), "BBOT_HOME": str(self.home), "BBOT_TELEGRAM_API": serve(self.world), "PATH": f"{self.root}/.local/bin:{os.environ['PATH']}"}
+
+    def start(self):
+        self.daemon = subprocess.Popen([str(self.built), "run"], env=self.env, stderr=open(self.home / "bbot.log", "a"))
+
+    def stop(self):
+        if self.daemon:
+            self.daemon.kill()
+            self.daemon.wait()
+
+    def topic(self, name):
+        return until(f"there is a topic {name}", lambda: self.world.named(name))[-1]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, failed, *_):
+        self.stop()
+        if failed:
+            print("--- log\n" + (self.home / "bbot.log").read_text())
+        shutil.rmtree(self.root)
 
 
-def test_old_state_and_refused_topics(built_path, version):
-    """Verifies (a) migrating an old state.json preserves the private-chat session in BBOT,
-    and (b) when Telegram refuses setMySettings, bbot works as before without channels."""
-    # (a) Old state migration
-    root = Path(tempfile.mkdtemp(prefix="bbot-migrate-")).resolve()
-    home = root / ".bbot"
-    world, daemon = World(refuse_topics=False), None
-    url = serve(world)
-    env = {**os.environ, "HOME": str(root), "BBOT_HOME": str(home), "BBOT_TELEGRAM_API": url, "PATH": f"{root}/.local/bin:{os.environ['PATH']}"}
-    try:
-        (root / ".local/bin").mkdir(parents=True)
-        (root / ".local/bin/claude").write_text(CLAUDE)
-        (root / ".local/bin/claude").chmod(0o755)
-        home.mkdir(parents=True)
-        (home / "config.json").write_text(json.dumps({"token": TOKEN, "owner": OWNER}))
-        # Old pre-channels state.json (no `channels` field) with an active session & model.
-        (home / "state.json").write_text(json.dumps({
-            "offset": 0, "version": version,
-            "chats": [{"chat": OWNER, "thread": 0, "session": "legacy-s99", "model": "sonnet"}],
-        }))
-        daemon = subprocess.Popen([str(built_path), "run"], env=env, stderr=open(home / "bbot.log", "w"))
-        bbot_tid = until("old state creates BBOT topic", lambda: find_topic_by_name(world, "BBOT"))
-        ask(world, "migrated", "you said migrated, sonnet, legacy-s99", thread_id=bbot_tid, expect_thread=bbot_tid)
-    finally:
-        if daemon:
-            daemon.kill()
-            daemon.wait()
-        shutil.rmtree(root)
+def check_old_state(built, version):
+    """What a version without channels left goes on, also after going back to it and forward again."""
+    old = {"offset": 0, "version": "0.1.1", "chats": [{"chat": OWNER, "thread": 0, "session": "legacy-s99", "model": "sonnet"}]}
+    with Small(built, old) as b:
+        b.start()
+        bbot = b.topic("BBOT")
+        ask(b.world, "migrated", "you said migrated, sonnet, legacy-s99", thread_id=bbot, expect_thread=bbot)
+        updates = b.topic("UPDATES")
+        until("the update is told in UPDATES", lambda: any(f"now version {version}" in t for t in b.world.texts(updates)))
+        b.stop()
+        # As the old version writes it, which knows nothing of channels.
+        state = json.loads((b.home / "state.json").read_text())
+        (b.home / "state.json").write_text(json.dumps({k: state[k] for k in ("offset", "chats", "announced", "secrets")} | {"version": "0.1.1"}))
+        b.start()
+        until("the news come once more", lambda: sum("now version" in t for t in b.world.texts(updates)) == 2)
+        ask(b.world, "back", "you said back, sonnet, legacy-s99", thread_id=bbot, expect_thread=bbot)
+        assert len(b.world.topics) == 2, b.world.topics
 
-    # (b) Telegram refuses setMySettings (older Bot API server)
-    root = Path(tempfile.mkdtemp(prefix="bbot-refused-")).resolve()
-    home = root / ".bbot"
-    world, daemon = World(refuse_topics=True), None
-    url = serve(world)
-    env = {**os.environ, "HOME": str(root), "BBOT_HOME": str(home), "BBOT_TELEGRAM_API": url, "PATH": f"{root}/.local/bin:{os.environ['PATH']}"}
-    try:
-        (root / ".local/bin").mkdir(parents=True)
-        (root / ".local/bin/claude").write_text(CLAUDE)
-        (root / ".local/bin/claude").chmod(0o755)
-        home.mkdir(parents=True)
-        (home / "config.json").write_text(json.dumps({"token": TOKEN, "owner": OWNER}))
-        daemon = subprocess.Popen([str(built_path), "run"], env=env, stderr=open(home / "bbot.log", "w"))
-        until("refused topics still sends welcome off-topic", lambda: any("recommend a few" in s for s in world.said))
-        assert world.topics == {}, world.topics
-        ask(world, "plain", "you said plain", thread_id=None, expect_thread=None)
-    finally:
-        if daemon:
-            daemon.kill()
-            daemon.wait()
-        shutil.rmtree(root)
+
+def check_refused(built, version):
+    """Telegram does not know of topics, and bbot works as it did before them."""
+    with Small(built, refuse=True) as b:
+        b.start()
+        until("a bot without topics says hello", lambda: any("recommend a few" in t for t in b.world.texts()))
+        ask(b.world, "plain", "you said plain", expect_thread=None)
+        ask(b.world, "/channels", "does not let me have channels", expect_thread=None)
+        assert b.world.topics == {} and b.world.calls.count("createForumTopic") == 0, b.world.calls
+
+
+def check_interrupted(built, version):
+    """bbot dies when Telegram has made a topic and bbot does not know it yet."""
+    with Small(built) as b:
+        b.world.trouble = lambda method, _: b.daemon.kill() if method == "after createForumTopic" else None
+        for _ in range(4):
+            b.start()
+            b.daemon.wait(timeout=10) if len(b.world.topics) < 2 else time.sleep(1)
+            b.stop()
+        assert len(b.world.topics) == 2, b.world.topics
+        b.world.trouble = lambda *_: None
+        b.start()
+        until("it says hello without a topic", lambda: any("recommend a few" in t for t in b.world.texts()))
+        ask(b.world, "/channels", "no place in the sidebar", expect_thread=None)
+        ask(b.world, "ch:on", "Channels are on", button=True)
+        assert len(b.world.topics) == 3
+        copy = min(b.world.topics)
+        ask(b.world, "hello", "is no channel of mine", thread_id=copy, expect_thread=copy)
+        ask(b.world, f"ch:drop:{copy}", "removed the topic", button=True, thread_id=copy, expect_thread=max(b.world.topics))
+        until("the copy is gone", lambda: copy not in b.world.topics)
+
+
+def check_gone(built, version):
+    """A topic goes away while its agent works and notices arrive."""
+    with Small(built) as b:
+        b.start()
+        bbot = b.topic("BBOT")
+        ask(b.world, "CHANNELS_MULTI:\nnew Mail --plugins\nnew Mail\nask Mail 'say hi'", "is ready", thread_id=bbot, expect_thread=bbot)
+        mail = b.topic("Mail")
+        until("the agent of the other channel answers there", lambda: any("you said hi" in t for t in b.world.texts(mail)))
+        with b.world.seen:
+            b.world.updates.append({"update_id": len(b.world.updates) + 1, "message": {"message_id": 1, "message_thread_id": mail, "is_topic_message": True, "chat": {"id": OWNER, "type": "private"}, "from": {"id": OWNER}, "text": "SLOW"}})
+            b.world.seen.notify_all()
+        until("the agent works", lambda: "SLOW" in (b.root / "seen").read_text())
+        with b.world.seen:
+            del b.world.topics[mail]
+        ask(b.world, "CHANNELS_MULTI:\nsend Mail n1\nsend Mail n2\nsend Mail n3", "Noted", thread_id=bbot)
+        again = until("the channel has another topic", lambda: b.world.named("Mail"))
+        until("notices and answer arrive in it", lambda: [t for t in b.world.texts(again[0]) if t in ("n1", "n2", "n3")] == ["n1", "n2", "n3"] and "slow answer" in b.world.texts(again[0]))
+        assert len(b.world.named("Mail")) == 1, b.world.topics
+        ask(b.world, "still", "you said still, default, s2", thread_id=again[0], expect_thread=again[0])
+
+
+def check_slow_telegram(built, version):
+    """Telegram asks bbot to wait at the first call of each kind, and everything arrives once."""
+    with Small(built) as b:
+        b.world.trouble = lambda method, count: (429, "Too Many Requests: retry after 1", 1) if count == 1 and method not in ("getUpdates", "after createForumTopic") else None
+        b.start()
+        bbot = b.topic("BBOT")
+        until("a picture, in the end", lambda: b.world.photos)
+        ask(b.world, "CHANNELS_MULTI:\nnew Mail --icon 💬\nsend Mail precious", "is ready", thread_id=bbot, expect_thread=bbot)
+        mail = b.topic("Mail")
+        until("the message arrives", lambda: b.world.texts(mail).count("precious") == 1)
+        assert len(b.world.topics) == 2, b.world.topics
+
+
+def check_off_and_delete(built, version):
+    """The owner turns channels off and on, and deletes one."""
+    with Small(built) as b:
+        b.start()
+        bbot = b.topic("BBOT")
+        ask(b.world, "CHANNEL new Work", "is ready", thread_id=bbot)
+        work = b.topic("Work")
+        ask(b.world, "/channels off", "everything is in this one chat", thread_id=bbot, expect_thread=None)
+        until("Telegram hides topics", lambda: not b.world.settings["has_topics_enabled"])
+        ask(b.world, "single", "you said single, default, s1", expect_thread=None)
+        ask(b.world, "CHANNELS_MULTI:\non\nnew Ideas", "is ready")
+        assert b.world.settings["has_topics_enabled"] and len(b.world.topics) == 3, b.world.topics
+        ask(b.world, "CHANNEL delete Work", "Delete <b>Work</b>?", thread_id=bbot, expect_thread=bbot)
+        assert work in b.world.topics
+        ask(b.world, "ch:del:2", "is deleted", button=True, thread_id=bbot, expect_thread=bbot)
+        until("the topic is gone", lambda: work not in b.world.topics)
+        assert not (b.home / "channels/2.json").exists()
+
+
+def check_small(built, version):
+    """All at once: each has a Telegram of its own, and most of the time is spent waiting."""
+    checks = [check_old_state, check_refused, check_interrupted, check_gone, check_slow_telegram, check_off_and_delete]
+    failed = []
+
+    def run(check):
+        try:
+            check(built, version)
+        except BaseException:
+            failed.append(f"{check.__name__}:\n{traceback.format_exc()}")
+
+    threads = [threading.Thread(target=run, args=(c,)) for c in checks]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not failed, "\n".join(failed)
 
 
 def main():
@@ -454,8 +582,7 @@ def main():
     version = subprocess.check_output([str(built_path), "version"], text=True).split()[1]
     assert not MAC or not service_pid(), "a bbot is already running on this Mac"
 
-    # First check old state migration and refused-by-Telegram fallback.
-    test_old_state_and_refused_topics(built_path, version)
+    check_small(built_path, version)
 
     # A name that needs care in a shell, in XML and in the output of lsof.
     root = Path(tempfile.mkdtemp(prefix="bbot é & ")).resolve()
@@ -490,11 +617,11 @@ def main():
             daemon = subprocess.Popen([str(home / "bin/bbot"), "run"], env=env, stderr=open(home / "bbot.log", "w"))
 
         # 1. First start enables topics and creates 🩸 BBOT with red icon color and pinned picture.
-        bbot_tid = until("first start creates BBOT topic", lambda: find_topic_by_name(world, "BBOT"))
+        bbot_tid = until("first start creates BBOT topic", lambda: (world.named("BBOT") or [0])[0])
         assert world.settings == {"has_topics_enabled": True, "has_topic_sidebar": True, "allows_users_to_create_topics": False}, world.settings
         assert world.topics[bbot_tid]["name"] == "🩸 BBOT"
         assert world.topics[bbot_tid]["icon_color"] == 16478047
-        assert any(p["thread_id"] == bbot_tid and p["message_id"] in world.pinned for p in world.photos), world.photos
+        until("its picture is pinned", lambda: any(p["thread_id"] == bbot_tid and p["message_id"] in world.pinned for p in world.photos))
 
         until("a new bbot offers to recommend plugins in BBOT", lambda: any(i["thread_id"] == bbot_tid and "recommend a few" in i["text"] for i in world.said_items))
         ask(world, "recommend", "Good ones to start with", button=True, thread_id=bbot_tid, expect_thread=bbot_tid)
@@ -504,8 +631,8 @@ def main():
         ask(world, "again", "you said again, default, s1", thread_id=bbot_tid, expect_thread=bbot_tid)
 
         # 3. Create a second channel Mail with stock picture + send in the SAME turn; verify independent context (s2).
-        ask(world, "CHANNELS_MULTI:\nnew Mail --icon 💬 --purpose 'Handle email' --picture work\nsend Mail 'Mail is ready'", "Created channel", thread_id=bbot_tid)
-        mail_tid = until("Mail topic created", lambda: find_topic_by_name(world, "Mail"))
+        ask(world, "CHANNELS_MULTI:\nnew Mail --icon 💬 --purpose 'Handle email' --picture work\nsend Mail 'Mail is ready'", "is ready", thread_id=bbot_tid)
+        mail_tid = until("Mail topic created", lambda: (world.named("Mail") or [0])[0])
         assert world.topics[mail_tid]["icon_custom_emoji_id"] == "53201"
         until("Mail received stock picture URL and pinned it", lambda: any(p["thread_id"] == mail_tid and p["photo"] == "https://bbot.ptylabs.dev/channels/work.webp" and p["message_id"] in world.pinned for p in world.photos))
         until("Mail received same-turn send", lambda: any(i["thread_id"] == mail_tid and "Mail is ready" in i["text"] for i in world.said_items))
@@ -515,7 +642,7 @@ def main():
         local_pic = root / "custom.webp"
         local_pic.write_bytes(Path("core/assets/general.webp").read_bytes())
         old_mail_pin = [p["message_id"] for p in world.photos if p["thread_id"] == mail_tid][0]
-        ask(world, f"CHANNEL picture Mail {shlex.quote(str(local_pic))}", "Updated the picture", thread_id=bbot_tid)
+        ask(world, f"CHANNEL picture Mail {shlex.quote(str(local_pic))}", "has its new picture", thread_id=bbot_tid)
         until("old picture unpinned and new pinned", lambda: old_mail_pin in world.unpinned and any(p["thread_id"] == mail_tid and p["message_id"] != old_mail_pin and p["message_id"] in world.pinned for p in world.photos))
 
         # Read Mail history from BBOT.
@@ -525,8 +652,8 @@ def main():
         with world.seen:
             del world.topics[mail_tid]
         ask(world, "CHANNEL send Mail 'after delete'", "after delete", thread_id=bbot_tid)
-        mail_tid_new = until("deleted Mail topic recreated once", lambda: (t := find_topic_by_name(world, "Mail")) and t != mail_tid and t)
-        assert any(i["thread_id"] == mail_tid_new and "after delete" in i["text"] for i in world.said_items)
+        mail_tid_new = until("deleted Mail topic recreated once", lambda: [t for t in world.named("Mail") if t != mail_tid])
+        until("the message is in it", lambda: any(i["thread_id"] == mail_tid_new[0] and "after delete" in i["text"] for i in world.said_items))
 
         # 5. Plugin install + channel offer buttons + plugin routing via BBOT_PLUGIN!
         ask(world, "INSTALL", "LOUD HI", thread_id=bbot_tid)
@@ -535,9 +662,9 @@ def main():
         until("what the build left behind is gone", lambda: is_gone((root / "stray").read_text()))
         ask(world, "/plugins", "Ready to install", thread_id=bbot_tid)
         ask(world, "add:remind", "New plugin", button=True, thread_id=bbot_tid)
-        until("remind channel offer shown", lambda: any("ch:plug:own:remind" in json.dumps(i["reply_markup"] or {}) for i in world.said_items))
-        ask(world, "ch:plug:own:remind", "Created channel", button=True, thread_id=bbot_tid)
-        rem_tid = until("Reminders channel created with plugin channel.webp", lambda: find_topic_by_name(world, "Reminders"))
+        until("remind channel offer shown", lambda: any("ch:own:remind" in json.dumps(i["reply_markup"] or {}) for i in world.said_items))
+        ask(world, "ch:own:remind", "is ready", button=True, thread_id=bbot_tid)
+        rem_tid = until("Reminders channel created with plugin channel.webp", lambda: (world.named("Reminders") or [0])[0])
         until("Reminders picture pinned", lambda: any(p["thread_id"] == rem_tid and isinstance(p["photo"], dict) and p["message_id"] in world.pinned for p in world.photos))
         # A plugin running `bbot send` (with BBOT_PLUGIN=remind) is routed to Reminders without any change in the plugin!
         subprocess.run([str(home / "bin/bbot"), "send", "Drink water"], env={**env, "BBOT_PLUGIN": "remind"}, check=True)
@@ -557,13 +684,13 @@ def main():
             # Publish a newer release for the restarted daemon to find on its initial update check.
             world.files["latest"] = json.dumps({"tag_name": "v9.9.9", "body": "Shiny update.", "assets": release}).encode()
             daemon = subprocess.Popen([str(home / "bin/bbot"), "run"], env=env, stderr=open(home / "bbot.log", "a"))
-            upd_tid = until("UPDATES channel created lazily on new release", lambda: find_topic_by_name(world, "UPDATES"))
+            upd_tid = until("UPDATES channel created lazily on new release", lambda: (world.named("UPDATES") or [0])[0])
             until("UPDATES picture pinned", lambda: any(p["thread_id"] == upd_tid and p["message_id"] in world.pinned for p in world.photos))
             until("UPDATES notice has Update, Later and Skip buttons", lambda: any(
-                i["thread_id"] == upd_tid and "v9.9.9" in i["text"] and "update:later:v9.9.9" in json.dumps(i["reply_markup"] or {}) and "update:skip:v9.9.9" in json.dumps(i["reply_markup"] or {})
+                i["thread_id"] == upd_tid and "v9.9.9" in i["text"] and "later" in json.dumps(i["reply_markup"] or {}) and "skip" in json.dumps(i["reply_markup"] or {})
                 for i in world.said_items
             ))
-            ask(world, "update:skip:v9.9.9", "Skipped", button=True, thread_id=upd_tid)
+            ask(world, "skip", "about the next version", button=True, thread_id=upd_tid)
             # BBOT kept its session across the restart.
             ask(world, "restarted", "you said restarted, default, s1", thread_id=bbot_tid, expect_thread=bbot_tid)
 
