@@ -221,7 +221,8 @@ pub fn list_found(days: Days, zone: Zone, now: i64) -> str {
         let is_over = if e.whole { zone.midnight(e.end) <= now } else { e.end < now || (e.end == now && e.end > e.start) }
         // Each event once: the next time in one list, the last time in the other.
         if is_over {
-            past.retain({ j => !same_series(days.entries[j], e) })
+            // Only what repeats has an earlier time to give way, and a search can find thousands that do not.
+            if e.repeats { past.retain({ j => !same_series(days.entries[j], e) }) }
             past.push(i)
         } else if coming.len() < MAX_COMING && !coming.any({ j => same_series(days.entries[j], e) }) { coming.push(i) }
     }
