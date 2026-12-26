@@ -41,7 +41,7 @@ The tag must contain `sdk/`: the starters written by that version of bbot refer 
 
 A new plugin in `plugins/` needs a line in `core/ready.blood`, and nothing in the workflow.
 
-`python3 scripts/e2e.py BBOT` also works on your own machine, with a stand-in for the plugins unless you add the folder that `scripts/pack-plugins.sh HOST OUT` made. It installs that binary in a temporary folder and talks to it through a fake Bot API, with a stand-in for Claude Code. On a Mac it uses launchd, and refuses to run while a bbot of yours is running.
+`python3 scripts/e2e.py BBOT` also works on your own machine, with a stand-in for the plugins, but for crew, which it builds, unless you add the folder that `scripts/pack-plugins.sh HOST OUT` made. It installs that binary in a temporary folder and talks to it through a fake Bot API, with a stand-in for Claude Code. On a Mac it uses launchd, and refuses to run while a bbot of yours is running.
 
 Releases are built without a cached Blood store. Pull requests and `main` do cache it, in the folder `ci.yml` names with `BLOOD_DB`.
 

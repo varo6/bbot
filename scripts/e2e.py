@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Installs a built bbot with install.sh and talks to it through a fake Bot API: python3 scripts/e2e.py BBOT [DIR]
 
-DIR has what scripts/pack-plugins.sh made, to install each plugin by name. Without it, a stand-in plays remind.
+DIR has what scripts/pack-plugins.sh made, to install each plugin by name. Without it, a stand-in plays remind,
+and crew is built here.
 Another plays Claude Code. On macOS launchd runs the daemon, as it does for a user. Everything
 is in a temporary folder, and nothing leaves the machine.
 """
+import base64
+import functools
 import hashlib
+import html
 import io
 import json
 import os
@@ -678,16 +682,140 @@ def check_pieces(built, version):
         assert 0 <= told("tick")[0]["silent"] <= 30 and "channel" not in told("tick")[0], told("tick")
 
 
-def check_small(built, version):
+def built_crew(folder, packed):
+    """The files of crew as they are installed: from the archive of a release, or built here."""
+    if packed:
+        with tarfile.open(packed) as tar:
+            tar.extractall(folder.parent, [m for m in tar.getmembers() if m.name.startswith("crew/")], filter="data")
+    else:
+        folder.mkdir()
+        shutil.copytree("plugins/crew", folder / "source", ignore=shutil.ignore_patterns(".blood"))
+        for args in (["blood", "pkg", "fetch"], ["blood", "build", "--release", "-o", str(folder / "crew")]):
+            done = subprocess.run(args, cwd=folder / "source", capture_output=True, text=True)
+            assert done.returncode == 0, done.stdout + done.stderr
+        shutil.move(folder / "source/channel.webp", folder)
+        shutil.move(folder / "source/plugin.json", folder)
+        shutil.rmtree(folder / "source")
+    manifest = json.loads((folder / "plugin.json").read_text())
+    (folder / "plugin.json").write_text(json.dumps({k: v for k, v in manifest.items() if k not in ("build", "test")}))
+
+
+def check_crew(built, version, packed=None):
+    """Somebody is hired, remembers and asks first. Commands run once, as shown, over the death of bbot."""
+    secret = "Perro.Verde+/7"
+    with Small(built) as b:
+        built_crew(b.root / "crew", packed)
+        done = subprocess.run([str(b.home / "bin/bbot"), "plugin", "install", str(b.root / "crew")], env=b.env, capture_output=True, text=True)
+        assert done.returncode == 0, done
+        data, desk = b.home / "plugins/crew/data", b.root / "desk"
+        desk.mkdir()
+
+        def tool(topic, called, expected, **fields):
+            ask(b.world, f"RUN call crew {called} {shlex.quote(json.dumps(fields))}", expected, thread_id=topic, expect_thread=topic)
+
+        def item(text):
+            """The last message with `text`."""
+            return until(f"there is a message with {text!r}", lambda: [i for i in b.world.said_items if text in i["text"]], timeout=30)[-1]
+
+        def press(card, label, times=1):
+            data = next(x["callback_data"] for row in card["reply_markup"]["inline_keyboard"] for x in row if label in x["text"])
+            message = {"message_id": card["message_id"], "message_thread_id": card["thread_id"], "is_topic_message": True, "chat": {"id": OWNER, "type": "private"}, "from": {"id": 9}}
+            with b.world.seen:
+                for _ in range(times):
+                    n = len(b.world.updates) + 1
+                    b.world.updates.append({"update_id": n, "callback_query": {"id": str(n), "from": {"id": OWNER}, "data": data, "message": message}})
+                b.world.seen.notify_all()
+
+        def propose(what, command, **more):
+            tool(nora, "propose", "The owner is asked with buttons", **{"what": what, "command": command, "folder": str(desk), "reaches": "ana@example.com", "undo": "no", "kind": "send", **more})
+            return item(f"wants to: {what}")
+
+        def replaced(card, begins):
+            return until(f"the card says {begins!r}", lambda: [i for i in b.world.said_items if i["message_id"] == card["message_id"] and begins in i["text"]], timeout=20)
+
+        def heard(words):
+            """Whether an agent was told so."""
+            return lambda: any(words in json.loads(line)[1] for line in (b.root / "seen").read_text().splitlines())
+
+        b.start()
+        bbot = b.topic("BBOT")
+        tool(bbot, "hire", "Nora is hired", name="Nora", job="Takes care of the invoices")
+        nora = b.topic("Nora")
+        until("Nora says hello in the new channel", lambda: any("I am <b>Nora</b>" in t for t in b.world.texts(nora)), timeout=30)
+        assert any("Takes care of the invoices" in p["caption"] for p in b.world.photos if p["thread_id"] == nora), b.world.photos
+        ask(b.world, "hi", "you said hi", thread_id=nora, expect_thread=nora)
+        told = next(line for line in (b.root / "seen").read_text().splitlines() if json.loads(line)[1].split()[-1:] == ["hi"])
+        assert "You are Nora, of the owner's crew" in told and "Takes care of the invoices" in told, told
+        tool(nora, "remember", "for Nora", kind="fact", text="Invoices go out on Fridays")
+        tool(nora, "recall", "Invoices go out on Fridays", query="friday invoice")
+
+        # Calls at the same time wait for each other, and none is lost.
+        calls = [subprocess.Popen([str(b.home / "bin/bbot"), "call", "crew", "remember", json.dumps({"kind": "fact", "member": "Nora", "text": f"Invoice {n} is paid"})], env=b.env, stdout=subprocess.PIPE) for n in range(12)]
+        assert all(c.wait() == 0 and c.stdout.read() for c in calls)
+        kept = json.loads(next((data / "members").iterdir()).read_text())["book"]["entries"]
+        assert len({e["id"] for e in kept}) == len(kept) == 13, kept
+
+        ask(b.world, "SECRET crew ask password.MAIL --why 'to send mail'", "to send mail", thread_id=nora)
+        ask(b.world, "secret:write:1", "Your next message", button=True, thread_id=nora)
+        ask(b.world, secret, "is saved. I deleted your message.", thread_id=nora)
+
+        # What runs is what the card shows, once, after bbot died in between and with two presses at once.
+        command = """printf '%s\\n' "a  <b>& \\`echo x\\` *_ñ_* 😀" >> sent\n\tif [ -e /proc/$$/cmdline ]; then cat /proc/$$/cmdline > ran; fi\necho "$MAIL"; printf %s "$MAIL" | base64"""
+        card = propose("Send May", command, secrets="MAIL")
+        assert html.unescape(re.search(r"<pre>(?:<code[^>]*>)?(.*?)(?:</code>)?</pre>", card["text"], re.S)[1]) == command, card["text"]
+        b.stop()
+        b.start()
+        press(card, "Allow", times=2)
+        replaced(card, "it is done")
+        assert (desk / "sent").read_text() == "a  <b>& `echo x` *_ñ_* 😀\n", (desk / "sent").read_text()
+        if (desk / "ran").exists():
+            assert (desk / "ran").read_bytes().split(b"\0")[:3] == [b"sh", b"-c", command.encode()], (desk / "ran").read_bytes()
+        until("Nora hears what it printed, without the secret", heard("> [MAIL]\n> [MAIL]"))
+        press(card, "Allow")
+        until("each press is answered", lambda: len(b.world.toasts) >= 4)
+
+        card = propose("Send June", "echo no >> sent")
+        press(card, "No")
+        replaced(card, "You said no")
+        until("Nora hears of it", heard("The owner said no"))
+
+        # One takes longer than a press may, over the death of bbot. The other dies with it.
+        long = propose("Send July", "echo begun >> long; sleep 8; echo ended >> long")
+        dead = propose("Send August", "echo begun >> dead; sleep 30; echo ended >> dead")
+        press(long, "Allow")
+        press(dead, "Allow")
+        until("both run", lambda: (desk / "long").exists() and (desk / "dead").exists())
+        replaced(long, "it is running")
+        b.stop()
+        worker = next(c.stem for c in (data / "cards").glob("*.json") if "Send August" in c.read_text())
+        subprocess.run(["pkill", "-KILL", "-f", f"work {worker}"], check=True)
+        b.start()
+        item("I do not know whether this was done")
+        until("Nora hears that nobody knows", heard("Nobody knows whether it was done"), timeout=30)
+        until("Nora hears that the long one is done", heard('"Send July".]\n\nThe owner allowed it, and it ran well.'), timeout=30)
+        assert (desk / "long").read_text() == "begun\nended\n" and (desk / "dead").read_text() == "begun\n"
+        assert (desk / "sent").read_text().count("\n") == 1
+
+        tool(bbot, "let_go", "does not work for the owner any more", name="Nora")
+        press(item("Delete <b>Nora</b>?"), "Delete")
+        until("the channel is gone", lambda: nora not in b.world.topics)
+        assert not list((data / "notes").iterdir()) and [json.loads(m.read_text())["name"] for m in (data / "members").iterdir()] == ["Nora"]
+        forms = [secret.encode(), base64.b64encode(secret.encode())]
+        holds = [str(p.relative_to(b.root)) for p in b.root.rglob("*") if p.is_file() and any(f in p.read_bytes() for f in forms)]
+        assert holds == [".bbot/plugins/crew/config.json"], holds
+        assert not any(f.decode() in html.unescape(said) for said in b.world.said for f in forms)
+
+
+def check_small(built, version, packed):
     """All at once: each has a Telegram of its own, and most of the time is spent waiting."""
-    checks = [check_old_state, check_refused, check_interrupted, check_gone, check_slow_telegram, check_off_and_delete, check_pieces]
+    checks = [check_old_state, check_refused, check_interrupted, check_gone, check_slow_telegram, check_off_and_delete, check_pieces, functools.partial(check_crew, packed=packed)]
     failed = []
 
     def run(check):
         try:
             check(built, version)
         except BaseException:
-            failed.append(f"{check.__name__}:\n{traceback.format_exc()}")
+            failed.append(f"{getattr(check, '__name__', 'check_crew')}:\n{traceback.format_exc()}")
 
     threads = [threading.Thread(target=run, args=(c,)) for c in checks]
     for t in threads:
@@ -703,7 +831,7 @@ def main():
     version = subprocess.check_output([str(built_path), "version"], text=True).split()[1]
     assert not MAC or not service_pid(), "a bbot is already running on this Mac"
 
-    check_small(built_path, version)
+    check_small(built_path, version, Path(sys.argv[2], PLUGINS) if len(sys.argv) > 2 else None)
 
     # A name that needs care in a shell, in XML and in the output of lsof.
     root = Path(tempfile.mkdtemp(prefix="bbot é & ")).resolve()
