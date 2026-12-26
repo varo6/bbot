@@ -18,7 +18,7 @@ priv fn only_fields(input: sdk.Input, known: [str]) fails { Fault } {
     for i in 0..keys.len() {
         let key = keys.get(i)
         if known.any({ k => k == key }) { continue }
-        if key == PASSWORD { fail wrong("no tool takes a password. Never ask the owner for it: after add, this plugin says how they set it") }
+        if key == PASSWORD || key.starts_with("$PASSWORD.") { fail wrong("no tool takes a password. Never ask the owner for it: after add, this plugin says how they set it") }
         fail wrong("there is no field \"${one_line(key, 40)}\". ${if known.len() == 0 { "This tool takes none" } else { "Use ${std.text.join(known.to_vec(), ", ")}" }}")
     }
 }
@@ -109,7 +109,12 @@ priv fn accounts_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { std.sys
     if all.is_empty() { return "There are no mail accounts yet. $HOW_TO_ADD." }
     let out: str = ""
     for a in all {
-        out.push("- ${a.show()}, reads from ${server(a.draft.imap_host, a.draft.imap_port)}, sends with ${server(a.draft.smtp_host, a.draft.smtp_port)}${if a.first { ", kept in `bbot plugin config mail`" } else { "" }}\n")
+        let servers = if (try a.draft.check(a.name, "", PASSWORD)).is_ok() {
+            ", reads from ${server(a.draft.imap_host, a.draft.imap_port)}, sends with ${server(a.draft.smtp_host, a.draft.smtp_port)}"
+        } else {
+            ""
+        }
+        out.push("- ${a.show()}$servers${if a.first { ", kept in `bbot plugin config mail`" } else { "" }}\n")
         if !(a.settings is .Ready) { out.push("  Not ready: ${a.fault()}\n") }
     }
     let told = if read_notify(ctx.config_json)? { "The owner is told about new mail in all of them" } else { "The owner is not told about new mail: the setting `notify` is off" }

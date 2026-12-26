@@ -113,6 +113,7 @@ test "an account that cannot be is refused, and nothing repeats a password in th
             (r#"{"account":"two","email":"ADA@work.com","imap_host":"IMAP.work.com","smtp_host":"s.co"}"#, "it is work"), ("{}", "one short word"),
             (r#"{"account":"two","email":"a@b.co"}"#, "imap_host, smtp_host missing"), (r#"{"account":"two","email":"SECRET","imap_host":"i.co","smtp_host":"s.co"}"#, "email must be"),
             (r#"{"account":"two","email":"a@b.co","imap_host":"i.co","smtp_host":"s.co","password":"SECRET"}"#, "no tool takes a password"),
+            (r#"{"account":"two","email":"a@b.co","imap_host":"i.co","smtp_host":"s.co","password.two":"SECRET"}"#, "no tool takes a password"),
             (r#"{"account":"two","mail":"a@b.co"}"#, "there is no field \"mail\""),
         ] {
             let said = call(both(), "add", input)
@@ -220,6 +221,17 @@ test "no answer has a password" {
             let said = command(both(), text)
             assert !said.contains("hunter2") && !said.contains("swordfish")
         }
+        // A password placed in a server or port setting must not show up in accounts either.
+        for wrong_cfg in [
+            r#""email":"ada@example.com","password":"x","imap_host":"https://SECRET/","smtp_host":"smtp.example.com""#,
+            r#""email":"ada@example.com","password":"x","imap_host":"imap.example.com","smtp_host":"SECRET bad""#,
+            r#""email":"ada@example.com","password":"x","imap_host":"imap.example.com","smtp_host":"smtp.example.com","smtp_port":"SECRET""#,
+        ] {
+            let listed = call(context(wrong_cfg), "accounts", "{}")
+            assert listed.contains("Not ready:") && !listed.contains("SECRET")
+        }
+        let partial = call(context(r#""email":"ada@example.com""#), "accounts", "{}")
+        assert partial.starts_with("- main (ada@example.com), kept in `bbot plugin config mail`\n")
     }
 }
 
