@@ -130,6 +130,7 @@ The ready ones are in [`plugins/`](plugins), and each has a README:
 |---|---|
 | ⏰&nbsp;[remind](plugins/remind/README.md) | Reminders, and work that the agent does at a time or every so often |
 | 🧠&nbsp;[memory](plugins/memory/README.md) | Remembers facts about you across conversations, and keeps documents such as your CV with their versions |
+| 👥&nbsp;[crew](plugins/crew/README.md) | A team of assistants, each with a job, a channel and a memory, who ask you with buttons before they do what cannot be undone |
 | 📅&nbsp;[calendar](plugins/calendar/README.md) | Answers "what do I have tomorrow?" from your Google, iCloud, Outlook or Nextcloud calendars, and tells you before an event starts |
 | 🖥️&nbsp;[watch](plugins/watch/README.md) | Says how the machine is, and warns you when a disk fills up, a service fails or a website goes down |
 | 🎤&nbsp;[voice](plugins/voice/README.md) | Understands your voice notes, turned into text on your own machine |

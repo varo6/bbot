@@ -1,0 +1,264 @@
+/// `/crew`, and the buttons of all that Crew says.
+namespace crew
+
+/// bbot takes 3,000 bytes in a text with buttons and eight rows of them.
+priv const MAX_PAGE: u64 = 2_800
+priv const MAX_LISTED: u64 = 15
+priv const MAX_CARDS: u64 = 2
+priv const MAX_RULES: u64 = 16
+/// How long a press waits for the command, so that a short one is told where it was asked.
+priv const WAIT_TENTHS: u64 = 50
+
+/// Words that `/crew` takes for something else than a name.
+pub fn is_word_of_command(name: str) -> bool { name_key(name) == "allow" || name_key(name) == "ask" }
+
+priv struct Page { pub text: str, pub buttons: Vec<Vec<sdk.Button>> = [] }
+
+priv fn Page.say(p: Page, replace: bool) -> sdk.Reply { sdk.Reply.say([sdk.Say { text: p.text.clone(), buttons: p.buttons.clone(), replace }]) }
+
+/// Adds a line unless the page is full.
+priv fn Page.line(mut p: Page, line: str) { if p.text.len() + line.len() < MAX_PAGE { p.text.push("\n$line") } }
+
+priv fn front_page(desk: Desk) -> Page {
+    let page = Page { text: "**Your crew**\n" }
+    let here = desk.members.filter { m => m.is_here() }
+    let buttons: Vec<sdk.Button> = []
+    for i in 0..here.len() {
+        if i == MAX_LISTED {
+            page.line("and ${here.len() - MAX_LISTED} more: `/crew NAME` shows one")
+            break
+        }
+        let m = here[i]
+        page.line("${m.bold()}: ${plain(clip(one_line(m.job), 100))}${if m.channel == 0 { " (the channel is being made)" } else { "" }}")
+        buttons.push(sdk.Button { text: m.name.clone(), data: "who:${m.id}" })
+    }
+    if here.is_empty() { page.line("Nobody yet. Tell me whom you need, such as “I want someone who takes care of my invoices”.${if desk.places.on { "" } else { " Everybody of the crew has a channel: `/channels on` turns them on." }}") }
+    let waiting = desk.cards.filter { c => c.state is .Waiting && !c.is_over(desk.now) }
+    let running: u64 = 0
+    for c in desk.cards { if c.state is .Allowed | .Running { running += 1 } }
+    if !waiting.is_empty() { page.line("\n⏳ ${plural(waiting.len(), "question")} for you:") }
+    for i in 0..waiting.len() {
+        if i >= MAX_CARDS { break }
+        page.line(plain(clip(waiting[i].title(), 200)))
+        page.buttons.push([sdk.Button { text: clip(waiting[i].title(), 36), data: "card:${waiting[i].offer.id()}" }])
+    }
+    if waiting.len() > MAX_CARDS { page.line("The others come when these are decided.") }
+    if running > 0 { page.line("\n▶️ ${plural(running, "command")} running") }
+    for path in desk.damaged { page.line("\n⚠️ This file cannot be read, and I leave it alone: ${plain(path)}") }
+    let row: Vec<sdk.Button> = []
+    for b in buttons {
+        row.push(b.clone())
+        if row.len() == 3 { page.buttons.push(std.mem.take(mut row)) }
+    }
+    if !row.is_empty() { page.buttons.push(row) }
+    page.buttons.push([sdk.Button { text: "Rules for everybody", data: "who:$EVERYBODY" }])
+    page
+}
+
+/// Somebody of the crew, or what counts for everybody.
+priv fn member_page(desk: Desk, at: Option<u64>) -> Page {
+    let id = desk.id_of(at)
+    let book = match at { .Some(i) => desk.members[i].book.clone(), .None => desk.shared.clone() }
+    let page = Page { text: match at { .Some(i) => "${desk.members[i].bold()}\n${plain(clip(one_line(desk.members[i].job), 300))}", .None => "**Rules for everybody**" } }
+    let number: u64 = 0
+    let row: Vec<sdk.Button> = []
+    for (kind, heading) in [(Kind.Ask, "Always asks you first:"), (.Allow, "Needs no yes from you:"), (.Rule, "Rules:")] {
+        let entries = book.of(kind)
+        if entries.is_empty() { continue }
+        page.line("\n$heading")
+        for e in entries {
+            number += 1
+            if number > MAX_RULES { continue }
+            page.line("$number. ${plain(clip(e.text, 110))}")
+            row.push(sdk.Button { text: "🗑 $number", data: "del:${e.id}:$id" })
+            if row.len() == 4 { page.buttons.push(std.mem.take(mut row)) }
+        }
+    }
+    if !row.is_empty() { page.buttons.push(row) }
+    if number == 0 { page.line("\nNo rules yet. Tell them to me, or write `/crew ask TEXT` for what I must always ask about and `/crew allow TEXT` for what needs no yes.") }
+    if number > MAX_RULES { page.line("and ${number - MAX_RULES} more. Ask me for them.") }
+    let facts = book.of(.Fact).len()
+    let days = book.of(.Log).len()
+    if facts + days > 0 { page.line("\nKnows ${plural(facts, "fact")} and keeps a log of ${plural(days, "line")}. Ask me what they are.") }
+    let last: Vec<sdk.Button> = [sdk.Button { text: "« Crew", data: "crew" }]
+    if at is .Some(_) { last.push(sdk.Button { text: "Let go", data: "bye:$id" }) }
+    page.buttons.push(last)
+    page
+}
+
+priv fn Desk.page_of(d: Desk, id: str) -> Page {
+    if id == EVERYBODY { return member_page(d, .None) }
+    match d.members.find_index({ m => m.id == id && m.is_here() }) { .Some(i) => member_page(d, .Some(i)), .None => front_page(d) }
+}
+
+pub fn run_crew(ctx: sdk.Context, text: str) -> sdk.Reply needs { Host } fails { Wrong } {
+    let said = one_line(text)
+    let parts = std.text.splitn(said, " ", 2)
+    let word = std.text.lower(parts.get_cloned(0) ?? "")
+    if is_word_of_command(word) && parts.len() == 2 {
+        refuse_secret(parts[1], read_secrets(settings_of(ctx)?))?
+        let kind = if word == "ask" { Kind.Ask } else { Kind.Allow }
+        return change_desk(ctx) { mut desk =>
+            let at = desk.index_at(here(ctx))
+            let id = desk.id_of(at)
+            let today = desk.today
+            let _ = match at { .Some(i) => desk.members[i].book.add(id, kind, parts[1], today)?, .None => desk.shared.add(id, kind, parts[1], today)? }
+            member_page(desk, at).say(false)
+        }?
+    }
+    let desk = read_desk(ctx)?
+    if said.is_empty() {
+        desk.places = (try look_at_channels(ctx)).ok() ?? desk.places.clone()
+        return front_page(desk).say(false)
+    }
+    let at = desk.index_of(said, true) ?? fail wrong("There is no ${plain(clip(said, 60))} in your crew. `/crew` shows who is")
+    member_page(desk, .Some(at)).say(false)
+}
+
+pub fn run_button(ctx: sdk.Context, data: str) -> sdk.Reply needs { Host } fails { Wrong } {
+    let parts = data.split(":")
+    let word = parts.get_cloned(0) ?? ""
+    let id = parts.get_cloned(1) ?? ""
+    match word {
+        "crew" => front_page(read_desk(ctx)?).say(true)
+        "who" => read_desk(ctx)?.page_of(id).say(true)
+        "card" => {
+            let desk = read_desk(ctx)?
+            for c in desk.cards { if c.offer.id() == id && c.state is .Waiting { return Page { text: c.face(), buttons: c.buttons() }.say(true) } }
+            front_page(desk).say(true)
+        }
+        "del" => change_desk(ctx) { mut desk =>
+            desk.remove_entry(id)
+            desk.page_of(parts.get_cloned(2) ?? "").say(true)
+        }?
+        "undo" => change_desk(ctx) { mut desk =>
+            desk.remove_entry(id)
+            Page { text: "↩️ That rule is gone." }.say(true)
+        }?
+        "bye" => {
+            let desk = read_desk(ctx)?
+            let at = desk.members.find_index({ m => m.id == id && m.is_here() }) ?? return front_page(desk).say(true)
+            let m = desk.members[at]
+            Page { text: "Let go of ${m.bold()}? What ${plain(m.name)} knows is kept, in case you hire them again. The channel stays as an ordinary one.", buttons: [[sdk.Button { text: "Let go", data: "gone:$id" }, sdk.Button { text: "Keep", data: "who:$id" }]] }.say(true)
+        }
+        "gone" => change_desk(ctx) { mut desk =>
+            if desk.members.find_index({ m => m.id == id && m.is_here() }) is .Some(at) { desk.release(at) }
+            front_page(desk).say(true)
+        }?
+        "see" => show_command(ctx, id)?
+        "yes" => press_card(ctx, id, .Yes)?
+        "always" => press_card(ctx, id, .Always)?
+        "no" => press_card(ctx, id, .No)?
+        _ => fail wrong("This button is from another version of Crew. `/crew` shows what waits for you")
+    }
+}
+
+/// A card wherever it is now.
+priv fn find_card(ctx: sdk.Context, id: str) -> Option<Card> needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    for c in read_desk(ctx)?.cards { if c.offer.id() == id { return .Some(c.clone()) } }
+    find_past(ctx, id)
+}
+
+priv fn lost_card() -> Wrong { wrong("I do not have this question any more, or its file was changed by somebody else. Nothing was done") }
+
+/// Sends the whole command as a file, and then offers to run it.
+priv fn show_command(ctx: sdk.Context, id: str) -> sdk.Reply needs { Host } fails { Wrong } {
+    let card = find_card(ctx, id)? ?? fail lost_card()
+    let .Run { command } = card.offer.deed.clone() else { fail lost_card() }
+    if card.state is .Waiting && !card.is_over(unix_now()) {
+        let path = "${ctx.data_dir}/runs/command-${id[..8]}.txt"
+        write_file(path, command.text)?
+        let sent = try ask_bbot(ctx, ["send", "--file", path.clone(), "This is the whole command, as it would run."])
+        let _ = (try std.sys.Fs.remove(path)).ok()
+        let _ = sent?
+    }
+    change_desk(ctx) { mut desk =>
+        for c in mut desk.cards { if c.offer.id() == id { c.shown = true } }
+    }?
+    let now = find_card(ctx, id)? ?? fail lost_card()
+    if now.state is .Waiting { Page { text: now.face(), buttons: now.buttons() }.say(true) } else { Page { text: now.epitaph() }.say(true) }
+}
+
+/// Does what is no command. All of it can be done twice without harm.
+priv fn Desk.do_deed(mut d: Desk, deed: Deed, owner: str) fails { Wrong } {
+    match deed {
+        .Run { .. } => {}
+        .Allow { rule } => d.allow(owner, rule)?
+        .Drop { entry, .. } => d.remove_entry(entry)
+        // One who was hired again meanwhile stays.
+        .Erase { member, .. } => d.members.retain { m => m.id != member || m.is_here() }
+    }
+}
+
+priv fn Desk.allow(mut d: Desk, owner: str, rule: str) fails { Wrong } {
+    let today = d.today
+    if owner == EVERYBODY {
+        let _ = d.shared.add(owner, .Allow, rule, today)?
+        return
+    }
+    let at = d.members.find_index({ m => m.id == owner }) ?? fail wrong("who asked for this rule is not there any more")
+    let _ = d.members[at].book.add(owner, .Allow, rule, today)?
+}
+
+priv fn press_card(ctx: sdk.Context, id: str, press: Press) -> sdk.Reply needs { Host } fails { Wrong } {
+    let about_rule = ""
+    let erased = ""
+    let pressed: Option<Pressed> = .None
+    change_desk(ctx) { mut desk =>
+        let at = desk.cards.find_index({ c => c.offer.id() == id }) ?? return
+        let card = desk.cards[at].clone()
+        let result = card.press(press, desk.now)
+        pressed = .Some(result)
+        if result is .Go {
+            let owner = card.offer.owner.clone()
+            match card.offer.deed.clone() {
+                .Run { command } => if press is .Always && !command.rule.is_empty() {
+                    // The command does not depend on it.
+                    about_rule = match try desk.allow(owner, command.rule) {
+                        .Ok(_) => "🔁 From now on this needs no yes: “${plain(command.rule)}”. `/crew` shows the rules and deletes them.\n\n"
+                        .Err(why) => "⚠️ The rule was not saved: ${plain(why.message)}\n\n"
+                    }
+                }
+                deed => {
+                    if deed is .Erase { member, .. } { erased = member.clone() }
+                    desk.do_deed(deed, owner)?
+                    card.finish(true, "", "", desk.now)
+                }
+            }
+        }
+        desk.cards[at] = card
+    }?
+    if pressed is .Some(.Go) {
+        // If this fails, the next tick starts it.
+        let _ = (try start_work(ctx, id)).ok()
+        for _ in 0..WAIT_TENTHS {
+            if (find_card(ctx, id)? ?? fail lost_card()).is_open() { std.time.sleep(std.time.millis(100)) } else { break }
+        }
+    }
+    let card = find_card(ctx, id)? ?? fail lost_card()
+    if !erased.is_empty() { forget_past(ctx, erased) }
+    if card.state is .Waiting { return Page { text: card.face(), buttons: card.buttons() }.say(true) }
+    let reply = Page { text: "$about_rule${card.epitaph()}" }.say(true)
+    for s in tell_member(ctx, id)? { reply.say.push(s.clone()) }
+    reply
+}
+
+/// The turn in which the member hears what came of it, if it is over and nobody has told them.
+pub fn tell_member(ctx: sdk.Context, id: str) -> Vec<sdk.Say> needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let out: Vec<sdk.Say> = []
+    change_desk(ctx) { mut desk =>
+        let now = desk.now
+        for c in mut desk.cards { if c.offer.id() == id && c.tell(now) { out.push(turn_about(c)) } }
+    }?
+    out
+}
+
+pub fn turn_about(card: Card) -> sdk.Say {
+    sdk.Say {
+        channel: if card.offer.channel == 0 { .None } else { .Some(card.offer.channel) }
+        ask: card.report()
+        ref: card.offer.id()
+        // The owner has just said no, and knows.
+        quiet: card.state is .Denied
+    }
+}

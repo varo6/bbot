@@ -1,0 +1,104 @@
+/// What must not be kept in plain files, and the secrets the owner gave for commands.
+namespace crew
+
+/// The settings are called `password.NAME`, because that is the kind of setting of which bbot lets a
+/// plugin have as many as it likes, and which it asks the owner for with a card of its own.
+priv const PREFIX: str = "password."
+/// A shorter one would be found in half of what a command prints.
+priv const LEAST_VALUE: u64 = 4
+priv const MOST_VALUE: u64 = 8_192
+
+/// Variables that change what a program is or how it runs, or that belong to bbot.
+priv fn is_reserved(name: str) -> bool {
+    name.starts_with("LD_") || name.starts_with("DYLD_") || name.starts_with("BBOT_") || ["PATH", "HOME", "SHELL", "IFS", "ENV", "BASH_ENV"].any({ other => other == name })
+}
+
+pub fn is_secret_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0 || bytes.len() > 64 || std.text.is_ascii_digit(bytes[0]) { return false }
+    for c in bytes { if !std.text.is_ascii_alnum(c) && c != '_' { return false } }
+    !is_reserved(name)
+}
+
+/// Every secret in the settings of the plugin that a command can have.
+pub fn read_secrets(settings: std.json.Value) -> Vec<Secret> {
+    let out: Vec<Secret> = []
+    let .Object { keys, values } = settings else { return out }
+    for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+        let key = keys.get(i)
+        if !key.starts_with(PREFIX) || !is_secret_name(key[PREFIX.len()..]) { continue }
+        let .Str { value } = values.get(i) else { continue }
+        let shown: u64 = 0
+        for c in value.chars() { if c > ' ' { shown += 1 } }
+        if shown >= LEAST_VALUE && value.len() <= MOST_VALUE && !value.contains("\0") { out.push(Secret { name: key[PREFIX.len()..].clone(), value: value.clone() }) }
+    }
+    out
+}
+
+/// The secrets that `list` names, with commas or blanks in between.
+pub fn pick_secrets(list: str, all: [Secret]) -> Vec<Secret> fails { Wrong } {
+    let out: Vec<Secret> = []
+    for name in std.text.split_whitespace(list.replace(",", " ")) {
+        if out.any({ s => s.name == name }) { continue }
+        if !is_secret_name(name) { fail wrong("\"${clip(one_line(name), 40)}\" cannot be the name of a secret: use letters, digits and _, as for a variable") }
+        let found = false
+        for s in all {
+            if s.name != name { continue }
+            out.push(Secret { name: s.name.clone(), value: s.value.clone() })
+            found = true
+        }
+        if !found { fail wrong("there is no secret $name yet, or it has fewer than $LEAST_VALUE signs. Ask the owner for it with: bbot plugin config crew ask password.$name --why \"what it is for\". Nothing was done") }
+    }
+    out
+}
+
+/// Whether `text` has the number of a payment card in it.
+pub fn has_card_number(text: str) -> bool {
+    let bytes: [u8] = text
+    let digits: Vec<u64> = []
+    for i in 0..=bytes.len() {
+        let c: u8 = if i < bytes.len() { bytes[i] } else { 0 }
+        if std.text.is_ascii_digit(c) {
+            digits.push((c - '0').to_u64())
+            continue
+        }
+        // Between groups of digits, one sign at a time.
+        let goes_on = (c == ' ' || c == '-') && !digits.is_empty() && i + 1 < bytes.len() && std.text.is_ascii_digit(bytes[i + 1])
+        if goes_on { continue }
+        if is_card(digits) { return true }
+        digits.clear()
+    }
+    false
+}
+
+/// By its length, its first digit and its check digit.
+priv fn is_card(digits: [u64]) -> bool {
+    let n = digits.len()
+    if n < 13 || n > 19 || digits[0] < 3 || digits[0] > 6 { return false }
+    let sum: u64 = 0
+    for i in 0..n {
+        let d = digits[n - 1 - i]
+        sum += if i % 2 == 0 { d } else if d > 4 { d * 2 - 9 } else { d * 2 }
+    }
+    sum % 10 == 0
+}
+
+/// Fails for text that would leave something secret in a file, a note or a message.
+pub fn refuse_secret(text: str, all: [Secret]) fails { Wrong } {
+    let what = if secret_in(text, all) is .Some(name) { "the secret $name" } else if has_card_number(text) { "the number of a payment card" } else { find_secret(text) ?? return }
+    fail wrong("nothing was saved: that has $what in it, and what Crew keeps is plain text. What a command needs can be a secret: bbot plugin config crew ask password.NAME --why \"what it is for\"")
+}
+
+/// The same for a command. Commands are full of random letters that are not secret, so this looks
+/// only for what is sure.
+pub fn refuse_secret_command(command: str, all: [Secret]) fails { Wrong } {
+    let found: str = secret_in(command, all) ?? ""
+    if !found.is_empty() { found = "the secret $found" }
+    if has_private_key(command) { found = "a private key" }
+    for part in std.text.split_whitespace(command) {
+        let word = part.trim_matches("\"'`(),;<>[]{}")
+        if has_url_password(word) { found = "an address with a password in it" }
+        for piece in word.split("=") { if is_token(piece.trim_matches("\"'")) { found = "an access token or key" } }
+    }
+    if !found.is_empty() { fail wrong("nothing was done: the command has $found in it, and it would be shown and kept. Have the owner give it with: bbot plugin config crew ask password.NAME --why \"what it is for\". Then name it in `secrets` and write it as $$NAME in the command") }
+}

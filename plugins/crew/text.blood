@@ -1,0 +1,141 @@
+/// Words, sizes and times for people and agents. Pure.
+namespace crew
+
+/// Why something cannot be done, and what to do instead.
+@derive(Eq, Show)
+pub struct Wrong { pub message: str }
+
+pub fn wrong(message: str) -> Wrong { Wrong { message: message.clone() } }
+
+/// Characters that show nothing, or change the order of what is shown. A joiner is part of many emoji.
+pub fn is_unseen(c: u32) -> bool {
+    c < 32
+        || (c >= 0x7F && c < 0xA0)
+        || c == 0xAD
+        || c == 0x34F
+        || c == 0x61C
+        || (c >= 0x115F && c <= 0x1160)
+        || (c >= 0x17B4 && c <= 0x17B5)
+        || (c >= 0x180B && c <= 0x180F)
+        || (c >= 0x200B && c <= 0x200F && c != 0x200D)
+        || (c >= 0x2028 && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F)
+        || c == 0x3164
+        || c == 0xFEFF
+        || c == 0xFFA0
+        || (c >= 0xFFF0 && c <= 0xFFFB)
+        || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// `text` on one line, without what nobody can see.
+pub fn one_line(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let gap = false
+    for c in text.chars() {
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 0xA0 || c == 0x2028 || c == 0x2029 {
+            gap = true
+            continue
+        }
+        if is_unseen(c) { continue }
+        if gap && !out.is_empty() { out.push_byte(' ') }
+        gap = false
+        out.push_scalar(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The beginning of `text` in about `max` bytes.
+pub fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let cut: view str = text[..text.floor_char_boundary(max)]
+    "${cut.trim()}…"
+}
+
+/// Text that Markdown shows as it is.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    for c in bytes {
+        match c {
+            '\\' | '`' | '*' | '_' | '~' | '[' | ']' | '|' | '#' | '>' | '<' => out.push_byte('\\')
+            _ => {}
+        }
+        out.push_byte(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A block of code that nothing in `text` can end.
+pub fn fenced(text: str) -> str {
+    let longest: u64 = 0
+    let run: u64 = 0
+    let bytes: [u8] = text
+    for c in bytes {
+        run = if c == '`' { run + 1 } else { 0 }
+        longest = std.num.max<u64>(longest, run)
+    }
+    let fence = "```"
+    while fence.len() <= longest { fence.push("`") }
+    "$fence\n$text\n$fence"
+}
+
+/// The text of a program for an agent. Each line of it is marked, so nothing in it can pass for a
+/// line of this plugin.
+pub fn quoted(text: str) -> str {
+    let flat = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u{2028}", "\n").replace("\u{2029}", "\n").replace("\u{85}", "\n").replace("\u{b}", "\n").replace("\u{c}", "\n")
+    let out = std.bytes.Bytes.with_capacity(flat.len() + 16)
+    for line in flat.trim().split("\n") {
+        out.push_str(if out.is_empty() { "> " } else { "\n> " })
+        for c in line.chars() { if c == '\t' || !is_unseen(c) { out.push_scalar(c) } }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn show_size(bytes: u64) -> str {
+    if bytes < 1_024 { return "$bytes B" }
+    if bytes < 1_048_576 { return "${bytes / 1_024} KB" }
+    "${bytes / 1_048_576} MB"
+}
+
+/// `day` can come from a file that somebody edited, and the calendar ends somewhere.
+pub fn show_day(day: i64) -> str { std.time.format_date(std.time.civil_from_days(std.num.clamp<i64>(day, 0, 2_900_000))) }
+
+/// What makes `text` look like something else than it is, or nothing.
+pub fn find_disguise(text: str) -> Option<str> {
+    let latin = false
+    let other = false
+    for c in text.chars() {
+        if (c >= 0x590 && c <= 0x8FF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFC) || (c >= 0x10800 && c <= 0x10FFF) || (c >= 0x1E800 && c <= 0x1EFFF) {
+            return .Some("some of it is written from right to left, so its signs may not be in the order you see")
+        }
+        if c < 'A' || (c > 'Z' && c < 'a') || (c > 'z' && c < 0x80) {
+            latin = false
+            other = false
+            continue
+        }
+        // Full words in another alphabet are what they look like. One with letters of two is not.
+        if c < 0x250 { latin = true }
+        if (c >= 0x370 && c <= 0x58F) || (c >= 0x1D400 && c <= 0x1D7FF) || (c >= 0xFF01 && c <= 0xFF5E) || (c >= 0x13A0 && c <= 0x13FF) { other = true }
+        if latin && other { return .Some("a word in it has letters that only look like the usual ones") }
+    }
+    .None
+}
+
+pub fn plural(count: u64, one: str) -> str { if count == 1 { "1 $one" } else { "$count ${one}s" } }
+
+/// What two names that look the same have in common.
+pub fn name_key(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for c in std.text.lower(name).chars() {
+        if c != ' ' && c != 0xA0 && c != 0x3000 && c != 0x200D && c != 0xFE0F { out.push_scalar(c) }
+    }
+    let key = std.bytes.Bytes.into_str_lossy(move out)
+    // The general channel, as bbot itself takes it.
+    if key == "🩸bbot" { "bbot" } else { key }
+}
+
+/// `count` characters of 0-9 and a-f that belong to `text`.
+pub fn mark_of(text: [u8], count: u64) -> str {
+    let hex = std.enc.hex_str(std.crypto.sha256(text))
+    hex[..std.num.min<u64>(count, hex.len())].clone()
+}

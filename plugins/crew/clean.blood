@@ -1,0 +1,208 @@
+/// What a command prints, in a bounded size and without the secrets it was given. Pure.
+namespace crew
+
+/// A value has no `Show`, so that it cannot get into a text by accident.
+pub struct Secret {
+    /// Also the name of its variable.
+    pub name: str
+    pub value: str
+}
+
+pub const MAX_HEAD: u64 = 2_000
+pub const MAX_TAIL: u64 = 6_000
+
+priv struct Hidden { from: u64, to: u64, name: str }
+
+/// Bytes of a text, and where what stood for each began and ended.
+priv struct Layer {
+    pub bytes: std.bytes.Bytes
+    pub from: Vec<u64> = []
+    pub to: Vec<u64> = []
+}
+
+priv fn Layer.push(mut l: Layer, c: u8, from: u64, to: u64) {
+    if is_blank(c) { return }
+    l.bytes.push_byte(c)
+    l.from.push(from)
+    l.to.push(to)
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+/// `raw` without blanks: programs break long values into lines.
+priv fn squeeze(raw: [u8]) -> Layer {
+    let out = Layer { bytes: std.bytes.Bytes.with_capacity(raw.len()) }
+    for i in 0..raw.len() { out.push(raw[i], i, i + 1) }
+    out
+}
+
+priv fn squeezed(text: [u8]) -> Vec<u8> { squeeze(text).bytes.view_of().to_vec() }
+
+priv fn unescape_percent(layer: Layer) -> Layer {
+    let from = layer.bytes.view_of()
+    let out = Layer { bytes: std.bytes.Bytes.with_capacity(from.len()) }
+    let i: u64 = 0
+    while i < from.len() {
+        let c = from[i]
+        let taken: u64 = 1
+        if c == '%' && i + 2 < from.len() && std.enc.hex_nibble(from[i + 1]) is .Some(high) && std.enc.hex_nibble(from[i + 2]) is .Some(low) {
+            c = high * 16 + low
+            taken = 3
+        }
+        out.push(c, layer.from[i], layer.to[i + taken - 1])
+        i += taken
+    }
+    out
+}
+
+priv fn lower(layer: Layer) -> Layer {
+    let out = Layer { bytes: std.bytes.Bytes.with_capacity(layer.bytes.len()), from: layer.from.clone(), to: layer.to.clone() }
+    for c in layer.bytes.view_of() { out.bytes.push_byte(if std.text.is_ascii_upper(c) { c + 32 } else { c }) }
+    out
+}
+
+/// What to look for, and how many signs before and after it tell something of the secret too.
+priv struct Needle {
+    pub text: Vec<u8>
+    pub before: u64 = 0
+    pub after: u64 = 0
+}
+
+/// What `value` gives inside of a longer text in base64: it can begin at any of three places there,
+/// and its first and last signs depend on what is around it.
+priv fn base64_forms(value: [u8]) -> Vec<Needle> {
+    let out: Vec<Needle> = []
+    for before in 0..3 {
+        let padded = std.bytes.Bytes.with_capacity(before + value.len())
+        for _ in 0..before { padded.push_byte(0) }
+        padded.push_bytes(value)
+        let whole = std.enc.base64_str(padded.view_of(), .Standard)
+        let from = (before * 8 + 5) / 6
+        let to = padded.len() * 8 / 6
+        if to < from + 5 { continue }
+        let form: str = whole[from..to].clone()
+        let before = std.num.min<u64>(before, 1)
+        let after = std.num.min<u64>(padded.len() * 8 % 6, 1)
+        out.push(Needle { text: std.bytes.of_str(form), before, after })
+        let other = form.replace("+", "-").replace("/", "_")
+        if other != form { out.push(Needle { text: std.bytes.of_str(other), before, after }) }
+    }
+    out
+}
+
+priv fn find_all(layer: Layer, needle: Needle, name: str, mut out: Vec<Hidden>) {
+    if needle.text.is_empty() { return }
+    let text = layer.bytes.view_of()
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(text, from, text.len(), needle.text)
+        if at >= text.len() { return }
+        let last = std.num.min<u64>(at + needle.text.len() - 1 + needle.after, text.len() - 1)
+        out.push(Hidden { from: layer.from[at.saturating_sub(needle.before)], to: layer.to[last], name: name.clone() })
+        from = at + 1
+    }
+}
+
+/// Where the secrets are in `raw`, in order and apart from each other.
+priv fn find_secrets(raw: [u8], secrets: [Secret]) -> Vec<Hidden> {
+    let found: Vec<Hidden> = []
+    if secrets.len() == 0 { return found }
+    let same = squeeze(raw)
+    let decoded = unescape_percent(same)
+    let small = lower(same)
+    for secret in secrets {
+        let value: [u8] = secret.value
+        let plain = Needle { text: squeezed(value) }
+        find_all(same, plain, secret.name, mut found)
+        find_all(decoded, plain, secret.name, mut found)
+        // A form of a page writes a blank as `+`.
+        find_all(decoded, Needle { text: squeezed(secret.value.replace(" ", "+")) }, secret.name, mut found)
+        let quoted = std.json.encode(secret.value)
+        find_all(same, Needle { text: squeezed(quoted[1..quoted.len() - 1]) }, secret.name, mut found)
+        for form in base64_forms(value) { find_all(same, form, secret.name, mut found) }
+        find_all(small, Needle { text: std.bytes.of_str(std.enc.hex_str(value)) }, secret.name, mut found)
+    }
+    found.sort_by { a, b => a.from.cmp(b.from) }
+    let out: Vec<Hidden> = []
+    for hidden in found {
+        if !out.is_empty() && out[out.len() - 1].to >= hidden.from {
+            out[out.len() - 1].to = std.num.max<u64>(out[out.len() - 1].to, hidden.to)
+        } else {
+            out.push(hidden.clone())
+        }
+    }
+    out
+}
+
+/// `raw[from..to]` with the name of each secret in its place.
+priv fn show_part(raw: [u8], hidden: [Hidden], from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let at = from
+    for h in hidden {
+        if h.to <= at || h.from >= to { continue }
+        if h.from > at { out.push_bytes(raw[at..h.from]) }
+        out.push_str("[${h.name}]")
+        at = std.num.min<u64>(h.to, to)
+    }
+    if at < to { out.push_bytes(raw[at..to]) }
+}
+
+/// Collects the beginning and the end of what a command prints, however much it is.
+pub struct Capture {
+    priv secrets: Vec<Secret>
+    /// More than any form of a secret takes, so that one across an edge is still seen whole.
+    priv margin: u64
+    priv head: std.bytes.Bytes
+    priv tail: std.bytes.Bytes
+    /// Bytes that are in neither.
+    priv dropped: u64 = 0
+}
+
+pub fn Capture.new(move secrets: Vec<Secret>) -> Capture {
+    let longest: u64 = 0
+    for s in secrets { longest = std.num.max<u64>(longest, s.value.len()) }
+    Capture { secrets, margin: longest * 8 + 256, head: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new() }
+}
+
+pub fn Capture.push(mut c: Capture, bytes: [u8]) {
+    let room = std.num.min<u64>((MAX_HEAD + c.margin).saturating_sub(c.head.len()), bytes.len())
+    c.head.push_bytes(bytes[..room])
+    c.tail.push_bytes(bytes[room..])
+    let most = MAX_TAIL + c.margin
+    if c.tail.len() > most * 2 {
+        let cut = c.tail.len() - most
+        c.dropped += cut
+        c.tail = std.bytes.Bytes.from_vec(c.tail.view_of()[cut..].to_vec())
+    }
+}
+
+pub fn Capture.text(c: Capture) -> str {
+    let out = std.bytes.Bytes.new()
+    if c.dropped > 0 {
+        show_part(c.head.view_of(), find_secrets(c.head.view_of(), c.secrets), 0, MAX_HEAD, mut out)
+        let tail = c.tail.view_of()
+        let from = tail.len() - MAX_TAIL
+        out.push_str(left_out(c.head.len() - MAX_HEAD + c.dropped + from))
+        show_part(tail, find_secrets(tail, c.secrets), from, tail.len(), mut out)
+    } else {
+        let whole = c.head.clone()
+        whole.push_bytes(c.tail.view_of())
+        let raw = whole.view_of()
+        let hidden = find_secrets(raw, c.secrets)
+        if raw.len() <= MAX_HEAD + MAX_TAIL {
+            show_part(raw, hidden, 0, raw.len(), mut out)
+        } else {
+            show_part(raw, hidden, 0, MAX_HEAD, mut out)
+            out.push_str(left_out(raw.len() - MAX_HEAD - MAX_TAIL))
+            show_part(raw, hidden, raw.len() - MAX_TAIL, raw.len(), mut out)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn left_out(bytes: u64) -> str { "\n[${show_size(bytes)} left out]\n" }
+
+/// The name of the first secret whose value is in `text`, in any form that is looked for.
+pub fn secret_in(text: str, secrets: [Secret]) -> Option<str> {
+    for h in find_secrets(text, secrets) { return .Some(h.name.clone()) }
+    .None
+}

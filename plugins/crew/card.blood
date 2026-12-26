@@ -1,0 +1,198 @@
+/// Something that waits for the owner, from the moment it is proposed until the member has heard what
+/// came of it. Pure.
+///
+///     Waiting -> Allowed -> Running -> Done, Failed or Unknown
+///             -> Denied     -> Failed, without having begun
+///             -> Over
+///
+/// Every step is saved before what follows from it is done. So a command begins only once `Running` is
+/// on the disk, and a card that is found `Running` with nobody at work is `Unknown`, never run again.
+namespace crew
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum State { Waiting, Allowed, Running, Done, Failed, Denied, Over, Unknown }
+
+/// A file that a command names, as it was when the owner saw the card.
+@derive(std.Json, Eq, Hash, Show)
+pub struct FileMark {
+    /// As the command names it.
+    pub name: str
+    pub path: str
+    pub size: u64
+    /// Empty for one that is too big to read through.
+    pub mark: str
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Command {
+    pub text: str
+    pub folder: str
+    pub what: str
+    pub reaches: str
+    pub can_undo: bool
+    pub kind: str
+    /// What "Always allow" saves, or empty.
+    pub rule: str = ""
+    pub secrets: Vec<str> = []
+    pub files: Vec<FileMark> = []
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub enum Deed {
+    Run { command: Command }
+    /// A rule that allows, wanted by an agent.
+    Allow { rule: str }
+    /// The end of a rule that asks.
+    Drop { entry: str, rule: str }
+    /// All that is kept of somebody goes for good.
+    Erase { member: str, name: str }
+}
+
+/// What the owner is shown. It never changes, and its card is called after its content: a press on a
+/// card, and the program that runs it, refuse a file that says something else.
+@derive(std.Json, Eq, Hash, Show)
+pub struct Offer {
+    pub deed: Deed
+    /// The member whose rules count, or [EVERYBODY].
+    pub owner: str
+    pub who: str
+    /// 0 with channels off.
+    pub channel: u64
+    pub made: i64
+    /// 0 if it waits for as long as it takes.
+    pub ends: i64 = 0
+}
+
+pub fn Offer.id(o: Offer) -> str { mark_of(std.json.encode(o), 16) }
+
+pub fn is_card_id(text: str) -> bool {
+    let bytes: [u8] = text
+    for c in bytes { if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return false } }
+    bytes.len() == 16
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Card {
+    pub offer: Offer
+    pub state: State = .Waiting
+    /// Whether the owner had all of the command before them.
+    pub shown: bool = true
+    /// When it came into this state.
+    pub since: i64 = 0
+    /// Whether the command was begun.
+    pub ran: bool = false
+    /// How it ended, or why it did not begin.
+    pub end: str = ""
+    pub output: str = ""
+    /// When the member was last to be told, or 0.
+    pub asked: i64 = 0
+    pub tries: u64 = 0
+    pub told: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Press { Yes, Always, No }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Pressed {
+    /// It was allowed just now, by this press.
+    Go
+    No
+    /// The command was too long for the card, and the owner has not had it yet.
+    Unseen
+    Late
+    /// It was decided before.
+    Already
+}
+
+pub fn Card.is_open(c: Card) -> bool { c.state is .Waiting | .Allowed | .Running }
+
+pub fn Card.is_over(c: Card, now: i64) -> bool { c.state is .Waiting && c.offer.ends != 0 && now >= c.offer.ends }
+
+priv fn Card.go(mut c: Card, state: State, now: i64) {
+    c.state = state
+    c.since = now
+    // Only of a command does the member have to hear.
+    if state is .Over || (!c.is_open() && !(c.offer.deed is .Run { .. })) { c.told = true }
+}
+
+pub fn Card.press(mut c: Card, press: Press, now: i64) -> Pressed {
+    if !(c.state is .Waiting) { return .Already }
+    if c.is_over(now) {
+        c.go(.Over, now)
+        return .Late
+    }
+    if press is .No {
+        c.go(.Denied, now)
+        return .No
+    }
+    if !c.shown { return .Unseen }
+    c.go(.Allowed, now)
+    .Go
+}
+
+/// The one that gets `true` is the one that runs it.
+pub fn Card.begin(mut c: Card, now: i64) -> bool {
+    if !(c.state is .Allowed) { return false }
+    c.go(.Running, now)
+    c.ran = true
+    true
+}
+
+/// It was allowed, and cannot be done.
+pub fn Card.refuse(mut c: Card, why: str, now: i64) {
+    if !(c.state is .Allowed) { return }
+    c.end = why.clone()
+    c.go(.Failed, now)
+}
+
+pub fn Card.finish(mut c: Card, is_well: bool, end: str, output: str, now: i64) {
+    if !(c.state is .Allowed | .Running) { return }
+    c.end = end.clone()
+    c.output = output.clone()
+    c.go(if is_well { .Done } else { .Failed }, now)
+}
+
+/// Longer than this after the yes, the owner no longer expects it to happen.
+pub const LATE_START: i64 = 600
+
+/// What the clock and a death make of a card. `is_alive` says whether somebody is at work on it.
+/// Returns whether somebody has to begin.
+pub fn Card.look(mut c: Card, now: i64, is_alive: bool) -> bool {
+    match c.state {
+        .Waiting => if c.is_over(now) { c.go(.Over, now) }
+        .Allowed => {
+            if is_alive { return false }
+            if now.saturating_sub(c.since) <= LATE_START { return true }
+            c.refuse("bbot was not there for ${now.saturating_sub(c.since) / 60} minutes after the yes, and it did not begin", now)
+        }
+        .Running => if !is_alive { c.go(.Unknown, now) }
+        _ => {}
+    }
+    false
+}
+
+/// bbot forgets a turn that it had not noted down when it died, and says nothing of it. Asking for one
+/// that it does know changes nothing.
+pub const ASK_AGAIN: i64 = 300
+priv const MAX_TRIES: u64 = 3
+
+/// Whether the member has to be told now.
+pub fn Card.tell(mut c: Card, now: i64) -> bool {
+    if c.is_open() || c.told || (c.asked != 0 && c.asked <= now && now.saturating_sub(c.asked) < ASK_AGAIN) { return false }
+    c.asked = now
+    true
+}
+
+/// The turn in which the member was told is over. `error` is the one of bbot.
+pub fn Card.hear(mut c: Card, error: str) {
+    if (error == "restarted" || error == "busy") && c.tries < MAX_TRIES - 1 {
+        c.tries += 1
+        c.asked = 0
+    } else {
+        c.told = true
+    }
+}
+
+/// Nobody wants it any more.
+pub fn Card.cancel(mut c: Card, now: i64) { if c.state is .Waiting { c.go(.Over, now) } }

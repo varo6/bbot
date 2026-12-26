@@ -1,0 +1,41 @@
+namespace crew
+
+priv fn settings(json: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(json)? }
+
+test "secrets are read from the settings and picked by name" {
+    let all = read_secrets(settings("{\"password.MAIL\":\"hunter2!\",\"password.short\":\"abc\",\"password.LD_PRELOAD\":\"/tmp/x.so\",\"password.a b\":\"hunter2!\",\"other\":\"hunter2!\",\"password.N\":7}")?)
+    std.test.assert_eq("names", all.map({ s => s.name.clone() }), ["MAIL"])
+    std.test.assert_eq("picked", pick_secrets("MAIL, MAIL", all)?.len(), 1)
+    std.test.assert_eq("none", pick_secrets(" ", all)?.len(), 0)
+    for name in ["OTHER", "short", "a-b", "PATH"] { std.test.assert_eq(name, (try pick_secrets(name, all)).is_err(), true) }
+}
+
+test "cards are found, and other long numbers are not" {
+    for text in ["4111 1111 1111 1111", "5500-0000-0000-0004", "card 378282246310005."] { std.test.assert_eq(text, has_card_number(text), true) }
+    for text in ["4111 1111 1111 1112", "+34 612 345 678", "2026-12-25 10:30", "IBAN ES9121000418450200051332", "order 1234567890123"] { std.test.assert_eq(text, has_card_number(text), false) }
+}
+
+test "nothing secret is saved, and commands are read with more patience" {
+    let all = [Secret { name: "MAIL", value: "Perro.Verde" }]
+    for text in ["my password is hunter2", "say Perro.Verde", "${std.enc.base64_str("me:Perro.Verde", .Standard)}", "4111111111111111"] {
+        let .Err(why) = try refuse_secret(text, all) else { return std.test.assert_eq(text, "", "refused") }
+        std.test.assert_eq(text, why.message.contains("Perro") || why.message.contains("hunter2"), false)
+    }
+    for command in ["curl -u me:Perro.Verde https://x.test", "git clone https://me:s3cret@x.test/a", "KEY=sk-${"abcdefghijklmnop"} run"] {
+        std.test.assert_eq(command, (try refuse_secret_command(command, all)).is_err(), true)
+    }
+    for command in ["git revert 3a781c0c79870513ce8e0d38d4bbc9e3180058e0", "mail --password-file=~/x", "curl -u \"me:$$MAIL\" https://x.test"] {
+        std.test.assert_eq(command, (try refuse_secret_command(command, all)).is_ok(), true)
+    }
+}
+
+test "any text gets an answer" {
+    verify.property(seed: 5, trials: 300) { mut t =>
+        let text = std.text.from_utf8_lossy(t.bytes(90))
+        let all = [Secret { name: "A", value: text.clone() }]
+        let _ = try refuse_secret(text, [])
+        let _ = try pick_secrets(text, all)
+        let _ = has_card_number("${t.pick(1_000_000)}${t.pick(1_000_000)}${t.pick(1_000_000)}")
+        (try refuse_secret_command(text, [])).is_ok() || !text.is_empty()
+    }
+}

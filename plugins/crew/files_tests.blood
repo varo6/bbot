@@ -1,0 +1,28 @@
+namespace crew
+
+test "the words of a command are found as a shell reads them" {
+    std.test.assert_eq("quotes", find_words("send --to a@b.c 'May invoice.pdf' \"it's.txt\" a\\ b.txt"), ["send", "--to", "a@b.c", "May invoice.pdf", "it's.txt", "a b.txt"])
+    std.test.assert_eq("parts", find_words("curl -F file=@x.pdf --body=mail.txt <in.txt;sh ./do.sh"), ["curl", "-F", "file=@x.pdf", "@x.pdf", "x.pdf", "--body=mail.txt", "mail.txt", "in.txt", "sh", "./do.sh"])
+    verify.property(seed: 13, trials: 300) { mut t =>
+        let words = find_words(std.text.from_utf8_lossy(t.bytes(60)))
+        !words.contains("")
+    }
+}
+
+test "a named file is marked, and any change to it is found" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        std.sys.write_text("$root/May invoice.pdf", "100 €")?
+        std.sys.write_text("$root/do.sh", "echo 1")?
+        let files = mark_files("sh ~/do.sh 'May invoice.pdf' other.txt . /dev/null", root, root)
+        std.test.assert_eq("found", files.map({ f => (f.name.clone(), f.size) }), [("~/do.sh", 6), ("May invoice.pdf", 7)])
+        std.test.assert_eq("same", find_change(files), .None)
+        std.sys.write_text("$root/do.sh", "echo 2")?
+        std.test.assert_eq("other content", find_change(files), .Some("~/do.sh"))
+        std.sys.write_text("$root/do.sh", "echo 1")?
+        std.sys.Fs.remove("$root/May invoice.pdf")?
+        std.test.assert_eq("gone", find_change(files), .Some("May invoice.pdf"))
+    }
+}

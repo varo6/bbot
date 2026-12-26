@@ -1,0 +1,50 @@
+/// The instructions of a channel: `notes/ID.md`, which bbot adds to those of its agent. Pure.
+///
+/// Every change is repeated once in the conversation, so this has only what changes seldom: a fact
+/// waits for the next day, and all else waits for `recall`.
+namespace crew
+
+pub const MAX_NOTE: u64 = 1_200
+
+priv const ASKING: str = "Before anything that sends, buys, deletes, publishes, changes permissions or cannot be undone, use `propose`, with nothing done yet: the owner sees the command with buttons, and Crew runs it after a yes. Then end your turn, the result comes by itself. Never do it another way, nor again after a no."
+
+/// Adds a heading and as many of `lines` as fit. Returns how many did not.
+priv fn add_lines(mut out: str, heading: str, lines: [str], room: u64) -> u64 {
+    if lines.len() == 0 { return 0 }
+    let left = lines.len()
+    let text = "\n$heading"
+    for line in lines {
+        if out.len() + text.len() + line.len() + 3 > room { break }
+        text.push("\n- $line")
+        left -= 1
+    }
+    if left < lines.len() { out.push(text) }
+    left
+}
+
+priv fn texts(own: Book, shared: Book, kind: Kind) -> Vec<str> {
+    let out = shared.of(kind).map { e => one_line(e.text) }
+    for e in own.of(kind) { out.push(one_line(e.text)) }
+    out
+}
+
+/// For the channel of `member`, or for BBOT without one.
+pub fn make_note(member: Option<Member>, shared: Book, today: i64) -> str {
+    let own = match member { .Some(m) => m.book.clone(), .None => Book {} }
+    // bbot itself tells the agent of a channel its name and what it is for.
+    let out = match member { .Some(m) => "You are ${m.name}, of the owner's crew. This channel is yours. Keep with `remember`, unasked, what will matter later.\n$ASKING", .None => "The owner has a crew of assistants, each in a channel of its own: `recall` tells who they are.\n$ASKING" }
+    // Room to say that there is more.
+    let room = MAX_NOTE - 90
+    let hidden = add_lines(mut out, "Always ask first:", texts(own, shared, .Ask), room)
+    hidden += add_lines(mut out, "Needs no yes, unless a line above says so:", texts(own, shared, .Allow), room)
+    hidden += add_lines(mut out, "Rules:", texts(own, shared, .Rule), room)
+    if hidden > 0 { out.push("\n${plural(hidden, "more rule")} did not fit: read them with `recall` before you act.") }
+    let facts: Vec<str> = []
+    let known = own.of(.Fact)
+    for e in shared.of(.Fact) { known.push(e.clone()) }
+    known.reverse()
+    // What others wrote is never put where instructions are.
+    for e in known { if e.day < today && e.source.is_empty() { facts.push(one_line(e.text)) } }
+    let _ = add_lines(mut out, "Known (`recall` finds the rest):", facts, MAX_NOTE)
+    out
+}

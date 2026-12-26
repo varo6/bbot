@@ -1,0 +1,73 @@
+/// What happens by itself: every tick, and when a turn that Crew asked for is over.
+namespace crew
+
+/// How old the list of channels may get. The owner can rename and delete them at any time.
+priv const LOOK_EVERY: i64 = 60
+/// bbot takes 16 things to say at once, and 65,536 bytes.
+priv const MAX_REPORTS: u64 = 8
+priv const MAX_REPORTED: u64 = 48_000
+
+priv fn say_news(news: News, members: [Member]) -> sdk.Say {
+    match news {
+        .Ready { id } => {
+            for m in members { if m.id == id { return sdk.Say { channel: .Some(m.channel), text: "👋 I am ${m.bold()}, and this is where I work for you. Write to me here in your own words.\n\nBefore I send, buy, delete or publish anything, I ask you with buttons." } } }
+            sdk.Say {}
+        }
+        .Missed { name } => sdk.Say { text: "⚠️ **${plain(name)}** has no channel and does not work for you yet: the channel was not made. Tell me again that you want ${plain(name)}." }
+        .Left { name } => sdk.Say { text: "👋 The channel of **${plain(name)}** is gone, so ${plain(name)} does not work for you any more. What they know is kept: tell me if you want them back, or if I should delete it for good." }
+    }
+}
+
+pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
+    let before = read_desk(ctx)?
+    let is_waiting = before.members.any({ m => m.is_here() && m.hiring is .Some(_) })
+    let has_crew = !before.shared.entries.is_empty() || before.members.any({ m => m.is_here() })
+    let seen: Option<Places> = .None
+    if is_waiting || (has_crew && (before.places.at > before.now || before.now.saturating_sub(before.places.at) >= LOOK_EVERY)) { seen = (try look_at_channels(ctx)).ok() }
+    let starts: Vec<str> = []
+    let says: Vec<sdk.Say> = []
+    change_desk(ctx) { mut desk =>
+        if seen is .Some(places) {
+            desk.places = places.clone()
+            let now = desk.now
+            for news in settle(mut desk.members, places, now, { turn => !((try std.sys.Fs.exists(turn)).ok() ?? true) }) { says.push(say_news(news, desk.members)) }
+        }
+        let now = desk.now
+        let reported: u64 = 0
+        let reports: u64 = 0
+        for c in mut desk.cards {
+            let id = c.offer.id()
+            // Only of these does it matter, and it is a file for each.
+            let is_alive = c.state is .Allowed | .Running && is_running(ctx, id)?
+            let was_running = c.state is .Running
+            if c.look(now, is_alive) { starts.push(id.clone()) }
+            // The agent may not get to it, and this the owner has to know.
+            if was_running && c.state is .Unknown { says.push(sdk.Say { channel: turn_about(c).channel, text: c.epitaph() }) }
+            if c.is_open() || c.told || reports >= MAX_REPORTS || reported > MAX_REPORTED { continue }
+            if c.tell(now) {
+                reports += 1
+                let turn = turn_about(c)
+                reported += turn.ask.len()
+                says.push(turn)
+            }
+        }
+    }?
+    for id in starts { start_work(ctx, id)? }
+    // Whatever is more than bbot takes is news of many members at once.
+    if says.len() > 16 { says = says.slice(0, 16) }
+    sdk.Reply.say(says)
+}
+
+/// The member has heard what came of a card, or could not.
+pub fn hear(ctx: sdk.Context, id: str, error: str) -> sdk.Reply needs { Host } fails { Wrong } {
+    let says: Vec<sdk.Say> = []
+    change_desk(ctx) { mut desk =>
+        for c in mut desk.cards {
+            if c.offer.id() != id { continue }
+            c.hear(error)
+            // Nobody else tells the owner then.
+            if c.told && !error.is_empty() && !(c.state is .Denied) { says.push(sdk.Say { text: c.epitaph() }) }
+        }
+    }?
+    sdk.Reply.say(says)
+}
