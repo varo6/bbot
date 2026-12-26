@@ -495,7 +495,10 @@ class Small:
             self.daemon.wait()
 
     def topic(self, name):
-        return until(f"there is a topic {name}", lambda: self.world.named(name))[-1]
+        """Its id, once bbot has it too: Telegram has a topic a moment before bbot hears of it."""
+        desk = self.home / "channels.json"
+        known = lambda: [t for t in self.world.named(name) if desk.exists() and any(c.get("thread") == t for c in json.loads(desk.read_text())["channels"])]
+        return until(f"there is a topic {name}", known)[-1]
 
     def tool(self, plugin, topic, called, expected, **fields):
         """An agent in that topic calls a tool."""
@@ -525,6 +528,12 @@ class Small:
         self.stop()
         if failed:
             print("--- log\n" + (self.home / "bbot.log").read_text())
+        # What a plugin had begun may still write for a moment.
+        for _ in range(50):
+            shutil.rmtree(self.root, ignore_errors=True)
+            if not self.root.exists():
+                return
+            time.sleep(0.1)
         shutil.rmtree(self.root)
 
 
@@ -825,7 +834,7 @@ def check_crew(built, version, crew):
         until("Nora hears of it", heard("The owner said no"))
 
         # One takes longer than a press may, over the death of bbot. The other dies with it.
-        long = propose("Send July", "echo begun >> long; sleep 8; echo ended >> long")
+        long = propose("Send July", "echo begun >> long; sleep 20; echo ended >> long")
         dead = propose("Send August", "echo begun >> dead; sleep 30; echo ended >> dead")
         press(long, "Allow")
         press(dead, "Allow")
