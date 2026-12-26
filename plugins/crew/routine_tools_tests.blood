@@ -394,3 +394,36 @@ test "a team channel cannot touch routines of members outside the team, and can 
         }
     }
 }
+
+test "a routine of a let-go member cannot be tested, resumed, signaled or re-asked in BBOT" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, nora, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            hire_nora(bbot, home)?
+            assert call(nora, "routine", r#"{"do":"set","name":"Invoices","text":"Check","when":"signal"}"#).error == ""
+            let id = only_routine(nora)?.id
+            assert call(nora, "signal", r#"{"routine":"Invoices"}"#).error == ""
+            assert asks(nora).len() == 1
+            // Let Nora go while her routine run is still open and past ASK_RUN_AGAIN.
+            change_desk(bbot) { mut desk => desk.release(0) }?
+            change_plan(bbot) { mut plan =>
+                if plan.routines[0].run is .Some(run) {
+                    plan.routines[0].run = .Some(Run { asked: 1, ..run })
+                }
+            }?
+            let says = tick_all(bbot).say
+            // Must NOT re-ask Nora's routine in BBOT (channel .None).
+            assert !says.any({ s => !s.ask.is_empty() }) && only_routine(bbot)?.run is .None
+            assert call(bbot, "routine", r#"{"do":"test","name":"Invoices"}"#).error.contains("does not work")
+            assert call(bbot, "routine", r#"{"do":"resume","name":"Invoices"}"#).error.contains("does not work")
+            assert call(bbot, "signal", r#"{"routine":"Invoices"}"#).error.contains("does not work")
+            assert (try run_button(bbot, "rtest:$id")).is_err()
+            assert (try run_button(bbot, "ron:$id")).is_err()
+            assert (try run_button(bbot, "ragain:$id")).is_err()
+            assert only_routine(bbot)?.waiting is .None && only_routine(bbot)?.standing is .Paused
+        }
+    }
+}

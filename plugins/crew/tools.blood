@@ -181,6 +181,8 @@ pub fn Desk.release(mut d: Desk, at: u64) {
     let channel = d.members[at].channel
     d.members[at].leave(now)
     for c in mut d.cards { if c.offer.owner == id || (channel != 0 && c.offer.channel == channel) { c.cancel(now) } }
+    for t in mut d.office.teams { t.members.retain { m => m != id } }
+    d.office.teams.retain { t => !t.members.is_empty() }
 }
 
 // --- Memory ---

@@ -385,6 +385,36 @@ test "a channel whose job waits on a card does not start another errand or routi
     }
 }
 
+test "letting go of all members clears empty teams, deleting a team channel cancels its cards, and duplicate team members are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let _ = with_two(s)?
+            assert call(s.ctx, "team", r#"{"name":"Solo","goal":"One","members":"Nora, Nora"}"#).error.contains("at least two")
+            assert call(s.ctx, "team", r#"{"name":"Shop","goal":"Sell","members":"Nora, Ada"}"#).error == ""
+            list(s.home, "$TWO$SHOP")?
+            assert tick(s.ctx)?.say.len() == 1
+            let shop = at(s, 6, "Shop")
+            // A waiting card in Shop is cancelled when Shop's channel is deleted.
+            assert call(shop, "propose", SEND.replace("\"folder\"", "\"member\":\"Nora\",\"folder\"")).say.len() == 1
+            list(s.home, TWO)?
+            change_desk(s.ctx) { mut desk => desk.places.at = 0 }?
+            assert tick(s.ctx)?.say.any({ x => x.text.contains("Shop") && x.text.contains("gone") })
+            assert read_desk(s.ctx)?.cards.is_empty()
+            // Re-create Shop, then let both members go: empty team and its note are removed at once.
+            assert call(s.ctx, "team", r#"{"name":"Shop","goal":"Sell","members":"Nora, Ada"}"#).error == ""
+            list(s.home, "$TWO$SHOP")?
+            assert tick(s.ctx)?.say.len() == 1
+            assert call(s.ctx, "let_go", r#"{"name":"Nora"}"#).error == ""
+            assert call(s.ctx, "let_go", r#"{"name":"Ada"}"#).error == ""
+            assert read_desk(s.ctx)?.office.teams.is_empty()
+            assert !((try std.sys.Fs.exists("${s.ctx.data_dir}/notes/6.md")).ok() ?? true)
+        }
+    }
+}
+
 test "a routine and handed-over work take turns in a channel" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("crew-")?

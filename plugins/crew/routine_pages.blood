@@ -60,17 +60,21 @@ priv fn read_short_clock(text: str) -> Option<i64> {
 }
 
 /// Does something to one routine and shows it.
-priv fn with_routine(ctx: sdk.Context, id: str, change: |mut Routine, i64| -> ()) -> sdk.Reply needs { Host } fails { Wrong } {
+priv fn with_routine(ctx: sdk.Context, id: str, change: |mut Routine, i64, Desk| -> () fails E) -> sdk.Reply needs { Host } fails { Wrong, E } {
     let desk = read_desk(ctx)?
     let zone = find_zone(ctx)?
     change_plan(ctx) { mut plan =>
         let now = plan.now
         let at = plan.routines.find_index({ r => r.id == id }) ?? return Page { text: "That routine is gone.", buttons: [[sdk.Button { text: "« Routines", data: "rl:$EVERYBODY" }]] }.say(true)
         let r = plan.routines[at].clone()
-        change(mut r, now)
+        change(mut r, now, desk)?
         plan.routines[at] = r.clone()
         sdk.Reply.say([sdk.Say { replace: true, ..r.card(desk.who(r.owner), zone, now) }])
     }?
+}
+
+priv fn require_active_owner(desk: Desk, owner: str) fails { Wrong } {
+    if desk.channel_of(owner) == 0 { fail wrong("${desk.who(owner)} does not work for you any more. Hire them again first") }
 }
 
 /// A button of a routine or a check-in. `more` is what comes after the id.
@@ -80,15 +84,24 @@ pub fn press_routine(ctx: sdk.Context, word: str, id: str, more: str) -> sdk.Rep
             let from = (small_number(more, 4) ?? 0).to_u64()
             list_page(read_plan(ctx)?, read_desk(ctx)?, find_zone(ctx)?, id, from).say(true)
         }
-        "rt" => with_routine(ctx, id) { mut _r, _now => {} }?
+        "rt" => with_routine(ctx, id) { mut _r, _now, _desk => {} }?
         // Pressed twice before it begins, it is still one.
-        "rtest" => with_routine(ctx, id) { mut r, _now => if !(r.waiting is .Some(w) && w.is_test) { r.want(Cause { is_test: true }) } }?
-        "ragain" => with_routine(ctx, id) { mut r, _now => if !(r.waiting is .Some(w) && w.is_test) { r.redo() } }?
-        "rpause" => with_routine(ctx, id) { mut r, now => if r.standing is .On { r.set_standing(.Paused, "", now) } }?
-        "ron" => with_routine(ctx, id) { mut r, now => if r.standing is .Paused | .Suggested { r.resume(now) } }?
+        "rtest" => with_routine(ctx, id) { mut r, _now, desk =>
+            require_active_owner(desk, r.owner)?
+            if !(r.waiting is .Some(w) && w.is_test) { r.want(Cause { is_test: true }) }
+        }?
+        "ragain" => with_routine(ctx, id) { mut r, _now, desk =>
+            require_active_owner(desk, r.owner)?
+            if !(r.waiting is .Some(w) && w.is_test) { r.redo() }
+        }?
+        "rpause" => with_routine(ctx, id) { mut r, now, _desk => if r.standing is .On { r.set_standing(.Paused, "", now) } }?
+        "ron" => with_routine(ctx, id) { mut r, now, desk =>
+            require_active_owner(desk, r.owner)?
+            if r.standing is .Paused | .Suggested { r.resume(now) }
+        }?
         "rdel" => {
             let plan = read_plan(ctx)?
-            let at = plan.routines.find_index({ r => r.id == id }) ?? return with_routine(ctx, id) { mut _r, _now => {} }?
+            let at = plan.routines.find_index({ r => r.id == id }) ?? return with_routine(ctx, id) { mut _r, _now, _desk => {} }?
             Page { text: "Delete the routine ${plan.routines[at].bold()}, with its last runs?", buttons: [[sdk.Button { text: "Delete", data: "rgone:$id" }, sdk.Button { text: "Keep", data: "rt:$id" }]] }.say(true)
         }
         "rgone" | "rno" => {
@@ -103,7 +116,7 @@ pub fn press_routine(ctx: sdk.Context, word: str, id: str, more: str) -> sdk.Rep
                 }
                 if !name.is_empty() { plan.routines.retain { r => r.id != id } }
             }?
-            if word == "rno" { return if name.is_empty() { with_routine(ctx, id) { mut _r, _now => {} }? } else { Page { text: "🚫 $name is not added." }.say(true) } }
+            if word == "rno" { return if name.is_empty() { with_routine(ctx, id) { mut _r, _now, _desk => {} }? } else { Page { text: "🚫 $name is not added." }.say(true) } }
             list_page(read_plan(ctx)?, read_desk(ctx)?, find_zone(ctx)?, owner, 0).say(true)
         }
         "cp" => checks_page(read_plan(ctx)?).say(true)
@@ -126,16 +139,19 @@ pub fn press_routine(ctx: sdk.Context, word: str, id: str, more: str) -> sdk.Rep
             plan.initiative.checks = []
             sdk.Reply.say([sdk.Say { replace: true, ..plan.pause_all() }])
         }?
-        "hback" => change_plan(ctx) { mut plan =>
-            let now = plan.now
-            let count: u64 = 0
-            for r in mut plan.routines {
-                if !(r.standing is .Paused) || r.why != SILENT_WHY { continue }
-                r.resume(now)
-                count += 1
-            }
-            Page { text: "▶️ ${plural(count, "routine")} ${if count == 1 { "goes" } else { "go" }} on. What came meanwhile does not count.", buttons: [[sdk.Button { text: "🔁 Routines", data: "rl:$EVERYBODY" }]] }.say(true)
-        }?
+        "hback" => {
+            let desk = read_desk(ctx)?
+            change_plan(ctx) { mut plan =>
+                let now = plan.now
+                let count: u64 = 0
+                for r in mut plan.routines {
+                    if !(r.standing is .Paused) || r.why != SILENT_WHY || desk.channel_of(r.owner) == 0 { continue }
+                    r.resume(now)
+                    count += 1
+                }
+                Page { text: "▶️ ${plural(count, "routine")} ${if count == 1 { "goes" } else { "go" }} on. What came meanwhile does not count.", buttons: [[sdk.Button { text: "🔁 Routines", data: "rl:$EVERYBODY" }]] }.say(true)
+            }?
+        }
         _ => fail wrong("This button is from another version of Crew. `/crew` shows what waits for you")
     }
 }

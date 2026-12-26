@@ -36,7 +36,7 @@ priv fn Reach.push(mut room: Reach, move say: sdk.Say) -> bool { push_say(mut ro
 /// The most that a run is told: the task, the news with its marks, and the rest.
 priv const MOST_OF_RUN: u64 = 16_000
 
-priv fn Desk.channel_of(d: Desk, member: str) -> u64 {
+pub fn Desk.channel_of(d: Desk, member: str) -> u64 {
     for m in d.members { if m.id == member && m.is_here() { return m.channel } }
     0
 }
@@ -115,8 +115,18 @@ priv fn Plan.mind_runs(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room:
         match probe.recheck(is_turn_open(root, run.ref), p.now) {
             .Fine => r = probe
             .Ask => {
-                let next_run = probe.run.clone() ?? run
-                if room.push(sdk.Say { channel, ask: probe.prompt(next_run, zone), ref: run.ref.clone(), quiet: true }) { r = probe }
+                if channel is .None {
+                    close_turn(root, run.ref)
+                    let _ = probe.hear(run.ref, "", "restarted", p.now)
+                    if probe.last is .Some(ended) && probe.report(ended, "", "") is .Some(say) {
+                        if room.push(say) { r = probe }
+                    } else {
+                        r = probe
+                    }
+                } else {
+                    let next_run = probe.run.clone() ?? run
+                    if room.push(sdk.Say { channel, ask: probe.prompt(next_run, zone), ref: run.ref.clone(), quiet: true }) { r = probe }
+                }
             }
             .Lost => {
                 if probe.last is .Some(ended) && probe.report(ended, "", "") is .Some(say) {

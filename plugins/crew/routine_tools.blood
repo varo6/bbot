@@ -88,6 +88,7 @@ pub fn run_routine_tool(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs {
         let at = plan.only(desk, name, owner, here(ctx))?
         match word {
             "test" => {
+                if desk.channel_of(plan.routines[at].owner) == 0 { fail wrong("nothing was done: ${desk.who(plan.routines[at].owner)} does not work for the owner any more") }
                 plan.routines[at].want(Cause { is_test: true })
                 said = "It runs within half a minute, or after the turn that goes on in its channel, and the owner sees there what comes of it: ${plan.routines[at].told(desk, zone, now)}"
             }
@@ -96,6 +97,7 @@ pub fn run_routine_tool(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs {
                 said = "Paused${if plan.routines[at].run is .Some(_) { ". The run that goes on is not stopped: the owner can do that with /stop in its channel" } else { "" }}: ${plan.routines[at].told(desk, zone, now)}"
             }
             "resume" => {
+                if desk.channel_of(plan.routines[at].owner) == 0 { fail wrong("nothing was done: ${desk.who(plan.routines[at].owner)} does not work for the owner any more") }
                 plan.routines[at].resume(now)
                 said = "It goes on. What came while it was paused does not count. ${plan.routines[at].told(desk, zone, now)}"
             }
@@ -245,6 +247,7 @@ pub fn signal(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } fa
     change_plan(ctx) { mut plan =>
         let at = plan.only(desk, name, owner, here(ctx))?
         let r = plan.routines[at].clone()
+        if desk.channel_of(r.owner) == 0 { fail wrong("nothing was done: ${desk.who(r.owner)} does not work for the owner any more") }
         if !r.triggers.any({ t => t.start is .Signal }) { fail wrong("nothing was done: ${one_line(r.name)} does not start on a signal. The owner can have a line with signal added to its `when`") }
         if !(r.standing is .On) { fail wrong("nothing was done: ${one_line(r.name)} is not on") }
         r.want(Cause { news: [if text.is_empty() { "A signal came from the terminal." } else { text.clone() }] })
