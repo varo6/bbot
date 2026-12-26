@@ -5,7 +5,7 @@ namespace crew
 /// Runs that go on at the same time. bbot works on two of them, and the others wait in their channels.
 priv const MAX_ACTIVE: u64 = 8
 /// Runs that begin at one tick: what they are told has to fit into one reply.
-priv const MAX_BEGIN: u64 = 2
+priv const MAX_BEGIN: u64 = 3
 pub const RUNS_IN_HOUR: u64 = 60
 pub const RUNS_OF_ONE_IN_HOUR: u64 = 12
 /// How long a routine that is over, or that nobody said yes to, is kept.
@@ -232,6 +232,12 @@ pub fn hear_plan(ctx: sdk.Context, ref: str, text: str, error: str) -> sdk.Reply
         } else {
             for idea in mut plan.initiative.ideas {
                 if idea.id != id { continue }
+                if error == "busy" {
+                    // It never began, and the next tick asks for it again.
+                    open_turn(ctx.data_dir, ref)?
+                    idea.asked = 1
+                    continue
+                }
                 idea.asked = 0
                 // The rest the owner has seen in the chat.
                 if error == "restarted" { says.push(sdk.Say { text: "⚠️ This was cut off when bbot restarted, and I do not know how much of it was done: ${plain(idea.text)}" }) }

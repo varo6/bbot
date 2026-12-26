@@ -278,6 +278,7 @@ test "check-ins offer one thing once, and do it after a yes" {
             assert press(bbot, button(suggested.say[0], "ron:")).text.contains("next: ")
             // The other button of the same message comes too late.
             assert press(bbot, button(suggested.say[0], "rno:")).text.contains("Due invoices") && only_routine(bbot)?.standing is .On
+            assert hear_plan(bbot, "o-$id", "", "busy")?.say.is_empty() && asks(bbot).map({ s => s.ref.clone() }) == ["o-$id"]
             assert hear_plan(bbot, "o-$id", "Done.", "")?.say.is_empty() && call(bbot, "routine", wanted).error.contains("did not start this turn")
 
             begin_looking(bbot, 2)?

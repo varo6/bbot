@@ -5,8 +5,8 @@ priv fn check(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
     if std.sys.which("sh", .AllowScripts) is .None { fail wrong("the program sh is missing on this machine, and commands run with it") }
     // Without a folder of its own it is a trial of the program, and not of a place.
     if ctx.data_dir.is_empty() || !((try std.sys.Fs.exists(ctx.data_dir)).ok() ?? false) { return sdk.Reply.ok() }
-    // A zone that is none shows here, and not only when the first routine does not come.
-    let _ = find_zone(ctx)?
+    // Shows here, and not only when the first routine does not come.
+    if !(ctx.config_str("timezone") ?? "").is_empty() { let _ = find_zone(ctx)? }
     let damaged = change_desk(ctx) { mut desk => desk.damaged.clone() }?
     sdk.Reply.text(if damaged.is_empty() { "" } else { "These files cannot be read, and are left alone: ${std.text.join(damaged, ", ")}" })
 }

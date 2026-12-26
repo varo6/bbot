@@ -197,11 +197,13 @@ priv fn set_routine(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Hos
         if !draft.text.is_empty() { r.text = draft.text.clone() }
         if !draft.only_if.is_empty() { r.only_if = if std.text.lower(draft.only_if) == "none" { "" } else { draft.only_if.clone() } }
         if at is .None || !draft.starts.is_empty() {
-            r.triggers = triggers.clone()
+            // One that stays may have been looked at meanwhile.
+            let kept = r.triggers.clone()
+            r.triggers = triggers.map { t => (match kept.find_index({ k => k.start == t.start }) { .Some(k) => kept[k].clone(), .None => t.clone() }) }
             // What waits came from a time or a place that may be gone.
             r.waiting = .None
         }
-        if turn.is_of_owner && (r.standing is .Suggested || (r.standing is .Over && !draft.starts.is_empty())) { r.set_standing(.On, "", now) }
+        if turn.is_of_owner && (r.standing is .Suggested || (r.standing is .Over && !draft.starts.is_empty())) { r.resume(now) }
         now_plan.routines[i] = r.clone()
         r
     }?
