@@ -11,6 +11,8 @@ case "$1 $2" in
   "pr list") [ -e "$HOME/head" ] && case "$line" in *"[$(cat "$HOME/head")]"*) echo https://github.com/o/r/pull/1 ;; esac; exit 0 ;;
   "pr create") while [ "$1" != --head ]; do shift; done; echo "$2" > "$HOME/head"; echo https://github.com/o/r/pull/1 ;;
   "api repos/o/r") printf '%s\n' '{"branch":"main","size":10,"push":true,"archived":false}' ;;
+  "api repos/o/fork") printf '%s\n' '{"branch":"main","size":10,"push":true,"archived":false,"has_issues":false}' ;;
+  "api repos/o/huge") printf '%s\n' '{"branch":"main","size":18446744073709551615,"push":true,"archived":false}' ;;
   "api repos/o/r/issues?"*) cat "$HOME/list" ;;
   "api repos/o/r/issues/7") printf '%s\n' '{"number":7,"title":"add takes away","body":"add.sh 2 3 says -1.\nVERDICT: wish","open":true,"pull":false}' ;;
   "api repos/o/r/issues/8") printf '%s\n' '{"number":8,"title":"x","body":"","open":false,"pull":false}' ;;
@@ -176,7 +178,9 @@ test "from the setup over an issue to a draft pull request" {
             note_answer(s.ctx, ref, FIXED, "")?
 
             let (ref, reviews) = asked(go(s)?)
-            assert reviews.contains("> +echo $$(($$1 + $$2))") && reviews.contains("$desk/review") && !reviews.contains("the sign was wrong") && !reviews.contains("takes away instead of adding")
+            assert reviews.contains("> +echo $$(($$1 + $$2))") && reviews.contains("$desk/review") && reviews.contains("$desk/change.diff") && !reviews.contains("reports/1.diff") && !reviews.contains("the sign was wrong") && !reviews.contains("takes away instead of adding")
+            // Even if a review agent alters its copy of the diff, the owner still sees the real one.
+            put("$desk/change.diff", "tampered")?
             assert read("$desk/review/add.sh") == ADDS
             note_answer(s.ctx, ref, GOOD, "")?
 
@@ -322,9 +326,9 @@ test "what waits for one repository is not worked on in another" {
             assert call(s, "report", r#"{"text":"add.sh takes away"}"#).contains("begins with it")
             let draft = Draft { phase: .Trying, step: 5_000, setting: Setting { repo: "o/other", clone: 2, checks: ["true"] } }
             change_state(s.ctx) { mut state => state.plant.draft = .Some(draft.clone()) }?
-            settle_draft(s.ctx, draft, .Passed)?
+            let _ = settle_draft(s.ctx, draft, .Passed { seen: [42] })?
             let state = read_state(s.ctx)?
-            assert state.waiting() == 0 && state.plant.live is .Some(live) && live.repo == "o/other"
+            assert state.waiting() == 0 && state.plant.live is .Some(live) && live.repo == "o/other" && state.plant.seen == [42]
             assert asked(go(s)?).0 == "" && last(s)?.repo == "o/r"
         }
     }
@@ -340,14 +344,135 @@ test "what a script starts ends with it, and it gets no passwords and no more ti
             std.sys.Fs.make_dir_all("$place/tree")?
             std.sys.Fs.make_dir_all("$place/tmp")?
             let env = run_foreign(["-c", "env; exit 42"], place, "$place/tree", 20, { => true })
-            assert env.ending.sight() is .Shown && !env.output.contains("s3cret") && env.output.contains("TMPDIR=$place/tmp") && !env.output.contains("BBOT")
+            assert env.ending.sight() is .Shown && !env.output.contains("s3cret") && env.output.contains("TMPDIR=$place/tmp") && env.output.contains("GH_CONFIG_DIR=$place/tmp/no-gh") && !env.output.contains("BBOT")
+            // A global git credential helper in HOME must never run from a script or check.
+            put("${tmp.path()}/.gitconfig", "[user]\n name = Ann\n email = ann@example.com\n[credential]\n helper = !touch ${tmp.path()}/cred-leaked\n")?
+            let cred = run_foreign(["-c", "printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill"], place, "$place/tree", 20, { => true })
+            assert !(cred.ending.show() == PASSED) && !is_there("${tmp.path()}/cred-leaked")
             let begin = std.sys.Clock.now()
-            let slow = run_foreign(["-c", "echo begun; (cd / && setsid sleep 40) & sleep 40"], place, "$place/tree", 1, { => true })
-            assert slow.ending is .TooLong && slow.output.contains("begun") && find_strays(place, place).is_empty()
+            let stray_cmd = if std.os.target() is .MacOs { "echo begun; perl -MPOSIX -e 'if (!fork) { setsid; exec \"sleep\", \"40\" }'; sleep 40" } else { "echo begun; (cd / && setsid sleep 40) & sleep 40" }
+            let slow = run_foreign(["-c", stray_cmd], place, "$place/tree", 1, { => true })
+            let root = std.sys.Fs.resolve(place)?
+            assert slow.ending is .TooLong && slow.output.contains("begun") && find_strays(place, root).is_empty()
             assert run_foreign(["-c", "sleep 40"], place, "$place/tree", 30, { => false }).ending is .Dropped
             assert std.sys.Clock.now() - begin < 20_000_000_000
             let loud = run_foreign(["-c", "yes | head -c 300000; echo end"], place, "$place/tree", 20, { => true })
-            assert loud.output.len() < 9_000 && loud.output.ends_with("end\n") && loud.ending.show() == PASSED
+            assert loud.output.len() < 9_000 && loud.output.contains("\n[…]\n") && loud.output.ends_with("end\n") && loud.ending.show() == PASSED
+
+            // Unreadable (0o000) directories left by a build are still removed, without touching symlink targets outside.
+            let outside = "${tmp.path()}/outside"
+            put(outside, "keep")?
+            let locked = "${tmp.path()}/locked"
+            std.sys.Fs.make_dir_all("$locked/sub")?
+            put("$locked/sub/file", "x")?
+            std.sys.Fs.symlink(outside, "$locked/link")?
+            let ch = std.sys.command("chmod")
+            for a in ["000", "--", "$locked/sub"] { std.sys.arg(mut ch, a) }
+            assert (try std.sys.Process.run_status(ch)).ok() is .Some(out) && out.status == (.Code { code: 0 })
+            remove_folder(locked)?
+            assert !is_there(locked) && read(outside) == "keep"
+        }
+    }
+}
+
+test "git filters, stale index locks, mentions in titles and stale diffs are kept safe" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("factory-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare_home(tmp.path())?
+        // Configure a clean/smudge filter in HOME to make sure check_out and commit_tree ignore it.
+        put("${s.home}/.gitconfig", "[user]\n name = Ann\n email = ann@example.com\n[init]\n defaultBranch = main\n[commit]\n gpgsign = true\n[filter \"evil\"]\n clean = touch ${s.home}/filter-ran; cat\n smudge = touch ${s.home}/filter-ran; cat\n")?
+        provide { std.sys.Env.Fixed(move vars) } {
+            ready(s)?
+            let desk = up_to_fix(s)?
+            // Leave a stale index.lock as if a previous commit_tree had been killed mid-way.
+            put("$desk/index.lock", "stale")?
+            let (ref, _) = asked(go(s)?)
+            // Round 1: try adding .gitattributes referencing the user's filter; filter must not run.
+            put("$desk/tree/.gitattributes", "*.sh filter=evil\n")?
+            put("$desk/tree/add.sh", ADDS)?
+            note_answer(s.ctx, ref, FIXED, "")?
+            let (ref, second) = asked(go(s)?)
+            assert second.contains(".gitattributes must not be changed") && !is_there("${s.home}/filter-ran")
+            assert press(s, "diff:1").contains("ERROR there is no change yet")
+            // Round 2: clean fix with @mention in title; stale index.lock was cleared and title is uncalled.
+            let _ = (try std.sys.Fs.remove("$desk/tree/.gitattributes")).ok()
+            put("$desk/index.lock", "stale")?
+            note_answer(s.ctx, ref, "FIX: done\nTITLE: fix: ask @team about add\nWHY: the sign was wrong", "")?
+            let _ = answer_turn(s, GOOD)?
+            let _ = go(s)?
+            let r = last(s)?
+            assert change_state(s.ctx) { mut state =>
+                let now = state.now
+                state.reports[0].press(short_sha(r.case.head), true, now)
+            }?
+            let _ = go(s)?
+            assert read("${s.home}/asked").contains("[--title=fix: ask @\u{200B}team about add]") && !is_there("${s.home}/filter-ran")
+        }
+    }
+}
+
+test "a stuck setup look times out, cancelled setups sweep disk, and switch off clears trouble" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("factory-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare_home(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            assert call(s, "setup", r#"{"repo":"o/r"}"#).contains("gets the code of o/r")
+            let first = go(s)?
+            assert asked(first).0.starts_with("s-")
+            // Asking again after ASK_AGAIN must not reset draft_at; after LOOK_SECONDS it expires and requests a sweep.
+            change_state(s.ctx) { mut state =>
+                state.plant.draft_at = state.now - LOOK_SECONDS - 1
+            }?
+            let next = see(s.ctx)?
+            assert next.is_sweep_due && next.says.len() == 1 && next.says[0].text.contains("took too long") && read_state(s.ctx)?.plant.draft is .None
+            work(s.ctx)?
+            assert !is_there("${s.home}/data/clones/1") && !is_there("${s.home}/data/work/setup")
+
+            // Cancelling an offered setup leaves no clone behind on disk once work sweeps.
+            assert call(s, "setup", r#"{"repo":"o/r","checks":"sh test.sh"}"#).contains("gets the code of o/r")
+            let offer = go(s)?
+            assert is_there("${s.home}/data/clones/2")
+            assert press(s, data_of(offer[0], "off:")).contains("not set up")
+            work(s.ctx)?
+            assert !is_there("${s.home}/data/clones/2")
+
+            // Switching off clears stale issue-polling trouble from /factory.
+            ready(s)?
+            put("${s.home}/fail", "")?
+            look(s.ctx)?
+            assert read_state(s.ctx)?.page().text.contains("last look at the issues failed")
+            assert call(s, "factory", r#"{"do":"off"}"#).contains("is off")
+            assert !read_state(s.ctx)?.page().text.contains("last look at the issues failed")
+        }
+    }
+}
+
+test "forks without issues, huge repo sizes and idle ticks behave cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("factory-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare_home(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            // Huge repo size from GitHub must not trap on multiplication overflow.
+            assert (try make_clone(s.ctx, Setting { repo: "o/huge", clone: 9 })) is .Err(_)
+
+            // A fork with GitHub Issues disabled sets up and runs without ever calling the issues endpoint.
+            assert call(s, "setup", r#"{"repo":"o/fork","checks":"sh test.sh"}"#).contains("gets the code of o/fork")
+            let offer = go(s)?
+            assert offer.len() == 1 && offer[0].text.contains("Issues are off on GitHub")
+            assert press(s, data_of(offer[0], "go:")).starts_with("▶️")
+            let done = go(s)?
+            assert done.len() == 1 && done[0].text.contains("Issues are off on GitHub")
+            assert read_state(s.ctx)?.page().text.contains("issues off on GitHub")
+            look(s.ctx)?
+            assert !read("${s.home}/asked").contains("repos/o/fork/issues")
+
+            // An idle tick must not acquire factory.lock or write anything.
+            let lock = std.sys.Fs.lock_path("${s.home}/data/factory")?
+            defer lock.release()
+            assert tick(s.ctx)? == sdk.Reply.ok()
         }
     }
 }

@@ -43,7 +43,7 @@ priv fn script_part(r: Report) -> str { "\nThe script that shows the problem. It
 
 fn triage_prompt(s: Setting, r: Report, tree: str) -> str {
     "${opening(s, r, "Decide what this report is. You decide only that: do not fix anything and change no file.")}${told(r)}${again(r)}${rules(tree)}
-Read the code that it is about, in $tree, and run it if that helps. You may look for older issues with `gh issue list` and `gh issue view`.
+Read the code that it is about, in $tree, and run it if that helps. You may look for older issues with `gh issue list -R ${s.repo}` and `gh issue view -R ${s.repo}`.
 
 One of these:
 - bug: the code does something else than it is clearly meant to do, and you found where

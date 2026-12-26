@@ -6,13 +6,23 @@
 namespace factory
 
 /// Nothing of a repository or of the owner's settings may run on the way.
-priv const CALM: [str; 8] = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", "-c", "gc.auto=0"]
+priv const CALM: [str; 14] = [
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "commit.gpgSign=false",
+    "-c", "gc.auto=0",
+    "-c", "submodule.recurse=false",
+    "-c", "core.protectHFS=true",
+    "-c", "core.protectNTFS=true",
+]
+/// Keeps user and system git filters (such as LFS) and diff drivers out of untrusted trees.
+priv fn no_user_config() -> Vec<(str, str)> { [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")] }
 /// For the ones who use https. With ssh git does not ask.
 priv const SIGN_IN: [str; 4] = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
 /// In KB, as GitHub counts it.
 priv const MAX_CLONE: u64 = 2_097_152
 
-priv bundle Tools = { std.sys.Process, std.sys.Env, std.sys.Fs }
+priv bundle Tools = { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
 
 priv fn git(folder: str, args: [str], extra: Vec<(str, str)> = [], seconds: u64 = GIT_SECONDS) -> str needs { Tools } fails { Wrong } {
     let all: Vec<str> = CALM.to_vec()
@@ -41,21 +51,21 @@ priv fn is_sha(text: str) -> bool {
 
 priv fn read_sha(out: str) -> str fails { Wrong } { if is_sha(out.trim()) { out.trim().clone() } else { fail wrong("git did not answer with a commit") } }
 
-/// Makes the clone of a new setting, and says what its default branch is.
-fn make_clone(ctx: sdk.Context, s: Setting) -> str needs { Tools } fails { Wrong } {
+/// Makes the clone of a new setting, and says what its default branch is and whether issues are on.
+fn make_clone(ctx: sdk.Context, s: Setting) -> (str, bool) needs { Tools } fails { Wrong } {
     let root = ctx.data_dir
     let facts = read_facts(gh_api(root, "repos/${s.repo}", FACTS_FORM)?) ?? fail wrong("GitHub did not say what ${s.repo} is")
     if facts.archived { fail wrong("${s.repo} is archived, so nothing can be changed there") }
     if !facts.push { fail wrong("the account that gh is signed in with cannot push to ${s.repo}") }
-    if facts.size > MAX_CLONE { fail wrong("${s.repo} has ${show_size(facts.size * 1_024)}, and ${show_size(MAX_CLONE * 1_024)} is the most") }
+    if facts.size > MAX_CLONE { fail wrong("${s.repo} has ${show_size(std.u64.saturating_mul(facts.size, 1_024))}, and ${show_size(MAX_CLONE * 1_024)} is the most") }
     if !is_branch(facts.branch) { fail wrong("the default branch of ${s.repo} has a name that I cannot work with") }
     let path = clone_path(ctx, s)
     remove_folder(path)?
     std.sys.Fs.make_dir_all("$root/clones") catch { e => fail trouble("$root/clones", e) }
-    let _ = gh(root, ["repo", "clone", s.repo.clone(), path.clone(), "--", "--no-checkout", "--quiet"], GIT_SECONDS)?
+    let _ = gh(root, ["repo", "clone", s.repo.clone(), path.clone(), "--", "--no-checkout", "--quiet", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"], GIT_SECONDS)?
     // It fails here, and not at the first fix, if git does not know who the owner is.
     let _ = git(path, ["var", "GIT_AUTHOR_IDENT"]) catch { _ => fail wrong("git does not know your name yet. Set it with: git config --global user.name and user.email") }
-    facts.branch
+    (facts.branch, facts.has_issues)
 }
 
 /// The newest commit of the default branch.
@@ -69,9 +79,10 @@ fn fetch_base(ctx: sdk.Context, s: Setting) -> str needs { Tools } fails { Wrong
 /// A clean checkout of a commit in a new folder.
 fn check_out(clone: str, sha: str, tree: str) needs { Tools } fails { Wrong } {
     remove_folder(tree)?
-    let _ = git(clone, ["clone", "--quiet", "--shared", "--no-checkout", clone.clone(), tree.clone()])?
-    let _ = git(tree, ["checkout", "--quiet", "--detach", sha.clone()])?
-    let _ = git(tree, ["remote", "remove", "origin"])?
+    let clean = no_user_config()
+    let _ = git(clone, ["clone", "--quiet", "--shared", "--no-checkout", clone.clone(), tree.clone()], clean)?
+    let _ = git(tree, ["checkout", "--quiet", "--detach", sha.clone()], clean)?
+    let _ = git(tree, ["remote", "remove", "origin"], clean)?
 }
 
 /// The name under which the clone keeps the commit of a report.
@@ -80,14 +91,19 @@ priv fn keep_ref(id: u64) -> str { "refs/factory/$id" }
 /// What is different in `tree`, as a commit on `base`. The index is one of its own.
 fn commit_tree(clone: str, r: Report, tree: str, place: str) -> (str, Size, str) needs { Tools } fails { Wrong } {
     let index = "$place/index"
+    // A previous try killed mid-add can leave a stale lock behind.
+    for stale in [index.clone(), "$index.lock"] { let _ = (try std.sys.Fs.remove(stale)).ok() }
     let extra: Vec<(str, str)> = [("GIT_DIR", clone_git_dir(clone)?), ("GIT_WORK_TREE", tree.clone()), ("GIT_INDEX_FILE", index)]
-    let _ = git(tree, ["read-tree", r.base.clone()], extra)?
-    let _ = git(tree, ["add", "--all", "--", "."], extra)?
-    let written = read_sha(git(tree, ["write-tree"], extra)?)?
-    let raw = git(tree, ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", r.base.clone(), written.clone()], extra)?
-    let stat = git(tree, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", r.base.clone(), written.clone()], extra)?
-    let diff = git(tree, ["diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", r.base.clone(), written.clone()], extra)?
-    let size = measure(raw, stat, diff)?
+    let tree_env = extra.clone()
+    for pair in no_user_config() { tree_env.push(pair.clone()) }
+    let _ = git(tree, ["read-tree", r.base.clone()], tree_env)?
+    let _ = git(tree, ["add", "--all", "--", "."], tree_env)?
+    let written = read_sha(git(tree, ["write-tree"], tree_env)?)?
+    let raw = git(tree, ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", r.base.clone(), written.clone()], tree_env)?
+    let stat = git(tree, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", r.base.clone(), written.clone()], tree_env)?
+    let size = measure_files(raw, stat)?
+    let diff = git(tree, ["diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", r.base.clone(), written.clone()], tree_env)?
+    measure_diff(diff)?
     write_file("$place/message", "${uncalled("${r.fix_title}\n\n${r.fix_why}")}${if r.issue != 0 { "\n\nFixes #${r.issue}" } else { "" }}\n")?
     let head = read_sha(git(tree, ["commit-tree", written, "-p", r.base.clone(), "-F", "$place/message"], extra)?)?
     let _ = git(clone, ["update-ref", keep_ref(r.id), head.clone()])?
@@ -96,10 +112,10 @@ fn commit_tree(clone: str, r: Report, tree: str, place: str) -> (str, Size, str)
 
 priv fn clone_git_dir(clone: str) -> str needs { Tools } fails { Wrong } { git(clone, ["rev-parse", "--absolute-git-dir"])?.trim().clone() }
 
-/// Forgets the commit of a report. git removes what nobody names by itself, much later.
+/// Forgets the commit of a report without repacking the whole clone.
 fn drop_commit(clone: str, id: u64) needs { Tools } fails { Wrong } {
     let _ = git(clone, ["update-ref", "-d", keep_ref(id)])?
-    let _ = git(clone, ["gc", "--quiet", "--prune=now"])?
+    let _ = git(clone, ["prune", "--expire=now"])?
 }
 
 /// The first address in what gh printed.
@@ -123,8 +139,10 @@ fn open_pull(ctx: sdk.Context, s: Setting, r: Report) -> str needs { Tools } fai
     } else if std.text.split_whitespace(there).get_cloned(0) != .Some(head.clone()) {
         fail wrong("there is another branch $branch already")
     }
-    let body = "${ctx.data_dir}/work/${r.id}/pull.md"
+    let body_dir = "${ctx.data_dir}/work/${r.id}"
+    std.sys.Fs.make_dir_all(body_dir) catch { e => fail trouble(body_dir, e) }
+    let body = "$body_dir/pull.md"
     write_file(body, r.pull_body())?
-    let out = gh(clone, ["pr", "create", "--draft", "--repo", s.repo.clone(), "--base", s.branch.clone(), "--head", branch, "--title=${r.fix_title}", "--body-file", body])?
+    let out = gh(clone, ["pr", "create", "--draft", "--repo", s.repo.clone(), "--base", s.branch.clone(), "--head", branch, "--title=${uncalled(r.fix_title)}", "--body-file", body])?
     read_url(out) ?? fail wrong("gh did not say where the pull request is")
 }

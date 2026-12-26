@@ -143,7 +143,7 @@ pub fn read_found_checks(text: str) -> Option<Vec<str>> {
     for f in read_fields(text) {
         if f.name != "CHECK" { continue }
         let line = (f.value.split("\n").get_cloned(0) ?? "").trim().clone()
-        if line == "none" { is_none = true } else { lines.push(line) }
+        if std.text.lower(line.trim_matches(".")) == "none" { is_none = true } else { lines.push(line) }
     }
     if is_none { return if lines.is_empty() { .Some([]) } else { .None } }
     let checks = (try read_checks(lines)).ok() ?? return .None

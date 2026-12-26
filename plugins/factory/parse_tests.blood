@@ -25,7 +25,7 @@ test "the other answers" {
     assert read_review("REVIEW: good\nFINDINGS: I read all of it") == .Some(Review { good: true, findings: "I read all of it" })
     assert read_review("REVIEW: good") is .None && read_review("REVIEW: good, but\nFINDINGS: x") is .None && read_review("REVIEW: good\nREVIEW: bad\nFINDINGS: x") is .None
     assert read_found_checks("CHECK: npm ci\nCHECK: `npm test`") == .Some(["npm ci", "npm test"])
-    assert read_found_checks("CHECK: none") == .Some([]) && read_found_checks("CHECK: none\nCHECK: x") is .None && read_found_checks("nothing") is .None
+    assert read_found_checks("CHECK: none") == .Some([]) && read_found_checks("CHECK: None.") == .Some([]) && read_found_checks("CHECK: none\nCHECK: x") is .None && read_found_checks("nothing") is .None
 }
 
 test "arbitrary bytes are no answer, and nothing in this folder stops at them" {
@@ -55,6 +55,12 @@ test "arbitrary bytes are no answer, and nothing in this folder stops at them" {
     }
 }
 
+priv fn measure(raw: str, stat: str, diff: str) -> Size fails { Wrong } {
+    let size = measure_files(raw, stat)?
+    measure_diff(diff)?
+    size
+}
+
 priv fn raw(path: str, mode: str = "100644") -> str { ":100644 $mode aaaa bbbb M\0$path\0" }
 
 priv fn refusal(raw: str, stat: str = "1\t1\tx\0", diff: str = "+x") -> str { match try measure(raw, stat, diff) { .Ok(_) => "", .Err(why) => why.message.clone() } }
@@ -65,7 +71,7 @@ test "a change is small, is text and stays away from what runs by itself" {
     assert refusal("").contains("nothing") && refusal(raw("a.png"), "-\t-\ta.png\0").contains("not text")
     assert refusal(raw("a"), "300\t101\ta\0").contains("401 lines") && refusal(raw("a"), "1\t1\ta\0", "x".repeat(MAX_DIFF + 1)).contains("too long")
     assert refusal(raw("a", "120000")).contains("link") && refusal(raw("a", "160000")).contains("repository of its own")
-    for path in [".github/workflows/ci.yml", ".GitHub/x", "sub/.github/x", ".gitlab-ci.yml", "Jenkinsfile", ".env", "a/.env.local", "a/key.pem", ".gitattributes", ".gitmodules", ".claude/settings.json", ".husky/pre-commit", ".npmrc"] { assert refusal(raw(path)) != "" }
+    for path in [".github/workflows/ci.yml", ".GitHub/x", "sub/.github/x", ".gitlab-ci.yml", ".gitlab-ci.yaml", "Jenkinsfile", "sub/Jenkinsfile", ".env", "a/.env.local", "a/key.pem", ".gitattributes", ".gitmodules", ".lfsconfig", ".GIT/hooks/post-checkout", "sub/.git/config", ".claude/settings.json", "sub/.mcp.json", ".husky/pre-commit", ".githooks/pre-push", ".pre-commit-config.yaml", "lefthook.yml", ".envrc", ".devcontainer/devcontainer.json", ".gemini/settings.json", ".npmrc", ".pypirc"] { assert refusal(raw(path)) != "" }
     for path in ["github/x", "src/env.c", ".env.example", "docs/keys.md", ".gitignore"] { assert refusal(raw(path)) == "" }
     assert refusal(raw("a"), "1\t1\ta\0", "+k = ghp_abcdefghijklmnopqrstuvwxyz").contains("token") && refusal(raw("a"), "1\t1\ta\0", "-k = ghp_abcdefghijklmnopqrstuvwxyz") == ""
     let many = ""
@@ -85,12 +91,12 @@ test "issues are new once, and again when the label comes again" {
 }
 
 test "the longest prompt fits into what bbot takes from a plugin" {
-    let lines = "\n".repeat(60_000)
-    let run = Run { what: "x".repeat(300), end: PASSED, output: "\n".repeat(8_000) }
+    let lines = "a\n".repeat(30_000)
+    let run = Run { what: "x".repeat(300), end: PASSED, output: "b\n".repeat(4_000) }
     let r = Report { issue: 7, title: "x".repeat(300), text: lines.clone(), comments: lines.clone(), why: lines.clone(), script: lines.clone(), problem: lines.clone(), shown: [run.clone()], gone: [run.clone()], checks: [run.clone(), run.clone(), run.clone(), run.clone(), run.clone()] }
     let folder = "/f".repeat(200)
     let s = Setting { repo: "o/r", checks: ["x".repeat(1_500)] }
-    for prompt in [triage_prompt(s, r, folder), script_prompt(s, r, folder, folder), fix_prompt(s, r, folder), review_prompt(s, r, folder, lines, folder)] { assert prompt.len() < 61_000 }
+    for prompt in [triage_prompt(s, r, folder), script_prompt(s, r, folder, folder), fix_prompt(s, r, folder), review_prompt(s, r, folder, lines, folder)] { assert prompt.len() < 62_000 }
 }
 
 test "nobody is called by a pull request, and its script cannot end its block" {
@@ -100,15 +106,30 @@ test "nobody is called by a pull request, and its script cannot end its block" {
 }
 
 test "variables that look like a password stay away from scripts" {
-    for name in ["GH_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY", "npm_config_password", "SSH_AUTH_SOCK", "BBOT_TURN", "GIT_DIR", "X_PAT"] { assert !is_harmless(name) }
+    for name in ["GH_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "OPENAI_API_KEY", "DOCKER_AUTH_CONFIG", "npm_config_password", "SSH_AUTH_SOCK", "SSH_ASKPASS", "DBUS_SESSION_BUS_ADDRESS", "GPG_AGENT_INFO", "NETRC", "BBOT_TURN", "GIT_DIR", "X_PAT"] { assert !is_harmless(name) }
     for name in ["PATH", "HOME", "LANG", "GOPATH", "CARGO_HOME", "KEYBOARD"] { assert is_harmless(name) }
+    assert read_lsof("p12\nn/a/b\nn/a/b\np15\nn/other\n", "/a") == [12]
+    let mark = std.bytes.of_str("TMPDIR=/p/")
+    assert has_env_prefix(std.bytes.of_str("TMPDIR=/p/tmp\0A=1"), mark)
+    assert has_env_prefix(std.bytes.of_str("A=1\0TMPDIR=/p/tmp\0"), mark)
+    assert !has_env_prefix(std.bytes.of_str("OLD_TMPDIR=/p/tmp\0"), mark)
 }
 
 test "every message has buttons that bbot takes" {
-    let r = Report { id: 999_999, case: Case { stage: .Asking, head: "0123456789abcdef0123456789abcdef01234567" }, title: "x".repeat(400), why: "_".repeat(4_000), fix_why: "*".repeat(4_000), review: "`".repeat(8_000) }
+    let r = Report { id: 999_999, case: Case { stage: .Asking, head: "0123456789abcdef0123456789abcdef01234567" }, title: "x".repeat(400), why: "_".repeat(4_000), fix_why: "*".repeat(4_000), review: "`".repeat(8_000), reason: "_".repeat(1_000) }
+    let ended = Report { case: Case { stage: .Over, end: .NotGood, head: r.case.head.clone() }, ..r.clone() }
+    let opening = Report { case: Case { stage: .Opening, head: r.case.head.clone() }, ..r.clone() }
+    let big_draft = Draft {
+        step: 9_999_999
+        setting: Setting { repo: "${"_".repeat(100)}/${"_".repeat(100)}", label: "*".repeat(50), branch: "a".repeat(200), checks: ["x".repeat(300), "y".repeat(300), "z".repeat(300), "a".repeat(300), "b".repeat(280)] }
+        error: "${"`".repeat(100)}\u{202E}${"e".repeat(5_000)}"
+    }
     let state = State { plant: Plant { live: .Some(Setting { repo: "o/r" }), draft: .Some(Draft { phase: .Offered, step: 9_999_999 }) }, reports: [r.clone()] }
     let page = state.page()
-    for say in [r.card(), r.begin_say(), r.progress(0), Draft { step: 9_999_999, setting: Setting { checks: ["x".repeat(300), "y".repeat(300), "z".repeat(300), "a".repeat(300), "b".repeat(300)] }, error: "e".repeat(5_000) }.card(), sdk.Say { text: page.text, buttons: page.buttons }] {
+    let draft_card = big_draft.card()
+    assert draft_card.text.contains("x".repeat(300)) && !draft_card.text.contains("\u{202E}")
+    assert !opening.progress(0).buttons.any({ row => row.any({ b => b.data.starts_with("stop:") }) })
+    for say in [r.card(), r.begin_say(), r.progress(0), ended.end_say(), draft_card, sdk.Say { text: page.text, buttons: page.buttons }] {
         assert say.text.len() <= 2_900 && say.buttons.len() <= 8
         for row in say.buttons { for b in row { assert b.data.len() <= 24 && b.text.len() <= 40 } }
     }

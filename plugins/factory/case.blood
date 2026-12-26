@@ -124,8 +124,8 @@ priv fn Case.go(mut c: Case, stage: Stage) {
     c.step += 1
     c.tries = 0
     if !c.is_turn() { return }
+    if c.turns >= MAX_TURNS { return c.finish(.TooMany) }
     c.turns += 1
-    if c.turns > MAX_TURNS { c.finish(.TooMany) }
 }
 
 priv fn Case.drop_commit(mut c: Case) {

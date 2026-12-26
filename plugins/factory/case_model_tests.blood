@@ -229,6 +229,8 @@ impl verify.Model<World, Act> for CaseModel {
             "without_a_yes"
         } else if (c.end is .Opened) != (w.pulls == 1 && c.stage is .Over && !(c.end is .Failed)) {
             "wrong_end"
+        } else if c.scripts > MAX_SCRIPTS || c.rounds > MAX_ROUNDS || c.turns > MAX_TURNS || c.tries > MAX_TRIES {
+            "limit_exceeded"
         } else if w.robbed {
             "robbed"
         } else {
@@ -239,7 +241,7 @@ impl verify.Model<World, Act> for CaseModel {
 }
 
 priv fn World.hear(mut w: World, m: CaseModel, turn: Turn) {
-    if turn.is_review && turn.claim { w.good = true }
+    if w.case.stage is .Review && w.case.step == turn.step && turn.is_review && turn.claim { w.good = true }
     w.case.heard(turn.step)
     let step = if m.mistake is .AnyAnswer { w.case.step } else { turn.step }
     let event = event_of(w.case.stage, turn.claim, w.free)
