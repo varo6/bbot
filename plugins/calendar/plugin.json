@@ -1,7 +1,7 @@
 {
   "api": 1,
   "name": "calendar",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Reads your calendars and tells you before an event starts",
   "run": ["./calendar"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o calendar"],
@@ -54,6 +54,11 @@
     }
   ],
   "every": 60,
+  "channel": {
+    "name": "Calendar",
+    "icon": "📆",
+    "purpose": "Track your schedule, upcoming events, and free time."
+  },
   "config": [
     { "key": "timezone", "description": "Where the owner lives, such as Europe/Madrid (default: the server's)", "secret": false, "required": false }
   ]

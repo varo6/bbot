@@ -1,7 +1,7 @@
 {
   "api": 1,
   "name": "watch",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Watches this machine, its services and web addresses, and tells you when something goes wrong",
   "run": ["./watch"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o watch"],
@@ -46,5 +46,10 @@
     }
   ],
   "every": 60,
+  "channel": {
+    "name": "Server",
+    "icon": "💻",
+    "purpose": "Monitor this machine, its services, and watched websites."
+  },
   "config": []
 }

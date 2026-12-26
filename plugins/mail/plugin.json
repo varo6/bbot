@@ -1,7 +1,7 @@
 {
   "api": 1,
   "name": "mail",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Read, search and send email over IMAP and SMTP",
   "run": ["./mail"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o mail"],
@@ -95,6 +95,11 @@
     }
   ],
   "every": 120,
+  "channel": {
+    "name": "Mail",
+    "icon": "💬",
+    "purpose": "Handle your email: triage new messages, search threads, and draft or send replies when asked."
+  },
   "config": [
     { "key": "notify", "description": "Notify on new mail, in all accounts: on or off (default: on)", "secret": false, "required": false },
     { "key": "account", "description": "Name of the account that is set here. The tool add makes others, and their passwords are password.NAME (default: main)", "secret": false, "required": false },
