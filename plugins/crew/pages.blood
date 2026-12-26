@@ -216,8 +216,8 @@ priv fn press_card(ctx: sdk.Context, id: str, press: Press) -> sdk.Reply needs {
                 .Run { command } => if press is .Always && !command.rule.is_empty() {
                     // The command does not depend on it.
                     about_rule = match try desk.allow(owner, command.rule) {
-                        .Ok(_) => "🔁 From now on this needs no yes: “${plain(command.rule)}”. `/crew` shows the rules and deletes them.\n\n"
-                        .Err(why) => "⚠️ The rule was not saved: ${plain(why.message)}\n\n"
+                        .Ok(_) => "🔁 From now on this needs no yes: “${plain_clip(command.rule, 200)}”. `/crew` shows the rules and deletes them.\n\n"
+                        .Err(why) => "⚠️ The rule was not saved: ${plain_clip(why.message, 200)}\n\n"
                     }
                 }
                 deed => {
