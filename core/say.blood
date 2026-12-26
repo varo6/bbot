@@ -16,6 +16,7 @@ pub const MAX_REF: u64 = 64
 pub const MAX_SAID_IN_MINUTE: u64 = 30
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct SayButton { pub text: str, pub data: str }
 
 @derive(std.Json, Eq, Show)
@@ -154,7 +155,7 @@ priv const MAX_PRESSED: u64 = 64
 /// Once the plugin replaced the message, only what it has now counts: a press on what was there before
 /// may still be on its way.
 @derive(Eq, Show)
-priv struct Pressed { chat: i64, message: i64, busy: bool = true, left: Vec<str> = [] }
+priv struct Pressed { chat: i64, message: i64, busy: bool = true, replaced: bool = false, left: Vec<str> = [] }
 
 /// Keeps a second press from reaching a plugin that has not answered the first. It is not saved: a press
 /// that a killed bbot forgot can then be made again.
@@ -180,14 +181,22 @@ pub fn Presses.begin(mut p: Presses, chat: i64, message: i64, data: str) -> str 
 /// The plugin has answered. `left` is what its message can be pressed for now, if it was replaced, and
 /// if not it is as before.
 pub fn Presses.end(mut p: Presses, chat: i64, message: i64, left: Option<Vec<str>>) {
-    let now = left ?? {
-        p.list.retain { m => m.chat != chat || m.message != message }
-        return
-    }
-    for m in mut p.list {
-        if m.chat != chat || m.message != message { continue }
-        m.busy = false
-        m.left = now.clone()
+    match left {
+        .Some(now) => for m in mut p.list {
+            if m.chat != chat || m.message != message { continue }
+            m.busy = false
+            m.replaced = true
+            m.left = now.clone()
+        }
+        .None => {
+            for m in mut p.list {
+                if m.chat == chat && m.message == message && m.replaced {
+                    m.busy = false
+                    return
+                }
+            }
+            p.list.retain { m => m.chat != chat || m.message != message }
+        }
     }
 }
 
@@ -201,6 +210,11 @@ priv struct Talk { plugin: str, since: i64, said: u64 }
 pub struct Talks { priv list: Vec<Talk> = [] }
 
 pub fn Talks.new() -> Talks { Talks {} }
+
+/// Whether a plugin has already reached `limit` in the current minute.
+pub fn Talks.at_limit(t: Talks, plugin: str, now: i64, limit: u64) -> bool {
+    t.list.any { k => k.plugin == plugin && now >= k.since && now - k.since < 60 && k.said >= limit }
+}
 
 /// Counts one more message of a plugin, and returns how many it has this minute.
 pub fn Talks.count(mut t: Talks, plugin: str, now: i64) -> u64 {

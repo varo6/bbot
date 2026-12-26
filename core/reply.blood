@@ -10,6 +10,8 @@ pub struct Reply {
     priv partial: str = ""
     priv tool: str = ""
     priv failure: str = ""
+    /// Entries in `finished` before this index are notices from bbot, not the agent's answer.
+    priv answer_from: u64 = 0
     priv splitter: Splitter = Splitter { limit: REPLY_PART_LEN }
 }
 
@@ -69,11 +71,18 @@ pub fn Reply.text(r: Reply) -> str {
     std.text.join(all, "\n\n")
 }
 
+/// Marks what is in `finished` so far as notices rather than the agent's answer.
+pub fn Reply.skip_answer(mut r: Reply) { r.answer_from = r.finished.len() }
+
 /// The last thing that was said, which is the answer to who asked: what agents say before it is about
 /// their work.
 pub fn Reply.answer(r: Reply) -> Answer {
     if !r.failure.is_empty() { return Answer { error: "failed: ${clip(r.failure, 200)}" } }
-    let text = if r.partial.trim().is_empty() { r.finished.get_cloned(r.finished.len().saturating_sub(1)) ?? "" } else { r.partial.clone() }
+    let text = if !r.partial.trim().is_empty() {
+        r.partial.clone()
+    } else if r.finished.len() > r.answer_from {
+        r.finished.get_cloned(r.finished.len() - 1) ?? ""
+    } else { "" }
     Answer { text: text.trim() }
 }
 

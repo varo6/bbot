@@ -30,6 +30,7 @@ test "what cannot be done is refused with the reason, and nothing of it is done"
         (r#"[{"text":"a","buttons":[[{"text":"a","data":""}]]}]"#, "'data' of a button")
         (r#"[{"text":"a","buttons":[[{"text":"a","data":"1234567890123456789012345"}]]}]"#, "'data' of a button")
         (r#"[{"text":"a","buttons":[[{"text":" \u200b\u202e ","data":"a"}]]}]"#, "a button has no text")
+        (r#"[{"text":"a","buttons":[[{"text":"a","data":"b","url":"https://x"}]]}]"#, "url")
     ]
     for (json, why) in cases {
         let got = refusal(json)
@@ -87,6 +88,9 @@ test "a second press waits for the first, and one after the outcome says so" {
     p.end(1, 5, .None)
     assert p.begin(1, 5, "yes") == ""
     p.end(1, 5, .Some(["sure"]))
+    assert p.begin(1, 5, "yes") == "That was decided already." && p.begin(1, 5, "sure") == ""
+    // A second press that fails without replacing keeps the replacement buttons, not the old ones.
+    p.end(1, 5, .None)
     assert p.begin(1, 5, "yes") == "That was decided already." && p.begin(1, 5, "sure") == ""
     p.end(1, 5, .Some([]))
     assert p.begin(1, 5, "sure") == "That was decided already."
