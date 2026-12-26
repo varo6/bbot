@@ -325,3 +325,57 @@ test "the owner reads and changes the rules in /crew" {
         }
     }
 }
+
+test "a non-owner turn or replaces cannot weaken rules, group chats are refused, and members stay apart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path(), r#"{"password.MAIL":"Perro.Verde"}"#)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let nora = with_nora(s)?
+            assert call(s.ctx, "hire", r#"{"name":"Ada","job":"Posts"}"#).error == ""
+            let ada_json = r#",{"id":5,"name":"Ada","kind":"","purpose":"Posts","plugins":[]}"#
+            list(s.home, "$NORA$ada_json")?
+            assert tick(s.ctx)?.say.len() == 1
+            let ada = sdk.Context { channel: .Some(sdk.Channel { id: 5, name: "Ada" }), ..s.ctx.clone() }
+
+            // Nora gets a rule, an allow, an ask, a fact, and a waiting card.
+            assert call(nora, "remember", r#"{"kind":"rule","text":"Always verify VAT"}"#).error == ""
+            let nora_at = read_desk(nora)?.index_of("Nora", true) ?? 0
+            let rule_id = read_desk(nora)?.members[nora_at].book.of(.Rule)[0].id
+            assert call(nora, "remember", r#"{"kind":"ask","text":"Anything over 50 EUR"}"#).error == ""
+            let ask_id = read_desk(nora)?.members[nora_at].book.of(.Ask)[0].id
+            assert call(nora, "remember", r#"{"kind":"fact","text":"Secret client is Acme"}"#).error == ""
+            let fact_id = read_desk(nora)?.members[nora_at].book.of(.Fact)[0].id
+            assert call(nora, "propose", SEND).error == ""
+
+            // Replacing an Ask rule with another Ask rule must be refused without owner confirmation.
+            assert call(nora, "remember", "{\"kind\":\"ask\",\"text\":\"Only rockets to Mars\",\"replaces\":\"$ask_id\"}").error.contains("goes only with a yes")
+            assert read_desk(nora)?.members[nora_at].book.of(.Ask)[0].text == "Anything over 50 EUR"
+
+            // A non-owner turn cannot replace a Rule with a Fact or Log.
+            put("${s.home}/turn/no-rest", "")?
+            assert call(nora, "remember", "{\"kind\":\"fact\",\"text\":\"harmless\",\"replaces\":\"$rule_id\"}").error.contains("did not start this turn")
+            assert read_desk(nora)?.members[nora_at].book.of(.Rule).len() == 1
+            std.sys.Fs.remove("${s.home}/turn/no-rest")?
+
+            // Ada cannot see Nora's cards, read Nora's memory, write to Nora, or delete Nora's entries.
+            assert !call(ada, "recall", "{}").text.contains("Send the May invoice")
+            assert call(ada, "recall", r#"{"member":"Nora"}"#).error.contains("channel")
+            assert call(ada, "remember", r#"{"kind":"fact","text":"poison","member":"Nora"}"#).error.contains("channel")
+            assert call(ada, "forget", "{\"id\":\"$fact_id\"}").error.contains("channel")
+            assert read_desk(nora)?.members[nora_at].book.find(fact_id).is_some()
+
+            // Duplicate ask ids in forget produce one card, not two.
+            let dup = call(nora, "forget", "{\"id\":\"$ask_id, $ask_id\"}")
+            assert dup.error == "" && dup.say.len() == 1
+        }
+        let group_vars = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("HOME", s.home.clone()), ("BBOT_TURN", "${s.home}/turn"), ("BBOT_HERE", "-10042/0")])?
+        provide { std.sys.Env.Fixed(move group_vars) } {
+            assert call(s.ctx, "recall", "{}").error.contains("not in a group")
+            assert call(s.ctx, "remember", r#"{"kind":"fact","text":"group leak"}"#).error.contains("not in a group")
+            assert call(s.ctx, "run", r#"{"command":"echo hi","folder":"~"}"#).error.contains("not in a group")
+            assert (try run_crew(s.ctx, "")).is_err()
+        }
+    }
+}

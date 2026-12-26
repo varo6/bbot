@@ -92,6 +92,7 @@ priv fn Desk.page_of(d: Desk, id: str) -> Page {
 }
 
 pub fn run_crew(ctx: sdk.Context, text: str) -> sdk.Reply needs { Host } fails { Wrong } {
+    require_private()?
     let said = one_line(text)
     let parts = std.text.splitn(said, " ", 2)
     let word = std.text.lower(parts.get_cloned(0) ?? "")
