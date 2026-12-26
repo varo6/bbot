@@ -4,6 +4,10 @@ namespace app.update
 priv const MAX_METADATA_BYTES: u64 = 1_048_576
 priv const MAX_BINARY_BYTES: u64 = 134_217_728
 priv const VERIFY_TIMEOUT_NS: u64 = 15_000_000_000
+/// How long a file of a release may take to arrive. The minute that a request gets by default is for
+/// the answers of an API: a line too slow to bring the binary in it would fail every update in the
+/// same way. A download that stops still ends after half a minute without a byte.
+priv const DOWNLOAD_MS: u64 = 900_000
 priv const EXEC_MODE_0755: u32 = 493
 
 @derive(Eq, Show)
@@ -53,9 +57,13 @@ priv fn redirect_config() -> http.RedirectConfig {
     }
 }
 
-priv fn fetch_bytes(url: str, max_bytes: u64, accept: str) -> Vec<u8> needs { http.Client } fails { UpdateError } {
+priv fn fetch_bytes(url: str, max_bytes: u64, accept: str, timeout: http.ClientTimeout = http.ClientTimeout {}) -> Vec<u8>
+    needs { http.Client }
+    fails { UpdateError }
+{
     let req = http.ClientRequest.get(url)
         .with_max_response_bytes(max_bytes)
+        .with_timeout(timeout)
     let req = try { req.with_header("User-Agent", "bbot/${core.VERSION}")? } catch {
         _ => fail .Http { status: 0u16, detail: "invalid User-Agent header" }
     }
@@ -175,7 +183,7 @@ pub fn download(sums_url: str, url: str, name: str, max_bytes: u64) -> Download 
     let .Some(expected) = core.lookup_checksum(entries, name) else {
         fail .MissingAsset { name: name.clone() }
     }
-    let bytes = fetch_bytes(url, max_bytes, "")?
+    let bytes = fetch_bytes(url, max_bytes, "", http.ClientTimeout { total_ms: DOWNLOAD_MS })?
     let actual = core.sha256_hex(std.crypto.sha256(bytes.view_of()))
     if actual != expected {
         fail .ChecksumMismatch { expected, actual }

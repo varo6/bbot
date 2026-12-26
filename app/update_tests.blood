@@ -333,3 +333,19 @@ test "the previous binary can put itself back when the new one does not start" {
         assert run_version_cmd(installed)? == "bbot 0.1.0"
     }
 }
+
+test "a file of a release gets longer to arrive than an answer of the API" {
+    let (sums_url, url) = ("https://example.test/SHA256SUMS", "https://example.test/big")
+    let body = std.bytes.of_str("a big file")
+    let sums = "${core.sha256_hex(std.crypto.sha256(body.view_of()))}  big\n"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: sums_url.clone() }, 200, sums)
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: url.clone() }, 200, body.clone())
+        assert (try download(sums_url, url, "big", 1_024)) is .Ok(got) && got.bytes == body
+        let asked = http.ClientStubCtrl.requests()
+        assert asked.len() == 2
+        assert asked[0].timeout == http.ClientTimeout.default()
+        // A minute as a whole is not enough for the binary on a slow line; half a minute of silence still ends it.
+        assert asked[1].timeout == http.ClientTimeout { total_ms: 900_000, ..http.ClientTimeout.default() }
+    }
+}
