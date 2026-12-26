@@ -59,21 +59,32 @@ h2 {
   letter-spacing: -0.015em;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .eyes-blink {
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: eyes-blink 7s infinite;
-  }
+/* A word printed on a torn strip, as in social.png. */
+.strip {
+  position: relative;
+  z-index: 0;
+  display: inline-block;
+  padding: 0 0.32em;
+  line-height: 1.28;
+  font-family: var(--font-strip), var(--font-mono);
+  font-weight: 700;
+  text-transform: uppercase;
+  color: #0a0a0a;
 }
 
-@keyframes eyes-blink {
-  0%,
-  96%,
-  100% {
-    transform: none;
-  }
-  98% {
-    transform: scaleY(0.06);
-  }
+.strip::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: #dc1f3a;
+  filter: url(#torn);
+}
+
+/* WebP moves the flat background by a level or two. Fading the edges hides the seam. */
+.plugin-art {
+  mask:
+    linear-gradient(90deg, transparent, #000 5% 95%, transparent),
+    linear-gradient(transparent, #000 5% 95%, transparent);
+  mask-composite: intersect;
 }

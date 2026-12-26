@@ -139,7 +139,7 @@ bbot plugin list             # yours, and the ready ones
 bbot plugin install remind
 ```
 
-They come already built, in under 1 MB each, and work from the next message on, without a restart. When an update of bbot brings later versions, one button updates them. It leaves alone any plugin that you or the agent wrote or changed.
+They come already built, in under 2 MB each, and work from the next message on, without a restart. When an update of bbot brings later versions, one button updates them. It leaves alone any plugin that you or the agent wrote or changed.
 
 Ask for one that is not there:
 
