@@ -29,7 +29,7 @@ priv fn say_news(news: News, members: [Member]) -> sdk.Say {
 
 pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
     let before = read_desk(ctx)?
-    let is_waiting = before.members.any({ m => m.is_here() && m.hiring is .Some(_) })
+    let is_waiting = before.members.any({ m => m.is_here() && m.hiring is .Some(_) }) || before.office.teams.any({ t => t.hiring is .Some(_) })
     let has_crew = !before.shared.entries.is_empty() || before.members.any({ m => m.is_here() })
     let seen: Option<Places> = .None
     if is_waiting || (has_crew && (before.places.at > before.now || before.now.saturating_sub(before.places.at) >= LOOK_EVERY)) { seen = (try look_at_channels(ctx)).ok() }
@@ -48,7 +48,10 @@ pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
                     for c in mut desk.cards { if c.offer.owner == mid || (old_ch != 0 && c.offer.channel == old_ch) { c.cancel(now) } }
                 }
             }
+            // One thing for each at most. What does not fit now is looked for again in the next round.
+            if says.len() + desk.office.teams.len() <= MAX_SAY { for s in desk.look_at_teams() { let _ = push_say(mut says, mut say_bytes, s.clone()) } }
         }
+        for s in desk.open_doors(std.num.min<u64>(MAX_DOORS, MAX_SAY - says.len())) { let _ = push_say(mut says, mut say_bytes, s.clone()) }
         let reports: u64 = 0
         for c in mut desk.cards {
             let id = c.offer.id()
@@ -66,6 +69,7 @@ pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
                 let _ = push_say(mut says, mut say_bytes, turn)
             }
         }
+        desk.move_on(ctx, mut says, mut say_bytes)
     }?
     for id in starts { let _ = (try start_work(ctx, id)).ok() }
     sdk.Reply.say(says)

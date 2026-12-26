@@ -49,6 +49,15 @@ pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> sdk.Reply need
         "forget" => forget(ctx, input)?
         "propose" => propose(ctx, input)?
         "run" => run_with_secrets(ctx, input)?
+        "hand_over" => hand_over(ctx, input)?
+        "stop_work" => {
+            let _ = owner_turn()?
+            sdk.Reply.text(stop_all(ctx)?)
+        }
+        "team" => change_team(ctx, input)?
+        "skill" => use_skill(ctx, input)?
+        "save_skill" => save_skill(ctx, input)?
+        "template" => run_template(ctx, input)?
         "routine" => run_routine_tool(ctx, input)?
         "signal" => signal(ctx, input)?
         _ => fail wrong("there is no tool $name")
@@ -68,8 +77,9 @@ priv fn picture(ctx: sdk.Context) -> str { std.path.join((try std.path.parent(ct
 /// What is to be done with the channel of somebody new.
 priv enum Room { New, Same { name: str } }
 
-priv fn hire(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } fails { Wrong } {
-    let turn = owner_turn()?
+priv fn hire(ctx: sdk.Context, input: sdk.Input, is_allowed: bool = false) -> sdk.Reply needs { Host } fails { Wrong } {
+    // Allowed with a press, or else asked for in words.
+    let turn = if is_allowed { current_turn()? } else { owner_turn()? }
     let name = one_line(get(input, "name"))
     let job = one_line(get(input, "job"))
     if words(name).is_empty() || name.len() > MAX_NAME { fail wrong("a member needs a name of up to $MAX_NAME letters. Choose a short one if the owner gave none") }
@@ -87,7 +97,7 @@ priv fn hire(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } fai
         let former = desk.index_of(name, false)
         let there = places.by_name(if wanted.is_empty() { name } else { wanted })
         if there is .Some(place) {
-            if !place.kind.is_empty() || desk.index_at(place.id) is .Some(_) { fail wrong("the channel ${place.name} cannot be given to $name: it is one of bbot's own, or of somebody else of the crew") }
+            if !place.kind.is_empty() || desk.index_at(place.id) is .Some(_) || desk.office.team_at(place.id) is .Some(_) { fail wrong("the channel ${place.name} cannot be given to $name: it is one of bbot's own, or of somebody else of the crew") }
             if wanted.is_empty() && former is .None { fail wrong("there is a channel ${place.name} already. If the owner wants it to be the one of $name, call this again with it in `channel`. If not, choose another name") }
             room = .Same { name: place.name.clone() }
         } else if !wanted.is_empty() {
@@ -177,11 +187,10 @@ pub fn Desk.release(mut d: Desk, at: u64) {
 
 /// Who a call is about: a position among the members, or everybody.
 pub fn Desk.target(d: Desk, ctx: sdk.Context, name: str) -> Option<u64> fails { Wrong } {
-    let own = d.index_at(here(ctx))
-    if name.is_empty() { return own }
+    if name.is_empty() { return d.speaker(here(ctx), "")? }
     if name_key(name) == EVERYBODY { return .None }
     let found = d.index_of(name, true) ?? d.index_of(name, false) ?? fail wrong("there is no ${clip(one_line(name), 60)} in the crew. `recall` without input shows who is")
-    if own is .Some(me) && me != found { fail wrong("each member keeps only what is theirs and what is for everybody. Ask in ${d.members[found].name}'s channel or in BBOT") }
+    if !d.may_touch(here(ctx), found) { fail wrong("each member keeps only what is theirs and what is for everybody. Ask in ${d.members[found].name}'s channel or in BBOT") }
     .Some(found)
 }
 
@@ -268,13 +277,12 @@ priv fn forget(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } f
     let gone: Vec<str> = []
     let asking: Vec<(str, str, Entry)> = []
     change_desk(ctx) { mut desk =>
-        let own = desk.index_at(here(ctx))
         let seen: Vec<str> = []
         for id in std.text.split_whitespace(get(input, "id").replace(",", " ")) {
             if seen.contains(id) { continue }
             seen.push(id.clone())
             let found = desk.find_entry(id) ?? fail wrong("nothing was deleted: there is no entry ${clip(one_line(id), 20)}. `recall` shows the ids")
-            if own is .Some(me) && found.0 is .Some(other) && other != me {
+            if found.0 is .Some(other) && !desk.may_touch(here(ctx), other) {
                 fail wrong("nothing was deleted: that belongs to ${desk.members[other].name}. Ask in their channel or in BBOT")
             }
             if found.1.kind is .Ask { asking.push((desk.id_of(found.0), desk.name_of(found.0), found.1.clone())) } else { gone.push(id.clone()) }
@@ -307,14 +315,14 @@ priv fn recall(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails {
     for i in 0..desk.members.len() {
         let m = desk.members[i]
         // Of the ones that were let go only when they are named.
-        if only is .Some(wanted) && wanted != i || only is .None && (!name.is_empty() || !m.is_here()) { continue }
+        if only is .Some(wanted) && wanted != i || only is .None && (!name.is_empty() || !m.is_here()) || !desk.may_touch(here(ctx), i) { continue }
         books.push((m.name.clone(), m.book.clone()))
     }
     books.push(("everybody", desk.shared.clone()))
     let out = ""
     let card_owner: Option<str> = match only { .Some(i) => .Some(desk.members[i].id.clone()), .None => if name.is_empty() { .None } else { .Some(EVERYBODY) } }
     if query.is_empty() {
-        out = describe_crew(desk, card_owner)
+        out = describe_crew(desk, card_owner, here(ctx))
         for (who, book) in books {
             if book.entries.is_empty() { continue }
             out.push("\n\nKept for $who:")
@@ -349,7 +357,7 @@ priv fn recall(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails {
     out
 }
 
-priv fn describe_crew(desk: Desk, card_owner: Option<str>) -> str {
+priv fn describe_crew(desk: Desk, card_owner: Option<str>, channel: u64) -> str {
     let out = ""
     let former: Vec<str> = []
     for m in desk.members { if m.is_here() { out.push("\n- ${m.name}: ${clip(one_line(m.job), 200)}") } else { former.push(m.name.clone()) } }
@@ -359,9 +367,11 @@ priv fn describe_crew(desk: Desk, card_owner: Option<str>) -> str {
     for c in desk.cards {
         if !c.is_open() { continue }
         if card_owner is .Some(owner) && c.offer.owner != owner { continue }
+        if !desk.may_see(channel, c.offer.owner) { continue }
         waiting.push("\n- ${c.title()} (${if c.state is .Waiting { "waits for the owner" } else { "running" }})")
     }
     if !waiting.is_empty() { out.push("\n\nNot over yet:${std.text.join(waiting, "")}") }
+    out.push(desk.describe_office(channel))
     if !desk.damaged.is_empty() { out.push("\n\nThese files cannot be read, and the owner should know: ${std.text.join(desk.damaged, ", ")}") }
     out
 }
@@ -446,7 +456,7 @@ priv fn propose(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } 
     offer(ctx) { mut desk =>
         let channel = here(ctx)
         let now = desk.now
-        let at = desk.index_at(channel)
+        let at = desk.speaker(channel, one_line(get(input, "member")))?
         let command = Command { text: text.clone(), folder: folder.clone(), what: what.clone(), reaches: reaches.clone(), can_undo, kind: kind.clone(), rule: rule.clone(), secrets: secrets.clone(), files: files.clone() }
         if command.find_cut() is .Some(part) { fail wrong("nothing was done: `$part` is too long to show the owner all of it. Say it shorter") }
         for i in 0..desk.cards.len() {

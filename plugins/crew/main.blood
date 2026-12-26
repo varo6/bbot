@@ -20,7 +20,7 @@ priv fn answer(ctx: sdk.Context, request: sdk.Request) -> sdk.Reply needs { Host
             .Tool => run_tool(full, request.name, request.input)?
             .Tick => tick_all(full)
             .Button => run_button(full, request.name)?
-            .Answer => if is_of_plan(request.name) { hear_plan(full, request.name, request.text, request.error)? } else { hear(full, request.name, request.error)? }
+            .Answer => if is_of_plan(request.name) { hear_plan(full, request.name, request.text, request.error)? } else { hear_turn(full, request)? }
         }
     } catch { Wrong { message } => sdk.Reply.err(message) }
 }

@@ -1,0 +1,90 @@
+/// The tool for channels of several, and what becomes of them.
+namespace crew
+
+pub fn change_team(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } fails { Wrong } {
+    let turn = owner_turn()?
+    let name = one_line(get(input, "name"))
+    let goal = one_line(get(input, "goal"))
+    let (come, go) = read_changes(get(input, "members"))
+    if words(name).is_empty() || name.len() > MAX_NAME { fail wrong("nothing was changed: say in `name` what the channel is called, in up to $MAX_NAME letters") }
+    if goal.len() > MAX_JOB { fail wrong("nothing was changed: `goal` has up to $MAX_JOB bytes") }
+    refuse_secret("$name $goal", read_secrets(settings_of(ctx)?))?
+    let places = look_at_channels(ctx)?
+    if !places.on { fail wrong("a team has a channel, and channels are off. Tell the owner that `/channels on` turns them on") }
+    let id = ""
+    let before: Option<Team> = .None
+    let there = places.by_name(name)
+    let people = ""
+    let is_empty = false
+    change_desk(ctx) { mut desk =>
+        let old = desk.office.team_called(name)
+        let team = match old { .Some(i) => desk.office.teams[i].clone(), .None => Team { id: mark_of("team $name ${desk.now}", 8), name: name.clone(), goal: goal.clone() } }
+        if old is .Some(_) { before = .Some(team.clone()) } else {
+            if goal.is_empty() || come.len() < 2 { fail wrong("nothing was changed: there is no team $name. For a new one, say its goal and at least two of the crew") }
+            if desk.office.teams.len() >= MAX_TEAMS { fail wrong("nothing was changed: there are $MAX_TEAMS teams already") }
+            if there is .Some(place) {
+                if !place.kind.is_empty() || desk.index_at(place.id) is .Some(_) { fail wrong("nothing was changed: the channel ${place.name} is of somebody else. Choose another name") }
+                team.channel = place.id
+            }
+            let highest: u64 = 0
+            for c in places.channels { highest = std.num.max<u64>(highest, c.id) }
+            team.hiring = .Some(Hiring { turn: turn.folder.clone(), after: highest })
+        }
+        for who in come {
+            let at = desk.index_of(who, true) ?? fail wrong("nothing was changed: there is no ${clip(who, 60)} in the crew. `recall` without input shows who is")
+            if !team.members.contains(desk.members[at].id) { team.members.push(desk.members[at].id.clone()) }
+        }
+        for who in go {
+            let at = desk.index_of(who, true) ?? fail wrong("nothing was changed: there is no ${clip(who, 60)} in the crew")
+            team.members.retain { m => m != desk.members[at].id }
+        }
+        if !goal.is_empty() { team.goal = goal.clone() }
+        let there_now = desk.people(team)
+        if there_now.len() > MAX_TEAM { fail wrong("nothing was changed: a team has $MAX_TEAM members at most") }
+        team.members = there_now.map { m => m.id.clone() }
+        people = names_of(there_now)
+        is_empty = there_now.is_empty()
+        id = team.id.clone()
+        desk.office.teams.retain { t => t.id != id }
+        if !is_empty { desk.office.teams.push(team) }
+        desk.places = places.clone()
+    }?
+    if is_empty { return sdk.Reply.text("$name is an ordinary channel from now on, without a team") }
+    try {
+        if there is .Some(place) {
+            if !goal.is_empty() { let _ = ask_bbot(ctx, ["channel", "purpose", place.name.clone(), goal.clone()])? }
+        } else if before is .None {
+            let _ = ask_bbot(ctx, ["channel", "new", name.clone(), "--purpose", goal.clone(), "--picture", picture(ctx)])?
+        }
+    } catch {
+        Wrong { message } => {
+            change_desk(ctx) { mut desk =>
+                desk.office.teams.retain { t => t.id != id }
+                if before is .Some(old) { desk.office.teams.push(old.clone()) }
+            }?
+            fail wrong("nothing was changed: $message")
+        }
+    }
+    sdk.Reply.text("In $name are now: $people.${if before is .None && there is .None { " The channel is made when your turn ends." } else { "" }} Tell the owner in a sentence. They write there to all of them, or to one by name")
+}
+
+/// Follows what the owner did to the channels of the teams.
+pub fn Desk.look_at_teams(mut d: Desk) -> Vec<sdk.Say> needs { std.sys.Fs } {
+    let says: Vec<sdk.Say> = []
+    let places = d.places.clone()
+    let now = d.now
+    for news in settle_teams(mut d.office.teams, places, now, { turn => !((try std.sys.Fs.exists(turn)).ok() ?? true) }) {
+        match news {
+            .Ready { id } => {
+                for t in d.office.teams { if t.id == id { says.push(sdk.Say { channel: .Some(t.channel), text: "👥 Here **${plain(names_of(d.people(t)))}** work together for you: ${plain(t.goal)}\n\nWrite to all of them, or to one by name." }) } }
+            }
+            .Missed { name } => says.push(sdk.Say { text: "⚠️ There is no team **${plain(name)}** yet: the channel was not made. Tell me again that you want it." })
+            .Left { name } => says.push(sdk.Say { text: "👥 The channel **${plain(name)}** is gone, and the team with it. Its members go on in their own channels." })
+        }
+    }
+    // Those who were let go are in no team, and one without anybody is none.
+    let here = d.members.filter({ m => m.is_here() }).map { m => m.id.clone() }
+    for t in mut d.office.teams { t.members.retain { id => here.contains(id) } }
+    d.office.teams.retain { t => !t.members.is_empty() }
+    says
+}

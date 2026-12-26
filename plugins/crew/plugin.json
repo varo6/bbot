@@ -57,13 +57,48 @@
         "undo": "yes or no: whether it can be undone",
         "kind": "send, buy, delete, publish, permissions or other",
         "rule": "optional: what to allow from now on with \"Always allow\", narrow, in the owner's language",
-        "secrets": "optional: names of secrets it needs. It has each as $NAME"
+        "secrets": "optional: names of secrets it needs. It has each as $NAME",
+        "member": "in a channel of several: who wants it"
       }
     },
     {
       "name": "run",
       "description": "Run a command that needs no yes but a secret of the crew, for up to 50 s. You get what it prints without the secret. The owner gives one with: bbot plugin config crew ask password.NAME --why TEXT",
       "input": { "command": "for sh, with each secret as $NAME", "folder": "whole path of the folder it runs in", "secrets": "names, with commas" }
+    },
+    {
+      "name": "hand_over",
+      "description": "Give work to another of the crew, if the owner asks or it is clearly their job. The answer comes to you in a new turn",
+      "input": { "to": "who", "task": "all they need to know, files by path, and what to give back" }
+    },
+    { "name": "stop_work", "description": "End all handed-over work, when the owner wants that", "input": {} },
+    {
+      "name": "team",
+      "description": "One channel for several of the crew with one goal, or change who is in it",
+      "input": { "name": "of the channel", "goal": "what for", "members": "who joins, with commas. -NAME leaves" }
+    },
+    {
+      "name": "skill",
+      "description": "Read a skill: a way to do a task that the owner approved",
+      "input": { "name": "which. Without it: list all", "delete": "true, if the owner wants it gone" }
+    },
+    {
+      "name": "save_skill",
+      "description": "Offer the owner to keep how a task is done as a skill, or change one, when they want that. Also from a video, pictures or voice they sent: look at those first",
+      "input": {
+        "name": "short",
+        "when": "one line: when to use it",
+        "needs": "input and access",
+        "steps": "in order, with how to decide",
+        "check": "how to see that it is right",
+        "result": "what to give back",
+        "asks": "what needs a yes"
+      }
+    },
+    {
+      "name": "template",
+      "description": "Send the owner one of the crew as a file for others, or offer them the one in such a file (NAME.crew.json)",
+      "input": { "member": "who, to make a file", "file": "or its path, to hire from it" }
     },
     {
       "name": "routine",
