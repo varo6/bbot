@@ -57,7 +57,7 @@ This gives an agent that was misled by a page or a mail no power over the machin
 
 An agent never asks for a password, a token or an API key in words, because the answer would go to the model. It has bbot ask:
 
-1. `bbot plugin config NAME ask KEY --why TEXT` works only inside a turn and only for a setting that the plugin declares as `secret`. It leaves the file `secret-NAME.KEY` in the folder of the turn, with TEXT in it.
+1. `bbot plugin config NAME ask KEY --why TEXT` works only inside a turn and only for a setting that the plugin declares as `secret`. One declared as `password` also covers `password.NAME`, for a plugin with a password for each account. It leaves the file `secret-NAME.KEY` in the folder of the turn, with TEXT in it.
 2. When the turn ends, the daemon shows the owner a card in their private chat, also if the agent works in a group. It says which setting it is, what for in the words of the agent, and what happens to the value. Text from the agent and from the plugin is one line in a style of its own, so it cannot pass for the words of bbot.
 3. The owner presses **Write it now**. Their next message in the private chat is the secret. The daemon looks at this before anything else: it saves the value with `config_set`, deletes the message and says whether that worked.
 4. The next turn of the chat that asked begins with the news that the setting is saved, and never with the value.
