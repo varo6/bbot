@@ -4,8 +4,8 @@ namespace core
 /// The releases of bbot, by tag.
 pub const RELEASES_URL: str = "https://github.com/varo6/bbot/releases/download"
 
-/// Several times the biggest plugin there is.
-pub const MAX_PLUGIN_ARCHIVE: u64 = 16_777_216
+/// Several times what all the plugins take together.
+pub const MAX_PLUGINS_ARCHIVE: u64 = 16_777_216
 priv const MAX_UNPACKED: u64 = 67_108_864
 priv const MAX_PACKED_FILES: u64 = 32
 
@@ -51,10 +51,10 @@ pub fn is_later(ready: str, installed: str) -> bool {
     new.is_newer_than(old)
 }
 
-/// The file of a release with the plugin `name` for this system, or nothing if bbot has none for it.
-pub fn plugin_asset(name: str, os: std.os.Os, cpu: Option<std.os.CpuArch>) -> Option<str> {
+/// The file of a release with all the plugins for this system, or nothing if bbot has none for it.
+pub fn plugins_asset(os: std.os.Os, cpu: Option<std.os.CpuArch>) -> Option<str> {
     let bbot = release_asset(os, cpu) ?? return .None
-    .Some("plugin-$name-${bbot.replace("bbot-", "")}.tar.gz")
+    .Some("plugins-${bbot.replace("bbot-", "")}.tar.gz")
 }
 
 @derive(Eq, Show)
@@ -63,11 +63,13 @@ pub struct PackedFile { pub name: str, pub program: bool, pub data: Vec<u8> }
 @derive(Eq, Show)
 pub struct UnpackError { pub message: str }
 
-/// Reads the archive of a plugin: some files side by side. There are no folders and no links in one, so
-/// nothing in it can point anywhere else.
-pub fn unpack_plugin(archive: [u8]) -> Vec<PackedFile> fails { UnpackError } {
+/// Takes the files of the plugin `name` out of the archive of a release, which has a folder for each
+/// plugin with its files side by side. Nothing else may be in one, no links either, so nothing in it can
+/// point anywhere else.
+pub fn unpack_plugin(archive: [u8], name: str) -> Vec<PackedFile> fails { UnpackError } {
     let bytes = std.compress.gzip.decompress(archive, MAX_UNPACKED) catch { e => fail UnpackError { message: "$e" } }
     let out: Vec<PackedFile> = []
+    let wanted = false
     try {
         // Refuses the same name twice, also when only the case differs.
         let r = tar.Reader.with_options(tar.Options { max_entry_bytes: MAX_UNPACKED, ..tar.Options.extract() })
@@ -76,12 +78,15 @@ pub fn unpack_plugin(archive: [u8]) -> Vec<PackedFile> fails { UnpackError } {
         loop {
             match r.next()? {
                 .Entry { header } => {
-                    if !(header.kind is .Regular) || !is_plain_file_name(header.path) { fail UnpackError { message: "'${header.path}' is not a plain file" } }
+                    let .Some((folder, file)) = split_packed(header.path) else { fail UnpackError { message: "'${header.path}' is not a file of a plugin" } }
+                    if !(header.kind is .Regular) { fail UnpackError { message: "'${header.path}' is not a plain file" } }
+                    wanted = folder == name
+                    if !wanted { continue }
                     if out.len() == MAX_PACKED_FILES { fail UnpackError { message: "more than $MAX_PACKED_FILES files" } }
-                    out.push(PackedFile { name: header.path.clone(), program: (header.mode & 0o100u32) != 0, data: [] })
+                    out.push(PackedFile { name: file, program: (header.mode & 0o100u32) != 0, data: [] })
                 }
                 .Data { at, len } => {
-                    if out.len() > 0 { out[out.len() - 1].data.push_bytes(r.buffer()[at..at + len]) }
+                    if wanted && out.len() > 0 { out[out.len() - 1].data.push_bytes(r.buffer()[at..at + len]) }
                 }
                 .EntryEnd => {}
                 .End | .NeedMore => break
@@ -92,7 +97,16 @@ pub fn unpack_plugin(archive: [u8]) -> Vec<PackedFile> fails { UnpackError } {
         UnpackError { message } => fail UnpackError { message }
         e => fail UnpackError { message: "$e" }
     }
+    if out.is_empty() { fail UnpackError { message: "there is no $name in it" } }
     out
+}
+
+/// The plugin and the file in a path such as `remind/plugin.json`, or nothing if it is anything else.
+priv fn split_packed(path: str) -> Option<(str, str)> {
+    let slash = path.find("/") ?? return .None
+    let folder = path[0..slash].clone()
+    let file = path[slash + 1..path.len()].clone()
+    if is_plain_file_name(folder) && is_plain_file_name(file) { .Some((folder, file)) } else { .None }
 }
 
 /// A name that is a file of the folder it is put in, and not one of bbot's own, which start with a dot.

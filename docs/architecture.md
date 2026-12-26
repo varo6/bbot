@@ -126,9 +126,9 @@ The program runs with its version folder as the working directory and with `BBOT
 
 ### Ready plugins
 
-Each release carries the plugins of `plugins/` built for each system, one `plugin-NAME-HOST.tar.gz` for each, with their checksums in the same `SHA256SUMS` as the binary. `core/ready.blood` has the list, with the versions that this version of bbot was released with, so nothing has to be asked over the network to know what there is or what is out of date.
+Each release carries the plugins of `plugins/` built for each system: one `plugins-HOST.tar.gz` with a folder for each plugin, and its checksum in the same `SHA256SUMS` as the binary. `core/ready.blood` has the list, with the versions that this version of bbot was released with, so nothing has to be asked over the network to know what there is or what is out of date.
 
-`bbot plugin install NAME` takes the archive from the release of the bbot that is running and not from the latest: the two were tested together, and a new version of a plugin always comes with one of bbot. It compares the checksum, unpacks the archive (plain files side by side, no folders and no links), sends `check` and activates it like any other version. Nothing is built on the machine, and the tests ran before the release was published. In a folder that holds one with that name, it installs that folder.
+`bbot plugin install NAME` takes the archive from the release of the bbot that is running and not from the latest: the two were tested together, and a new version of a plugin always comes with one of bbot. It compares the checksum, takes the folder of that plugin out of the archive (plain files side by side, no links), sends `check` and activates it like any other version. Nothing is built on the machine, and the tests ran before the release was published. In a folder that holds one with that name, it installs that folder.
 
 A version that came from a release has a file `.release` with the checksum of each of its files, published in the same step as the version. bbot offers to update a plugin only if the active version has that record and still matches it, and asks again, once the new one is ready, that the same version is still active. What was installed from a folder never has a record, so it is the owner's. Installing by name is an explicit wish: it does replace the owner's version, which stays as the one to go back to.
 
@@ -160,7 +160,7 @@ bbot plugin new|install|list|remove|rollback|config
 
 ## Updates
 
-Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64`, `bbot-linux-arm64` and `bbot-macos-arm64`, a `SHA256SUMS` file and the [ready plugins](#ready-plugins). bbot asks for the binary of its own system, so these names never change. The daemon checks every six hours, posts new release notes to the updates channel and offers the owner an update button. An update verifies the checksum, runs the new binary's `version` command, keeps the old binary as `bbot.previous` and ends, and the service starts the new one. That one says so to the owner, with a button for the plugins it brings later versions of. Each is updated by itself, and one that fails its `check` stays at the version it had.
+Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64`, `bbot-linux-arm64` and `bbot-macos-arm64`, a `SHA256SUMS` file and one archive for each system with the [ready plugins](#ready-plugins). bbot asks for the binary of its own system, so these names never change. The daemon checks every six hours, posts new release notes to the updates channel and offers the owner an update button. An update verifies the checksum, runs the new binary's `version` command, keeps the old binary as `bbot.previous` and ends, and the service starts the new one. That one says so to the owner, with a button for the plugins it brings later versions of. Each is updated by itself, and one that fails its `check` stays at the version it had.
 
 ## Linux and macOS
 

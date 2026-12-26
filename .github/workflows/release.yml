@@ -183,13 +183,13 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum bbot-linux-x86_64 bbot-linux-arm64 bbot-macos-arm64 plugin-*.tar.gz > SHA256SUMS
+          sha256sum bbot-linux-x86_64 bbot-linux-arm64 bbot-macos-arm64 plugins-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
             bbot-linux-x86_64 \
             bbot-linux-arm64 \
             bbot-macos-arm64 \
-            plugin-*.tar.gz \
+            plugins-*.tar.gz \
             SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "bbot $GITHUB_REF_NAME" \

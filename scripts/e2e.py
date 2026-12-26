@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Installs a built bbot with install.sh and talks to it through a fake Bot API: python3 scripts/e2e.py BBOT [DIR]
 
-DIR has what scripts/pack-plugins.sh made, to install each by name. Without it, a stand-in plays remind.
+DIR has what scripts/pack-plugins.sh made, to install each plugin by name. Without it, a stand-in plays remind.
 Another plays Claude Code. On macOS launchd runs the daemon, as it does for a user. Everything
 is in a temporary folder, and nothing leaves the machine.
 """
@@ -26,6 +26,7 @@ MAC = sys.platform == "darwin"
 MACHINE = os.uname().machine
 HOST = "macos-arm64" if MAC else "linux-" + ("arm64" if MACHINE == "aarch64" else MACHINE)
 ASSET = f"bbot-{HOST}"
+PLUGINS = f"plugins-{HOST}.tar.gz"
 SERVICE = f"gui/{os.getuid()}/bbot"
 
 CLAUDE = r"""#!/usr/bin/env python3
@@ -166,11 +167,11 @@ def stand_in():
     manifest = json.loads(Path("plugins/remind/plugin.json").read_text())
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as tar:
-        for name, text, mode in (("plugin.json", json.dumps(manifest), 0o644), ("remind", PLUGIN, 0o755)):
+        for name, text, mode in (("remind/plugin.json", json.dumps(manifest), 0o644), ("remind/remind", PLUGIN, 0o755)):
             info = tarfile.TarInfo(name)
             info.size, info.mode = len(text.encode()), mode
             tar.addfile(info, io.BytesIO(text.encode()))
-    return {f"plugin-remind-{HOST}.tar.gz": out.getvalue()}
+    return out.getvalue()
 
 
 def install_by_name(bbot, env, name):
@@ -197,8 +198,8 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="bbot é & ")).resolve()
     home = root / ".bbot"
     world, daemon = World(), None
-    packed = {p.name: p.read_bytes() for p in Path(sys.argv[2]).glob("plugin-*.tar.gz")} if len(sys.argv) > 2 else stand_in()
-    sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in {ASSET: built, **packed}.items()).encode()
+    packed = Path(sys.argv[2], PLUGINS).read_bytes() if len(sys.argv) > 2 else stand_in()
+    sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in {ASSET: built, PLUGINS: packed}.items()).encode()
     url = serve(world)
     release = [{"name": n, "browser_download_url": f"{url}/{n}"} for n in (ASSET, "SHA256SUMS")]
     world.files = {
@@ -206,7 +207,7 @@ def main():
         ASSET: built,
         "SHA256SUMS": sums,
         f"releases/v{version}/SHA256SUMS": sums,
-        **{f"releases/v{version}/{name}": data for name, data in packed.items()},
+        f"releases/v{version}/{PLUGINS}": packed,
     }
     env = {**os.environ, "HOME": str(root), "BBOT_HOME": str(home), "BBOT_API_URL": f"{url}/latest", "BBOT_TELEGRAM_API": url}
     env["PATH"] = f"{root}/.local/bin:{env['PATH']}"
@@ -233,10 +234,9 @@ def main():
         ask(world, "/plugins", "Ready to install")
         ask(world, "add:remind", "New plugin", button=True)
         if len(sys.argv) > 2:
-            assert len(packed) == len(list(Path("plugins").iterdir())), sorted(packed)
             ask(world, "/reminders", "remind")
-            for name in sorted(packed):
-                install_by_name(str(home / "bin/bbot"), env, name.removeprefix("plugin-").removesuffix(f"-{HOST}.tar.gz"))
+            for plugin in sorted(Path("plugins").iterdir()):
+                install_by_name(str(home / "bin/bbot"), env, plugin.name)
         else:
             ask(world, "/reminders again", "LOUD AGAIN")
         tree = start_tree(world, root)

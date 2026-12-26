@@ -62,14 +62,14 @@ pub fn PluginStore.install_ready(store: PluginStore, name: str, over: core.Over 
     // Installing it twice would make it its own previous version.
     if (try store.get(name)) is .Ok(p) && p.manifest.version == ready.version && is_from_release(p.active_dir) { return p }
 
-    let .Some(asset) = core.plugin_asset(name, std.os.target(), std.os.host_arch_raw()) else {
+    let .Some(asset) = core.plugins_asset(std.os.target(), std.os.host_arch_raw()) else {
         fail .Download { name: name.clone(), detail: "it has no plugins for this kind of machine" }
     }
     let base = "${store.releases_url}/v${core.VERSION}"
-    let archive = app.update.download("$base/${core.RELEASE_CHECKSUMS_ASSET}", "$base/$asset", asset, core.MAX_PLUGIN_ARCHIVE) catch {
+    let archive = app.update.download("$base/${core.RELEASE_CHECKSUMS_ASSET}", "$base/$asset", asset, core.MAX_PLUGINS_ARCHIVE) catch {
         e => fail .Download { name: name.clone(), detail: e.describe() }
     }
-    let files = core.unpack_plugin(archive.bytes.view_of()) catch { e => fail .Download { name: name.clone(), detail: e.message } }
+    let files = core.unpack_plugin(archive.bytes.view_of(), name) catch { e => fail .Download { name: name.clone(), detail: e.message } }
 
     // Not the folder of the builds, which can be taken for minutes.
     let own_turn = lock_plugins(store, "fetch")?

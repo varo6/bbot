@@ -95,6 +95,7 @@ jobs:
           set -euo pipefail
           sh -n install.sh
           sh -n scripts/release.sh
+          sh -n scripts/pack-plugins.sh
 
       - name: Check, test, and lint
         run: |

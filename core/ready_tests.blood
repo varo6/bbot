@@ -16,20 +16,20 @@ priv fn pack(entries: Vec<(tar.Header, Vec<u8>)>) -> Vec<u8> fails { tar.Error }
 
 priv fn unpack(entries: Vec<(tar.Header, Vec<u8>)>) -> Result<Vec<PackedFile>, UnpackError> fails { tar.Error } {
     let plain = pack(entries)?
-    try unpack_plugin(std.compress.gzip.compress(plain.view_of()).view_of())
+    try unpack_plugin(std.compress.gzip.compress(plain.view_of()).view_of(), "a")
 }
 
-test "the ready plugins have valid names, versions that can be compared, and a file for each system" {
+test "the ready plugins have valid names, and versions that can be compared, and there is a file of them for each system" {
     for p in ready_plugins() {
         assert is_valid_plugin_name(p.name) && !p.description.is_empty()
         assert (try SemVer.parse(p.version)).is_ok()
     }
     assert ready_plugin("remind") is .Some(p) && p.name == "remind"
     assert ready_plugin("weather") is .None
-    assert plugin_asset("remind", .Linux, .Some(.X86_64)) == .Some("plugin-remind-linux-x86_64.tar.gz")
-    assert plugin_asset("remind", .Linux, .Some(.Aarch64)) == .Some("plugin-remind-linux-arm64.tar.gz")
-    assert plugin_asset("remind", .MacOs, .Some(.Aarch64)) == .Some("plugin-remind-macos-arm64.tar.gz")
-    assert plugin_asset("remind", .MacOs, .Some(.X86_64)) is .None
+    assert plugins_asset(.Linux, .Some(.X86_64)) == .Some("plugins-linux-x86_64.tar.gz")
+    assert plugins_asset(.Linux, .Some(.Aarch64)) == .Some("plugins-linux-arm64.tar.gz")
+    assert plugins_asset(.MacOs, .Some(.Aarch64)) == .Some("plugins-macos-arm64.tar.gz")
+    assert plugins_asset(.MacOs, .Some(.X86_64)) is .None
 }
 
 test "only a later version is an update" {
@@ -38,61 +38,60 @@ test "only a later version is an update" {
     assert !is_later("0.2.0", "mine") && !is_later("", "0.1.0")
 }
 
-test "the checksums of the plugins do not get in the way of the program, for any bbot there is" {
-    let sum = "0123456789abcdef".repeat(4)
-    let text = "$sum  bbot-linux-x86_64\n"
-    for name in ready_names() { text.push("$sum  ${plugin_asset(name, .Linux, .Some(.X86_64)) ?? ""}\n") }
-    let entries = parse_checksums(std.bytes.of_str(text).view_of())?
-    assert entries.len() == 1 + ready_names().len()
-    assert lookup_checksum(entries, "bbot-linux-x86_64") == .Some(sum.clone())
-    assert lookup_checksum(entries, "plugin-remind-linux-x86_64.tar.gz") == .Some(sum)
-}
-
-test "an archive gives its files, and which of them is a program" {
-    let got = unpack([entry("plugin.json", "{}"), entry("remind", "\x7fELF", 0o755u32), entry("empty", "")])?
-    assert got == .Ok([
+test "an archive gives the files of one plugin, and which of them is a program" {
+    let entries: Vec<(tar.Header, Vec<u8>)> = [
+        entry("b/plugin.json", "other"), entry("a/plugin.json", "{}"), entry("a/a", "\x7fELF", 0o755u32)
+        entry("b/b", "other", 0o755u32), entry("a/empty", ""), entry("ab/a", "other")
+    ]
+    assert unpack(entries)? == .Ok([
         PackedFile { name: "plugin.json", program: false, data: std.bytes.of_str("{}") }
-        PackedFile { name: "remind", program: true, data: std.bytes.of_str("\x7fELF") }
+        PackedFile { name: "a", program: true, data: std.bytes.of_str("\x7fELF") }
         PackedFile { name: "empty", program: false, data: [] }
     ])
+    assert unpack([entry("b/b", "x")])? is .Err(e) && e.message.contains("there is no a")
+    assert unpack([])?.is_err()
 }
 
-test "an archive with anything but plain files is refused" {
-    for name in ["../up", "/etc/passwd", "a/b", "..", ".release", ".hidden", "a b", "a\nb", "ñ"] {
-        assert unpack([entry(name, "x")])?.is_err()
+test "an archive with anything but plain files in the folder of a plugin is refused" {
+    for name in ["../up", "/etc/passwd", "a", "a/b/c", "a/..", "a/.release", ".a/b", "a/a b", "a/a\nb", "a/ñ", "b/../a", "b/.hidden"] {
+        assert unpack([entry("a/a", "x"), entry(name, "x")])?.is_err()
     }
-    assert unpack([(tar.Header.symlink("a", "/etc"), [])])?.is_err()
-    assert unpack([entry("a", "x"), (tar.Header.hardlink("b", "a"), [])])?.is_err()
-    assert unpack([(tar.Header.dir("a"), [])])?.is_err()
-    assert unpack([entry("a", "x"), entry("a", "y")])?.is_err()
-    assert unpack([entry("a", "x"), entry("A", "y")])?.is_err()
+    for folder in ["a", "b"] {
+        let ok = entry("a/a", "x")
+        assert unpack([ok.clone(), (tar.Header.symlink("$folder/l", "/etc"), [])])?.is_err()
+        assert unpack([ok.clone(), (tar.Header.hardlink("$folder/l", "a/a"), [])])?.is_err()
+        assert unpack([ok, (tar.Header.dir("$folder/l"), [])])?.is_err()
+    }
+    assert unpack([entry("a/a", "x"), entry("a/a", "y")])?.is_err()
+    assert unpack([entry("a/a", "x"), entry("a/A", "y")])?.is_err()
     let many: Vec<(tar.Header, Vec<u8>)> = []
-    for i in 0..MAX_PACKED_FILES { many.push(entry("f$i", "")) }
+    for i in 0..MAX_PACKED_FILES { many.push(entry("a/f$i", "")) }
+    many.push(entry("b/b", ""))
     assert unpack(many)?.is_ok()
-    many.push(entry("one-more", ""))
+    many.push(entry("a/one-more", ""))
     assert unpack(many)?.is_err()
 }
 
 test "an archive that grows without end is refused" {
     let zeros = Vec.filled<u8>(MAX_UNPACKED + 1, 0u8)
     let packed = std.compress.gzip.compress(zeros.view_of())
-    assert packed.len() < MAX_PLUGIN_ARCHIVE
-    assert (try unpack_plugin(packed.view_of())).is_err()
+    assert packed.len() < MAX_PLUGINS_ARCHIVE
+    assert (try unpack_plugin(packed.view_of(), "a")).is_err()
 }
 
 test "property: no bytes trap the archive reader, whether they are packed, cut or spoiled" {
-    let good = pack([entry("plugin.json", "{}"), entry("remind", "x".repeat(700), 0o755u32)])?
+    let good = pack([entry("b/b", "y"), entry("a/plugin.json", "{}"), entry("a/a", "x".repeat(700), 0o755u32)])?
     verify.property(seed: 41, trials: 400) { mut t =>
         let junk = t.bytes(1_100)
-        let _ = try unpack_plugin(junk.view_of())
-        let _ = try unpack_plugin(std.compress.gzip.compress(junk.view_of()).view_of())
+        let _ = try unpack_plugin(junk.view_of(), "a")
+        let _ = try unpack_plugin(std.compress.gzip.compress(junk.view_of()).view_of(), "a")
 
         let cut = t.pick(good.len())
         let short = std.compress.gzip.compress(good.view_of()[0..cut])
         let spoiled = good.clone()
         spoiled[t.pick(good.len())] = t.draw<u8>()
         for packed in [short, std.compress.gzip.compress(spoiled.view_of())] {
-            let .Ok(files) = try unpack_plugin(packed.view_of()) else { continue }
+            let .Ok(files) = try unpack_plugin(packed.view_of(), "a") else { continue }
             if files.any({ f => !is_plain_file_name(f.name) }) { return false }
         }
         true

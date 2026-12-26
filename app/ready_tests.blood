@@ -17,19 +17,20 @@ priv fn ready_version() -> str {
     match core.ready_plugin("remind") { .Some(p) => p.version.clone(), .None => "" }
 }
 
-priv fn pack(manifest: str, answer: str) -> Vec<u8> fails { tar.Error } {
+/// An archive of plugins with only one in it.
+priv fn pack(manifest: str, answer: str, folder: str = "remind") -> Vec<u8> fails { tar.Error } {
     let out: Vec<u8> = []
     let w = tar.Writer.new()
     let program = shell(answer)
-    w.write_entry(tar.Header.file("plugin.json", manifest.len()), std.bytes.of_str(manifest).view_of(), mut out)?
-    w.write_entry(tar.Header { mode: 0o755u32, ..tar.Header.file("run", program.len()) }, std.bytes.of_str(program).view_of(), mut out)?
+    w.write_entry(tar.Header.file("$folder/plugin.json", manifest.len()), std.bytes.of_str(manifest).view_of(), mut out)?
+    w.write_entry(tar.Header { mode: 0o755u32, ..tar.Header.file("$folder/run", program.len()) }, std.bytes.of_str(program).view_of(), mut out)?
     w.finish(mut out)?
     std.compress.gzip.compress(out.view_of())
 }
 
 /// A release that has only remind.
 priv fn publish(archive: Vec<u8>, sum: str = "") needs { http.ClientStubCtrl } {
-    let asset = core.plugin_asset("remind", std.os.target(), std.os.host_arch_raw()) ?? ""
+    let asset = core.plugins_asset(std.os.target(), std.os.host_arch_raw()) ?? ""
     let digest = if sum.is_empty() { core.sha256_hex(std.crypto.sha256(archive.view_of())) } else { sum }
     http.ClientStubCtrl.clear_routes()
     http.ClientStubCtrl.on(.Get, .Url { url: "$BASE/v${core.VERSION}/SHA256SUMS" }, 200, "$digest  $asset\n")
@@ -96,8 +97,8 @@ test "what is not as the release says is not installed, and leaves the version t
         assert (try store.install_ready("remind")) is .Err(.Download { .. })
         publish(good, "0".repeat(64))
         assert (try store.install_ready("remind")) is .Err(.Download { detail, .. }) && detail.contains("checksum")
-        // The release has no archive of mail, neither for this system nor for others.
-        assert (try store.install_ready("mail")) is .Err(.Download { detail, .. }) && detail.contains("has no plugin-mail-")
+        publish(good)
+        assert (try store.install_ready("mail")) is .Err(.Download { detail, .. }) && detail.contains("there is no mail in it")
         for (name, version) in [("mail", ready_version()), ("remind", "9.9.9")] {
             publish(pack(manifest_of(name, version), "{}")?)
             assert (try store.install_ready("remind")) is .Err(.Download { detail, .. }) && detail.contains("it holds")
