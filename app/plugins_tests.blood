@@ -882,5 +882,12 @@ test "a plugin gets and uses only the pieces of bbot that it names" {
             assert std.sys.Fs.read_text(std.path.join(p.data_dir, "got"))?.trim().ends_with(told)
             if needs.is_empty() { assert got is .Err(.InvalidReply { detail, .. }) && detail.contains("needs_bbot") } else { assert got is .Ok(r) && r.say.len() == 1 }
         }
+        let asks = std.path.join(dir.path(), "asks")
+        std.sys.Fs.make_dir_all(asks)?
+        for (needs, is_let) in [(r#""say""#, false), (r#""say","fresh""#, true)] {
+            std.sys.Fs.write_atomic(std.path.join(asks, "plugin.json"), "{\"api\":1,\"needs_bbot\":[$needs],\"name\":\"asks\",\"version\":\"1\",\"run\":[\"sh\",\"-c\",\"grep -q check && echo '{}' || echo '{\\\"say\\\":[{\\\"ask\\\":\\\"a\\\",\\\"ref\\\":\\\"b\\\",\\\"fresh\\\":true}]}'\"]}")?
+            let got = try store.invoke(store.install(asks)?, request)
+            if is_let { assert got is .Ok(r) && r.say[0].fresh } else { assert got is .Err(.InvalidReply { detail, .. }) && detail.contains("'fresh'") }
+        }
     }
 }

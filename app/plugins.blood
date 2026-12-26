@@ -751,6 +751,7 @@ pub fn PluginStore.invoke(
         store.max_reply_bytes,
     )?
     if !reply.say.is_empty() && !m.uses("say") { fail .InvalidReply { plugin: plugin.name.clone(), detail: "it uses 'say', so its plugin.json needs \"needs_bbot\": [\"say\"]" } }
+    if reply.say.any({ s => s.fresh }) && !m.uses("fresh") { fail .InvalidReply { plugin: plugin.name.clone(), detail: "it uses 'fresh', so its plugin.json needs it in \"needs_bbot\"" } }
     reply
 }
 

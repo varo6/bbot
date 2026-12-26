@@ -95,6 +95,8 @@ A bbot that starts takes what was open as `restarted`, and gives again an answer
 
 The message of an ask is never put together with those of the owner, or the answer would be to both. A `quiet` turn differs only in what is shown.
 
+A `fresh` one gets no conversation to go on with, and its worker does not tell the loop which one it began, so nothing of it is in the state of the chat and there is nothing to put back after a restart. A file `fresh` in the folder of the turn makes `bbot chat` refuse.
+
 The callback data of a button is `p:PLUGIN:CHANNEL:DATA`. The channel is in it because Telegram does not say in which topic an old message is. `Presses` in `core/say.blood` lets one press of a message through at a time, and after the message is replaced only what is on it now. It is in memory only, so that a press that got lost with bbot can be made again.
 
 A tool runs in a process of the agent and not in the daemon. What it says is left as a file in the folder of the turn, as `bbot channel` does, and said when the turn ends.
@@ -178,7 +180,7 @@ A plugin is a folder with a `plugin.json` and a program in any language. bbot st
 ```
 
 - `name` matches `[a-z][a-z0-9-]{0,31}`. Command and tool names match `[a-z][a-z0-9_]{0,31}`.
-- `needs_bbot` names what the plugin uses of the pieces that came after `api` 1: `say`, `channel` and `silent`. A plugin gets only what it names, and a bbot that lacks one refuses to install it.
+- `needs_bbot` names what the plugin uses of the pieces that came after `api` 1: `say`, `channel`, `silent` and `fresh`. A plugin gets only what it names, and a bbot that lacks one refuses to install it.
 - `run` is required. `build`, `test`, `commands`, `tools`, `every` and `config` are optional.
 - `every` is a period in seconds for a `tick` event. `0` means never, and the minimum is 15.
 - `input` describes the tool's arguments, one entry per argument.

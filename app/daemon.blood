@@ -78,6 +78,8 @@ priv struct TurnJob {
     ask: u64 = 0
     /// Nothing of it shows in the chat.
     quiet: bool = false
+    /// Its conversation is not that of the chat.
+    fresh: bool = false
 }
 
 priv enum TaskJob {
@@ -348,7 +350,7 @@ priv fn take_turn(bot: Bot, job: TurnJob, command: (core.TurnRequest) -> core.In
             let inv = command(core.TurnRequest { session: session.clone(), ..job.request.clone() })
             run_turn(job.request.engine, inv, .Some(cancel.token())) { move tick =>
                 if tick is .Some(event) {
-                    if event is .Session { id } {
+                    if event is .Session { id } && !job.fresh {
                         let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone(), told: core.prompt_mark(job.request.system) })
                     }
                     if event is .Failed { message } && !session.is_empty() && core.is_lost_session(message, session) {
@@ -757,9 +759,11 @@ pub fn Daemon.feed(mut d: Daemon, q: Queues, chat: u64, input: core.TurnInput, r
                 let request = d.request(chat, prompt, session)
                 let folder = turn_path(d, chat, id)
                 // Without it the agent works as always, and only `bbot chat` fails.
-                open_turn(folder, ask == 0 && !core.is_rest_prompt(prompt) && !core.is_channel_ask(prompt)) catch { e => log("could not make ${e.path}: ${e.kind}") }
+                let asker = d.asker(chat)
+                let is_fresh = asker is .Some(a) && a.fresh
+                open_turn(folder, ask == 0 && !core.is_rest_prompt(prompt) && !core.is_channel_ask(prompt), is_fresh) catch { e => log("could not make ${e.path}: ${e.kind}") }
                 d.active += 1
-                let job = TurnJob { chat, turn: id, at: d.place(chat), request, folder, rest_of: std.mem.take(mut d.rests[chat]), ask, quiet: d.asker(chat) is .Some(a) && a.quiet }
+                let job = TurnJob { chat, turn: id, at: d.place(chat), request, folder, rest_of: std.mem.take(mut d.rests[chat]), ask, quiet: asker is .Some(a) && a.quiet, fresh: is_fresh }
                 if d.outbox.is_empty() || job.quiet { let _ = if ask == 0 { q.turns.send(job) } else { q.asks.send(job) } } else { d.outbox.push(.Start { job }) }
             }
             .CancelTurn { id } => d.cancel(q, chat, id)

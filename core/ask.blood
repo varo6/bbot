@@ -30,6 +30,7 @@ pub struct PluginAsk {
     pub chat: i64 = 0
     pub thread: i64 = 0
     pub quiet: bool = false
+    pub fresh: bool = false
     pub over: bool = false
     pub text: str = ""
     pub error: str = ""
@@ -63,8 +64,6 @@ pub fn AskDesk.boot(mut d: AskDesk) {
         }
     }
 }
-
-pub fn AskDesk.is_open(d: AskDesk, id: u64) -> bool { d.asks.any { a => a.id == id && !a.over } }
 
 pub fn AskDesk.find(d: AskDesk, id: u64) -> Option<PluginAsk> {
     for a in d.asks { if a.id == id { return .Some(a.clone()) } }
@@ -101,7 +100,7 @@ pub fn AskDesk.close(mut d: AskDesk, id: u64, answer: Answer) {
 
 /// An ask that no agent has begun, and the chat for it.
 @derive(Eq, Show)
-priv struct Waiting { id: u64, chat: u64, prompt: str }
+priv struct Waiting { id: u64, chat: u64, prompt: str, fresh: bool }
 
 /// The asks that wait, in one line for all chats. A chat has one only while an agent is at it, so what the
 /// owner writes there never waits for an ask that has not even begun. Nothing of it is saved: what waits
@@ -111,7 +110,7 @@ pub struct AskLine { priv list: Vec<Waiting> = [] }
 
 pub fn AskLine.new() -> AskLine { AskLine {} }
 
-pub fn AskLine.add(mut l: AskLine, id: u64, chat: u64, prompt: str) { l.list.push(Waiting { id, chat, prompt: prompt.clone() }) }
+pub fn AskLine.add(mut l: AskLine, id: u64, chat: u64, prompt: str, fresh: bool = false) { l.list.push(Waiting { id, chat, prompt: prompt.clone(), fresh }) }
 
 pub fn AskLine.remove(mut l: AskLine, id: u64) { l.list.retain { w => w.id != id } }
 
@@ -128,7 +127,7 @@ pub fn AskLine.next(mut l: AskLine, chats: Vec<ChatState>, limit: u64) -> Option
         let w = l.list.get_cloned(i) ?? return .None
         if w.chat < chats.len() && chats[w.chat].is_running() { continue }
         l.remove(w.id)
-        return .Some((w.chat, .Ask { ask: w.id, prompt: w.prompt }))
+        return .Some((w.chat, .Ask { ask: w.id, prompt: w.prompt, fresh: w.fresh }))
     }
     .None
 }

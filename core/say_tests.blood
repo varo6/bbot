@@ -5,9 +5,9 @@ priv fn says(json: str) -> Vec<Say> fails { ProtocolError } { decode_reply("{\"s
 priv fn refusal(json: str) -> str { match try says(json) { .Ok(_) => "", .Err(e) => e.message } }
 
 test "a plugin says several things in several places" {
-    let said = says(r#"[{"channel":4,"text":"Publish it?","buttons":[[{"text":" Yes ","data":"yes:1"},{"text":"No","data":"no:1"}]]},{"ask":"Look","ref":"look-1","quiet":true},{"text":"Done","replace":true}]"#)?
+    let said = says(r#"[{"channel":4,"text":"Publish it?","buttons":[[{"text":" Yes ","data":"yes:1"},{"text":"No","data":"no:1"}]]},{"ask":"Look","ref":"look-1","quiet":true,"fresh":true},{"text":"Done","replace":true}]"#)?
     assert said.len() == 3 && said[0].channel == .Some(4) && said[0].buttons == [[SayButton { text: "Yes", data: "yes:1" }, SayButton { text: "No", data: "no:1" }]]
-    assert said[1] == Say { ask: "Look", ref: "look-1", quiet: true } && said[2].replace && said[2].channel is .None
+    assert said[1] == Say { ask: "Look", ref: "look-1", quiet: true, fresh: true } && said[2].replace && said[2].channel is .None
     assert says("[]")?.is_empty()
 }
 
@@ -24,6 +24,8 @@ test "what cannot be done is refused with the reason, and nothing of it is done"
         (r#"[{"ask":"a","ref":"a\nb"}]"#, "needs a 'ref'")
         (r#"[{"text":"a","ref":"b"}]"#, "go with an 'ask'")
         (r#"[{"text":"a","quiet":true}]"#, "go with an 'ask'")
+        (r#"[{"text":"a","fresh":true}]"#, "go with an 'ask'")
+        (r#"[{"ask":"a","ref":"b","fresh":1}]"#, "cannot be read")
         (r#"[{"text":"a","replace":true,"channel":2}]"#, "'replace' needs")
         (r#"[{"ask":"a","ref":"b","buttons":[[{"text":"a","data":"b"}]]}]"#, "buttons need a 'text'")
         (r#"[{"text":"a","buttons":[[]]}]"#, "rows of 1 to 4")

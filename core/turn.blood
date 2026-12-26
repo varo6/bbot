@@ -35,8 +35,9 @@ pub enum TurnInput {
     Stop
     New
     /// A plugin has work for the agent. It gets a turn of its own, or its answer would be one to the owner
-    /// as well. Only for an idle chat: until then [[AskLine]] has it.
-    Ask { ask: u64, prompt: str }
+    /// as well. Only for an idle chat: until then [[AskLine]] has it. A `fresh` one begins a conversation of
+    /// its own. Whoever runs it sends no `Began`, so the chat keeps the one it has.
+    Ask { ask: u64, prompt: str, fresh: bool = false }
 }
 
 /// Stable user-facing message keys emitted via `TurnEffect.Tell`.
@@ -153,7 +154,7 @@ pub fn step(mut state: ChatState, input: TurnInput) -> Vec<TurnEffect> {
             effects.push(.SaveSession { session: "" })
             effects.push(.Tell { key: .NewSession })
         }
-        .Ask { ask, prompt } => {
+        .Ask { ask, prompt, fresh } => {
             if state.is_running() {
                 effects.push(.Over { ask, stopped: true })
                 return effects
@@ -161,7 +162,7 @@ pub fn step(mut state: ChatState, input: TurnInput) -> Vec<TurnEffect> {
             let id = alloc_turn_id(mut state)
             state.phase = .Running { id }
             state.ask = ask
-            effects.push(.StartTurn { id, prompt: prompt.clone(), session: state.session.clone(), ask })
+            effects.push(.StartTurn { id, prompt: prompt.clone(), session: if fresh { "" } else { state.session.clone() }, ask })
         }
     }
     effects
