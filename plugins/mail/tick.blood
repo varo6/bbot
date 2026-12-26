@@ -66,23 +66,25 @@ priv fn look_for_news(ctx: sdk.Context, known: Known) -> News needs { Host } fai
     News { reply: sdk.Reply { text: std.text.join(texts, "\n\n"), error: std.text.join(errors, "\n") }, known: next }
 }
 
-/// An account that cannot be read keeps its progress, and the others are told about all the same.
+/// An account that cannot be read keeps its place, and the others are told about all the same.
 priv fn look_at(account: Account, limit: Limit, known: Option<Progress>, several: bool) -> Heard needs { Post } {
+    let before = known ?? Progress { account: account.draft.mailbox() }
     let config = match account.settings {
         .Ready { config } => config.clone()
-        // It is being set up. That is not worth a message every two minutes.
+        // It is being set up. That is not worth a message.
         .Missing { .. } => return Heard { progress: known.clone() }
-        .Invalid { .. } => return Heard { error: account.fault(), progress: known.clone() }
+        // Its fault says which account it is.
+        .Invalid { .. } => return unread(before, Fault { message: account.fault() }, "")
     }
-    let before = known ?? Progress { account: account.draft.mailbox() }
     try {
         let fresh = Post.news(config, limit, before, OWNER_MESSAGES)?
         Heard { text: news_for_owner(if several { account.name.clone() } else { "" }, fresh.found), progress: .Some(fresh.progress) }
     } catch {
-        e => {
-            let failures = before.failures.saturating_add(1)
-            let error = if e.passing && failures < QUIET_FAILURES { "" } else if several { "${account.name}: ${e.message}" } else { e.message }
-            Heard { error, progress: .Some(Progress { failures, ..before.clone() }) }
-        }
+        e => unread(before, e, if several { "${account.name}: " } else { "" })
     }
+}
+
+priv fn unread(before: Progress, fault: Fault, start: str) -> Heard {
+    let (progress, news) = before.failed(fault)
+    Heard { error: if news.is_empty() { "" } else { "$start$news" }, progress: .Some(progress) }
 }

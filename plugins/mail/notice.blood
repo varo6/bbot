@@ -5,6 +5,11 @@
 /// answer and the next tick starts from the same place: nothing is lost and nothing is said twice.
 /// If the machine dies between the save and the message to Telegram, one of the two has to give.
 /// This plugin never says a message twice, so that notice is lost. The mail itself is not.
+///
+/// What is wrong with an account goes the same way. The daemon only keeps the last error of a tick,
+/// which is all accounts in one text, so it would say again what is wrong with one account each time
+/// another one fails or works again. So each account remembers what was told, and a tick only
+/// answers with what is new.
 namespace mail
 
 /// How far the owner knows, in one mailbox.
@@ -15,8 +20,10 @@ pub struct Progress {
     /// Zero until the first look at the inbox.
     pub validity: u64 = 0
     pub last: u64 = 0
-    /// Ticks in a row that could not reach the server.
+    /// Ticks in a row that could not read it.
     pub failures: u64 = 0
+    /// What the owner was last told is wrong with it. Empty once it works.
+    pub told: str = ""
 }
 
 /// How far the owner knows in every account. Saved as JSON in the data folder.
@@ -40,6 +47,16 @@ pub fn Known.of(k: Known, mailbox: str) -> Option<Progress> {
 /// A phone loses its network all the time and so does a laptop. Fewer failures than this in a
 /// row are not worth a message.
 pub const QUIET_FAILURES: u64 = 3
+
+/// A look that failed: how far the owner knows now, and what to tell them, which most times is
+/// nothing. A network that is down fails in other words every few minutes, and that is news once. A
+/// fault of another kind waits for the owner, so it is told also after that, and when it changes.
+pub fn Progress.failed(p: Progress, fault: Fault) -> (Progress, str) {
+    let failures = p.failures.saturating_add(1)
+    let due = !fault.passing || failures >= QUIET_FAILURES
+    if !due || p.told == fault.message || (fault.passing && !p.told.is_empty()) { return (Progress { failures, ..p.clone() }, "") }
+    (Progress { failures, told: fault.message.clone(), ..p.clone() }, fault.message.clone())
+}
 
 @derive(Copy, Eq, Show)
 pub enum Look {

@@ -7,7 +7,9 @@ const WORK_PASSWORD: str = r#""password.work":"swordfish""#
 priv bundle Machine = { Host, std.sys.Fs }
 
 /// Every account has a message 412, from somebody else. What is sent goes to the file `/sent`. In
-/// `/inbox/NAME` is the last number of each inbox. A server called `down` does not answer.
+/// `/inbox/NAME` is the last number of each inbox. A server called `down` does not answer, and neither
+/// does the one of an account while `/down/NAME` is there, with the reason in it. `/refused/NAME` has
+/// what a server says that is there and does not let the account in.
 priv layer Fake: Post needs { std.sys.Fs } {
     fn list(config: Config, _limit: Limit, _folder: str, _count: u64, _unread: bool) -> Found fails { Fault } {
         reach(config)?
@@ -54,8 +56,10 @@ priv layer Fake: Post needs { std.sys.Fs } {
     }
 }
 
-priv fn reach(config: Config) fails { Fault } {
+priv fn reach(config: Config) needs { std.sys.Fs } fails { Fault } {
     if config.imap_host.starts_with("down") { fail Fault { message: "the connection to ${config.imap_host} failed", passing: true } }
+    if (try std.sys.Fs.read_text("/down/${config.account}")).ok() is .Some(why) { fail Fault { message: "the connection to ${config.imap_host} failed: $why", passing: true } }
+    if (try std.sys.Fs.read_text("/refused/${config.account}")).ok() is .Some(said) { fail Fault { message: "${config.imap_host} said: $said" } }
 }
 
 priv fn letter(config: Config, uid: u64) -> Summary {
@@ -82,7 +86,7 @@ priv fn command(ctx: sdk.Context, text: str) -> str needs { Machine } {
 const ADD_WORK: str = r#"{"account":"Work","email":"ada@work.com","imap_host":"imap.work.com","smtp_host":"smtp.work.com","smtp_port":587}"#
 
 priv fn prepare() needs { std.sys.Fs } fails { std.sys.IoError } {
-    for dir in ["/data", "/inbox"] { std.sys.Fs.make_dir_all(dir)? }
+    for dir in ["/data", "/inbox", "/down", "/refused"] { std.sys.Fs.make_dir_all(dir)? }
 }
 
 test "accounts are added, listed and removed" {
@@ -387,11 +391,57 @@ test "a server that is down is told about after a while, and the others go on" {
             let said = ticked(both())
             assert said.contains("New mail in **main**") == (n > 1)
             // Whoever is still being set up is no fault.
-            assert said.contains("\"error\":\"work: the connection to down.work.com failed\"") == (n >= 3) && !said.contains("home")
+            assert said.contains("\"error\":\"work: the connection to down.work.com failed\"") == (n == 3) && !said.contains("home")
         }
         // One that waits for its password keeps its place.
         let before = read_progress(both())
         assert ticked(context(OLD_ACCOUNT)).contains("\"error\":\"\"") && read_progress(both()) == before
+    }
+}
+
+/// The error of a tick.
+priv fn trouble_in(ctx: sdk.Context) -> str needs { Machine } {
+    let said = ticked(ctx)
+    let from = (said.find("\"error\":\"") ?? return said) + 9
+    said[from..said.len() - 3].clone()
+}
+
+test "what is wrong with an account is told once, whatever the others do" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(context(""), "add", ADD_WORK)
+        let _ = command(context(""), "add home ada@home.com imap.home.com smtp.home.com")
+        let all = context("$OLD_ACCOUNT,$WORK_PASSWORD,\"password.home\":\"tiger\"")
+        assert trouble_in(all) == ""
+        std.sys.write_text("/down/work", "it took too long")?
+        assert trouble_in(all) == "" && trouble_in(all) == ""
+        assert trouble_in(all) == "work: the connection to imap.work.com failed: it took too long"
+        // A network that is down says so in other words all the time.
+        std.sys.write_text("/down/work", "the server refused it")?
+        assert trouble_in(all) == ""
+        // Another account that fails is news, and the first is not news again. Neither is the second
+        // when the first works again.
+        std.sys.write_text("/down/home", "no route")?
+        assert trouble_in(all) == "" && trouble_in(all) == ""
+        assert trouble_in(all) == "home: the connection to imap.home.com failed: no route"
+        std.sys.Fs.remove("/down/work")?
+        assert trouble_in(all) == "" && trouble_in(all) == ""
+        // What only the owner can repair is told when it comes, also in the middle of that.
+        std.sys.write_text("/refused/home", "wrong password")?
+        std.sys.Fs.remove("/down/home")?
+        assert trouble_in(all) == "home: imap.home.com said: wrong password" && trouble_in(all) == ""
+        // Once it worked, the next time is news again.
+        std.sys.Fs.remove("/refused/home")?
+        assert trouble_in(all) == ""
+        std.sys.write_text("/down/home", "no route")?
+        assert trouble_in(all) == "" && trouble_in(all) == ""
+        assert trouble_in(all) == "home: the connection to imap.home.com failed: no route" && trouble_in(all) == ""
+        // Settings that are not right are told once too, and do not repeat with the news of another.
+        let bad = context("$OLD_ACCOUNT,$WORK_PASSWORD,\"password.home\":\"tiger\",\"smtp_port\":\"none\"")
+        assert trouble_in(bad) == "the settings of the mail account main are not right: smtp_port must be a number from 1 to 65535. Set it again with: bbot plugin config mail set KEY"
+        assert trouble_in(bad) == ""
+        std.sys.write_text("/down/work", "no route")?
+        assert trouble_in(bad) == "" && trouble_in(bad) == "" && trouble_in(bad) == "work: the connection to imap.work.com failed: no route"
     }
 }
 

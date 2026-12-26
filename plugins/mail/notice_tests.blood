@@ -214,3 +214,135 @@ test "exhaustive model: no notice is said twice, and only a death after the save
         verify.breaks("trusts_the_dead", notice_proof(.TrustsTheDead), .{ kind: .Some(.Custom("said_twice")) }),
     ])
 }
+
+/// Ways of telling what is wrong with an account that look reasonable and are wrong.
+@derive(Copy, Eq, Hash, Show)
+priv enum Telling {
+    Right
+    /// Every time, as when the daemon was trusted to drop what it had said last.
+    EveryTime
+    /// Whatever is not in the words of the last time.
+    OtherWords
+    /// Only when the failures get to the limit.
+    AtTheLimit
+    /// Once, until it works again.
+    OnceUntilItWorks
+}
+
+/// What a look at an account found. The network and the server each have two ways to say no.
+@derive(Copy, Eq, Hash, Show)
+priv enum Looked { Worked, NoNetwork { words: u8 }, Refused { words: u8 } }
+
+/// One account, since it last worked.
+@derive(Copy, Eq, Hash, Show)
+priv struct Trouble {
+    /// One more than the quiet ones is as good as any number.
+    pub failures: u8 = 0
+    /// The words the progress has as told: 0 for none.
+    pub told: u8 = 0
+    pub heard: bool = false
+    /// How often the owner heard that the network is down.
+    pub network: u8 = 0
+    /// The last refusal the owner heard.
+    pub refusal: u8 = 0
+    pub repeated: bool = false
+    /// A refusal the owner did not know and was not told.
+    pub kept: bool = false
+    /// Told of the network before it was worth it, or in words nobody said.
+    pub wrong: bool = false
+}
+
+@derive(Copy)
+priv struct TroubleModel { priv telling: Telling }
+
+priv fn words_of(code: u8) -> str { if code == 0 { "" } else { "words $code" } }
+
+priv fn tell_of(telling: Telling, before: Progress, fault: Fault) -> (Progress, str) {
+    let failures = before.failures + 1
+    let due = !fault.passing || failures >= QUIET_FAILURES
+    let say = match telling {
+        .Right => return before.failed(fault)
+        .EveryTime => due
+        .OtherWords => due && before.told != fault.message
+        .AtTheLimit => failures == QUIET_FAILURES
+        .OnceUntilItWorks => due && before.told.is_empty()
+    }
+    if say { (Progress { failures, told: fault.message.clone(), ..before.clone() }, fault.message.clone()) } else { (Progress { failures, ..before.clone() }, "") }
+}
+
+impl verify.Model<Trouble, Looked> for TroubleModel {
+    fn init(_m: Self, mut out: Vec<Trouble>) { out.push(Trouble {}) }
+
+    fn actions(_m: Self, _w: Trouble, mut out: Vec<Looked>) {
+        out.push(.Worked)
+        for words in 1..=2u8 {
+            out.push(.NoNetwork { words })
+            out.push(.Refused { words: words + 2 })
+        }
+    }
+
+    fn step(m: Self, w: Trouble, a: Looked) -> Option<Trouble> {
+        let (words, passing) = match a {
+            .Worked => return .Some(Trouble {})
+            .NoNetwork { words } => (words, true)
+            .Refused { words } => (words, false)
+        }
+        let before = Progress { account: "a", validity: 1, last: 4, failures: w.failures.to_u64(), told: words_of(w.told) }
+        let (after, news) = tell_of(m.telling, before, Fault { message: words_of(words), passing })
+        let next = w
+        next.failures = std.num.min<u64>(after.failures, QUIET_FAILURES + 1).to_u8()
+        next.told = if after.told.is_empty() { 0 } else if after.told == words_of(words) { words } else { w.told }
+        if after.account != before.account || after.validity != before.validity || after.last != before.last { next.wrong = true }
+        if news.is_empty() {
+            if !passing && w.refusal != words { next.kept = true }
+            return .Some(next)
+        }
+        next.heard = true
+        if news != words_of(words) || (passing && after.failures < QUIET_FAILURES) { next.wrong = true }
+        if passing {
+            next.network = std.num.min<u8>(w.network + 1, 2)
+        } else {
+            if w.refusal == words { next.repeated = true }
+            next.refusal = words
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, w: Trouble, mut broken: Vec<verify.FailureId>) {
+        for (bad, name) in [
+            (w.network > 1, "network_twice"), (w.repeated, "repeated"), (w.kept, "kept"), (w.wrong, "wrong"),
+            (w.failures.to_u64() >= QUIET_FAILURES && !w.heard, "never_told"),
+        ] {
+            if bad { broken.push(verify.FailureId.invariant("trouble", .Custom(name.clone()))) }
+        }
+    }
+}
+
+impl verify.Named<Looked> for TroubleModel {
+    fn action_name(_m: Self, a: Looked) -> str {
+        match a { .Worked => "worked", .NoNetwork { words } => "no_network_$words", .Refused { words } => "refused_$words" }
+    }
+}
+
+priv fn trouble_proof(telling: Telling) -> verify.Proof<Looked> {
+    verify.spec<TroubleModel, Trouble, Looked>(TroubleModel { telling }).try_explore(.{ name: "mail_trouble" }).verdict
+}
+
+test "exhaustive model: a network that is down is told once, and a refusal whenever it is another" {
+    trouble_proof(.Right).assert_proved()
+    verify.assert_all_break([
+        verify.breaks("every_time", trouble_proof(.EveryTime), .{ kind: .Some(.Custom("repeated")) }),
+        verify.breaks("other_words", trouble_proof(.OtherWords), .{ kind: .Some(.Custom("network_twice")) }),
+        verify.breaks("at_the_limit", trouble_proof(.AtTheLimit), .{ kind: .Some(.Custom("kept")) }),
+        verify.breaks("once_until_it_works", trouble_proof(.OnceUntilItWorks), .{ kind: .Some(.Custom("kept")) }),
+    ])
+}
+
+test "whatever a server says and however long it failed, a look that failed keeps its place" {
+    verify.property(seed: 82, trials: 300) { mut t =>
+        let before = Progress { account: t.utf8(12), validity: t.uint_span(0, 9), last: t.uint_span(0, 9), failures: if t.bool() { 18_446_744_073_709_551_615 } else { t.uint_span(0, 5) }, told: t.utf8(8) }
+        let fault = Fault { message: std.text.from_utf8_lossy(t.bytes(40)), passing: t.bool() }
+        let (after, news) = before.failed(fault)
+        after.last == before.last && after.validity == before.validity && after.account == before.account && after.failures >= before.failures && (news.is_empty() || (news == fault.message && after.told == news))
+    }
+}
