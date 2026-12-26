@@ -208,7 +208,10 @@ priv fn Desk.do_deed(mut d: Desk, deed: Deed, owner: str) fails { Wrong } {
         .Erase { member, .. } => d.members.retain { m => m.id != member || m.is_here() }
         .Learn { skill, .. } => d.learn(skill, owner)?
         .Unlearn { id, .. } => d.office.skills.retain { k => k.skill.id() != id }
-        .Adopt { template } => d.adopt(template)?
+        .Adopt { template } => {
+            d.refuse_former(template.name)?
+            d.adopt(template)?
+        }
     }
 }
 

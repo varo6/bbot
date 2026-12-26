@@ -83,7 +83,7 @@ A card shows what a command says, not what it leads to. Crew checks the files th
 
 **A skill** is how a task is done: when to use it, what it needs, the steps, how to check it, what to give back and what needs your yes. You see the whole text and press a button before it is one, or before it changes. All agents see one line of each, and read the rest when they need it. There are 60 at most, and when their lines do not all fit, the agents are told to ask for the list.
 
-**A file of a member** has the name, the job and the skills that this member saved or used, 5 at most. It has nothing of what the member knows, none of your rules, none of the routines and no secret that Crew has. Look through it before you give it away, since a job or a skill can name people. When you get one, you see all that is in it first, and nobody is hired before you press the button. Routines in such a file are left out. If you have a skill of the same name, yours stays.
+**A file of a member** has the name, the job, the skills that this member saved or used, 5 at most, and up to 8 routines. It has nothing of what the member knows, none of your rules and no secret that Crew has. Look through it before you give it away, since a job, a skill or a routine can name people. When you get one, you see all that is in it first, and nobody is hired before you press the button. Its routines start paused: nothing in them runs or is looked at until you turn each one on. If you have a skill of the same name, yours stays.
 
 ## Routines
 

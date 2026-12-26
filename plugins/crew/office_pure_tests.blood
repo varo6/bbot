@@ -10,16 +10,20 @@ test "a template survives its file, and any other bytes are refused or read with
             let clean = try read_skill({ key => match key { "name" => raw.name.clone(), "when" => raw.when.clone(), "needs" => raw.needs.clone(), "steps" => raw.steps.clone(), "check" => raw.check.clone(), "result" => raw.result.clone(), _ => raw.asks.clone() } })
             if clean is .Ok(s) && !made.skills.any({ o => o.id() == s.id() }) { made.skills.push(s.clone()) }
         }
+        for i in 0..t.pick(4) {
+            let r = PackedRoutine { name: "r$i ${one_line(t.utf8(20))}".trim().clone(), text: "t${tidy(t.utf8(60))}", when: ["09:00 daily", "signal\nevery 30 minutes", "github a/b issues", "mail from Ana\ncommand date +%d"][t.pick(4)].clone(), only_if: one_line(t.utf8(30)) }
+            if pack(r.unpack("0", "0", "N", 0)?) is .Some(same) { made.routines.push(same.clone()) }
+        }
         made.name = one_line(made.name)
         made.job = one_line(made.job)
         (try read_template(made.encode())) == .Ok(made)
     }
     verify.property(seed: 32, trials: 400) { mut t =>
-        let good = Template { name: "Ada", job: "Texts", skills: [some_skill(mut t)] }.encode()
+        let good = Template { name: "Ada", job: "Texts", skills: [some_skill(mut t)], routines: [PackedRoutine { name: "Post", text: "Write", when: "09:00 mon,thu\npage https://a.example/x", only_if: "it is new" }] }.encode()
         let at = good.floor_char_boundary(t.pick(good.len()))
         let text = if t.pick(3) == 0 { std.text.from_utf8_lossy(t.bytes(80)) } else { "${good[..at]}${std.text.from_utf8_lossy(t.bytes(6))}${good[at..]}" }
         match try read_template(text) {
-            .Ok(got) => !got.name.is_empty() && got.name.len() <= MAX_NAME && got.job.len() <= MAX_JOB && got.skills.len() <= MAX_TEMPLATE_SKILLS && got.skills.all({ s => s.face().len() <= MAX_SKILL_FACE }) && got.face().len() <= MAX_FACE
+            .Ok(got) => !got.name.is_empty() && got.name.len() <= MAX_NAME && got.job.len() <= MAX_JOB && got.skills.len() <= MAX_TEMPLATE_SKILLS && got.skills.all({ s => s.face().len() <= MAX_SKILL_FACE }) && got.face().len() <= MAX_FACE && got.routines.len() <= MAX_TEMPLATE_ROUTINES && got.routines.all({ r => (try r.unpack("0", "0", got.name, 0)) is .Ok(made) && made.standing is .Paused && made.is_sound() })
             .Err(_) => true
         }
     }

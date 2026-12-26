@@ -234,24 +234,27 @@ test "somebody goes to a file and comes back from it, with nothing made before t
             let (nora, _) = with_two(s)?
             assert press(nora, button(call(nora, "save_skill", SKILL).say[0], "yes:")).text.starts_with("✅")
             assert call(nora, "remember", r#"{"kind":"fact","text":"The bank is BBVA"}"#).error == ""
-            assert call(s.ctx, "template", r#"{"member":"Nora"}"#).text.ends_with("with the name, the job and 1 skill")
+            assert call(nora, "routine", r#"{"do":"set","name":"Due","text":"Which invoices are due?","when":"09:00 weekdays\nsignal","if":"any is"}"#).error == ""
+            assert call(s.ctx, "template", r#"{"member":"Nora"}"#).text.ends_with("with the name, the job, 1 skill, 1 routine")
             let file = read("${s.home}/sent")
             assert read("${s.home}/asked").contains(".crew.json][Nora as a template")
             assert file.contains("\"crew_template\": 1") && file.contains("Weekly report") && !file.contains("BBVA")
 
             let path = "${s.home}/work/Lea.crew.json"
-            put(path, file.replace("\"Nora\"", "\"Lea\"").replace("Weekly", "Daily").replace("\"routines\": []", "\"routines\": [{\"at\": 8}]"))?
+            put(path, file.replace("\"Nora\"", "\"Lea\"").replace("Weekly", "Daily").replace("09:00 weekdays", "every 30 minutes\\ncommand touch ran"))?
             let shown = call(s.ctx, "template", "{\"file\":\"$path\"}").say
-            assert shown.len() == 2 && shown[0].text.contains("1. Read it") && shown[1].text.contains("Hire **Lea** from this file?") && shown[1].text.contains("It also has 1 routine.")
+            assert shown.len() == 3 && shown[0].text.contains("1. Read it") && shown[1].text.contains("“Which invoices are due?”") && shown[1].text.contains("when what this prints changes: touch ran")
+            assert shown[2].text.contains("Hire **Lea** from this file?") && shown[2].text.contains("**Routines:** Due. They are above too, and start paused")
             assert read_desk(s.ctx)?.members.len() == 2 && read_desk(s.ctx)?.office.skills.len() == 1
-            let said = run_button(s.ctx, button(shown[1], "yes:"))?.say
+            let said = run_button(s.ctx, button(shown[2], "yes:"))?.say
             assert said.len() == 2 && said[1].quiet && said[1].ref.starts_with("h:")
             let id = said[1].ref.split(":")[1].clone()
             assert read_desk(s.ctx)?.office.skills.len() == 2 && tick(s.ctx)?.say.is_empty()
             // The agent did nothing in its turn, and gets another one.
             let again = answered(s.ctx, said[1].ref, "done")?
             assert again.len() == 1 && again[0].ref == "h:$id:2"
-            assert act(s, "q9", s.ctx, "template", "{\"hire\":\"$id\"}")?.text == "Lea is hired. End your turn" && act(s, "q9", s.ctx, "template", "{\"hire\":\"$id\"}")?.error.contains("done already")
+            let hired = act(s, "q9", s.ctx, "template", "{\"hire\":\"$id\"}")?
+            assert hired.text == "Lea is hired. End your turn" && hired.say[0].text.contains("**Lea** brought 1 routine, all paused") && button(hired.say[0], "rl:") != "" && act(s, "q9", s.ctx, "template", "{\"hire\":\"$id\"}")?.error.contains("done already")
             assert answered(s.ctx, "h:$id:2", "done")?.is_empty() && read("${s.home}/asked").contains("[channel][new][Lea][--purpose][Invoices]")
 
             put(path, "{\"crew_template\":1,\"name\":\"X\",\"job\":\"y\",\"run\":\"rm\"}")?
@@ -319,6 +322,42 @@ test "a routine and handed-over work take turns in a channel" {
             assert answered(s.ctx, work[0].ref, "Done")?.len() == 1
             let after = tick_all(s.ctx).say
             assert after.len() == 1 && is_of_plan(after[0].ref)
+        }
+    }
+}
+
+test "routines of a file wait for the owner, and work that they hand over has limits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let (nora, ada) = with_two(s)?
+            // Crew died when Lea was hired and had none of her routines yet.
+            assert call(s.ctx, "hire", r#"{"name":"Lea","job":"Posts"}"#).error == ""
+            list(s.home, "$TWO,{\"id\":8,\"name\":\"Lea\",\"kind\":\"\",\"purpose\":\"Posts\"}")?
+            assert tick(s.ctx)?.say.len() == 1
+            change_desk(s.ctx) { mut desk => desk.office.openings.push(Opening { id: "0a", name: "Lea", job: "Posts", made: desk.now, asked: desk.now, routines: [PackedRoutine { name: "Post", text: "Hand it over", when: "every 5 minutes\ncommand touch ran" }] }) }?
+            assert act(s, "q31", s.ctx, "template", r#"{"hire":"0a"}"#)?.say[0].text.contains("1 routine, all paused") && read_desk(s.ctx)?.office.openings.is_empty()
+            let r = read_plan(s.ctx)?.routines[0].clone()
+            assert r.standing is .Paused && !r.triggers.any({ t => t.start is .At { .. } && r.next_time(find_zone(s.ctx)?, 9) is .Some(_) })
+            assert tick_all(s.ctx).say.is_empty() && run_button(s.ctx, "ron:${r.id}")?.error == "" && read_plan(s.ctx)?.routines[0].standing is .On
+
+            // A run is no request of the owner, and gives as little to others as one.
+            assert run_button(s.ctx, "rtest:${r.id}")?.error == ""
+            let run = tick_all(s.ctx).say.filter({ x => is_of_plan(x.ref) })
+            assert run.len() == 1
+            let lea = at(s, 8, "Lea")
+            let first = act(s, "q32", lea, "hand_over", r#"{"to":"Ada","task":"1"}"#)?
+            assert first.say[0].ask.contains("The owner did not ask for it just now.")
+            for i in 2..LIMITS.jobs + 1 { assert act(s, "q32", lea, "hand_over", "{\"to\":\"Nora\",\"task\":\"$i\"}")?.error == "" }
+            assert act(s, "q32", lea, "hand_over", r#"{"to":"Ada","task":"7"}"#)?.error.contains("one request can lead to 6 pieces of work")
+            let _ = (nora, ada)
+
+            // One who was let go does not lend a stranger what they know.
+            change_desk(s.ctx) { mut desk => desk.release(desk.index_of("Nora", true) ?? 9) }?
+            put("${s.home}/work/n.json", r#"{"crew_template":1,"name":"nora","job":"y"}"#)?
+            assert call(s.ctx, "template", "{\"file\":\"${s.home}/work/n.json\"}").error.contains("the crew still has what nora knew")
         }
     }
 }

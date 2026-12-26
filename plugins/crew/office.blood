@@ -13,6 +13,8 @@ pub struct Opening {
     pub id: str
     pub name: str
     pub job: str
+    /// What they do by themselves, for when they are there.
+    pub routines: Vec<PackedRoutine> = []
     pub made: i64
     /// Which turn for it this is, and when bbot was last asked for it, or 0.
     pub turn: u64 = 1

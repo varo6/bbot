@@ -56,19 +56,43 @@ priv fn Desk.template_of(d: Desk, at: u64) -> Template {
     let m = d.members[at]
     let out = Template { name: m.name.clone(), job: one_line(m.job) }
     for k in d.office.skills { if k.users.contains(m.id) && out.skills.len() < MAX_TEMPLATE_SKILLS { out.skills.push(k.skill.clone()) } }
+    let pages: u64 = 0
+    for r in d.routines {
+        if r.owner != m.id || out.routines.len() >= MAX_TEMPLATE_ROUTINES { continue }
+        let packed = pack(r) ?? continue
+        let more = r.triggers.count { t => t.is_page() }
+        let next = out.clone()
+        next.routines.push(packed)
+        // The names of all have to fit on the card of whoever gets the file.
+        if pages + more > MAX_PAGES || next.face().len() > MAX_FACE { continue }
+        pages += more
+        out = next
+    }
+    out
+}
+
+/// All that a template says, for looking for secrets.
+priv fn Template.words(t: Template) -> str {
+    let out = "${t.name} ${t.job}"
+    for s in t.skills { out.push(" ${s.text()}") }
+    for r in t.routines { out.push(" ${r.name} ${r.text} ${r.when} ${r.only_if}") }
     out
 }
 
 /// Sends somebody of the crew to the owner as a file.
 pub fn send_template(ctx: sdk.Context, at: u64, desk: Desk) -> str needs { Host } fails { Wrong } {
     let t = desk.template_of(at)
-    refuse_secret("${t.job} ${std.text.join(t.skills.map { s => s.text() }, " ")}", read_secrets(settings_of(ctx)?))?
+    refuse_secret(t.words(), read_secrets(settings_of(ctx)?))?
     let label = std.text.join(words(t.name), "-")
     let folder = "${ctx.data_dir}/runs/share-${desk.members[at].id}"
     make_folder(folder)?
     let path = "$folder/${if label.is_empty() { "member" } else { label }}.crew.json"
     write_file(path, t.encode())?
-    let what = if t.skills.is_empty() { "the name and the job" } else { "the name, the job and ${plural(t.skills.len(), "skill")}" }
+    let parts: Vec<str> = ["the job"]
+    if !t.skills.is_empty() { parts.push(plural(t.skills.len(), "skill")) }
+    if !t.routines.is_empty() { parts.push(plural(t.routines.len(), "routine")) }
+    let left = desk.routines.count({ r => r.owner == desk.members[at].id && !(r.standing is .Suggested | .Over) }).saturating_sub(t.routines.len())
+    let what = "the name, ${std.text.join(parts, ", ")}${if left > 0 { ". ${plural(left, "routine")} did not fit in it" } else { "" }}"
     let sent = try ask_bbot(ctx, ["send", "--file", path.clone(), "${t.name} as a template, with $what. Nothing of what ${t.name} knows is in it, nor your rules. Read it before you give it to others."])
     let _ = (try std.sys.Fs.remove_tree(folder)).ok()
     let _ = sent?
@@ -92,13 +116,20 @@ pub fn run_template(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Hos
     let bytes = std.sys.Fs.read_regular_bounded(path, MAX_TEMPLATE_FILE) catch { e => fail wrong("${clip(one_line(raw), 200)} could not be read as a template: ${e.kind}. It has ${MAX_TEMPLATE_FILE / 1_024} KB at most") }
     let text = bytes.to_str() catch { _ => fail wrong("that is no file of a member of a crew") }
     let t = read_template(text)?
-    refuse_secret("${t.name} ${t.job} ${std.text.join(t.skills.map { s => s.text() }, " ")}", read_secrets(settings_of(ctx)?))?
+    refuse_secret(t.words(), read_secrets(settings_of(ctx)?))?
+    desk.refuse_former(t.name)?
     desk.room_for(t)?
     let reply = offer(ctx) { now => Offer { deed: .Adopt { template: t.clone() }, owner: EVERYBODY, who: "Crew", channel: here(ctx), made: now.now, ends: if turn.is_of_owner { 0 } else { now.now + PATIENCE } } }?
     // The owner reads all of it before the question.
     let says = t.skills.map { s => sdk.Say { text: "A skill of ${plain(t.name)}, from the file:${warn(s.text())}\n\n${s.face()}" } }
+    for r in t.routines { says.push(sdk.Say { text: "A routine of ${plain(t.name)}, from the file:${warn("${r.text} ${r.when} ${r.only_if}")}\n\n${r.unpack("0", "0", t.name, 0)?.face(t.name)}" }) }
     for s in reply.say { says.push(s.clone()) }
     sdk.Reply { text: reply.text.clone(), say: says }
+}
+
+/// A file could have the name of somebody who was let go, and would get what they know and may do.
+pub fn Desk.refuse_former(d: Desk, name: str) fails { Wrong } {
+    if d.index_of(name, false) is .Some(_) { fail wrong("the crew still has what $name knew, who was let go, and the one in the file would get it. Nothing was done: `let_go` with `forget` deletes that, if the owner wants it, or the name in the file can be changed") }
 }
 
 priv fn Desk.room_for(d: Desk, t: Template) fails { Wrong } {
@@ -111,7 +142,7 @@ priv fn Desk.room_for(d: Desk, t: Template) fails { Wrong } {
 pub fn Desk.adopt(mut d: Desk, t: Template) fails { Wrong } {
     d.room_for(t)?
     for s in t.skills { if d.office.skill_called(s.name) is .None { d.office.skills.push(KeptSkill { skill: s.clone() }) } }
-    d.office.openings.push(Opening { id: mark_of("${t.name} ${d.now}", 8), name: t.name.clone(), job: t.job.clone(), made: d.now })
+    d.office.openings.push(Opening { id: mark_of("${t.name} ${d.now}", 8), name: t.name.clone(), job: t.job.clone(), routines: t.routines.clone(), made: d.now })
 }
 
 // --- Openings ---
@@ -144,14 +175,38 @@ priv fn hire_opening(ctx: sdk.Context, id: str) -> sdk.Reply needs { Host } fail
     let desk = read_desk(ctx)?
     let at = desk.office.openings.find_index({ o => o.id == id }) ?? fail wrong("the owner is not hiring anybody just now, or it is done already")
     let o = desk.office.openings[at].clone()
-    let input = sdk.Input.from_json("{\"name\":${std.json.encode(o.name)},\"job\":${std.json.encode(o.job)}}") catch { e => fail wrong(e.message) }
-    let made = try hire(ctx, input, true)
+    // Crew may have died after that and before the rest.
+    let is_hired = desk.index_of(o.name, true) is .Some(i) && one_line(desk.members[i].job) == o.job
+    let made: Result<sdk.Reply, Wrong> = if is_hired { .Ok(sdk.Reply.ok()) } else {
+        let input = sdk.Input.from_json("{\"name\":${std.json.encode(o.name)},\"job\":${std.json.encode(o.job)}}") catch { e => fail wrong(e.message) }
+        try hire(ctx, input, true)
+    }
+    let says: Vec<sdk.Say> = []
+    if made is .Ok(_) && !o.routines.is_empty() { says.push(bring_routines(ctx, o)?) }
     change_desk(ctx) { mut now => now.office.openings.retain { x => x.id != id } }?
     match made {
-        .Ok(_) => sdk.Reply.text("${o.name} is hired. End your turn")
+        .Ok(_) => sdk.Reply { text: "${o.name} is hired. End your turn", say: says }
         // Nobody would hear of it: the turn shows nothing.
         .Err(why) => sdk.Reply { error: why.message.clone(), say: [sdk.Say { text: "⚠️ **${plain(o.name)}** was not hired: ${plain(why.message)}." }] }
     }
+}
+
+/// Gives somebody who came in a file their routines, paused. Doing it twice is the same as once.
+priv fn bring_routines(ctx: sdk.Context, o: Opening) -> sdk.Say needs { Host } fails { Wrong } {
+    let desk = read_desk(ctx)?
+    let at = desk.index_of(o.name, true) ?? fail wrong("${o.name} is not there")
+    let owner = desk.members[at].id.clone()
+    let left: Vec<str> = []
+    change_plan(ctx) { mut plan =>
+        for i in 0..o.routines.len() {
+            let id = mark_of("file ${o.id} $i", 8)
+            if plan.routines.any({ r => r.id == id }) { continue }
+            let r = o.routines[i].unpack(id, owner, o.name, plan.now)?
+            if (try check_pages(plan, id, r.triggers)).is_ok() { plan.routines.push(r) } else { left.push(r.name.clone()) }
+        }
+    }?
+    let missing = if left.is_empty() { "" } else { " Not taken over, because Crew watches $MAX_PAGES pages at most: ${plain(std.text.join(left, ", "))}." }
+    sdk.Say { text: "🔁 **${plain(o.name)}** brought ${plural(o.routines.len() - left.len(), "routine")}, all paused. Turn on the ones that you want.$missing", buttons: [[sdk.Button { text: "🔁 Routines", data: "rl:$owner" }]] }
 }
 
 /// The turn is over. If nobody was hired in it, there is another one.

@@ -79,7 +79,7 @@ pub fn Routine.describe(r: Routine, who: str, zone: Zone, now: i64, has_runs: bo
 priv const MAX_WHOLE: u64 = 2_000
 
 /// What the routine is, with nothing left out.
-priv fn Routine.face(r: Routine, who: str) -> str {
+pub fn Routine.face(r: Routine, who: str) -> str {
     let out = "🔁 ${r.bold()}, of **${plain(who)}**\n\n“${plain(one_line(r.text))}”"
     if !r.only_if.is_empty() { out.push("\n**Only if:** ${plain(r.only_if)}") }
     out.push("\n**Starts:** ${plain(std.text.join(r.triggers.map({ t => t.start.say() }), "; "))}")

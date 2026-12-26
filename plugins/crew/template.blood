@@ -1,26 +1,36 @@
 /// Somebody of the crew as a file for others: `NAME.crew.json`. Pure.
 ///
-///     {"crew_template": 1, "name": "Ada", "job": "...", "skills": [{"name": "...", ...}], "routines": []}
+///     {"crew_template": 1, "name": "Ada", "job": "...", "skills": [{"name": "...", ...}],
+///      "routines": [{"name": "Post", "text": "...", "when": "09:00 mon", "if": ""}]}
 ///
 /// It never has what somebody knows, their rules, secrets or what was said. A file can come from
 /// anybody, so it is read with limits, and refused with anything in it that the owner would not be shown.
 ///
-/// `routines` is kept for what a member does by itself. This version writes none, and says how many it
-/// leaves out of a file that has some. They have to start paused.
+/// `when` and `if` are as in the tool `routine`. What came in a file starts paused, and until the owner
+/// turns it on nothing in it is run or looked at.
 namespace crew
 
 pub const TEMPLATE_VERSION: u64 = 1
 pub const MAX_TEMPLATE_FILE: u64 = 131_072
 /// Each is shown in a message of its own before the owner says yes.
 pub const MAX_TEMPLATE_SKILLS: u64 = 5
+pub const MAX_TEMPLATE_ROUTINES: u64 = 8
+
+/// A routine as a file has it, without whose it is or what it did.
+@derive(std.Json, Eq, Hash, Show)
+pub struct PackedRoutine {
+    pub name: str
+    pub text: str
+    pub when: str
+    pub only_if: str = ""
+}
 
 @derive(std.Json, Eq, Hash, Show)
 pub struct Template {
     pub name: str
     pub job: str
     pub skills: Vec<Skill> = []
-    /// How many routines the file has.
-    pub routines: u64 = 0
+    pub routines: Vec<PackedRoutine> = []
 }
 
 @derive(std.Json)
@@ -29,12 +39,35 @@ priv struct TemplateFile {
     pub name: str
     pub job: str
     pub skills: Vec<Skill>
-    pub routines: Vec<str> = []
 }
 
 pub fn Template.encode(t: Template) -> str {
     let flat = std.json.encode(TemplateFile { name: t.name.clone(), job: t.job.clone(), skills: t.skills.clone() })
-    "${std.json.format_pretty(flat) ?? flat}\n"
+    // By hand, because no field can be called `if`.
+    let routines = t.routines.map { r => "{\"name\":${std.json.encode(r.name)},\"text\":${std.json.encode(r.text)},\"when\":${std.json.encode(r.when)},\"if\":${std.json.encode(r.only_if)}}" }
+    let whole = "${flat[..flat.len() - 1]},\"routines\":[${std.text.join(routines, ",")}]}"
+    "${std.json.format_pretty(whole) ?? whole}\n"
+}
+
+priv const ROUTINE_KEYS: [str; 4] = ["name", "text", "when", "if"]
+
+/// The routine of a member that a file has, paused. The owner has to be able to read all of it.
+pub fn PackedRoutine.unpack(p: PackedRoutine, id: str, owner: str, who: str, now: i64) -> Routine fails { Wrong } {
+    let name = one_line(p.name)
+    if words(name).is_empty() || name.len() > MAX_ROUTINE_NAME || words(p.text).is_empty() || p.text.len() > MAX_TASK || p.only_if.len() > MAX_ONLY_IF { fail wrong("the file has a routine without a name or a text, or with one that is too long") }
+    for c in "${p.name}${p.text}${p.only_if}".chars() { if is_unseen(c) && c != '\n' && c != '\r' && c != '\t' { fail wrong("the routine ${clip(name, 60)} of the file has a sign in it that nobody could see") } }
+    let triggers = read_starts(p.when, 0)?.map { s => Trigger { start: s.clone() } }
+    let out = Routine { id: id.clone(), owner: owner.clone(), name, text: p.text.clone(), only_if: one_line(p.only_if), triggers, standing: .Paused, why: "it came in a file", made: now, since: now }
+    if !out.fits_card(who) { fail wrong("the routine ${clip(out.name, 60)} of the file is too long to show the owner all of it") }
+    out
+}
+
+/// What a file can have of a routine, if the owner of the file could read it whole.
+pub fn pack(r: Routine) -> Option<PackedRoutine> {
+    if r.standing is .Suggested | .Over { return .None }
+    let out = PackedRoutine { name: r.name.clone(), text: r.text.clone(), when: std.text.join(r.triggers.map { t => t.start.write() }, "\n"), only_if: r.only_if.clone() }
+    // The name of whoever hires it is not known, and this is the longest one.
+    if (try out.unpack("0", "0", "n".repeat(MAX_NAME), 0)).is_ok() { .Some(out) } else { .None }
 }
 
 priv const FILE_KEYS: [str; 5] = ["crew_template", "name", "job", "skills", "routines"]
@@ -71,13 +104,23 @@ pub fn read_template(text: str) -> Template fails { Wrong } {
     let name = one_line(word_of(root, "name"))
     let job = one_line(word_of(root, "job"))
     check_role(name, job)?
-    let out = Template { name, job, routines: list_of(root, "routines", MAX_ROUTINES)?.len() }
+    let out = Template { name, job }
     for v in list_of(root, "skills", MAX_TEMPLATE_SKILLS)? {
         refuse_other_keys(v, SKILL_PARTS, "a skill of the file")?
         let s = read_skill({ key => word_of(v, key) })?
         if !out.skills.any({ other => other.id() == s.id() }) { out.skills.push(s) }
     }
-    if out.face().len() > MAX_FACE { fail wrong("the job in the file and the names of its skills are too long to show the owner all of them") }
+    let pages: u64 = 0
+    for v in list_of(root, "routines", MAX_TEMPLATE_ROUTINES)? {
+        refuse_other_keys(v, ROUTINE_KEYS, "a routine of the file")?
+        let p = PackedRoutine { name: one_line(word_of(v, "name")), text: word_of(v, "text"), when: word_of(v, "when"), only_if: one_line(word_of(v, "if")) }
+        let r = p.unpack("0", "0", out.name, 0)?
+        pages += r.triggers.count { t => t.is_page() }
+        if out.routines.any({ other => name_key(other.name) == name_key(p.name) }) { fail wrong("the file has two routines called ${clip(p.name, 60)}") }
+        out.routines.push(p)
+    }
+    if pages > MAX_PAGES { fail wrong("the routines of the file watch $pages pages, and $MAX_PAGES are the most") }
+    if out.face().len() > MAX_FACE { fail wrong("the job in the file and the names of its skills and routines are too long to show the owner all of them") }
     out
 }
 
@@ -85,7 +128,7 @@ pub fn read_template(text: str) -> Template fails { Wrong } {
 pub fn Template.face(t: Template) -> str {
     let out = "👤 Hire **${plain(t.name)}** from this file?${warn("${t.name} ${t.job}")}\n\n**Job:** ${plain(t.job)}"
     if !t.skills.is_empty() { out.push("\n\n**Skills:** ${plain(std.text.join(t.skills.map { s => s.name.clone() }, ", "))}. They are above, whole. All of your crew can use them then. One of yours with the same name stays as it is.") }
-    if t.routines > 0 { out.push("\n\n🕒 It also has ${plural(t.routines, "routine")}. They are left out.") }
+    if !t.routines.is_empty() { out.push("\n\n🔁 **Routines:** ${plain(std.text.join(t.routines.map { r => r.name.clone() }, ", "))}. They are above too, and start paused: each waits until you turn it on.") }
     out.push("\n\nSomebody else may have written this. Read it as what ${plain(t.name)} will be told to do.")
     out
 }
