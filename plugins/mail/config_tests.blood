@@ -34,6 +34,8 @@ test "missing settings are named, with the command that sets them" {
     for key in ["email", "password", "imap_host", "smtp_host"] { assert text.contains("bbot plugin config mail set $key") }
     let .Missing { keys: one } = ada().settings("work", " ", "password.work") else { fail BadSetting { message: "not missing" } }
     assert one == ["password.work"]
+    assert explain_missing("work", one).contains("bbot plugin config mail ask password.work --why ")
+    assert !explain_missing("work", ["email"]).contains(" ask ")
 }
 
 test "a password is asked for without showing it or keeping it in the history of the shell" {

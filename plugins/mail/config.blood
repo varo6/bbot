@@ -143,15 +143,22 @@ priv fn sample(key: str) -> str {
 /// out of the history of the shell. Every message that asks for a password gets the way to give it
 /// from here.
 pub fn how_to_set(key: str) -> str {
-    if key == PASSWORD || key.starts_with("$PASSWORD.") {
+    if is_password(key) {
         return "`read -rs P && printf '%s' \"$$P\" | bbot plugin config mail set $key; unset P`"
     }
     "`echo '${sample(key)}' | bbot plugin config mail set $key`"
 }
 
-/// Which settings are missing and how to set them.
+pub fn is_password(key: str) -> bool { key == PASSWORD || key.starts_with("$PASSWORD.") }
+
+/// Which settings are missing and how to set them. The agent reads this, and the owner too.
 pub fn explain_missing(account: str, keys: Vec<str>) -> str {
-    let out: str = "the mail account $account is not set up yet. Missing: ${std.text.join(keys, ", ")}. The owner sets this in a terminal on the machine of bbot, and never sends a password to the chat:"
+    let out: str = "the mail account $account is not set up yet. Missing: ${std.text.join(keys, ", ")}."
+    for key in keys {
+        if !is_password(key) { continue }
+        out.push("\nThe password goes to bbot and never to an agent. When an agent runs `bbot plugin config mail ask $key --why TEXT`, bbot asks the owner for it in the chat and saves it. So the owner only has to say that they want to give it.")
+    }
+    out.push("\nIn a terminal on the machine of bbot:")
     for key in keys { out.push("\n${how_to_set(key)}") }
     out.push("\nGmail and iCloud need an app password. The plugin's README says how to get one.")
     out

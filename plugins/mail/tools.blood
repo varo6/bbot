@@ -18,7 +18,7 @@ priv fn only_fields(input: sdk.Input, known: [str]) fails { Fault } {
     for i in 0..keys.len() {
         let key = keys.get(i)
         if known.any({ k => k == key }) { continue }
-        if key == PASSWORD || key.starts_with("$PASSWORD.") { fail wrong("no tool takes a password. Never ask the owner for it: after add, this plugin says how they set it") }
+        if is_password(key) { fail wrong("no tool takes a password. Never ask the owner for it: after add, this plugin says how bbot does") }
         fail wrong("there is no field \"${one_line(key, 40)}\". ${if known.len() == 0 { "This tool takes none" } else { "Use ${std.text.join(known.to_vec(), ", ")}" }}")
     }
 }
@@ -259,7 +259,7 @@ pub fn run_command(ctx: sdk.Context, text: str) -> str needs { Host } fails { Fa
         "add" => {
             if words.len() != 5 {
                 // The word too many may be a password, so none of them is repeated.
-                fail wrong("write it like this: `/mail add NAME EMAIL IMAP_HOST SMTP_HOST`, without the password: you set that in a terminal afterwards. If you have just sent it, delete your message. For other ports or another user name, ask your agent")
+                fail wrong("write it like this: `/mail add NAME EMAIL IMAP_HOST SMTP_HOST`, without the password: bbot asks for that afterwards. If you have just sent it, delete your message. For other ports or another user name, ask your agent")
             }
             let account = add_account(ctx, words[1], Draft { email: words[2].clone(), imap_host: words[3].clone(), smtp_host: words[4].clone() })?
             "✅ Added **${plain_markdown(account.name)}**. ${next_step(account)}"

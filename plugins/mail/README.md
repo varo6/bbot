@@ -22,13 +22,13 @@ It takes two steps. First ask bbot in your own words, "add my work account, ada@
 
 The name, `work` here, is one short word. You will see it next to each message, and you use it to say which account you mean.
 
-Then set the password in a terminal on the machine. This shows nothing on the screen and keeps it out of the shell history:
+Then tell bbot that you want to give it the password. It asks you with a button, saves what you write next and deletes your message, and no agent gets to see it. Telegram does, so if you prefer, set it in a terminal on the machine. This shows nothing on the screen and keeps it out of the shell history:
 
 ```sh
 read -rs P && printf '%s' "$P" | bbot plugin config mail set password.work; unset P
 ```
 
-**Never send a password to the chat.** No tool and no command of this plugin takes one. Send `/mail` to see whether the account works.
+**Never send a password without having pressed that button.** It would go to the agent. No tool and no command of this plugin takes one. Send `/mail` to see whether the account works.
 
 `/mail accounts` lists your accounts, and `/mail remove work` forgets one together with its password. To change an account, remove it and add it again. You can have 10.
 

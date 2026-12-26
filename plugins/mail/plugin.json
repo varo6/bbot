@@ -99,7 +99,7 @@
     { "key": "notify", "description": "Notify on new mail, in all accounts: on or off (default: on)", "secret": false, "required": false },
     { "key": "account", "description": "Name of the account that is set here. The tool add makes others, and their passwords are password.NAME (default: main)", "secret": false, "required": false },
     { "key": "email", "description": "Its email address", "secret": false, "required": false },
-    { "key": "password", "description": "Its IMAP/SMTP password or app password", "secret": true, "required": false },
+    { "key": "password", "description": "The password for IMAP and SMTP, usually an app password", "secret": true, "required": false },
     { "key": "imap_host", "description": "Its IMAP server hostname", "secret": false, "required": false },
     { "key": "smtp_host", "description": "Its SMTP server hostname", "secret": false, "required": false },
     { "key": "username", "description": "Its login username (default: email)", "secret": false, "required": false },
