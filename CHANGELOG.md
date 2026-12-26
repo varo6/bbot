@@ -2,6 +2,18 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- `/status` and `/channels` show what the agents do for plugins. When a message of yours has to wait for that, bbot says so, and `/stop` lets yours go first.
+
+### Plugins
+
+- A plugin can say things in any channel, put buttons under them and replace a message when you press one.
+- A plugin can give work to the agents, also in the background, and hears how each turn ended, even if bbot restarts in between. At most two such turns run at once, apart from yours.
+- A plugin can know the channel it is used in, keep notes for the agent of one channel, and know how long you have been silent.
+- It names what it uses of this in `needs_bbot`, so a bbot that lacks it refuses the plugin instead of doing half of it.
+- `bbot channel list --json` lists the channels for programs.
+
 ## 0.2.0
 
 - Your chat with bbot has channels, in a sidebar of Telegram. **🩸 BBOT** is the one where everything starts, and your conversation goes on there. **UPDATES** has the news of versions, which you can now also put off for three days or skip.
