@@ -294,7 +294,7 @@ esac
             let gc_text = std.sys.Fs.read_text(pid_file)?.trim()
             if !gc_text.is_empty() {
                 let gc_pid = std.num.parse_u64(gc_text)?
-                let alive = for _ in 0u64..10_000u64 {
+                let alive = for _ in 0u64..500u64 {
                     let still_up = try {
                         std.sys.Process.kill(gc_pid, 0)?
                         true
@@ -302,6 +302,7 @@ esac
                         std.os.Errno { code } => code != std.os.ESRCH
                     }
                     if !still_up { break false }
+                    std.sys.Clock.sleep(std.time.millis(10))
                 } else {
                     true
                 }
