@@ -4,7 +4,7 @@ A team of assistants in Telegram. Each has a name, a job, a channel and a memory
 
 It is inspired by Grok Bot, and not connected with xAI.
 
-`/crew` shows who there is, what waits for you and the rules, without an agent.
+`/crew` shows who there is, what waits for you, who works for whom and the rules, without an agent. `/crew skills` lists the skills, and `/crew stop` ends all work that one handed to another. While the crew is empty, it has buttons for a first member: mail, money, study or home.
 
 ## What you can say
 
@@ -15,6 +15,10 @@ In **BBOT**, or in the channel of somebody of your crew:
 - "Nora, always answer me in English" "What do you know about me?" "Forget that"
 - "You can send invoices to Ana without asking" "Always ask me before you spend anything"
 - "Who is on my team?" "What did you do this week?"
+- "Nora, let Ada write the text for it" "Stop everything they are doing for each other"
+- "Make a channel for the shop with Nora and Ada, to sell more" "Take Ada out of Shop"
+- "Save this as a skill", also with a video, pictures or a voice message of how you do it. "Which skills are there?" "Delete that one"
+- "Give me Nora as a file" and, with such a file from somebody else, "I want this one in my crew"
 - "Let Nora go" "Delete what Nora knew"
 
 A member is a channel: rename it or change what it is for, and you have renamed the member or changed their job. Delete it, and they are let go. What somebody knows is kept until you want it deleted, and comes back if you hire them again.
@@ -61,6 +65,22 @@ What it does is make the honest way easy, and show you exactly what you say yes 
 
 A card shows what a command says, not what it leads to. Crew checks the files that are written out in it, up to 50. It does not follow variables, wildcards, a `cd`, what a script loads, programs that change, or a file that changes in the instant after the check.
 
+## Working together
+
+**One hands work to another** when you ask for it, or when the job is clearly the other's. The other channel shows what was asked, the work is done there with what that member knows, and the answer goes back to who asked, who goes on with it. `/crew` shows who waits for whom.
+
+- One request of yours leads to 6 pieces of work at most, and through no more than 3 hands. Nobody can hand work to somebody who waits for it.
+- Three work for others at a time, and the crew gets 30 turns an hour for all of it. The rest waits, and you are told.
+- If bbot restarts in the middle, the work is given again, with a note to look first at what is done already. If it fails, you stop it or the member is let go, the one who asked hears that.
+- Work that somebody else handed over is no yes of yours: what cannot be undone still comes to you as a card, and the work waits for it.
+- `/crew stop` ends all of it. What a member is in the middle of may still come to its end, and goes nowhere: `/stop` in that channel ends it at once.
+
+**A team** is one channel for up to 6 members with one goal. Whoever you name answers, or who fits best, with their name in front. Each keeps their own rules there: what you allowed Nora still needs a yes from you when Ada wants it. A rule is written down for one of them by name, so `/crew allow` does not work there.
+
+**A skill** is how a task is done: when to use it, what it needs, the steps, how to check it, what to give back and what needs your yes. You see the whole text and press a button before it is one, or before it changes. All agents see one line of each, and read the rest when they need it. There are 60 at most, and when their lines do not all fit, the agents are told to ask for the list.
+
+**A file of a member** has the name, the job and the skills that this member saved or used, 5 at most. It has nothing of what the member knows, none of your rules and no secret that Crew has. Look through it before you give it away, since a job or a skill can name people. When you get one, you see all that is in it first, and nobody is hired before you press the button. If you have a skill of the same name, yours stays.
+
 ## Secrets
 
 A command may need a password or a key. The agent asks for it by name, bbot asks you in a card of its own, and you answer there: it stays in the settings of the plugin, which only your user can read. A command that needs it gets it in a variable, and the card says so.
@@ -73,6 +93,7 @@ Crew leaves it out of what the command prints, also in base64, hex or percent-en
 - What comes from a mail, a page or a file can be a fact, with its source, and never a rule.
 - Nothing that looks like a password, a key or the number of a card.
 - What was decided on the cards, for 30 days.
+- The teams, the skills, and the work that is handed over until it has ended, or up to an hour longer.
 
 All of it is in plain files in the folder of the plugin, which only your user can read.
 

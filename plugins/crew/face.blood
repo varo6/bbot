@@ -34,6 +34,9 @@ priv fn describe(o: Offer, c: Command) -> str {
 /// Whose rule it is.
 priv fn Offer.whose(o: Offer) -> str { if o.owner == EVERYBODY { "the whole crew" } else { o.who.clone() } }
 
+/// What makes a text look like something else, for the owner to know before they say yes.
+priv fn warn(text: str) -> str { match find_disguise(text) { .Some(why) => "\n⚠️ **Look twice:** $why.", .None => "" } }
+
 /// What the owner decides on. The command is there whole, or not at all.
 pub fn Card.face(card: Card) -> str {
     let o = card.offer
@@ -55,6 +58,9 @@ pub fn Card.face(card: Card) -> str {
         .Allow { rule } => "🔁 A new rule for **${plain(o.whose())}**? From now on this would need no yes from you:\n\n“${plain(rule)}”"
         .Drop { rule, .. } => "🔁 Delete this rule for **${plain(o.whose())}**? It is one that asks you first:\n\n“${plain(rule)}”"
         .Erase { name, .. } => "🗑 Delete for good all that **${plain(name)}** knows? It cannot be undone."
+        .Learn { skill, is_new } => "Save this skill for the whole crew?${if is_new { "" } else { " It takes the place of the one with this name." }}${warn(skill.text())}\n\n${skill.face()}"
+        .Unlearn { name, .. } => "🗑 Delete the skill **${plain(name)}**?"
+        .Adopt { template } => template.face()
     }
 }
 
@@ -72,7 +78,9 @@ pub fn Card.buttons(card: Card) -> Vec<Vec<sdk.Button>> {
             [first, [no]]
         }
         .Allow { .. } => [[sdk.Button { text: "✅ Allow", data: "yes:$id" }, no]]
-        .Drop { .. } | .Erase { .. } => [[sdk.Button { text: "🗑 Delete", data: "yes:$id" }, sdk.Button { text: "Keep it", data: "no:$id" }]]
+        .Learn { .. } => [[sdk.Button { text: "💾 Save", data: "yes:$id" }, no]]
+        .Adopt { .. } => [[sdk.Button { text: "✅ Hire", data: "yes:$id" }, no]]
+        .Drop { .. } | .Erase { .. } | .Unlearn { .. } => [[sdk.Button { text: "🗑 Delete", data: "yes:$id" }, sdk.Button { text: "Keep it", data: "no:$id" }]]
     }
 }
 
@@ -83,6 +91,9 @@ pub fn Card.title(card: Card) -> str {
         .Allow { rule } => "🔁 Rule for ${card.offer.whose()}: allow “$rule”"
         .Drop { rule, .. } => "🔁 Rule for ${card.offer.whose()}: delete “$rule”"
         .Erase { name, .. } => "🗑 Delete all that $name knows"
+        .Learn { skill, .. } => "📚 New skill: ${skill.name}"
+        .Unlearn { name, .. } => "🗑 Delete the skill $name"
+        .Adopt { template } => "👤 Hire ${template.name} from a file"
     }
 }
 

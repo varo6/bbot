@@ -46,6 +46,11 @@ pub enum Deed {
     Drop { entry: str, rule: str }
     /// All that is kept of somebody goes for good.
     Erase { member: str, name: str }
+    /// A way to do a task that all of the crew may use from now on.
+    Learn { skill: Skill, is_new: bool }
+    Unlearn { id: str, name: str }
+    /// Somebody new, as a file of somebody else has them.
+    Adopt { template: Template }
 }
 
 /// What the owner is shown. It never changes, and its card is called after its content: a press on a

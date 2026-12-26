@@ -20,7 +20,7 @@ priv fn say_news(news: News, members: [Member]) -> sdk.Say {
 
 pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
     let before = read_desk(ctx)?
-    let is_waiting = before.members.any({ m => m.is_here() && m.hiring is .Some(_) })
+    let is_waiting = before.members.any({ m => m.is_here() && m.hiring is .Some(_) }) || before.office.teams.any({ t => t.hiring is .Some(_) })
     let has_crew = !before.shared.entries.is_empty() || before.members.any({ m => m.is_here() })
     let seen: Option<Places> = .None
     if is_waiting || (has_crew && (before.places.at > before.now || before.now.saturating_sub(before.places.at) >= LOOK_EVERY)) { seen = (try look_at_channels(ctx)).ok() }
@@ -31,6 +31,7 @@ pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
             desk.places = places.clone()
             let now = desk.now
             for news in settle(mut desk.members, places, now, { turn => !((try std.sys.Fs.exists(turn)).ok() ?? true) }) { says.push(say_news(news, desk.members)) }
+            for s in desk.look_at_teams() { says.push(s.clone()) }
         }
         let now = desk.now
         let reported: u64 = 0
@@ -51,6 +52,9 @@ pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
                 says.push(turn)
             }
         }
+        for s in desk.open_doors() { says.push(s.clone()) }
+        // Both together could be more than bbot takes. This waits then for the next tick.
+        for s in desk.move_on(ctx, if reports == 0 { LIMITS.at_once } else { 0 }) { says.push(s.clone()) }
     }?
     for id in starts { start_work(ctx, id)? }
     // Whatever is more than bbot takes is news of many members at once.

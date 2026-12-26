@@ -1,0 +1,100 @@
+/// What `/crew` shows of teams, skills and handed-over work, and their buttons.
+namespace crew
+
+/// Rows of three, with one left for the way back.
+priv const MAX_SKILL_BUTTONS: u64 = 18
+
+/// The lines for the front page.
+pub fn Desk.show_office(d: Desk, mut page: Page) {
+    for t in d.office.teams { page.line("👥 **${plain(t.name)}**: ${plain(names_of(d.people(t)))}${if t.channel == 0 { " (the channel is being made)" } else { "" }}") }
+    let board = d.office.board()
+    if !board.is_empty() { page.line("\n🤝 Handed over:") }
+    for i in 0..std.num.min<u64>(board.len(), MAX_BOARD) { page.line(plain(board[i])) }
+    if board.len() > MAX_BOARD { page.line("and ${board.len() - MAX_BOARD} more") }
+    for o in d.office.openings { page.line("\n👤 ${plain(o.name)} is being hired") }
+    for path in d.office.damaged { page.line("\n⚠️ This file cannot be read, and I leave it alone: ${plain(path)}") }
+    if d.members.any({ m => m.is_here() }) || !d.office.openings.is_empty() { return }
+    page.line("\nOr begin with one of these:")
+    page.buttons.push(READY_ROLES.to_vec().map { r => sdk.Button { text: "${r.1}: ${r.0}", data: "role:${r.0}" } })
+}
+
+/// They share the last row, since eight are the most.
+pub fn Desk.office_buttons(d: Desk) -> Vec<sdk.Button> {
+    let out: Vec<sdk.Button> = []
+    if !d.office.skills.is_empty() { out.push(sdk.Button { text: "Skills", data: "skills" }) }
+    if !d.office.board().is_empty() { out.push(sdk.Button { text: "⏹ Stop handed-over work", data: "stop" }) }
+    out
+}
+
+priv fn skills_page(d: Desk) -> Page {
+    let page = Page { text: "**Skills of your crew**\n" }
+    let row: Vec<sdk.Button> = []
+    for i in 0..d.office.skills.len() {
+        let s = d.office.skills[i].skill
+        page.line("**${plain(s.name)}**: ${plain(clip(s.when, 100))}")
+        if i >= MAX_SKILL_BUTTONS { continue }
+        row.push(sdk.Button { text: clip(s.name, 36), data: "skill:${s.id()}" })
+        if row.len() == 3 { page.buttons.push(std.mem.take(mut row)) }
+    }
+    if !row.is_empty() { page.buttons.push(row) }
+    if d.office.skills.is_empty() { page.line("None yet. When a task went well, say “save this as a skill”, or send a video, pictures or a voice message of how you do it.") }
+    page.buttons.push([sdk.Button { text: "« Crew", data: "crew" }])
+    page
+}
+
+/// `/crew stop` and `/crew skills`.
+pub fn run_word(ctx: sdk.Context, word: str) -> Option<sdk.Reply> needs { Host } fails { Wrong } {
+    match word {
+        "stop" => .Some(sdk.Reply.text(plain(stop_all(ctx)?)))
+        "skills" => .Some(skills_page(read_desk(ctx)?).say(false))
+        _ => .None
+    }
+}
+
+pub fn press_office(ctx: sdk.Context, word: str, id: str) -> Option<sdk.Reply> needs { Host } fails { Wrong } {
+    match word {
+        "stop" => .Some(Page { text: plain(stop_all(ctx)?), buttons: [[sdk.Button { text: "« Crew", data: "crew" }]] }.say(true))
+        "skills" => .Some(skills_page(read_desk(ctx)?).say(true))
+        "skill" => {
+            let desk = read_desk(ctx)?
+            for k in desk.office.skills { if k.skill.id() == id { return .Some(Page { text: k.skill.face(), buttons: [[sdk.Button { text: "« Skills", data: "skills" }, sdk.Button { text: "🗑 Delete", data: "unskill:$id" }]] }.say(true)) } }
+            .Some(skills_page(desk).say(true))
+        }
+        "unskill" => .Some(change_desk(ctx) { mut desk =>
+            desk.office.skills.retain { k => k.skill.id() != id }
+            skills_page(desk).say(true)
+        }?)
+        "share" => {
+            let desk = read_desk(ctx)?
+            let at = desk.members.find_index({ m => m.id == id && m.is_here() }) ?? return .Some(front_page(desk).say(true))
+            let _ = send_template(ctx, at, desk)?
+            .Some(sdk.Reply.ok())
+        }
+        "role" => {
+            let role = ready_role(id) ?? fail wrong("There is no such role")
+            .Some(Page { text: "👤 **${role.name}**\n\n${role.job}\n\nName and job can change at any time.", buttons: [[sdk.Button { text: "✅ Hire", data: "take:$id" }, sdk.Button { text: "« Crew", data: "crew" }]] }.say(true))
+        }
+        "take" => {
+            let role = ready_role(id) ?? fail wrong("There is no such role")
+            .Some(change_desk(ctx) { mut desk =>
+                desk.adopt(role)?
+                let reply = Page { text: "👤 **${role.name}** gets a channel in a moment, and says hello there." }.say(true)
+                for s in desk.open_doors() { reply.say.push(s.clone()) }
+                reply
+            }?)
+        }
+        _ => .None
+    }
+}
+
+/// What `recall` tells an agent of all this.
+pub fn Desk.describe_office(d: Desk) -> str {
+    let out = ""
+    if !d.office.teams.is_empty() { out.push("\n\nChannels of several:") }
+    for t in d.office.teams { out.push("\n- ${t.name}: ${names_of(d.people(t))}. ${clip(one_line(t.goal), 200)}") }
+    let board = d.office.board()
+    if !board.is_empty() { out.push("\n\nHanded over, and not back yet:") }
+    for line in board { out.push("\n- $line") }
+    if !d.office.damaged.is_empty() { out.push("\n\nThese files cannot be read, and the owner should know: ${std.text.join(d.office.damaged, ", ")}") }
+    out
+}

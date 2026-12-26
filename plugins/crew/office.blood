@@ -1,0 +1,109 @@
+/// What Crew keeps besides its members and cards, each in a file of its own beside those of store.blood:
+///
+///     work/ID.json       an errand: the work that came from one request
+///     teams/ID.json      a channel for several
+///     skills/ID.json     a skill, and who uses it
+///     openings/ID.json   somebody whom the owner has said yes to with a button, until they are hired
+///     prompt.md          what bbot tells the agents of all conversations: one line for each skill
+namespace crew
+
+/// Somebody to be hired. bbot makes channels only for an agent in its turn, so it takes one.
+@derive(std.Json, Eq, Show)
+pub struct Opening {
+    pub id: str
+    pub name: str
+    pub job: str
+    pub made: i64
+    /// Which turn for it this is, and when bbot was last asked for it, or 0.
+    pub turn: u64 = 1
+    pub asked: i64 = 0
+}
+
+pub struct Office {
+    pub errands: Vec<Errand> = []
+    pub teams: Vec<Team> = []
+    pub skills: Vec<KeptSkill> = []
+    pub openings: Vec<Opening> = []
+    /// Files that could not be read, without which the rest still works.
+    pub damaged: Vec<str> = []
+}
+
+pub const OFFICE_FOLDERS: [str; 4] = ["work", "teams", "skills", "openings"]
+
+priv fn load_all<T: std.Json>(folder: str, id_of: |T| -> str, mut damaged: Vec<str>) -> Vec<T> needs { std.sys.Fs } {
+    let out: Vec<T> = []
+    for id in list_ids(folder) {
+        let path = "$folder/$id.json"
+        let found = read_json<T>(path, mut damaged) ?? continue
+        if id_of(found) == id { out.push(move found) } else { damaged.push(path) }
+    }
+    out
+}
+
+/// A damaged team is among those of the desk: without it the note of its channel would lose its rules.
+pub fn load_office(root: str, mut damaged: Vec<str>) -> Office needs { std.sys.Fs } {
+    let lost: Vec<str> = []
+    let out = Office {
+        errands: load_all<Errand>("$root/work", { e => if e.is_sound() { e.id.clone() } else { "" } }, mut lost)
+        teams: load_all<Team>("$root/teams", { t => t.id.clone() }, mut damaged)
+        skills: load_all<KeptSkill>("$root/skills", { k => k.skill.id() }, mut lost)
+        openings: load_all<Opening>("$root/openings", { o => o.id.clone() }, mut lost)
+    }
+    out.errands.sort_by { a, b => a.made.cmp(b.made) }
+    out.damaged = lost
+    out
+}
+
+priv fn save_all<T: std.Json + std.Eq>(folder: str, before: Vec<T>, after: Vec<T>, id_of: |T| -> str) needs { std.sys.Fs } fails { Wrong } {
+    for one in after { if !before.any({ old => old == one }) { write_file("$folder/${id_of(one)}.json", std.json.encode(one))? } }
+    for old in before {
+        let id = id_of(old)
+        if after.any({ one => id_of(one) == id }) { continue }
+        let path = "$folder/$id.json"
+        std.sys.Fs.remove(path) catch { e => if !(e.kind is .NotFound) { fail trouble(path, e) } }
+    }
+}
+
+pub fn save_office(root: str, before: Office, after: Office) needs { std.sys.Fs } fails { Wrong } {
+    // A file that is made again under the name of a damaged one would hide what was in it.
+    for k in after.skills { if after.damaged.contains("$root/skills/${k.skill.id()}.json") { fail wrong("nothing was changed: $root/skills/${k.skill.id()}.json cannot be read. Repair it, or move it out of the way") } }
+    save_all("$root/teams", before.teams, after.teams, { t => t.id.clone() })?
+    save_all("$root/skills", before.skills, after.skills, { k => k.skill.id() })?
+    save_all("$root/openings", before.openings, after.openings, { o => o.id.clone() })?
+    save_all("$root/work", before.errands, after.errands, { e => e.id.clone() })?
+    let list = list_skills(after.skills, MAX_NOTE)
+    let path = "$root/prompt.md"
+    if ((try std.sys.Fs.read_text(path)).ok() ?? "") != list { write_file(path, list)? }
+}
+
+pub fn Office.team_at(o: Office, channel: u64) -> Option<Team> {
+    for t in o.teams { if channel != 0 && t.channel == channel { return .Some(t.clone()) } }
+    .None
+}
+
+pub fn Office.team_called(o: Office, name: str) -> Option<u64> { o.teams.find_index { t => name_key(t.name) == name_key(name) } }
+
+/// The members of a team who are still there, in the order in which they came.
+pub fn Desk.people(d: Desk, t: Team) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for id in t.members { for m in d.members { if m.id == id && m.is_here() { out.push(m.clone()) } } }
+    out
+}
+
+/// The notes that the channels of the teams should have.
+pub fn Desk.team_notes(d: Desk) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for t in d.office.teams { if t.channel != 0 { out.push((t.channel, make_team_note(d.people(t), d.shared))) } }
+    out
+}
+
+/// Whose words count in a channel: its member, or in a team the one who is named. Nobody else can be
+/// meant in a channel of several, where the rule of one is none for another.
+pub fn Desk.speaker(d: Desk, channel: u64, name: str) -> Option<u64> fails { Wrong } {
+    let team = d.office.team_at(channel) ?? return d.index_at(channel)
+    let people = d.people(team)
+    let who = "nothing was done: several of the crew are in this channel. Say in `member` who it is: ${names_of(people)}"
+    if name.is_empty() { fail wrong(who) }
+    let at = d.index_of(name, true) ?? fail wrong(who)
+    if people.any({ m => m.id == d.members[at].id }) { .Some(at) } else { fail wrong(who) }
+}

@@ -44,6 +44,12 @@ pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> sdk.Reply need
         "forget" => forget(ctx, input)?
         "propose" => propose(ctx, input)?
         "run" => run_with_secrets(ctx, input)?
+        "hand_over" => hand_over(ctx, input)?
+        "stop_work" => sdk.Reply.text(stop_all(ctx)?)
+        "team" => change_team(ctx, input)?
+        "skill" => use_skill(ctx, input)?
+        "save_skill" => save_skill(ctx, input)?
+        "template" => run_template(ctx, input)?
         _ => fail wrong("there is no tool $name")
     }
 }
@@ -61,8 +67,9 @@ priv fn picture(ctx: sdk.Context) -> str { std.path.join((try std.path.parent(ct
 /// What is to be done with the channel of somebody new.
 priv enum Room { New, Same { name: str } }
 
-priv fn hire(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } fails { Wrong } {
-    let turn = owner_turn()?
+priv fn hire(ctx: sdk.Context, input: sdk.Input, is_allowed: bool = false) -> sdk.Reply needs { Host } fails { Wrong } {
+    // Allowed with a press, or else asked for in words.
+    let turn = if is_allowed { current_turn()? } else { owner_turn()? }
     let name = one_line(get(input, "name"))
     let job = one_line(get(input, "job"))
     if words(name).is_empty() || name.len() > MAX_NAME { fail wrong("a member needs a name of up to $MAX_NAME letters. Choose a short one if the owner gave none") }
@@ -80,7 +87,7 @@ priv fn hire(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } fai
         let former = desk.index_of(name, false)
         let there = places.by_name(if wanted.is_empty() { name } else { wanted })
         if there is .Some(place) {
-            if !place.kind.is_empty() || desk.index_at(place.id) is .Some(_) { fail wrong("the channel ${place.name} cannot be given to $name: it is one of bbot's own, or of somebody else of the crew") }
+            if !place.kind.is_empty() || desk.index_at(place.id) is .Some(_) || desk.office.team_at(place.id) is .Some(_) { fail wrong("the channel ${place.name} cannot be given to $name: it is one of bbot's own, or of somebody else of the crew") }
             if wanted.is_empty() && former is .None { fail wrong("there is a channel ${place.name} already. If the owner wants it to be the one of $name, call this again with it in `channel`. If not, choose another name") }
             room = .Same { name: place.name.clone() }
         } else if !wanted.is_empty() {
@@ -169,7 +176,7 @@ pub fn Desk.release(mut d: Desk, at: u64) {
 
 /// Who a call is about: a position among the members, or everybody.
 priv fn Desk.target(d: Desk, ctx: sdk.Context, name: str) -> Option<u64> fails { Wrong } {
-    if name.is_empty() { return d.index_at(here(ctx)) }
+    if name.is_empty() { return d.speaker(here(ctx), "")? }
     if name_key(name) == EVERYBODY { return .None }
     .Some(d.index_of(name, true) ?? d.index_of(name, false) ?? fail wrong("there is no ${clip(one_line(name), 60)} in the crew. `recall` without input shows who is"))
 }
@@ -319,6 +326,7 @@ priv fn describe_crew(desk: Desk) -> str {
     let waiting: Vec<str> = []
     for c in desk.cards { if c.is_open() { waiting.push("\n- ${c.title()} (${if c.state is .Waiting { "waits for the owner" } else { "running" }})") } }
     if !waiting.is_empty() { out.push("\n\nNot over yet:${std.text.join(waiting, "")}") }
+    out.push(desk.describe_office())
     if !desk.damaged.is_empty() { out.push("\n\nThese files cannot be read, and the owner should know: ${std.text.join(desk.damaged, ", ")}") }
     out
 }
@@ -399,7 +407,7 @@ priv fn propose(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } 
     offer(ctx) { mut desk =>
         let channel = here(ctx)
         let now = desk.now
-        let at = desk.index_at(channel)
+        let at = desk.speaker(channel, one_line(get(input, "member")))?
         let command = Command { text: text.clone(), folder: folder.clone(), what: what.clone(), reaches: reaches.clone(), can_undo, kind: kind.clone(), rule: rule.clone(), secrets: secrets.clone(), files: files.clone() }
         for i in 0..desk.cards.len() {
             let c = desk.cards[i].clone()

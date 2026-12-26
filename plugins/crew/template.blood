@@ -1,0 +1,104 @@
+/// Somebody of the crew as a file for others: `NAME.crew.json`. Pure.
+///
+///     {"crew_template": 1, "name": "Ada", "job": "...", "skills": [{"name": "...", ...}], "routines": []}
+///
+/// It never has what somebody knows, their rules, secrets or what was said. A file can come from
+/// anybody, so it is read with limits, and refused with anything in it that the owner would not be shown.
+///
+/// `routines` is kept for what a member does by itself. This version writes none, and says how many it
+/// leaves out of a file that has some. They have to start paused.
+namespace crew
+
+pub const TEMPLATE_VERSION: u64 = 1
+pub const MAX_TEMPLATE_FILE: u64 = 131_072
+/// Each is shown in a message of its own before the owner says yes.
+pub const MAX_TEMPLATE_SKILLS: u64 = 5
+priv const MAX_ROUTINES: u64 = 50
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Template {
+    pub name: str
+    pub job: str
+    pub skills: Vec<Skill> = []
+    /// How many routines the file has.
+    pub routines: u64 = 0
+}
+
+@derive(std.Json)
+priv struct TemplateFile {
+    pub crew_template: u64 = TEMPLATE_VERSION
+    pub name: str
+    pub job: str
+    pub skills: Vec<Skill>
+    pub routines: Vec<str> = []
+}
+
+pub fn Template.encode(t: Template) -> str {
+    let flat = std.json.encode(TemplateFile { name: t.name.clone(), job: t.job.clone(), skills: t.skills.clone() })
+    "${std.json.format_pretty(flat) ?? flat}\n"
+}
+
+priv const FILE_KEYS: [str; 5] = ["crew_template", "name", "job", "skills", "routines"]
+
+priv fn refuse_other_keys(v: std.json.Value, known: [str], where: str) fails { Wrong } {
+    let .Object { keys, .. } = v else { fail wrong("$where is not what it should be: this is no file of a member of a crew") }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !known.any({ k => k == key }) { fail wrong("$where has \"${clip(one_line(key), 40)}\" in it, which this Crew does not know. Nothing was made of it") }
+    }
+}
+
+priv fn list_of(v: std.json.Value, key: str, most: u64) -> Vec<std.json.Value> fails { Wrong } {
+    let out: Vec<std.json.Value> = []
+    let found = v.get_view(key) ?? return out
+    let .List { items } = found else { fail wrong("`$key` in the file is no list") }
+    if items.len() > most { fail wrong("the file has ${items.len()} $key, and $most are the most") }
+    for i in 0..items.len() { out.push(items.get(i).clone()) }
+    out
+}
+
+/// What `hire` would refuse later, when the owner has said yes.
+priv fn check_role(name: str, job: str) fails { Wrong } {
+    if words(name).is_empty() || name.len() > MAX_NAME || name_key(name) == EVERYBODY || is_word_of_command(name) { fail wrong("the file has no name in it that a member could have") }
+    if words(job).is_empty() || job.len() > MAX_JOB { fail wrong("the job in the file has to be there, in up to $MAX_JOB bytes") }
+}
+
+pub fn read_template(text: str) -> Template fails { Wrong } {
+    let root = std.json.Value.parse(text) catch { _ => fail wrong("that is no file of a member of a crew") }
+    let version = match root.get_view("crew_template") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+    if version == 0 { fail wrong("that is no file of a member of a crew") }
+    if version > TEMPLATE_VERSION { fail wrong("a newer Crew wrote this file. Update the plugin first") }
+    refuse_other_keys(root, FILE_KEYS, "the file")?
+    let name = one_line(word_of(root, "name"))
+    let job = one_line(word_of(root, "job"))
+    check_role(name, job)?
+    let out = Template { name, job, routines: list_of(root, "routines", MAX_ROUTINES)?.len() }
+    for v in list_of(root, "skills", MAX_TEMPLATE_SKILLS)? {
+        refuse_other_keys(v, SKILL_PARTS, "a skill of the file")?
+        let s = read_skill({ key => word_of(v, key) })?
+        if !out.skills.any({ other => other.id() == s.id() }) { out.skills.push(s) }
+    }
+    out
+}
+
+/// What the owner says yes to. Its skills are in messages before it.
+pub fn Template.face(t: Template) -> str {
+    let out = "👤 Hire **${plain(t.name)}** from this file?${warn("${t.name} ${t.job}")}\n\n**Job:** ${plain(t.job)}"
+    if !t.skills.is_empty() { out.push("\n\n**Skills:** ${plain(std.text.join(t.skills.map { s => s.name.clone() }, ", "))}. They are above, whole. All of your crew can use them then. One of yours with the same name stays as it is.") }
+    if t.routines > 0 { out.push("\n\n🕒 It also has ${plural(t.routines, "routine")}. They are left out.") }
+    out.push("\n\nSomebody else may have written this. Read it as what ${plain(t.name)} will be told to do.")
+    out
+}
+
+/// Kinds of member to begin with, each behind a button of an empty `/crew`.
+pub const READY_ROLES: [(str, str, str); 4] = [
+    ("mail", "Iris", "Look after my mail. When I ask, or when a routine starts you, read what is new and tell me in a few lines what matters, who waits for an answer and until when. Write drafts in my tone and language. Leave out newsletters and adverts. Never send, delete or move a mail without my yes."),
+    ("money", "Max", "Keep an eye on my money: invoices, bills, subscriptions and what I spend, from the files and mails that I show you. Keep a table of what is due, when and to whom, and tell me in good time. Check sums twice and name your source. Never pay or cancel anything without my yes."),
+    ("study", "Sofia", "Help me to learn. Ask what I am studying and by when, make a plan in small steps, explain things simply with examples, and quiz me on what we did before. Keep track of what I find hard and come back to it. Do not do graded work for me: help me to do it."),
+    ("home", "Leo", "Look after what my home needs: shopping lists, meals, repairs, appointments, guarantees and papers. Keep the lists up to date and remind me of what is due when we talk. Compare prices before you suggest something. Never order or book without my yes."),
+]
+
+pub fn ready_role(id: str) -> Option<Template> {
+    for (key, name, job) in READY_ROLES { if key == id { return .Some(Template { name: name.clone(), job: job.clone() }) } }
+    .None
+}

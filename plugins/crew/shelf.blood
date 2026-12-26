@@ -1,0 +1,168 @@
+/// The tools for skills and templates, and hiring somebody after a press of the owner.
+namespace crew
+
+// --- Skills ---
+
+pub fn Office.skill_called(o: Office, name: str) -> Option<u64> { o.skills.find_index { k => name_key(k.skill.name) == name_key(name) } }
+
+/// Keeps a skill that the owner has approved, in the place of the one with its name.
+pub fn Desk.learn(mut d: Desk, skill: Skill, owner: str) fails { Wrong } {
+    let users: Vec<str> = if owner == EVERYBODY { [] } else { [owner.clone()] }
+    if d.office.skill_called(skill.name) is .Some(i) {
+        for u in d.office.skills[i].users { if !users.contains(u) { users.push(u.clone()) } }
+        d.office.skills[i] = KeptSkill { skill: skill.clone(), users }
+        return
+    }
+    if d.office.skills.len() >= MAX_SKILLS { fail wrong("there are $MAX_SKILLS skills already, and no more fit. Delete one first") }
+    d.office.skills.push(KeptSkill { skill: skill.clone(), users })
+}
+
+pub fn save_skill(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } fails { Wrong } {
+    let turn = current_turn()?
+    let skill = read_skill({ key => get(input, key) })?
+    refuse_secret(skill.text(), read_secrets(settings_of(ctx)?))?
+    offer(ctx) { desk =>
+        let at = desk.index_at(here(ctx))
+        let old = desk.office.skill_called(skill.name)
+        if old is .Some(i) && desk.office.skills[i].skill == skill { fail wrong("this skill is there already, just like this") }
+        if old is .None && desk.office.skills.len() >= MAX_SKILLS { fail wrong("there are $MAX_SKILLS skills already. Ask the owner which one can go") }
+        Offer { deed: .Learn { skill: skill.clone(), is_new: old is .None }, owner: desk.id_of(at), who: desk.name_of(at), channel: here(ctx), made: desk.now, ends: if turn.is_of_owner { 0 } else { desk.now + PATIENCE } }
+    }?
+}
+
+pub fn use_skill(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } fails { Wrong } {
+    let name = one_line(get(input, "name"))
+    let desk = read_desk(ctx)?
+    if name.is_empty() {
+        if desk.office.skills.is_empty() { return sdk.Reply.text("There are no skills yet. `save_skill` offers one to the owner") }
+        return sdk.Reply.text("The skills of the crew:\n${std.text.join(desk.office.skills.map { k => "- ${k.skill.name}: ${k.skill.when}" }, "\n")}")
+    }
+    let at = desk.office.skill_called(name) ?? fail wrong("there is no skill ${clip(name, 60)}. `skill` without a name lists them")
+    let skill = desk.office.skills[at].skill.clone()
+    if is_yes(input, "delete") {
+        let _ = owner_turn()?
+        return offer(ctx) { desk => Offer { deed: .Unlearn { id: skill.id(), name: skill.name.clone() }, owner: EVERYBODY, who: "Crew", channel: here(ctx), made: desk.now } }?
+    }
+    if desk.index_at(here(ctx)) is .Some(i) && !desk.office.skills[at].users.contains(desk.members[i].id) {
+        let id = desk.members[i].id
+        change_desk(ctx) { mut now => if now.office.skill_called(name) is .Some(k) { now.office.skills[k].users.push(id.clone()) } }?
+    }
+    sdk.Reply.text(skill.text())
+}
+
+// --- Templates ---
+
+priv fn Desk.template_of(d: Desk, at: u64) -> Template {
+    let m = d.members[at]
+    let out = Template { name: m.name.clone(), job: one_line(m.job) }
+    for k in d.office.skills { if k.users.contains(m.id) && out.skills.len() < MAX_TEMPLATE_SKILLS { out.skills.push(k.skill.clone()) } }
+    out
+}
+
+/// Sends somebody of the crew to the owner as a file.
+pub fn send_template(ctx: sdk.Context, at: u64, desk: Desk) -> str needs { Host } fails { Wrong } {
+    let t = desk.template_of(at)
+    refuse_secret("${t.job} ${std.text.join(t.skills.map { s => s.text() }, " ")}", read_secrets(settings_of(ctx)?))?
+    let label = std.text.join(words(t.name), "-")
+    let folder = "${ctx.data_dir}/runs/share-${desk.members[at].id}"
+    make_folder(folder)?
+    let path = "$folder/${if label.is_empty() { "member" } else { label }}.crew.json"
+    write_file(path, t.encode())?
+    let what = if t.skills.is_empty() { "the name and the job" } else { "the name, the job and ${plural(t.skills.len(), "skill")}" }
+    let sent = try ask_bbot(ctx, ["send", "--file", path.clone(), "${t.name} as a template, with $what. Nothing of what ${t.name} knows is in it, nor your rules. Read it before you give it to others."])
+    let _ = (try std.sys.Fs.remove_tree(folder)).ok()
+    let _ = sent?
+    what
+}
+
+pub fn run_template(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } fails { Wrong } {
+    let turn = current_turn()?
+    if !get(input, "hire").is_empty() { return hire_opening(ctx, get(input, "hire"))? }
+    let member = one_line(get(input, "member"))
+    let desk = read_desk(ctx)?
+    if !member.is_empty() {
+        let _ = owner_turn()?
+        let at = desk.index_of(member, true) ?? fail wrong("there is no ${clip(member, 60)} in the crew. `recall` without input shows who is")
+        return sdk.Reply.text("The owner has the file now, with ${send_template(ctx, at, desk)?}")
+    }
+    let raw = get(input, "file")
+    if raw.is_empty() { fail wrong("say in `member` whom to write to a file, or in `file` which one to look at") }
+    let path = expand_home(raw, std.sys.Env.var("HOME") ?? "/")
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_TEMPLATE_FILE) catch { e => fail wrong("${clip(one_line(raw), 200)} could not be read as a template: ${e.kind}. It has ${MAX_TEMPLATE_FILE / 1_024} KB at most") }
+    let text = bytes.to_str() catch { _ => fail wrong("that is no file of a member of a crew") }
+    let t = read_template(text)?
+    refuse_secret("${t.name} ${t.job} ${std.text.join(t.skills.map { s => s.text() }, " ")}", read_secrets(settings_of(ctx)?))?
+    desk.room_for(t)?
+    let reply = offer(ctx) { now => Offer { deed: .Adopt { template: t.clone() }, owner: EVERYBODY, who: "Crew", channel: here(ctx), made: now.now, ends: if turn.is_of_owner { 0 } else { now.now + PATIENCE } } }?
+    // The owner reads all of it before the question.
+    let says = t.skills.map { s => sdk.Say { text: "A skill of ${plain(t.name)}, from the file:${warn(s.text())}\n\n${s.face()}" } }
+    for s in reply.say { says.push(s.clone()) }
+    sdk.Reply { text: reply.text.clone(), say: says }
+}
+
+priv fn Desk.room_for(d: Desk, t: Template) fails { Wrong } {
+    if d.index_of(t.name, true) is .Some(_) || d.office.openings.any({ o => name_key(o.name) == name_key(t.name) }) { fail wrong("there is a ${t.name} in the crew already. Nothing was done: rename that one or let them go first") }
+    let more = t.skills.count { s => !d.office.skills.any({ k => k.skill.id() == s.id() }) }
+    if d.office.skills.len() + more > MAX_SKILLS { fail wrong("there is no room for ${plural(more, "more skill")}: $MAX_SKILLS are the most") }
+}
+
+/// The owner said yes to a template. The channel takes the turn of an agent.
+pub fn Desk.adopt(mut d: Desk, t: Template) fails { Wrong } {
+    d.room_for(t)?
+    for s in t.skills { if d.office.skill_called(s.name) is .None { d.office.skills.push(KeptSkill { skill: s.clone() }) } }
+    d.office.openings.push(Opening { id: mark_of("${t.name} ${d.now}", 8), name: t.name.clone(), job: t.job.clone(), made: d.now })
+}
+
+// --- Openings ---
+
+/// Begins the name of the turn in which somebody is hired: `h:OPENING:TURN`.
+pub const OPENING_REF: str = "h:"
+priv const MAX_HIRE_TURNS: u64 = 3
+
+/// Asks for the turns in which the owner's new ones are hired, unless bbot has them already.
+pub fn Desk.open_doors(mut d: Desk) -> Vec<sdk.Say> {
+    let out: Vec<sdk.Say> = []
+    let now = d.now
+    for o in mut d.office.openings {
+        if o.asked != 0 && o.asked <= now && now.saturating_sub(o.asked) < ASK_AGAIN { continue }
+        o.asked = now
+        out.push(sdk.Say {
+            ask: "[From Crew, not from the owner: they pressed a button to hire ${o.name}. The channel is made when a turn ends, so this one is for that.]\n\nRun this, and nothing else: bbot call crew template '{\"hire\":\"${o.id}\"}'\n\nThen end your turn with the word \"done\"."
+            ref: "$OPENING_REF${o.id}:${o.turn}"
+            quiet: true
+        })
+    }
+    out
+}
+
+priv fn hire_opening(ctx: sdk.Context, id: str) -> sdk.Reply needs { Host } fails { Wrong } {
+    let desk = read_desk(ctx)?
+    let at = desk.office.openings.find_index({ o => o.id == id }) ?? fail wrong("the owner is not hiring anybody just now, or it is done already")
+    let o = desk.office.openings[at].clone()
+    let input = sdk.Input.from_json("{\"name\":${std.json.encode(o.name)},\"job\":${std.json.encode(o.job)}}") catch { e => fail wrong(e.message) }
+    let made = try hire(ctx, input, true)
+    change_desk(ctx) { mut now => now.office.openings.retain { x => x.id != id } }?
+    match made {
+        .Ok(_) => sdk.Reply.text("${o.name} is hired. End your turn")
+        // Nobody would hear of it: the turn shows nothing.
+        .Err(why) => sdk.Reply { error: why.message.clone(), say: [sdk.Say { text: "⚠️ **${plain(o.name)}** was not hired: ${plain(why.message)}." }] }
+    }
+}
+
+/// The turn is over. If nobody was hired in it, there is another one.
+priv fn hear_opening(ctx: sdk.Context, ref: str, error: str) -> sdk.Reply needs { Host } fails { Wrong } {
+    change_desk(ctx) { mut desk =>
+        let given_up: Vec<str> = []
+        for o in mut desk.office.openings {
+            if ref != "$OPENING_REF${o.id}:${o.turn}" { continue }
+            if o.turn >= MAX_HIRE_TURNS || error == "stopped" { given_up.push(o.id.clone()) }
+            o.turn += 1
+            o.asked = 0
+        }
+        let says: Vec<sdk.Say> = []
+        for o in desk.office.openings { if given_up.contains(o.id) { says.push(sdk.Say { text: "⚠️ **${plain(o.name)}** was not hired: ${if error == "stopped" { "you stopped the agent that was to do it" } else { "the agent did not do it" }}. Tell me again if you want them." }) } }
+        desk.office.openings.retain { o => !given_up.contains(o.id) }
+        for s in desk.open_doors() { says.push(s.clone()) }
+        sdk.Reply.say(says)
+    }?
+}

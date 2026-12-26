@@ -10,14 +10,14 @@ priv const MAX_RULES: u64 = 16
 priv const WAIT_TENTHS: u64 = 50
 
 /// Words that `/crew` takes for something else than a name.
-pub fn is_word_of_command(name: str) -> bool { name_key(name) == "allow" || name_key(name) == "ask" }
+pub fn is_word_of_command(name: str) -> bool { ["allow", "ask", "stop", "skills"].any({ w => name_key(name) == w }) }
 
-priv struct Page { pub text: str, pub buttons: Vec<Vec<sdk.Button>> = [] }
+pub struct Page { pub text: str, pub buttons: Vec<Vec<sdk.Button>> = [] }
 
-priv fn Page.say(p: Page, replace: bool) -> sdk.Reply { sdk.Reply.say([sdk.Say { text: p.text.clone(), buttons: p.buttons.clone(), replace }]) }
+pub fn Page.say(p: Page, replace: bool) -> sdk.Reply { sdk.Reply.say([sdk.Say { text: p.text.clone(), buttons: p.buttons.clone(), replace }]) }
 
 /// Adds a line unless the page is full.
-priv fn Page.line(mut p: Page, line: str) { if p.text.len() + line.len() < MAX_PAGE { p.text.push("\n$line") } }
+pub fn Page.line(mut p: Page, line: str) { if p.text.len() + line.len() < MAX_PAGE { p.text.push("\n$line") } }
 
 priv fn front_page(desk: Desk) -> Page {
     let page = Page { text: "**Your crew**\n" }
@@ -42,6 +42,7 @@ priv fn front_page(desk: Desk) -> Page {
         page.line(plain(clip(waiting[i].title(), 200)))
         page.buttons.push([sdk.Button { text: clip(waiting[i].title(), 36), data: "card:${waiting[i].offer.id()}" }])
     }
+    desk.show_office(mut page)
     if waiting.len() > MAX_CARDS { page.line("The others come when these are decided.") }
     if running > 0 { page.line("\n▶️ ${plural(running, "command")} running") }
     for path in desk.damaged { page.line("\n⚠️ This file cannot be read, and I leave it alone: ${plain(path)}") }
@@ -51,7 +52,9 @@ priv fn front_page(desk: Desk) -> Page {
         if row.len() == 3 { page.buttons.push(std.mem.take(mut row)) }
     }
     if !row.is_empty() { page.buttons.push(row) }
-    page.buttons.push([sdk.Button { text: "Rules for everybody", data: "who:$EVERYBODY" }])
+    let last: Vec<sdk.Button> = [sdk.Button { text: "Rules for everybody", data: "who:$EVERYBODY" }]
+    for b in desk.office_buttons() { last.push(b.clone()) }
+    page.buttons.push(last)
     page
 }
 
@@ -81,6 +84,7 @@ priv fn member_page(desk: Desk, at: Option<u64>) -> Page {
     let days = book.of(.Log).len()
     if facts + days > 0 { page.line("\nKnows ${plural(facts, "fact")} and keeps a log of ${plural(days, "line")}. Ask me what they are.") }
     let last: Vec<sdk.Button> = [sdk.Button { text: "« Crew", data: "crew" }]
+    if at is .Some(_) { last.push(sdk.Button { text: "Send as a file", data: "share:$id" }) }
     if at is .Some(_) { last.push(sdk.Button { text: "Let go", data: "bye:$id" }) }
     page.buttons.push(last)
     page
@@ -95,10 +99,12 @@ pub fn run_crew(ctx: sdk.Context, text: str) -> sdk.Reply needs { Host } fails {
     let said = one_line(text)
     let parts = std.text.splitn(said, " ", 2)
     let word = std.text.lower(parts.get_cloned(0) ?? "")
+    if run_word(ctx, word)? is .Some(reply) { return reply }
     if is_word_of_command(word) && parts.len() == 2 {
         refuse_secret(parts[1], read_secrets(settings_of(ctx)?))?
         let kind = if word == "ask" { Kind.Ask } else { Kind.Allow }
         return change_desk(ctx) { mut desk =>
+            if desk.office.team_at(here(ctx)) is .Some(_) { fail wrong("Several of your crew are here, and a rule is of one of them or of all. Write this in the channel of the one it is for, or in BBOT for all") }
             let at = desk.index_at(here(ctx))
             let id = desk.id_of(at)
             let today = desk.today
@@ -149,7 +155,7 @@ pub fn run_button(ctx: sdk.Context, data: str) -> sdk.Reply needs { Host } fails
         "yes" => press_card(ctx, id, .Yes)?
         "always" => press_card(ctx, id, .Always)?
         "no" => press_card(ctx, id, .No)?
-        _ => fail wrong("This button is from another version of Crew. `/crew` shows what waits for you")
+        _ => if press_office(ctx, word, id)? is .Some(reply) { reply } else { fail wrong("This button is from another version of Crew. `/crew` shows what waits for you") }
     }
 }
 
@@ -187,6 +193,9 @@ priv fn Desk.do_deed(mut d: Desk, deed: Deed, owner: str) fails { Wrong } {
         .Drop { entry, .. } => d.remove_entry(entry)
         // One who was hired again meanwhile stays.
         .Erase { member, .. } => d.members.retain { m => m.id != member || m.is_here() }
+        .Learn { skill, .. } => d.learn(skill, owner)?
+        .Unlearn { id, .. } => d.office.skills.retain { k => k.skill.id() != id }
+        .Adopt { template } => d.adopt(template)?
     }
 }
 
@@ -240,6 +249,10 @@ priv fn press_card(ctx: sdk.Context, id: str, press: Press) -> sdk.Reply needs {
     if card.state is .Waiting { return Page { text: card.face(), buttons: card.buttons() }.say(true) }
     let reply = Page { text: "$about_rule${card.epitaph()}" }.say(true)
     for s in tell_member(ctx, id)? { reply.say.push(s.clone()) }
+    if card.offer.deed is .Adopt { .. } {
+        let turns = change_desk(ctx) { mut desk => desk.open_doors() }?
+        for s in turns { reply.say.push(s.clone()) }
+    }
     reply
 }
 
