@@ -1,0 +1,281 @@
+/// The tools for agents, `/factory`, and the buttons.
+namespace factory
+
+/// The most that is listed of the queue and of what is over.
+priv const LISTED: u64 = 5
+/// How long a press waits, so that the end is told in the place of the card.
+priv const PRESS_TENTHS: u64 = 50
+
+priv fn require_private() needs { Host } fails { Wrong } {
+    // A group has a negative number, and others read there.
+    if (std.sys.Env.var("BBOT_HERE") ?? "").starts_with("-") { fail wrong("the factory works in the private chat with the owner only, not in a group") }
+}
+
+/// What an issue or a page says can reach any turn, but only the owner begins one by writing. The turns
+/// that the factory asks for are none of theirs either.
+priv fn require_owner() needs { Host } fails { Wrong } {
+    let folder = std.sys.Env.var_non_empty("BBOT_TURN") ?? fail wrong("this works only for an agent that is answering the owner in Telegram")
+    if (try std.sys.Fs.exists("$folder/no-rest")).ok() ?? true { fail wrong("nothing was changed: this is for when the owner writes that they want it, and they did not start this turn") }
+}
+
+priv fn text_of(input: sdk.Input, key: str) -> str {
+    let value = input.value.get_view(key) ?? return ""
+    if value.as_str() is .Some(text) { return text.trim().clone() }
+    if value.as_u64() is .Some(n) { return "$n" }
+    if value.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    ""
+}
+
+pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> sdk.Reply needs { Host } fails { Wrong } {
+    require_private()?
+    match name {
+        "setup" => {
+            require_owner()?
+            sdk.Reply.text(set_up(ctx, input)?)
+        }
+        "report" => {
+            require_owner()?
+            sdk.Reply.text(report(ctx, input)?)
+        }
+        "factory" => {
+            let word = std.text.lower(text_of(input, "do"))
+            if word.is_empty() || word == "status" { return sdk.Reply.text(read_state(ctx)?.page().text) }
+            require_owner()?
+            sdk.Reply.text(match word {
+                "pause" => set_paused(ctx, true)?
+                "resume" => set_paused(ctx, false)?
+                "stop" => stop(ctx, 0)?
+                "off" => switch_off(ctx)?
+                _ => fail wrong("`do` is status, pause, resume, stop or off")
+            })
+        }
+        _ => fail wrong("unknown tool: $name")
+    }
+}
+
+/// Begins to set up. The owner confirms it with a button, so an agent that was talked into it gets no
+/// further than getting the code.
+priv fn set_up(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { Wrong } {
+    let label = text_of(input, "label")
+    if !label.is_empty() && !is_label(label) { fail wrong("that cannot be the name of the label") }
+    let checks = read_checks(text_of(input, "checks").split("\n"))?
+    let card = std.text.lower(text_of(input, "card"))
+    if !["", "yes", "no", "true", "false"].any({ w => w == card }) { fail wrong("`card` is yes or no") }
+    let given = text_of(input, "repo")
+    let repo = if given.is_empty() { "" } else { read_repo(given) ?? fail wrong("`repo` has to be OWNER/REPO on GitHub") }
+    let name = change_state(ctx) { mut state =>
+        if state.active() is .Some(_) { fail wrong("a report is being worked on. Wait until it is over, or stop it first") }
+        // What is not said stays as it is, for the same repository.
+        let base = match (state.plant.draft, state.plant.live) {
+            (.Some(d), _) => d.setting.clone()
+            (.None, .Some(live)) => live.clone()
+            _ => Setting {}
+        }
+        let s = if repo.is_empty() || repo == base.repo { base } else { Setting { repo: repo.clone() } }
+        if s.repo.is_empty() { fail wrong("say for which repository: OWNER/REPO") }
+        if !label.is_empty() { s.label = label.clone() }
+        if !checks.is_empty() { s.checks = checks.clone() }
+        if !card.is_empty() { s.free = card == "no" || card == "false" }
+        state.plant.clones += 1
+        s.clone = state.plant.clones
+        let step = state.plant.steps
+        // More than one draft can take.
+        state.plant.steps = std.u64.saturating_add(step, 1_000)
+        let name = s.repo.clone()
+        state.plant.draft = .Some(Draft { setting: s, step })
+        state.plant.draft_at = state.now
+        name
+    }?
+    start_program(ctx, "work")?
+    "The factory gets the code of $name now. In the channel of the factory the owner then sees what it would run there, with a button to confirm. Nothing is run before that. Tell them so in one sentence, and do nothing else about it"
+}
+
+priv fn report(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails { Wrong } {
+    let text = text_of(input, "text")
+    let number = text_of(input, "issue").trim_matches("#").clone()
+    if text.is_empty() == number.is_empty() { fail wrong("give either `text` or `issue`") }
+    if text.len() > MAX_TEXT { fail wrong("the report has ${show_size(text.len())}, and ${show_size(MAX_TEXT)} is the most") }
+    let issue: u64 = if number.is_empty() { 0 } else { (try std.num.parse_u64(number)).ok() ?? fail wrong("`issue` has to be the number of an issue") }
+    if text.is_empty() && issue == 0 { fail wrong("`issue` has to be the number of an issue") }
+    change_state(ctx) { mut state =>
+        if state.plant.live is .None { fail wrong("the factory is not set up yet. The owner says for which repository, and `setup` does it") }
+        if state.waiting() >= MAX_QUEUE { fail wrong("$MAX_QUEUE reports wait already") }
+        if issue != 0 {
+            if state.reports.any({ r => r.issue == issue && !(r.case.stage is .Over) }) { fail wrong("issue $issue is there already") }
+            if !state.plant.seen.contains(issue) && state.plant.seen.len() < MAX_SEEN { state.plant.seen.push(issue) }
+        }
+        let before = state.waiting() + if state.active() is .Some(_) { 1 } else { 0 }
+        let _ = state.add(issue, if issue == 0 { clip(one_line(text), 80) } else { "" }, text)
+        if state.plant.paused { "It is in the queue, but the factory is paused" } else if before > 0 { "It is in the queue, with $before before it" } else { "The factory begins with it in a few seconds, and says in its channel how it goes. Do not work on it yourself" }
+    }?
+}
+
+priv fn set_paused(ctx: sdk.Context, paused: bool) -> str needs { Host } fails { Wrong } {
+    change_state(ctx) { mut state =>
+        state.plant.paused = paused
+        if !paused { "The factory goes on" } else if state.active() is .Some(_) { "The factory is paused: it ends what it is at, and begins nothing new" } else { "The factory is paused" }
+    }?
+}
+
+/// Stops one report, or the one that goes on.
+priv fn stop(ctx: sdk.Context, id: u64) -> str needs { Host } fails { Wrong } {
+    change_state(ctx) { mut state =>
+        let now = state.now
+        let at = (if id == 0 { state.active() } else { state.index_of(id) }) ?? fail wrong("there is nothing to stop")
+        let r = state.reports[at].clone()
+        let is_turn = r.case.is_turn()
+        if !r.end(.Stopped, "", now) { return if r.case.stage is .Over { "It is over already" } else { "The pull request is being opened at this moment, so this comes too late" } }
+        state.reports[at] = r
+        if is_turn { "Stopped. The agent that is still at it ends by itself, and what it does is not used. `/stop` in the channel of the factory ends it at once" } else { "Stopped" }
+    }?
+}
+
+priv fn switch_off(ctx: sdk.Context) -> str needs { Host } fails { Wrong } {
+    change_state(ctx) { mut state =>
+        if state.active() is .Some(_) { fail wrong("a report is being worked on. Stop it first, and switch off when it is over") }
+        let now = state.now
+        for r in mut state.reports { if r.case.stage is .Waiting { let _ = r.end(.Stopped, "", now) } }
+        state.plant.live = .None
+        state.plant.draft = .None
+    }?
+    // Its end removes the clone.
+    start_program(ctx, "work")?
+    "The factory is off, and its copy of the code is deleted"
+}
+
+pub struct Page { pub text: str, pub buttons: Vec<Vec<sdk.Button>> = [] }
+
+pub fn State.page(s: State) -> Page {
+    let out = "🏭 **Factory**\n"
+    let rows: Vec<Vec<sdk.Button>> = []
+    match s.plant.live {
+        .None => if s.plant.draft is .None { out.push("\nIt is off. Tell me “set up the factory for OWNER/REPO”, and it takes bugs of that repository to a draft pull request.") }
+        .Some(live) => out.push("\n${plain(live.repo)}, label **${plain(live.label)}**${if s.plant.paused { ", paused" } else { "" }}. ${if live.free { "Opens drafts without asking you." } else { "Asks you before it opens a draft." }}")
+    }
+    if s.plant.draft is .Some(d) {
+        out.push("\n\nSetup: ${d.doing()}.")
+        if d.phase is .Offered { rows.push([button("👀 See the setup", "draft")]) }
+    }
+    if !s.plant.trouble.is_empty() { out.push("\n\n⚠️ The last look at the issues failed: ${plain(clip(s.plant.trouble, 200))}") }
+    if s.active() is .Some(at) {
+        let r = s.reports[at]
+        out.push("\n\n**Now:** ${r.name()}: ${r.doing()}")
+        rows.push([button(if r.case.stage is .Asking { "👀 Decide" } else { "How far is it?" }, "how:${r.id}"), button("⏹ Stop this one", "stop:${r.id}")])
+    }
+    let waiting = s.reports.filter { r => r.case.stage is .Waiting }
+    if !waiting.is_empty() { out.push("\n\n**Queue:**") }
+    for i in 0..waiting.len() { if i < LISTED { out.push("\n${i + 1}. ${waiting[i].name()}") } }
+    if waiting.len() > LISTED { out.push("\nand ${waiting.len() - LISTED} more") }
+    let over = s.reports.filter { r => r.case.stage is .Over && r.case.clean }
+    if !over.is_empty() { out.push("\n\n**Last:**") }
+    for i in 0..over.len() {
+        if i >= LISTED { break }
+        let r = over[over.len() - 1 - i]
+        out.push("\n- ${r.name()}: ${clip(r.end_line(), 160)}")
+    }
+    for path in s.damaged { out.push("\n\n⚠️ This file cannot be read, and I leave it alone: ${plain(path)}") }
+    let last: Vec<sdk.Button> = [button("🔄 Refresh", "page")]
+    if s.plant.live is .Some(_) { last.push(if s.plant.paused { button("▶️ Go on", "resume") } else { button("⏸ Pause", "pause") }) }
+    rows.push(last)
+    Page { text: clip(out, 2_800), buttons: rows }
+}
+
+priv fn Page.say(p: Page, replace: bool) -> sdk.Reply { sdk.Reply.say([sdk.Say { text: p.text.clone(), buttons: p.buttons.clone(), replace }]) }
+
+pub fn run_command(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
+    require_private()?
+    read_state(ctx)?.page().say(false)
+}
+
+priv fn instead(move say: sdk.Say) -> sdk.Reply {
+    say.replace = true
+    sdk.Reply.say([say])
+}
+
+pub fn run_button(ctx: sdk.Context, data: str) -> sdk.Reply needs { Host } fails { Wrong } {
+    let parts = data.split(":")
+    let word = parts.get_cloned(0) ?? ""
+    let id = (try std.num.parse_u64(parts.get_cloned(1) ?? "0")).ok() ?? 0
+    let short = parts.get_cloned(2) ?? ""
+    match word {
+        "page" => read_state(ctx)?.page().say(true)
+        "pause" | "resume" => {
+            let _ = set_paused(ctx, word == "pause")?
+            read_state(ctx)?.page().say(true)
+        }
+        "how" => instead(show(ctx, id)?)
+        "stop" => {
+            let said = stop(ctx, id)?
+            instead(sdk.Say { text: "⏹ $said." })
+        }
+        "yes" | "no" => press_card(ctx, id, short, word == "yes")?
+        "diff" => send_change(ctx, id)?
+        "draft" => {
+            let d = read_state(ctx)?.plant.draft ?? fail wrong("there is no setup that waits for you")
+            if d.phase is .Offered { instead(d.card()) } else { instead(sdk.Say { text: "🏭 Setup: ${d.doing()}." }) }
+        }
+        "go" | "off" => press_setup(ctx, id, word == "go")?
+        _ => fail wrong("unknown button")
+    }
+}
+
+priv fn show(ctx: sdk.Context, id: u64) -> sdk.Say needs { Host } fails { Wrong } {
+    let state = read_state(ctx)?
+    let at = state.index_of(id) ?? fail wrong("I do not have this report any more")
+    state.reports[at].progress(state.now)
+}
+
+priv fn press_card(ctx: sdk.Context, id: u64, short: str, is_yes: bool) -> sdk.Reply needs { Host } fails { Wrong } {
+    let counts = change_state(ctx) { mut state =>
+        let now = state.now
+        let at = state.index_of(id) ?? fail wrong("I do not have this report any more")
+        state.reports[at].press(short, is_yes, now)
+    }?
+    if !counts { return instead(show(ctx, id)?) }
+    start_program(ctx, "work")?
+    // Most pull requests are open by then, and the end is told here instead of in a new message.
+    for _ in 0..PRESS_TENTHS {
+        let is_told = change_state(ctx) { mut state =>
+            let at = state.index_of(id) ?? return true
+            if state.reports[at].case.stage is .Over { state.reports[at].told_end = true }
+            state.reports[at].told_end
+        }?
+        if is_told { break }
+        std.time.sleep(std.time.millis(100))
+    }
+    instead(show(ctx, id)?)
+}
+
+priv fn send_change(ctx: sdk.Context, id: u64) -> sdk.Reply needs { Host } fails { Wrong } {
+    let state = read_state(ctx)?
+    let at = state.index_of(id) ?? fail wrong("I do not have this report any more")
+    let r = state.reports[at]
+    let diff = (try std.sys.Fs.read_text("${ctx.data_dir}/reports/$id.diff")).ok() ?? fail wrong("there is no change yet")
+    let path = "${ctx.data_dir}/change-$id-${std.sys.Process.pid()}.md"
+    write_file(path, r.change_file(diff))?
+    defer { let _ = (try std.sys.Fs.remove(path)).ok() }
+    let cmd = std.sys.command(ctx.bbot_bin)
+    for a in ["send", "--file", path.clone(), "The change for ${r.name()}, and the text of its pull request."] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 40_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { e => fail wrong("bbot could not be asked: ${e.kind}") }
+    if out.status != (.Code { code: 0 }) { fail wrong("the file could not be sent: ${clip(one_line(out.stderr), 300)}") }
+    sdk.Reply.ok()
+}
+
+priv fn press_setup(ctx: sdk.Context, step: u64, is_yes: bool) -> sdk.Reply needs { Host } fails { Wrong } {
+    let text = change_state(ctx) { mut state =>
+        let draft = state.plant.draft.clone() ?? return "This is not the setup of now any more."
+        if draft.step != step || !(draft.phase is .Offered) { return "This is not the setup of now any more." }
+        let name = plain(draft.setting.repo)
+        if !is_yes {
+            state.plant.draft = .None
+            return "The factory is not set up for $name."
+        }
+        let _ = draft.take(step, .Agreed)
+        state.plant.draft = .Some(draft)
+        state.plant.draft_at = state.now
+        "▶️ I run the checks of $name for the first time, and tell you when they pass."
+    }?
+    if is_yes { start_program(ctx, "work")? }
+    instead(sdk.Say { text })
+}

@@ -1,0 +1,395 @@
+/// The long work: getting code, running scripts and checks, opening the pull request, cleaning up. It
+/// takes longer than bbot waits for a plugin, so the factory starts itself once more for it, as
+/// `factory work`, in a session of its own. That program holds the lock `work` while it lives, so there
+/// is one at most. It saves that it begins with a step before it does, and what came of it after.
+namespace factory
+
+priv const MAX_SCRIPT: u64 = 8_000
+/// Of what a failed run printed, what the next agent gets to read.
+priv const TOLD_OUTPUT: u64 = 3_000
+
+/// Starts this program once more. bbot ends the group of a plugin when its time is over, so it leaves it.
+pub fn start_program(ctx: sdk.Context, word: str) needs { Host } fails { Wrong } {
+    let me = std.sys.Process.self_path() catch { e => fail trouble("the plugin", e) }
+    let cmd = std.sys.command(me)
+    std.sys.arg(mut cmd, word)
+    std.sys.in_dir(mut cmd, ctx.data_dir)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail trouble(me, e) }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: left, error: _ }) => std.sys.IoChild.abort(move left)
+    }
+}
+
+/// Whether nobody does the long work now.
+pub fn is_free(ctx: sdk.Context) -> bool needs { std.sys.Fs } fails { Wrong } {
+    match std.sys.Fs.try_lock_path("${ctx.data_dir}/work") catch { e => fail trouble("${ctx.data_dir}/work", e) } {
+        .Some(lock) => {
+            lock.release()
+            true
+        }
+        .None => false
+    }
+}
+
+/// What has to be done now, with all it needs.
+priv enum Job { None, Setup { draft: Draft }, Case { live: Setting, report: Report } }
+
+/// Notes down that the next step begins.
+priv fn take_job(ctx: sdk.Context) -> Job needs { Host } fails { Wrong } {
+    change_state(ctx) { mut state =>
+        let now = state.now
+        if state.plant.draft is .Some(old) && old.is_work() {
+            let draft = old.clone()
+            let step = draft.step
+            let may = draft.start(step)
+            state.plant.draft = .Some(draft.clone())
+            return if may { .Setup { draft } } else { .None }
+        }
+        let live = state.plant.live.clone() ?? return .None
+        let at = state.active() ?? return .None
+        if !state.reports[at].is_due(now) { return .None }
+        let step = state.reports[at].case.step
+        if state.reports[at].case.start(step) { .Case { live, report: state.reports[at].clone() } } else { .None }
+    }?
+}
+
+/// Does what there is to do, one step after the other.
+pub fn work(ctx: sdk.Context) needs { Host } fails { Wrong } {
+    // Somebody may be looking just now whether it runs.
+    let lock = std.sys.Fs.lock_path_within("${ctx.data_dir}/work", std.time.seconds(2)) catch { std.sys.IoError { .. } => return }
+    defer lock.release()
+    loop {
+        match take_job(ctx)? {
+            .None => break
+            .Setup { draft } => {
+                let what = work_setup(ctx, mut draft) catch { Wrong { message } => .Lost { why: message } }
+                settle_draft(ctx, draft, what)?
+            }
+            .Case { live, report } => work_case(ctx, live, report)?
+        }
+    }
+    sweep(ctx)?
+}
+
+/// Saves what came of a step of the setup.
+pub fn settle_draft(ctx: sdk.Context, draft: Draft, what: Move) needs { Host } fails { Wrong } {
+    change_state(ctx) { mut state =>
+        let now = state.now
+        let new = state.plant.draft.clone() ?? return
+        if new.step != draft.step { return }
+        // What the program found out itself.
+        new.setting.branch = draft.setting.branch.clone()
+        state.plant.draft_at = now
+        match new.take(draft.step, what) {
+            .Goes => state.plant.draft = .Some(new)
+            .Set => {
+                // What waits is about another repository.
+                for r in mut state.reports { if r.case.stage is .Waiting && r.repo != new.setting.repo { let _ = r.end(.Stopped, "", now) } }
+                state.plant.live = .Some(new.setting.clone())
+                state.plant.draft = .None
+                state.plant.looked = now
+                state.plant.paused = false
+                state.plant.trouble = ""
+                state.plant.misses = 0
+                state.plant.news = "✅ The factory is set up for ${plain(new.setting.repo)}. The checks passed. Give an issue the label **${plain(new.setting.label)}**, or tell me what is broken. `/factory` shows how it goes."
+            }
+            .Dropped => {
+                state.plant.draft = .None
+                state.plant.news = "⚠️ The factory is not set up for ${plain(new.setting.repo)}: ${plain(clip(one_line(new.error), 700))}"
+            }
+        }
+    }?
+}
+
+priv fn work_setup(ctx: sdk.Context, mut draft: Draft) -> Move needs { Host } fails { Wrong } {
+    let s = draft.setting.clone()
+    let place = "${ctx.data_dir}/work/setup"
+    make_place(place)?
+    if draft.phase is .Cloning {
+        s.branch = make_clone(ctx, s)?
+        draft.setting.branch = s.branch.clone()
+        if s.checks.is_empty() { check_out(clone_path(ctx, s), fetch_base(ctx, s)?, "$place/tree")? }
+        return .Cloned
+    }
+    let base = fetch_base(ctx, s)?
+    let step = draft.step
+    let ran = run_checks(ctx, s, base) { =>
+        if (try read_state(ctx)) is .Ok(state) && state.plant.draft is .Some(now) { now.step == step } else { false }
+    }?
+    let last = ran.len() - 1
+    if ran.len() < s.checks.len() || ran[last].end != PASSED { return .Refused { why: "$$ ${ran[last].what}\n${ran[last].output}\n${ran[last].end}" } }
+    // What has the label by now does not count.
+    let listed = read_list(gh_api(ctx.data_dir, list_path(s.repo, s.label), LIST_FORM)?) ?? fail wrong("the issues of ${s.repo} could not be read")
+    change_state(ctx) { mut state =>
+        if state.plant.draft is .Some(now) && now.step == step {
+            state.plant.seen.clear()
+            for issue in listed.issues { state.plant.seen.push(issue.number) }
+        }
+    }?
+    .Passed
+}
+
+/// An empty folder with one for temporary files in it.
+priv fn make_place(place: str) needs { Host } fails { Wrong } {
+    remove_folder(place)?
+    std.sys.Fs.make_dir_all("$place/tmp") catch { e => fail trouble(place, e) }
+}
+
+pub const PASSED: str = "exit code 0"
+
+/// Runs the checks one after the other in one clean checkout, until one does not pass.
+priv fn run_checks(ctx: sdk.Context, s: Setting, sha: str, wanted: || -> bool) -> Vec<Run> needs { Host } fails { Wrong } {
+    let place = "${ctx.data_dir}/run/checks"
+    make_place(place)?
+    check_out(clone_path(ctx, s), sha, "$place/tree")?
+    let out: Vec<Run> = []
+    for check in s.checks {
+        let ran = run_foreign(["-c", check.clone()], place, "$place/tree", CHECK_SECONDS, wanted)
+        out.push(Run { what: check.clone(), end: ran.ending.show(), output: ran.output.clone() })
+        if out[out.len() - 1].end != PASSED { break }
+    }
+    remove_folder(place)?
+    out
+}
+
+/// Runs the script of a report in a clean checkout of `sha`. The text of it is the one that is kept, and
+/// not what is in a folder of an agent.
+priv fn run_script(ctx: sdk.Context, s: Setting, r: Report, sha: str, what: str, wanted: || -> bool) -> (Run, Sight) needs { Host } fails { Wrong } {
+    let place = "${ctx.data_dir}/run/script"
+    make_place(place)?
+    check_out(clone_path(ctx, s), sha, "$place/tree")?
+    write_file("$place/script.sh", r.script)?
+    let ran = run_foreign(["$place/script.sh"], place, "$place/tree", SCRIPT_SECONDS, wanted)
+    remove_folder(place)?
+    (Run { what: what.clone(), end: ran.ending.show(), output: ran.output.clone() }, ran.ending.sight())
+}
+
+/// Saves what came of a step of a report, if it is still the step of now.
+priv fn settle(ctx: sdk.Context, id: u64, step: u64, change: |mut Report, i64|) needs { Host } fails { Wrong } {
+    change_state(ctx) { mut state =>
+        let now = state.now
+        for r in mut state.reports { if r.id == id && r.case.step == step { change(mut r, now) } }
+    }?
+}
+
+priv fn is_wanted(ctx: sdk.Context, id: u64, step: u64) -> bool needs { Host } {
+    let state = (try read_state(ctx)).ok() ?? return true
+    state.reports.any({ r => r.id == id && r.case.step == step })
+}
+
+priv fn work_case(ctx: sdk.Context, live: Setting, r: Report) needs { Host } fails { Wrong } {
+    let id = r.id
+    let step = r.case.step
+    try {
+        match r.case.stage {
+            .Preparing => prepare(ctx, live, r)?
+            .Showing => show_bug(ctx, live, r)?
+            .Proving => prove(ctx, live, r)?
+            .Opening => {
+                let url = open_pull(ctx, live, r)?
+                settle(ctx, id, step) { mut r, now =>
+                    r.url = url.clone()
+                    r.reason = ""
+                    let _ = r.take(step, .Opened, now)
+                }?
+            }
+            .Over => {
+                remove_folder("${ctx.data_dir}/run")?
+                remove_folder("${ctx.data_dir}/work/$id")?
+                drop_commit(clone_path(ctx, live), id)?
+                settle(ctx, id, step) { mut r, now => { let _ = r.take(step, .Cleaned, now) } }?
+            }
+            _ => {}
+        }
+    } catch {
+        Wrong { message } => settle(ctx, id, step) { mut r, now => r.lose(step, message, now) }?
+    }
+}
+
+/// Reads the issue as it is now, and gets the code.
+priv fn prepare(ctx: sdk.Context, live: Setting, r: Report) needs { Host } fails { Wrong } {
+    let id = r.id
+    let step = r.case.step
+    let root = ctx.data_dir
+    let found: Option<Issue> = .None
+    let comments = ""
+    if r.issue != 0 {
+        let issue = read_issue(gh_api(root, "repos/${live.repo}/issues/${r.issue}", ISSUE_FORM)?) ?? fail wrong("issue ${r.issue} could not be read")
+        if issue.pull || !issue.open {
+            let why = if issue.pull { "number ${r.issue} is a pull request" } else { "issue ${r.issue} is closed" }
+            return settle(ctx, id, step) { mut r, now => { let _ = r.end(.Failed, why, now) } }?
+        }
+        comments = read_comments(gh_api(root, "repos/${live.repo}/issues/${r.issue}/comments?per_page=50", COMMENTS_FORM)?)
+        found = .Some(issue)
+    }
+    let base = fetch_base(ctx, live)?
+    let place = "$root/work/$id"
+    make_place(place)?
+    check_out(clone_path(ctx, live), base, "$place/tree")?
+    settle(ctx, id, step) { mut r, now =>
+        if found is .Some(issue) {
+            r.title = issue.title.clone()
+            r.text = issue.body.clone()
+            r.comments = comments.clone()
+        }
+        r.base = base.clone()
+        let _ = r.take(step, .Prepared, now)
+    }?
+}
+
+/// The script that an agent wrote, or what is wrong with it.
+priv fn read_written(path: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_SCRIPT) catch { _ => fail wrong("there is no script at $path, or it has more than ${show_size(MAX_SCRIPT)}") }
+    let text = bytes.to_str() catch { _ => fail wrong("the script is not text") }
+    if text.trim().is_empty() || text.contains("\0") { fail wrong("the script is empty") }
+    text.clone()
+}
+
+/// The one place that says the bug is there.
+priv fn show_bug(ctx: sdk.Context, live: Setting, old: Report) needs { Host } fails { Wrong } {
+    let r = old.clone()
+    let id = r.id
+    let step = r.case.step
+    let place = "${ctx.data_dir}/work/$id"
+    let first: Sight = .Unclear
+    let second: Sight = .Unclear
+    r.shown.clear()
+    match try read_written("$place/script.sh") {
+        .Err(why) => r.problem = why.message.clone()
+        .Ok(script) => {
+            r.script = script
+            let (one, saw) = run_script(ctx, live, r, r.base, "first run", { => is_wanted(ctx, id, step) })?
+            first = saw
+            r.shown.push(one)
+            if first is .Shown {
+                let (two, saw) = run_script(ctx, live, r, r.base, "second run", { => is_wanted(ctx, id, step) })?
+                second = saw
+                r.shown.push(two)
+            }
+            r.problem = "the factory ran the script on the code as it is, and it did not show the problem twice: ${ends_of(r.shown)}"
+        }
+    }
+    if first is .Shown && second is .Shown {
+        r.problem = ""
+        // What the agent tried out is not part of the fix.
+        check_out(clone_path(ctx, live), r.base, "$place/tree")?
+    }
+    settle(ctx, id, step) { mut now_r, now =>
+        now_r.script = r.script.clone()
+        now_r.shown = r.shown.clone()
+        now_r.problem = r.problem.clone()
+        now_r.reason = r.problem.clone()
+        let _ = now_r.take(step, .Ran { first, second }, now)
+    }?
+}
+
+priv fn ends_of(runs: [Run]) -> str {
+    let out: Vec<str> = []
+    for r in runs { out.push("${r.what}, ${r.end}") }
+    std.text.join(out, "; ")
+}
+
+/// The one place that says the bug is gone. Nothing of the agent's folder is used but the change.
+priv fn prove(ctx: sdk.Context, live: Setting, old: Report) needs { Host } fails { Wrong } {
+    let r = old.clone()
+    let id = r.id
+    let step = r.case.step
+    let place = "${ctx.data_dir}/work/$id"
+    let clone = clone_path(ctx, live)
+    kill_strays("$place/tree")
+    let made = try {
+        if folder_size("$place/tree") > MAX_DISK { fail wrong("the folder has more than ${show_size(MAX_DISK * 1_024)} in it") }
+        commit_tree(clone, r, "$place/tree", place)?
+    } catch {
+        Wrong { message } => return settle(ctx, id, step) { mut r, now =>
+            r.problem = "the change was not taken: $message"
+            r.reason = message.clone()
+            let _ = r.take(step, .Unfit, now)
+        }?
+    }
+    let (head, size, diff) = made
+    write_file("${ctx.data_dir}/reports/$id.diff", diff)?
+    r.gone.clear()
+    r.checks.clear()
+    r.problem = ""
+    let first: Sight = .Unclear
+    let second: Sight = .Unclear
+    let passed = false
+    let (one, saw) = run_script(ctx, live, r, head, "first run", { => is_wanted(ctx, id, step) })?
+    first = saw
+    r.gone.push(one)
+    if first is .Gone {
+        let (two, saw) = run_script(ctx, live, r, head, "second run", { => is_wanted(ctx, id, step) })?
+        second = saw
+        r.gone.push(two)
+    }
+    if first is .Gone && second is .Gone {
+        r.checks = run_checks(ctx, live, head, { => is_wanted(ctx, id, step) })?
+        let last = r.checks.len() - 1
+        passed = r.checks.len() == live.checks.len() && r.checks[last].end == PASSED
+        if passed { check_out(clone, head, "$place/review")? } else { r.problem = "with the change, a check of the repository does not pass any more: ${r.checks[last].what}, ${r.checks[last].end}\n${clip_end(r.checks[last].output, TOLD_OUTPUT)}" }
+    } else {
+        r.problem = "with the change, the script did not say twice that the problem is gone: ${ends_of(r.gone)}\n${clip_end(r.gone[r.gone.len() - 1].output, TOLD_OUTPUT)}"
+    }
+    settle(ctx, id, step) { mut now_r, now =>
+        now_r.size = size.clone()
+        now_r.gone = r.gone.clone()
+        now_r.checks = r.checks.clone()
+        now_r.problem = r.problem.clone()
+        now_r.reason = clip(r.problem, 600)
+        let _ = now_r.take(step, .Proved { head: head.clone(), first, second, checks: passed }, now)
+    }?
+}
+
+/// Removes what no report and no setting needs. What a program that was killed left behind goes here too.
+priv fn sweep(ctx: sdk.Context) needs { Host } fails { Wrong } {
+    let root = ctx.data_dir
+    let state = read_state(ctx)?
+    let keep: Vec<str> = []
+    if state.active() is .Some(at) { keep.push("${state.reports[at].id}") }
+    if state.plant.draft is .Some(_) { keep.push("setup") }
+    let clones: Vec<str> = []
+    if state.plant.live is .Some(s) { clones.push("${s.clone}") }
+    if state.plant.draft is .Some(d) { clones.push("${d.setting.clone}") }
+    remove_folder("$root/run")?
+    for (folder, names) in [("work", keep), ("clones", clones)] {
+        for entry in (try std.sys.Fs.list("$root/$folder")).ok() ?? [] { if !names.contains(entry.name) { remove_folder("$root/$folder/${entry.name}")? } }
+    }
+}
+
+/// Looks for new issues with the label, as `factory look`.
+pub fn look(ctx: sdk.Context) needs { Host } fails { Wrong } {
+    let live = read_state(ctx)?.plant.live ?? return
+    let sight: Result<Listed, Wrong> = try { read_list(gh_api(ctx.data_dir, list_path(live.repo, live.label), LIST_FORM)?) ?? fail wrong("GitHub answered with something else than issues") }
+    change_state(ctx) { mut state =>
+        // The owner may have changed it meanwhile.
+        if state.plant.live != .Some(live.clone()) { return }
+        match sight {
+            .Err(why) => {
+                state.plant.trouble = why.message.clone()
+                state.plant.misses = std.u64.saturating_add(state.plant.misses, 1)
+                // One that fails is nothing yet.
+                if state.plant.misses == 3 { state.plant.news = "⚠️ I cannot look at the issues of ${plain(live.repo)}: ${plain(why.message)}. I go on trying, and say so once." }
+            }
+            .Ok(listed) => {
+                state.plant.trouble = ""
+                state.plant.misses = 0
+                state.take_issues(listed)
+            }
+        }
+    }?
+}
+
+/// Puts the new ones into the queue. One that is there already, for example because the owner named it,
+/// does not come twice.
+fn State.take_issues(mut s: State, listed: Listed) {
+    for r in s.reports { if r.issue != 0 && !(r.case.stage is .Over) && !s.plant.seen.contains(r.issue) && listed.issues.any({ i => i.number == r.issue }) { s.plant.seen.push(r.issue) } }
+    let room = MAX_QUEUE.saturating_sub(s.waiting())
+    for issue in find_new(mut s.plant.seen, listed, room) { let _ = s.add(issue.number, issue.title, "") }
+}

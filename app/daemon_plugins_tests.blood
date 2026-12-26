@@ -1,6 +1,6 @@
 namespace app
 
-priv const TALK: str = r#"{"api":1,"needs_bbot":["say","channel","silent"],"name":"talk","version":"1.0","every":15,"commands":[{"name":"talk"}],"run":["sh","-c","cat >/dev/null; echo '{}'"]}"#
+priv const TALK: str = r#"{"api":1,"needs_bbot":["say","channel","silent","fresh"],"name":"talk","version":"1.0","every":15,"commands":[{"name":"talk"}],"run":["sh","-c","cat >/dev/null; echo '{}'"]}"#
 
 /// Runs `check` with a daemon that has the channels BBOT (1) and Mail (2), and the plugin `talk`, which
 /// speaks in Mail.
@@ -521,6 +521,44 @@ test "first start persists heard so silence survives a restart before the owner 
             r.d.save()
             start(mut r.d)
             assert saved(home).heard > 0
+        }
+    }
+}
+
+test "a fresh turn leaves the conversation of the channel as it was, also when bbot dies in it" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        with_talk() { mut r, home =>
+            r.write(1, 20, "hi")
+            let first = r.next_turn() ?? return assert false
+            on_event(mut r.d, r.q, .Began { chat: first.chat, turn: first.turn, session: "s1", told: "old" })
+            r.done(first, "hello")
+            r.ticked(r#"[{"ask":"Review","ref":"one","quiet":true,"fresh":true},{"ask":"Go on","ref":"two","quiet":true}]"#)
+            let review = r.next_ask() ?? return assert false
+            assert review.fresh && review.request.session.is_empty() && review.request.prompt == "Review"
+            // Its agent cannot change the chat either, and what the owner writes goes on where they were.
+            assert r.ask(review.chat, review.turn, ["new"]).contains("Nothing was changed") && r.ask(review.chat, review.turn, ["model", "opus"]).contains("Nothing was changed")
+            r.write(2, 20, "and then?")
+            r.done(review, "All good")
+            let next = r.next_turn() ?? return assert false
+            assert next.request.session == "s1" && !next.fresh && r.ask(next.chat, next.turn, ["status"]).is_empty()
+            assert r.d.state.chats[first.chat].told == "old" && (try load_state(home)).ok() is .Some(kept) && kept.chats[first.chat].session == "s1"
+            r.done(next, "that")
+            let other = r.next_ask() ?? return assert false
+            assert !other.fresh && other.request.session == "s1" && other.request.prompt.ends_with("Go on")
+        }
+    }
+}
+
+test "nobody hears which conversation a fresh turn has" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        for fresh in [false, true] {
+            let events = std.sync.Channel.unbounded<Event>()
+            let stopped = std.sync.Shared.new_mutex(no_turns())
+            let job = TurnJob { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, request: core.TurnRequest { engine: .Codex, prompt: "x", system: "", cwd: "/" }, folder: "", ask: 1, quiet: true, fresh }
+            take_turn(Bot.new("1:T").quick(), job, { _ => sh_inv(r#"echo '{"type":"thread.started","thread_id":"t1"}'"#, "", "") }, events, stopped)
+            assert (events.try_recv() is .Ok(.Began { .. })) != fresh
+            std.sync.Shared.release_mutex(move stopped)
+            std.sync.Channel.release(move events)
         }
     }
 }

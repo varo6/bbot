@@ -14,6 +14,9 @@ priv const HERE_VAR: str = "BBOT_HERE"
 /// start one more.
 priv const NO_REST: str = "no-rest"
 
+/// Marks the folder of a turn that is not part of the conversation of its chat, so it cannot change it.
+priv const FRESH: str = "fresh"
+
 /// What a folder is called from the moment nothing more can be left in it.
 priv const OVER: str = "_over"
 
@@ -71,10 +74,11 @@ pub fn turn_env(base: [str], folder: str, at: Place) -> Vec<str> {
     out
 }
 
-pub fn open_turn(folder: str, may_start_another: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn open_turn(folder: str, may_start_another: bool, is_fresh: bool = false) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(folder) catch { NotFound {} => "." })?
     std.sys.Fs.create_dir_mode(folder, 0o700)?
     if !may_start_another { write_private(std.path.join(folder, NO_REST), "")? }
+    if is_fresh { write_private(std.path.join(folder, FRESH), "")? }
 }
 
 /// Whether the turn of this folder may start another one.
@@ -203,6 +207,9 @@ pub fn chat_command(store: PluginStore, args: [str])
     }
     if args.len == 1 && args[0] == "status" { return print_status(store, chat, thread)? }
     let .Some(ask) = core.ChatAsk.parse(args) else { fail Failure { message: core.chat_guide(store.bbot_bin) } }
+    if (try std.sys.Fs.exists(std.path.join(folder, FRESH))).ok() ?? false {
+        fail Failure { message: "Nothing was changed: a plugin gave you this work in a conversation of its own, which cannot change the chat" }
+    }
     if !ask.rest.is_empty() && !may_start_another(folder) {
         fail Failure { message: "Nothing was changed: another turn asked for this one, so it cannot leave a rest. Do the work now, without --then" }
     }

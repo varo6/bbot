@@ -1,0 +1,100 @@
+/// The setup, with every order of what programs, an agent and the owner do.
+namespace factory
+
+@derive(Eq, Hash, Show)
+priv struct Making {
+    pub draft: Draft
+    /// The owner's yes was to the commands of now.
+    pub agreed: Vec<str> = []
+    pub passed: bool = false
+    pub ran: Vec<str> = []
+    pub set: bool = false
+    pub over: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Do { Start, Cloned, Found { some: bool }, Yes, OldYes, Passed, Refused, Lost, Rest }
+
+@derive(Copy)
+priv struct SetupModel { priv runs_at_once: bool = false }
+
+impl verify.Model<Making, Do> for SetupModel {
+    fn init(_m: Self, mut out: Vec<Making>) {
+        out.push(Making { draft: Draft {} })
+        out.push(Making { draft: Draft { setting: Setting { checks: ["said"] } } })
+    }
+
+    fn actions(_m: Self, w: Making, mut out: Vec<Do>) {
+        if w.over { return out.push(.Rest) }
+        match w.draft.phase {
+            .Cloning => for a in [Do.Start, .Cloned, .Lost] { out.push(a) }
+            .Looking => for a in [Do.Found { some: true }, .Found { some: false }, .Lost, .OldYes] { out.push(a) }
+            .Offered => for a in [Do.Yes, .OldYes, .Lost] { out.push(a) }
+            .Trying => for a in [Do.Start, .Passed, .Refused, .Lost, .OldYes] { out.push(a) }
+        }
+    }
+
+    fn step(m: Self, w: Making, act: Do) -> Option<Making> {
+        let next = w.clone()
+        let step = w.draft.step
+        let what: Move = match act {
+            .Start => {
+                if !next.draft.start(step) { next.over = w.draft.is_spent() }
+                if m.runs_at_once || (w.draft.phase is .Trying && !next.over) { next.ran = w.draft.setting.checks.clone() }
+                return if next == w { .None } else { .Some(next) }
+            }
+            .Cloned => .Cloned
+            .Found { some } => .Found { checks: if some { ["found"] } else { [] } }
+            .Yes => {
+                next.agreed = w.draft.setting.checks.clone()
+                .Agreed
+            }
+            .OldYes => .Agreed
+            .Passed => .Passed
+            .Refused => .Refused { why: "x" }
+            .Lost => .Lost { why: "y" }
+            .Rest => return .Some(next)
+        }
+        // A model of the real thing ends too: the numbers of the steps go on for ever.
+        let turnout = next.draft.take(if act is .OldYes { step - 1 } else { step }, what)
+        next.set = turnout is .Set
+        next.over = !(turnout is .Goes)
+        if next.draft.step != step { next.draft.step = 2 }
+        if next == w { .None } else { .Some(next) }
+    }
+
+    fn check(_m: Self, w: Making, mut broken: Vec<verify.FailureId>) {
+        let checks = w.draft.setting.checks
+        if !w.ran.is_empty() && w.agreed != w.ran { broken.push(verify.FailureId.invariant("setup", .Custom("ran_without_a_yes"))) }
+        if w.set && (checks.is_empty() || w.agreed != checks) { broken.push(verify.FailureId.invariant("setup", .Custom("set_without_a_yes"))) }
+    }
+}
+
+impl verify.Named<Do> for SetupModel {
+    fn action_name(_m: Self, a: Do) -> str { "$a" }
+}
+
+test "exhaustive model: no command of a repository runs, and nothing is set up, without a yes to that very command" {
+    verify.spec<SetupModel, Making, Do>(SetupModel {}).explore(.{ name: "factory_setup", deadlock: true })
+    let early = verify.spec<SetupModel, Making, Do>(SetupModel { runs_at_once: true }).try_explore(.{ name: "factory_setup" }).verdict
+    verify.assert_all_break([verify.breaks("runs_at_once", early, .{ kind: .Some(.Custom("ran_without_a_yes")) })])
+}
+
+test "a repository is OWNER/REPO, however it is written" {
+    for text in ["o/r", " o/r ", "https://github.com/o/r", "https://github.com/o/r.git", "git@github.com:o/r.git", "github.com/o/r/"] { assert read_repo(text) == .Some("o/r") }
+    for text in ["", "o", "o/", "/r", "o/r/x", "o/-r", "../r", "o/..", "o/r;x", "o/r x", "https://example.com/o/r", "o/$$(id)"] { assert read_repo(text) is .None }
+}
+
+test "names from outside are plain, or they are refused" {
+    verify.property(seed: 1, trials: 2_000) { mut t =>
+        let text = std.text.from_utf8_lossy(t.bytes(40))
+        if read_repo(text) is .Some(repo) { for c in repo.chars() { if c <= ' ' || c == ';' || c == '$' || c == '`' || c == '\'' || c > '~' { return false } } }
+        !is_branch(text) || (!text.starts_with("-") && !text.contains("..") && !text.contains(" ") && !text.contains(":"))
+    }
+}
+
+test "checks are lines that the owner can read whole" {
+    assert read_checks(["", " npm ci ", "npm test", "npm test"])? == ["npm ci", "npm test"]
+    assert (try read_checks(["a\u{200B}b"])) is .Err(_)
+    assert (try read_checks(["1", "2", "3", "4", "5", "6", "7"])) is .Err(_)
+}

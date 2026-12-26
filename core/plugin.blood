@@ -20,7 +20,7 @@ pub const PLUGIN_MAX_REPLY_BYTES: u64 = 1_048_576
 /// What a plugin can name in `needs_bbot`. A plugin gets and may use only what it names, so one written
 /// before a piece was there gets the same bytes as ever. A bbot that does not know a name, or not even
 /// the field, refuses to install the plugin.
-pub const PLUGIN_PIECES: [str; 3] = ["say", "channel", "silent"]
+pub const PLUGIN_PIECES: [str; 4] = ["say", "channel", "silent", "fresh"]
 
 /// Replacement string used whenever a secret config value is displayed.
 pub const SECRET_MASK: str = "***"

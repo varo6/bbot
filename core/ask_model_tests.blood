@@ -85,6 +85,8 @@ pub enum AskMutant {
     StopLeavesLine
     /// An ask that was stopped counts as answered.
     StoppedIsAnswered
+    /// A fresh ask goes on with the conversation of its chat.
+    FreshGoesOn
 }
 
 @derive(Copy)
@@ -95,6 +97,10 @@ priv fn AskModelState.slot(s: AskModelState, r: u8) -> AskSlot { if r == 0 { s.a
 priv fn AskModelState.set(mut s: AskModelState, r: u8, to: AskSlot) { if r == 0 { s.a = to } else { s.b = to } }
 
 priv fn ref_of(r: u8) -> str { if r == 0 { "a" } else { "b" } }
+
+/// The second ask is a fresh one, and both chats have a conversation.
+priv fn is_fresh(r: u8) -> bool { r == 1 }
+priv const TALK: str = "s"
 
 priv fn outcome(o: u8) -> Answer {
     if o == ANSWERED { Answer { text: "done" } } else if o == STOPPED { Answer { error: ASK_STOPPED } } else if o == RESTARTED { Answer { error: ASK_RESTARTED } } else { Answer {} }
@@ -117,7 +123,7 @@ priv fn model_asks(s: AskModelState) -> AskDesk {
 
 priv fn model_chat(ask: u8, owned: bool) -> ChatState {
     let is_running = ask != 0 || owned
-    ChatState { ask: ask.to_u64(), phase: if is_running { .Running { id: 1 } } else { .Idle }, next_turn: if is_running { 2 } else { 1 } }
+    ChatState { session: TALK, ask: ask.to_u64(), phase: if is_running { .Running { id: 1 } } else { .Idle }, next_turn: if is_running { 2 } else { 1 } }
 }
 
 priv fn model_chats(s: AskModelState) -> Vec<ChatState> {
@@ -126,9 +132,9 @@ priv fn model_chats(s: AskModelState) -> Vec<ChatState> {
     chats
 }
 
-priv fn model_line(s: AskModelState) -> AskLine {
+priv fn model_line(m: AskModel, s: AskModelState) -> AskLine {
     let line = AskLine.new()
-    for r in s.order() { if s.slot(r).waits { line.add(s.slot(r).id.to_u64(), s.slot(r).chat.to_u64(), ref_of(r)) } }
+    for r in s.order() { if s.slot(r).waits { line.add(s.slot(r).id.to_u64(), s.slot(r).chat.to_u64(), ref_of(r), is_fresh(r) && !(m.mutant is .FreshGoesOn)) } }
     line
 }
 
@@ -155,7 +161,9 @@ priv fn run_chat(m: AskModel, mut s: AskModelState, mut k: Desk, chat: u64, inpu
                 s.set(r, slot)
             }
         }
-        if e is .StartTurn { prompt, ask, .. } {
+        if e is .StartTurn { prompt, ask, session, .. } {
+            // The conversation of the chat goes on, or is left alone.
+            if session != (if ask != 0 && prompt == ref_of(1) { "" } else { TALK }) || k.chats[chat].session != TALK { s.violation = true }
             // The words of the owner never go with those of a plugin, nor wait for them.
             if ask == 0 {
                 if prompt != "note" { s.violation = true }
@@ -231,7 +239,7 @@ impl verify.Model<AskModelState, AskModelAct> for AskModel {
 
     fn step(m: Self, s: AskModelState, act: AskModelAct) -> Option<AskModelState> {
         let next = s
-        let k = Desk { d: model_asks(s), line: model_line(s), chats: model_chats(s) }
+        let k = Desk { d: model_asks(s), line: model_line(m, s), chats: model_chats(s) }
         match act {
             .Rest => return .Some(s)
             .Ask { r, chat } => {
@@ -243,7 +251,7 @@ impl verify.Model<AskModelState, AskModelAct> for AskModel {
                         slot.id = id.to_u8()
                         slot.chat = chat
                         next.set(r, slot)
-                        k.line.add(id, chat.to_u64(), ref_of(r))
+                        k.line.add(id, chat.to_u64(), ref_of(r), is_fresh(r))
                     }
                     .Kept => if s.slot(r).id == 0 { next.violation = true }
                     .Refused => next.violation = true
@@ -384,5 +392,6 @@ test "the ask model catches every planted bug" {
         verify.breaks("stop_drops_notes", explore_asks(.StopDropsNotes), op: .Some("ask"), kind: .Some(.Custom("wrong-step"))),
         verify.breaks("stop_leaves_line", explore_asks(.StopLeavesLine), op: .Some("ask"), kind: .Some(.Custom("open-without-a-turn"))),
         verify.breaks("stopped_is_answered", explore_asks(.StoppedIsAnswered), op: .Some("ask"), kind: .Some(.Custom("wrong-step"))),
+        verify.breaks("fresh_goes_on", explore_asks(.FreshGoesOn), op: .Some("ask"), kind: .Some(.Custom("wrong-step"))),
     ])
 }

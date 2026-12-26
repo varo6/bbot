@@ -1,0 +1,314 @@
+/// Every way in which one report can go: agents that say anything, scripts that do anything, answers
+/// that come late, twice or never, presses on old cards, and a death of any program between any two
+/// steps. The steps on the disk are the ones of [[Case]]. The world adds what really happened.
+namespace factory
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Mistake {
+    None
+    /// The bug counts as shown when one run of two showed it.
+    OneRun
+    /// What the agent says of its fix is taken for the proof.
+    TrustsTheAgent
+    /// An answer counts for the step of now, whatever it was asked for.
+    AnyAnswer
+    /// A yes counts for the commit of now, whatever the owner saw.
+    AnyYes
+    /// Nobody looks for a pull request before making one.
+    DoesNotLook
+    /// Beginning uses up no try.
+    FreeTries
+    /// The folder goes away while an agent works in it.
+    CleansAtOnce
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Hand { None, Works, Looked, Pushed, Made }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Turn { step: u64, is_review: bool, claim: bool = false }
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    pub case: Case = Case {}
+    /// The owner wants drafts without a card.
+    pub free: bool = false
+    /// The program at work, and its step. The lock of the report lets in no second one.
+    pub hand: Hand = .None
+    pub hand_step: u64 = 0
+    /// The agent at work.
+    pub turn: Option<Turn> = .None
+    /// An answer that bbot may give once more.
+    pub again: Option<Turn> = .None
+    /// Asks that may still get lost on the way.
+    pub losses: u8 = 1
+    /// What really happened: with the script of now, and with the commit of now.
+    pub shown: bool = false
+    pub proved: bool = false
+    pub good: bool = false
+    pub yes: bool = false
+    pub pushes: u8 = 0
+    pub pulls: u8 = 0
+    pub on_remote: bool = false
+    pub robbed: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    Begin
+    Ask
+    AskIsLost
+    Answer { claim: bool }
+    Unreadable
+    Repeat
+    Start
+    Die
+    Runs { first: Sight, second: Sight, checks: bool }
+    Unfit
+    Work
+    WorkFails
+    Yes { round: u64 }
+    Stop
+    /// The last agent never came back.
+    Forget
+    Rest
+}
+
+priv fn head_of(round: u64) -> str { "c$round" }
+
+/// 0 for none, 9 for the step of now, 1 for an older one that bbot was asked for, and 2 for any other.
+priv fn short(step: u64, now: u64, busy: u64) -> u64 { if step == 0 { 0 } else if step == now { 9 } else if step == busy { 1 } else { 2 } }
+
+/// Steps are only asked whether they are the same, so their numbers can begin anew with every one.
+/// Without that there are as many worlds as ways to come to them.
+priv fn World.renumber(mut w: World) {
+    let now = w.case.step
+    let busy = w.case.busy
+    w.case.busy = short(w.case.busy, now, busy)
+    w.hand_step = if w.hand is .None { 0 } else { short(w.hand_step, now, busy) }
+    if w.turn is .Some(t) { w.turn = .Some(Turn { step: short(t.step, now, busy), ..t }) }
+    if w.again is .Some(t) { w.again = .Some(Turn { step: short(t.step, now, busy), ..t }) }
+    if now != 0 { w.case.step = 9 }
+}
+
+/// What the text of an agent means in the stage that it is taken for.
+priv fn event_of(stage: Stage, claim: bool, free: bool) -> Event {
+    match stage {
+        .Triage => .Judged { is_bug: claim }
+        .Writing => if claim { .Wrote } else { .Lost }
+        .Fixing => if claim { .Fixed } else { .Lost }
+        .Review => .Reviewed { good: claim, free }
+        _ => .Lost
+    }
+}
+
+@derive(Copy)
+priv struct CaseModel { priv mistake: Mistake }
+
+impl verify.Model<World, Act> for CaseModel {
+    fn init(_m: Self, mut out: Vec<World>) { for free in [false, true] { out.push(World { free }) } }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        let c = w.case
+        if c.stage is .Waiting { out.push(.Begin) }
+        if c.is_turn() && w.turn is .None {
+            out.push(.Ask)
+            if w.losses > 0 { out.push(.AskIsLost) }
+        }
+        if w.turn is .Some(_) {
+            out.push(.Answer { claim: true })
+            out.push(.Answer { claim: false })
+            out.push(.Unreadable)
+        }
+        if w.again is .Some(_) { out.push(.Repeat) }
+        if w.hand is .None { if c.is_work() || (w.turn is .Some(_) && c.stage is .Over && !c.clean) { out.push(.Start) } } else {
+            out.push(.Die)
+            match c.stage {
+                .Showing | .Proving => {
+                    for first in [Sight.Shown, .Gone, .Unclear] { for second in [Sight.Shown, .Gone, .Unclear] { for checks in [false, true] { if checks || c.stage is .Proving { out.push(.Runs { first, second, checks }) } } } }
+                    if c.stage is .Proving { out.push(.Unfit) }
+                }
+                _ => out.push(.Work)
+            }
+            out.push(.WorkFails)
+        }
+        if c.stage is .Asking { for round in 1..=c.rounds { out.push(.Yes { round }) } }
+        if !(c.stage is .Over) { out.push(.Stop) }
+        if c.stage is .Over && c.busy != 0 && w.turn is .None { out.push(.Forget) }
+        if c.stage is .Over && c.clean { out.push(.Rest) }
+    }
+
+    fn step(m: Self, w: World, act: Act) -> Option<World> {
+        let next = w.clone()
+        let now = w.case.step
+        match act {
+            .Begin => { let _ = next.case.take(now, .Begin) }
+            .Ask | .AskIsLost => {
+                next.case.asked()
+                if act is .Ask { next.turn = .Some(Turn { step: now, is_review: w.case.stage is .Review }) } else { next.losses -= 1 }
+            }
+            .Answer { claim } => {
+                let turn = w.turn ?? return .None
+                next.turn = .None
+                let said = Turn { claim, ..turn }
+                next.again = .Some(said)
+                next.hear(m, said)
+            }
+            .Unreadable => {
+                let turn = w.turn ?? return .None
+                next.turn = .None
+                next.case.heard(turn.step)
+                let _ = next.case.take(turn.step, .Lost)
+            }
+            .Repeat => {
+                next.again = .None
+                next.hear(m, w.again ?? return .None)
+            }
+            .Start => {
+                if m.mistake is .CleansAtOnce && w.case.stage is .Over { next.case.busy = 0 }
+                if next.case.start(now) {
+                    next.hand = .Works
+                    next.hand_step = now
+                }
+                if m.mistake is .FreeTries { next.case.tries = w.case.tries }
+            }
+            .Die => next.hand = .None
+            .Runs { first, second, checks } => {
+                next.hand = .None
+                let step = w.hand_step
+                if w.case.stage is .Showing {
+                    if w.case.step == step && first is .Shown && second is .Shown { next.shown = true }
+                    let _ = next.case.take(step, .Ran { first, second: if m.mistake is .OneRun { first } else { second } })
+                } else {
+                    let round = w.case.rounds
+                    if first is .Gone && second is .Gone && checks { next.proved = true }
+                    let trusted = m.mistake is .TrustsTheAgent
+                    let _ = next.case.take(step, .Proved { head: head_of(round), first: if trusted { .Gone } else { first }, second: if trusted { .Gone } else { second }, checks: trusted || checks })
+                }
+            }
+            .Unfit => {
+                next.hand = .None
+                let _ = next.case.take(w.hand_step, .Unfit)
+            }
+            .Work => next.work(m)
+            .WorkFails => {
+                next.hand = .None
+                let _ = next.case.take(w.hand_step, .Lost)
+            }
+            .Yes { round } => {
+                if round == w.case.rounds { next.yes = true }
+                let _ = next.case.take(now, .Agreed { head: if m.mistake is .AnyYes { w.case.head.clone() } else { head_of(round) } })
+            }
+            .Stop => { let _ = next.case.take(now, .Finish { end: .Stopped }) }
+            .Forget => next.case.heard(w.case.busy)
+            .Rest => return .Some(next)
+        }
+        if next.case.scripts != w.case.scripts { next.shown = false }
+        if next.case.rounds != w.case.rounds {
+            next.proved = false
+            next.good = false
+            next.yes = false
+        }
+        next.renumber()
+        if next == w { .None } else { .Some(next) }
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let c = w.case
+        let fault = if w.pushes > 1 {
+            "pushed_twice"
+        } else if w.pulls > 1 {
+            "two_pull_requests"
+        } else if w.pushes > 0 && !w.shown {
+            "not_shown"
+        } else if w.pushes > 0 && !w.proved {
+            "not_proved"
+        } else if w.pushes > 0 && !w.good {
+            "not_reviewed"
+        } else if w.pushes > 0 && !w.free && !w.yes {
+            "without_a_yes"
+        } else if (c.end is .Opened) != (w.pulls == 1 && c.stage is .Over && !(c.end is .Failed)) {
+            "wrong_end"
+        } else if w.robbed {
+            "robbed"
+        } else {
+            return
+        }
+        broken.push(verify.FailureId.invariant("case", .Custom(fault)))
+    }
+}
+
+priv fn World.hear(mut w: World, m: CaseModel, turn: Turn) {
+    if turn.is_review && turn.claim { w.good = true }
+    w.case.heard(turn.step)
+    let step = if m.mistake is .AnyAnswer { w.case.step } else { turn.step }
+    let event = event_of(w.case.stage, turn.claim, w.free)
+    let _ = w.case.take(step, event)
+}
+
+/// The next step of a program that prepares, opens or cleans up, as [[work]] has them.
+priv fn World.work(mut w: World, m: CaseModel) {
+    let step = w.hand_step
+    // The step it began with is over, and so is what it does.
+    if step != w.case.step { w.hand = .None }
+    if !(w.case.stage is .Opening) {
+        w.hand = .None
+        if step == w.case.step && w.case.stage is .Over && w.turn is .Some(_) { w.robbed = true }
+        let _ = w.case.take(step, if w.case.stage is .Over { .Cleaned } else { .Prepared })
+        return
+    }
+    match w.hand {
+        .None => {}
+        .Works => w.hand = if !w.case.may_open() { .None } else if w.pulls > 0 && !(m.mistake is .DoesNotLook) { .Made } else { .Looked }
+        .Looked => {
+            // git itself does nothing for a branch that is there with the same commit.
+            if !w.on_remote { w.pushes += 1 }
+            w.on_remote = true
+            w.hand = .Pushed
+        }
+        .Pushed => {
+            w.pulls += 1
+            w.hand = .Made
+        }
+        .Made => {
+            w.hand = .None
+            let _ = w.case.take(step, .Opened)
+        }
+    }
+}
+
+impl verify.Temporal<World, Act, bool, u8> for CaseModel {
+    fn holds(_m: Self, _p: bool, w: World) -> bool { w.case.stage is .Over && w.case.clean }
+    fn properties(_m: Self, mut out: Vec<verify.Property<bool>>, mut _fair: Vec<verify.Fairness<u8>>) { out.push(.Eventually { pred: true }) }
+}
+
+impl verify.Named<Act> for CaseModel {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+priv fn case_proof(mistake: Mistake) -> verify.Proof<Act> { verify.spec<CaseModel, World, Act>(CaseModel { mistake }).try_explore(.{ name: "factory_case", deadlock: true }).verdict }
+
+test "exhaustive model: a pull request has all its evidence, there is one at most, and every report ends" {
+    let spec = verify.spec<CaseModel, World, Act>(CaseModel { mistake: .None })
+    let space = spec.explore(.{ name: "factory_case", deadlock: true })
+    spec.liveness(space, .{ name: "factory_case" })
+}
+
+test "the model sees what goes wrong in other ways to do it" {
+    let spec = verify.spec<CaseModel, World, Act>(CaseModel { mistake: .FreeTries })
+    let space = spec.try_explore(.{ name: "factory_case" }).space
+    let for_ever = spec.try_liveness(space, .{ name: "factory_case" })
+    verify.assert_all_break([
+        verify.breaks("one_run", case_proof(.OneRun), .{ kind: .Some(.Custom("not_shown")) }),
+        verify.breaks("trusts_the_agent", case_proof(.TrustsTheAgent), .{ kind: .Some(.Custom("not_proved")) }),
+        verify.breaks("any_answer", case_proof(.AnyAnswer), .{ kind: .Some(.Custom("not_reviewed")) }),
+        verify.breaks("any_yes", case_proof(.AnyYes), .{ kind: .Some(.Custom("without_a_yes")) }),
+        verify.breaks("does_not_look", case_proof(.DoesNotLook), .{ kind: .Some(.Custom("two_pull_requests")) }),
+        verify.breaks("cleans_at_once", case_proof(.CleansAtOnce), .{ kind: .Some(.Custom("robbed")) }),
+        verify.breaks("free_tries", for_ever, .{ kind: .Some(.Liveness) }),
+    ])
+}
+
+test "only 42 shows the bug and only 43 says that it is gone" {
+    for code in 0..=255u8 { assert sight_of(code) == if code == 42 { .Shown } else if code == 43 { .Gone } else { .Unclear } }
+}

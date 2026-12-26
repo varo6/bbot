@@ -1,0 +1,37 @@
+{
+  "api": 1,
+  "needs_bbot": ["say", "channel", "fresh"],
+  "name": "factory",
+  "version": "0.1.0",
+  "description": "Takes bug reports of one GitHub repository to a draft pull request, with proof of the bug and of the fix",
+  "run": ["./factory"],
+  "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o factory"],
+  "test": ["blood", "test", "--release"],
+  "commands": [
+    { "name": "factory", "description": "What the software factory is at, its queue and the last results" }
+  ],
+  "tools": [
+    {
+      "name": "setup",
+      "description": "Set up the software factory for a GitHub repository, or change it, when the owner asks",
+      "input": {
+        "repo": "OWNER/REPO",
+        "label": "of the issues it takes (default: factory)",
+        "checks": "commands that test the repository, one per line, if the owner says them",
+        "card": "no, if the owner wants drafts opened without being asked"
+      }
+    },
+    {
+      "name": "report",
+      "description": "Give the factory a bug that the owner wants it to repair",
+      "input": { "text": "all they said about it", "issue": "or its number on GitHub" }
+    },
+    {
+      "name": "factory",
+      "description": "What the factory is at, or steer it as the owner says",
+      "input": { "do": "status, pause, resume, stop (ends the report it is at) or off" }
+    }
+  ],
+  "every": 15,
+  "channel": { "name": "Factory", "icon": "🧪", "purpose": "The software factory works here: it tells what it repairs and asks before it opens a draft pull request. Its tools are bbot call factory setup, report and factory" }
+}

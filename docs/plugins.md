@@ -49,7 +49,7 @@ bbot runs one process per event, writes one JSON object to stdin, reads one JSON
 Validation rules:
 
 - `api`: required, must be `1`.
-- `needs_bbot`: optional array with the [pieces of bbot](#what-a-plugin-needs-of-bbot) that the plugin uses: `say`, `channel`, `silent`.
+- `needs_bbot`: optional array with the [pieces of bbot](#what-a-plugin-needs-of-bbot) that the plugin uses: `say`, `channel`, `silent`, `fresh`.
 - `name`: required, matches `[a-z][a-z0-9-]{0,31}`.
 - `version`: required, non-empty string without control characters.
 - `run`: required, non-empty array of strings (`run[0]` is the executable).
@@ -105,6 +105,7 @@ A plugin that uses one of these pieces names it in `plugin.json`, best right aft
 | `say` | `say` in replies, and the events `button` and `answer` |
 | `channel` | `"channel": {"id": 4, "name": "Nora"}` in the requests, and `notes/ID.md` |
 | `silent` | `"silent": 7200` in a `tick`: the seconds since the owner last wrote or pressed something |
+| `fresh` | `"fresh": true` in an `ask`: a turn in [a conversation of its own](#a-conversation-of-its-own) |
 
 A plugin gets only what it names, so one without `needs_bbot` gets the same requests as before these pieces were there.
 A bbot that lacks a piece refuses to install the plugin: "this plugin needs 'x', which this bbot does not have. Update bbot first". bbot 0.2.0 and older do not know the field and say `unknown field 'needs_bbot'`.
@@ -135,7 +136,7 @@ bbot does the entries in their order. Each has a `text`, an `ask` or both:
 - `text`: Markdown for the owner.
 - `buttons`: rows of `{ "text", "data" }` under the text.
 - `replace`: `true` puts this text and its buttons in the place of the message whose button was pressed. Not together with `channel`.
-- `ask`, `ref`, `quiet`: [a turn of an agent](#turns-of-its-own).
+- `ask`, `ref`, `quiet`, `fresh`: [a turn of an agent](#turns-of-its-own).
 
 Limits: 16 entries, 65,536 bytes in all their texts together, 3,000 bytes in a text with buttons, 8 rows of 1 to 4 buttons. A label is cut at 40 characters, `data` has 1 to 24 bytes and `ref` 1 to 64. A reply over a limit or with a field that bbot does not know is refused whole, and the owner sees why. A plugin can say 30 messages a minute. bbot leaves out the rest and tells the owner so once.
 
@@ -190,6 +191,10 @@ What bbot promises:
 The turn runs in the conversation of its channel, one at a time there. bbot runs two such turns at once for all plugins, with agents of their own, so the owner never waits for one in another channel. What the owner writes in the channel where one runs is next after it, before all that plugins wait for. `/stop` ends that turn, and then what the owner wrote begins.
 
 With `quiet`, the chat shows nothing of the turn, not even that it failed: say what matters when the `answer` comes. Requests for secrets, and what the agent did with `bbot chat` or `bbot channel`, are still shown. `/status` and `/channels` show the turn, and a message of the owner that has to wait for it is told so.
+
+#### A conversation of its own
+
+With `fresh` the agent starts without anything that was said in the channel, and the conversation of the channel goes on afterwards as if the turn had not been. It is for work that must not be biased by what came before, such as a review, and for long work that would fill the conversation. The rest is as in any `ask`: it has the instructions, the agent, the model and the folder of the channel, it takes the place in the line of the channel, and its `answer` is the same. Its agent cannot use `bbot chat`, because that would change the channel. It is a piece of its own: name `fresh` beside `say` in `needs_bbot`. With the `sdk` it is `fresh: .Some(true)`.
 
 The older `ask` beside `text` stays: it shows in the chat, and the plugin does not hear its end.
 

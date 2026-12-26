@@ -1,0 +1,123 @@
+/// What the owner reads in the chat, and what is written into a pull request. Pure.
+namespace factory
+
+/// bbot takes 3,000 bytes in a text with buttons.
+priv const MAX_CARD: u64 = 2_800
+
+priv fn button(text: str, data: str) -> sdk.Button { sdk.Button { text: text.clone(), data: data.clone() } }
+
+pub fn issue_link(repo: str, issue: u64) -> str { "[#$issue](https://github.com/$repo/issues/$issue)" }
+
+/// The report in one line, for lists and messages.
+pub fn Report.name(r: Report) -> str {
+    let title = plain(clip(if r.title.is_empty() { one_line(r.text) } else { r.title }, 90))
+    if r.issue == 0 { "“$title”" } else if title.is_empty() { "issue ${issue_link(r.repo, r.issue)}" } else { "${issue_link(r.repo, r.issue)} “$title”" }
+}
+
+/// What goes on at the moment.
+pub fn Report.doing(r: Report) -> str {
+    match r.case.stage {
+        .Waiting => "waits in the queue"
+        .Preparing => "getting the code"
+        .Triage => "an agent reads whether it is a bug"
+        .Writing => "an agent writes a script that shows it${if r.case.scripts > 1 { ", once more" } else { "" }}"
+        .Showing => "running the script on the code as it is, twice"
+        .Fixing => "an agent repairs it, try ${r.case.rounds} of $MAX_ROUNDS"
+        .Proving => "running the script and the checks on the repaired code"
+        .Review => "another agent reviews the change"
+        .Asking => "waits for you"
+        .Opening => "opening the draft pull request"
+        .Over => if r.case.clean { "over" } else { "over, cleaning up" }
+    }
+}
+
+pub fn Report.end_line(r: Report) -> str {
+    let why = if r.reason.is_empty() { "" } else { ": ${plain(clip(one_line(r.reason), 700))}" }
+    match r.case.end {
+        .None => ""
+        .Opened => "✅ The draft pull request is open: ${r.url}"
+        .NoBug => match r.kind {
+            .Wish => "💡 It is a wish and not a bug, so I leave it to you"
+            .Question => "💬 It is a question and not a bug, so I leave it to you"
+            .Duplicate => "♊️ Another issue is about the same"
+            .Fixed => "👌 It is repaired already"
+            _ => "🤷 It is not clear enough to work on"
+        }
+        .NotShown => "🔍 The problem could not be shown with a script, and without that I repair nothing$why"
+        .NotFixed => "🧩 No fix passed the script and the checks$why"
+        .NotGood => "🔬 The review did not find any of $MAX_ROUNDS fixes good$why"
+        .Declined => "🚫 You discarded it. Nothing was sent to GitHub"
+        .NoAnswer => "⌛️ You did not decide for three days, so I discarded it. Nothing was sent to GitHub"
+        .Stopped => "⏹ Stopped"
+        .Late => "⌛️ It took more than four hours, so I stopped"
+        .TooMany => "🔁 It took more turns than I allow for one report"
+        .Failed => "⚠️ It could not be done$why${if !r.case.agreed.is_empty() { ". Look whether the branch `${r.branch()}` is on GitHub: it may be there" } else { "" }}"
+    }
+}
+
+pub fn Report.begin_say(r: Report) -> sdk.Say {
+    sdk.Say { text: "🏭 I begin with ${r.name()}.", buttons: [[button("How far is it?", "how:${r.id}"), button("⏹ Stop", "stop:${r.id}")]] }
+}
+
+pub fn Report.end_say(r: Report) -> sdk.Say {
+    let out = "${r.end_line()}.\n\n${r.name()}"
+    if !r.why.is_empty() && !(r.case.end is .Opened | .Stopped | .Declined) { out.push("\n\n${plain(clip(r.why, MAX_WHY))}") }
+    let say = sdk.Say { text: out }
+    if !r.case.head.is_empty() && !(r.case.end is .Opened) { say.buttons = [[button("📄 Show the change", "diff:${r.id}")]] }
+    say
+}
+
+/// How far a report is, in the place of the message that it began with.
+pub fn Report.progress(r: Report, now: i64) -> sdk.Say {
+    if r.case.stage is .Over { return r.end_say() }
+    if r.case.stage is .Asking { return r.card() }
+    let out = "🏭 ${r.name()}\n\nNow: ${r.doing()}, for ${show_minutes(now.saturating_sub(r.since))}."
+    if r.kind is .Bug | .Performance { out.push("\n\n${plain(clip(r.why, 600))}") }
+    if r.case.shown == 2 { out.push("\n\n✔️ The script showed the problem twice.") }
+    if r.case.gone == 2 { out.push("\n✔️ With the fix it is gone, twice, and the checks pass.") }
+    if !r.problem.is_empty() { out.push("\n\nThe last try did not do: ${plain(clip(one_line(r.problem), 400))}") }
+    sdk.Say { text: clip(out, MAX_CARD), buttons: [[button("🔄 Again", "how:${r.id}"), button("⏹ Stop", "stop:${r.id}")]] }
+}
+
+/// What the owner decides on.
+pub fn Report.card(r: Report) -> sdk.Say {
+    let short = short_sha(r.case.head)
+    let names = std.text.join(r.size.names, ", ")
+    let out = "🏭 **${plain(r.fix_title)}**\n\n${r.name()}\n\n**What was wrong:** ${plain(clip(one_line(r.why), 600))}\n\n**The fix:** ${plain(clip(one_line(r.fix_why), 500))}\n\n**Proof:** the script showed the problem twice without the change and never with it, in clean checkouts. ${plural(r.checks.len(), "check")} of the repository passed.\n\n**Size:** ${r.size.show()}: ${plain(clip(names, 250))}\n\n**Review by a fresh agent:** ${plain(clip(one_line(r.review), 500))}"
+    sdk.Say {
+        text: clip(out, MAX_CARD)
+        buttons: [[button("✅ Open draft pull request", "yes:${r.id}:$short")], [button("📄 Show the change", "diff:${r.id}"), button("🗑 Discard", "no:${r.id}:$short")]]
+    }
+}
+
+pub fn Draft.card(d: Draft) -> sdk.Say {
+    let s = d.setting
+    let out = ""
+    if !d.error.is_empty() { out.push("⚠️ These do not pass on the repository as it is, so nothing is set up:\n${fenced(clip_end(d.error, 500))}\n\n") }
+    out.push("🏭 **Set up the factory for ${plain(s.repo)}?**\n\nIt works on issues with the label **${plain(s.label)}** that come from now on, and on what you tell it. After each fix it runs this on this machine, as your user, and the first time now:\n${fenced(std.text.join(s.checks, "\n"))}\n\n${if s.free { "**It opens draft pull requests without asking you.**" } else { "It asks you before it opens a draft pull request." }} It never merges, and never pushes to `${s.branch}`.\n\nOther commands? Tell me which.")
+    sdk.Say { text: out, buttons: [[button(if d.error.is_empty() { "✅ Confirm" } else { "🔁 Try again" }, "go:${d.step}"), button("Cancel", "off:${d.step}")]] }
+}
+
+pub fn Draft.doing(d: Draft) -> str {
+    match d.phase {
+        .Cloning => "getting the code of ${plain(d.setting.repo)}"
+        .Looking => "an agent looks at how ${plain(d.setting.repo)} is tested"
+        .Offered => "the setup for ${plain(d.setting.repo)} waits for your yes"
+        .Trying => "running the checks of ${plain(d.setting.repo)} for the first time"
+    }
+}
+
+/// Text of an agent for a public place, where a name after an @ would call somebody.
+pub fn uncalled(text: str) -> str { text.replace("@", "@\u{200B}").replace("\r", "") }
+
+priv fn public(text: str) -> str { uncalled(text).replace("<", "&lt;") }
+
+/// Has no output of a program in it: that can hold paths and names of the machine.
+pub fn Report.pull_body(r: Report) -> str {
+    let checks = ""
+    for run in r.checks { checks.push("\n| ${public(run.what).replace("|", "\\|")} | passed |") }
+    let out = "${if r.issue != 0 { "Fixes #${r.issue}\n\n" } else { "" }}## What was wrong\n\n${public(r.why)}\n\n## The change\n\n${public(r.fix_why)}\n\n## Proof\n\nEach run was in a clean checkout.\n\n| | |\n|---|---|\n| Script on `${short_sha(r.base)}`, twice | the problem is there |\n| Script on `${short_sha(r.case.head)}`, twice | the problem is gone |$checks\n\n<details><summary>The script: exit code $SHOWN_CODE if the problem is there, $GONE_CODE if it is gone</summary>\n\n${fenced(r.script)}\n\n</details>\n\n## Review\n\nBy an agent that did not write the change:\n\n${public(r.review)}\n\n---\nWritten by agents, and not yet read by a person unless they say so here."
+    out
+}
+
+pub fn Report.change_file(r: Report, diff: str) -> str { "# ${r.fix_title}\n\nThis text goes into the pull request:\n\n${r.pull_body()}\n\n# The change\n\n${fenced(diff)}\n" }

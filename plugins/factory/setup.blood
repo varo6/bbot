@@ -1,0 +1,171 @@
+/// What the factory works on, and how that is set up. Pure.
+///
+///     Cloning -> Looking -> Offered -> Trying -> the owner's setting
+///
+/// What a repository builds and tests with is run on the owner's machine, so nothing of it runs before
+/// a yes to those very commands. Looking is left out when the owner says the commands.
+namespace factory
+
+pub const DEFAULT_LABEL: str = "factory"
+pub const MAX_CHECKS: u64 = 6
+pub const MAX_CHECK: u64 = 300
+/// Of all of them, so that the owner sees them whole on one card.
+priv const MAX_CHECKS_BYTES: u64 = 1_500
+/// An offer that nobody looks at would keep the reports waiting.
+pub const OFFER_SECONDS: i64 = 86_400
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Setting {
+    /// OWNER/REPO
+    pub repo: str = ""
+    pub label: str = "factory"
+    /// The default branch, as GitHub says it.
+    pub branch: str = ""
+    /// Commands of the repository that have to pass, one after the other.
+    pub checks: Vec<str> = []
+    /// Drafts are opened without asking.
+    pub free: bool = false
+    /// The number of the clone that belongs to it.
+    pub clone: u64 = 0
+}
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Phase { Cloning, Looking, Offered, Trying }
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Draft {
+    pub setting: Setting = Setting {}
+    pub phase: Phase = .Cloning
+    /// Goes up with every step, as in [[Case]].
+    pub step: u64 = 1
+    pub tries: u64 = 0
+    pub busy: bool = false
+    /// Why the checks did not pass, or could not be found.
+    pub error: str = ""
+    /// The owner was shown the offer of now.
+    pub told: bool = false
+}
+
+/// What becomes of a draft.
+@derive(Copy, Eq, Show)
+pub enum Turnout {
+    Goes
+    /// It is the setting of the owner now.
+    Set
+    /// It ended without one, and `error` says why.
+    Dropped
+}
+
+@derive(Eq, Show)
+pub enum Move {
+    Cloned
+    /// The commands that an agent found, or none.
+    Found { checks: Vec<str> }
+    Agreed
+    Passed
+    /// The checks do not pass as the repository is.
+    Refused { why: str }
+    Lost { why: str }
+}
+
+pub fn Draft.is_work(d: Draft) -> bool { d.phase is .Cloning | .Trying }
+
+priv fn Draft.go(mut d: Draft, phase: Phase) {
+    d.phase = phase
+    d.step += 1
+    d.tries = 0
+    d.busy = false
+    d.told = false
+}
+
+pub fn Draft.take(mut d: Draft, step: u64, what: Move) -> Turnout {
+    if d.step != step { return .Goes }
+    match (d.phase, what) {
+        (.Cloning, .Cloned) => d.go(if d.setting.checks.is_empty() { .Looking } else { .Offered })
+        (.Looking, .Found { checks }) => {
+            d.setting.checks = checks.clone()
+            d.error = ""
+            if checks.is_empty() {
+                d.error = "I found no command that checks this repository. A fix has to pass at least one. Tell me which: “set up the factory for ${d.setting.repo} with the check …”"
+                return .Dropped
+            }
+            d.go(.Offered)
+        }
+        (.Offered, .Agreed) => {
+            d.error = ""
+            d.go(.Trying)
+        }
+        (.Trying, .Passed) => return .Set
+        (.Trying, .Refused { why }) => {
+            d.error = why.clone()
+            d.go(.Offered)
+        }
+        (.Offered, .Lost { .. }) => {}
+        (phase, .Lost { why }) => {
+            d.error = why.clone()
+            let tries = d.tries + if phase is .Looking { 1 } else { 0 }
+            if tries >= MAX_TRIES { return .Dropped }
+            d.go(phase)
+            d.tries = tries
+        }
+        _ => {}
+    }
+    .Goes
+}
+
+/// A program begins with this step. Returns whether it may, see [[Case.start]].
+pub fn Draft.start(mut d: Draft, step: u64) -> bool {
+    if d.step != step || !d.is_work() || d.tries >= MAX_TRIES { return false }
+    d.tries += 1
+    true
+}
+
+/// Its program died as often as it may.
+pub fn Draft.is_spent(d: Draft) -> bool { d.is_work() && d.tries >= MAX_TRIES }
+
+priv fn is_name(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 || bytes.len() > 100 || bytes[0] == '-' || bytes[0] == '.' { return false }
+    for c in bytes { if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { return false } }
+    true
+}
+
+/// OWNER/REPO in one of the ways to write it, or nothing.
+pub fn read_repo(text: str) -> Option<str> {
+    let rest = text.trim().clone()
+    for start in ["https://", "http://", "git@", "github.com/", "github.com:", "www.github.com/"] { if rest.starts_with(start) { rest = rest[start.len()..].clone() } }
+    let parts = rest.trim_matches("/").split("/")
+    let name = parts.get_cloned(1) ?? return .None
+    if name.ends_with(".git") { name = name[..name.len() - 4].clone() }
+    let owner = parts.get_cloned(0) ?? return .None
+    if parts.len() == 2 && is_name(owner) && is_name(name) { .Some("$owner/$name") } else { .None }
+}
+
+/// A label as GitHub takes it, but for signs that would need care in an address.
+pub fn is_label(text: str) -> bool { !text.is_empty() && text.len() <= 50 && one_line(text) == text && !text.contains(",") }
+
+/// Whether git and this program can write the name of a branch in every place where it comes. More than
+/// that git allows, but nobody calls a default branch so.
+pub fn is_branch(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 || bytes.len() > 200 || text.contains("..") || text.contains("//") || text.ends_with("/") || text.ends_with(".") || text.ends_with(".lock") { return false }
+    if !std.text.is_ascii_alnum(bytes[0]) { return false }
+    for c in bytes { if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' && c != '/' { return false } }
+    true
+}
+
+/// One command for each line, or why not.
+pub fn read_checks(lines: [str]) -> Vec<str> fails { Wrong } {
+    let out: Vec<str> = []
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() || out.contains(line.clone()) { continue }
+        // The owner says yes to what they see.
+        if one_line(line) != line { fail wrong("a check has signs in it that nobody can see") }
+        if line.len() > MAX_CHECK { fail wrong("a check has $MAX_CHECK bytes at most. Put a longer one in a script of the repository") }
+        if out.len() == MAX_CHECKS { fail wrong("there can be $MAX_CHECKS checks at most") }
+        out.push(line.clone())
+    }
+    if std.text.join(out, "\n").len() > MAX_CHECKS_BYTES + MAX_CHECKS { fail wrong("the checks are too long together. Put them in a script of the repository") }
+    out
+}

@@ -34,9 +34,11 @@ pub struct Say {
     pub ref: str = ""
     /// The turn shows nothing in the chat.
     pub quiet: bool = false
+    /// The turn has a conversation of its own, and that of the channel goes on as if it had not been.
+    pub fresh: bool = false
 }
 
-priv const SAY_FIELDS: [str; 7] = ["channel", "text", "buttons", "replace", "ask", "ref", "quiet"]
+priv const SAY_FIELDS: [str; 8] = ["channel", "text", "buttons", "replace", "ask", "ref", "quiet", "fresh"]
 
 /// Reads the `say` of a reply.
 pub fn parse_say(v: std.json.Value) -> Vec<Say> fails { ProtocolError } {
@@ -94,7 +96,7 @@ priv fn say_flaw(s: Say) -> Option<str> {
     let has_ask = !s.ask.trim().is_empty()
     if !has_text && !has_ask { return .Some("it needs a 'text' or an 'ask'") }
     if has_ask && !is_short_line(s.ref, MAX_REF) { return .Some("an 'ask' needs a 'ref' of 1 to $MAX_REF bytes, by which you know its answer") }
-    if !has_ask && (!s.ref.is_empty() || s.quiet) { return .Some("'ref' and 'quiet' go with an 'ask'") }
+    if !has_ask && (!s.ref.is_empty() || s.quiet || s.fresh) { return .Some("'ref', 'quiet' and 'fresh' go with an 'ask'") }
     if s.replace && (s.channel.is_some() || !has_text) { return .Some("'replace' needs a 'text', and is where the button was") }
     if (s.replace || !s.buttons.is_empty()) && s.text.len() > MAX_CARD_BYTES { return .Some("a text with buttons has $MAX_CARD_BYTES bytes at most") }
     if s.buttons.is_empty() { return .None }

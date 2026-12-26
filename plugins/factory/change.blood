@@ -1,0 +1,115 @@
+/// What a fix may change. git says what it changed, not the agent. Pure.
+namespace factory
+
+pub const MAX_FILES: u64 = 10
+pub const MAX_LINES: u64 = 400
+/// Of the whole diff.
+pub const MAX_DIFF: u64 = 60_000
+
+@derive(Eq, Show)
+priv struct Touched { pub path: str, pub mode: str, pub old_mode: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Size {
+    pub files: u64 = 0
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    /// The names of the files.
+    pub names: Vec<str> = []
+}
+
+/// `git diff --raw -z --no-renames --no-abbrev`: `:MODE MODE SHA SHA LETTER`, NUL, the path, NUL.
+priv fn read_raw(out: str) -> Option<Vec<Touched>> {
+    let parts = out.split("\0")
+    let found: Vec<Touched> = []
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let head = std.text.split_whitespace(parts[i])
+        if head.len() != 5 || !head[0].starts_with(":") || parts[i + 1].is_empty() { return .None }
+        found.push(Touched { path: parts[i + 1].clone(), old_mode: head[0][1..].clone(), mode: head[1].clone() })
+        i += 2
+    }
+    if i < parts.len() && !parts[i].is_empty() { return .None }
+    .Some(found)
+}
+
+/// `git diff --numstat -z --no-renames`: added, removed and the path, with `-` for a binary file.
+priv fn read_stat(out: str) -> Option<Size> {
+    let size = Size {}
+    for part in out.split("\0") {
+        if part.is_empty() { continue }
+        let fields = std.text.splitn(part, "\t", 3)
+        if fields.len() != 3 { return .None }
+        let added = (try std.num.parse_u64(fields[0])).ok() ?? return .None
+        let removed = (try std.num.parse_u64(fields[1])).ok() ?? return .None
+        size.files += 1
+        size.added = std.u64.saturating_add(size.added, added)
+        size.removed = std.u64.saturating_add(size.removed, removed)
+        size.names.push(fields[2].clone())
+    }
+    .Some(size)
+}
+
+/// Folders and files that say what a machine of somebody else runs, or who may do what. Compared
+/// without case, as some disks do.
+priv const CI_PATHS: [str; 18] = [
+    ".github/", ".gitlab/", ".gitlab-ci.yml", ".circleci/", ".buildkite/", ".woodpecker/", ".woodpecker.yml", ".drone.yml", ".travis.yml",
+    ".forgejo/", ".gitea/", ".teamcity/", "azure-pipelines.yml", "bitbucket-pipelines.yml", "jenkinsfile", "appveyor.yml", "codeowners", "docs/codeowners",
+]
+/// What an agent of the next one who opens the repository does or runs without being asked.
+priv const AGENT_PATHS: [str; 6] = [".claude/", ".codex/", ".cursor/", ".vscode/", ".husky/", ".mcp.json"]
+priv const SECRET_ENDS: [str; 9] = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".ppk", "id_rsa", "id_ed25519"]
+priv const TOKEN_STARTS: [str; 15] = ["ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA", "ASIA", "AIza", "sk_live_", "sk-ant-", "npm_", "AGE-SECRET-KEY-"]
+
+/// Why nobody but the owner should change this file, or nothing.
+priv fn forbids(path: str) -> Option<str> {
+    let low = std.text.lower(path)
+    for start in CI_PATHS { if low == start || (start.ends_with("/") && (low.starts_with(start) || low.contains("/$start"))) { return .Some("belongs to the CI of the repository") } }
+    for start in AGENT_PATHS { if low == start || (start.ends_with("/") && (low.starts_with(start) || low.contains("/$start"))) { return .Some("can run by itself on the machine of who opens the repository") } }
+    let name = std.path.file_name(low) ?? low
+    if name == ".gitmodules" || name == ".gitattributes" { return .Some("changes how git reads the repository") }
+    if name == ".env" || (name.starts_with(".env.") && !name.ends_with(".example") && !name.ends_with(".sample")) || name == ".npmrc" || name == ".netrc" { return .Some("is a place for secrets") }
+    for end in SECRET_ENDS { if name.ends_with(end) { return .Some("looks like a key") } }
+    .None
+}
+
+/// Whether a word that begins like the token of a well-known service is long enough to be one.
+priv fn has_token(line: str) -> bool {
+    if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY") { return true }
+    let bytes: [u8] = line
+    for start in TOKEN_STARTS {
+        let from: u64 = 0
+        loop {
+            let at = std.bytes.find(bytes, from, bytes.len(), std.bytes.of_str(start))
+            if at >= bytes.len() { break }
+            let end = at + start.len()
+            while end < bytes.len() && (std.text.is_ascii_alnum(bytes[end]) || bytes[end] == '_' || bytes[end] == '-') { end += 1 }
+            if end - at >= start.len() + 14 && (at == 0 || !std.text.is_ascii_alnum(bytes[at - 1])) { return true }
+            from = at + 1
+        }
+    }
+    false
+}
+
+/// Measures a change, or says to the agent why it cannot be taken.
+pub fn measure(raw: str, stat: str, diff: str) -> Size fails { Wrong } {
+    let touched = read_raw(raw) ?? fail wrong("git listed the change in a way that is not known")
+    if touched.is_empty() { fail wrong("nothing in the repository was changed") }
+    if touched.len() > MAX_FILES { fail wrong("it changes ${touched.len()} files, and $MAX_FILES is the most. Files that a build made may have come along: delete them") }
+    for t in touched {
+        let name = clip(one_line(t.path), 120)
+        if name != t.path { fail wrong("the name of a file has signs in it that nobody can see, or is too long") }
+        if forbids(t.path) is .Some(why) { fail wrong("$name must not be changed: it $why") }
+        if t.mode == "120000" || t.old_mode == "120000" { fail wrong("$name is a link to another file, and those must not be changed") }
+        if t.mode == "160000" || t.old_mode == "160000" { fail wrong("$name is a repository of its own, and those must not be changed") }
+    }
+    let size = read_stat(stat) ?? fail wrong("it changes a file that is not text")
+    if size.files != touched.len() { fail wrong("git counted other files than it listed") }
+    let lines = std.u64.saturating_add(size.added, size.removed)
+    if lines > MAX_LINES { fail wrong("it changes $lines lines, and $MAX_LINES is the most") }
+    if diff.len() > MAX_DIFF { fail wrong("its lines are too long: ${show_size(diff.len())}, and ${show_size(MAX_DIFF)} is the most") }
+    for line in diff.split("\n") { if line.starts_with("+") && has_token(line) { fail wrong("a line that it adds looks like a token or a key") } }
+    size
+}
+
+pub fn Size.show(s: Size) -> str { "${plural(s.files, "file")}, +${s.added} −${s.removed}" }

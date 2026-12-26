@@ -10,8 +10,9 @@ Each section is published as the notes of its GitHub release and in the updates 
 ### Plugins
 
 - New: **crew**, a team of assistants. Say “I want someone who takes care of my invoices”, and they get a channel, a job and a memory of their own. Before they send, buy, delete or publish anything, you see the exact command with buttons. They hand work to each other, share a channel as a team, learn skills that you approve, and can be given to others as a file. They also work by themselves, at the times you say or when there is a new mail, release or change on a page.
+- New: **factory**, an optional software factory for one GitHub repository. Give an issue a label, or say what is broken. Agents check that it is a bug, show it with a script, repair it and review the repair. The factory itself runs the script and your checks, before and after. You see the proof on a card, and a press opens a draft pull request. It never merges.
 - A plugin can say things in any channel, put buttons under them and replace a message when you press one.
-- A plugin can give work to the agents, also in the background, and hears how each turn ended, even if bbot restarts in between. At most two such turns run at once, apart from yours.
+- A plugin can give work to the agents, also in the background, and hears how each turn ended, even if bbot restarts in between. At most two such turns run at once, apart from yours. With `fresh`, a turn has a conversation of its own and leaves that of the channel alone.
 - A plugin can know the channel it is used in, keep notes for the agent of one channel, and know how long you have been silent.
 - It names what it uses of this in `needs_bbot`, so a bbot that lacks it refuses the plugin instead of doing half of it.
 - `bbot channel list --json` lists the channels for programs.

@@ -123,7 +123,7 @@ priv fn Daemon.take_asks(mut d: Daemon, plugin: str, list: Vec<core.Say>, spots:
     for i in 0..list.len() {
         let s = list[i]
         if s.ask.trim().is_empty() { continue }
-        let ask = core.PluginAsk { plugin: plugin.clone(), ref: s.ref.clone(), quiet: s.quiet }
+        let ask = core.PluginAsk { plugin: plugin.clone(), ref: s.ref.clone(), quiet: s.quiet, fresh: s.fresh }
         match spots[i] {
             .Channel { id } => ask.channel = id
             .Here { at } => if d.channel_at(at) is .Some(c) { ask.channel = c.id } else {
@@ -179,7 +179,7 @@ priv fn Daemon.say_one(mut d: Daemon, plugin: str, spot: Spot, pressed: Option<i
 pub fn Daemon.begin_ask(mut d: Daemon, chat: u64, ask: u64, prompt: str) {
     // Its plugin may have gone while it waited for a topic. What waits for a restart is over with it,
     // and the plugin hears that from the next bbot.
-    if !d.restart && d.asks.is_open(ask) { d.line.add(ask, chat, prompt) }
+    if !d.restart && d.asks.find(ask) is .Some(a) && !a.over { d.line.add(ask, chat, prompt, a.fresh) }
 }
 
 /// Begins the asks for which there is an agent.
