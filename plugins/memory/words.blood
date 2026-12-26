@@ -91,7 +91,10 @@ pub fn topics_of(text: str) -> Vec<str> {
         if !has(FILLERS, word) && !out.contains(key) { out.push(key) }
     }
     if out.is_empty() {
-        for word in all { if !out.contains(word) { out.push(stem(word)) } }
+        for word in all {
+            let key = stem(word)
+            if !out.contains(key) { out.push(key) }
+        }
     }
     out
 }

@@ -26,6 +26,10 @@ test "singular and plural share a stem" {
 test "filler counts only when there is nothing else" {
     assert topics_of("¿Dónde trabaja la hermana de Varo?") == ["trabaja", "hermana", "varo"]
     assert topics_of("who are you") == ["who", "are", "you"]
+    // Each stem once, also when the words differ: two of the same would count twice in [[likeness]].
+    assert topics_of("they they") == ["thei"]
+    assert topics_of("uno unos") == ["uno"]
+    assert likeness(topics_of("uno unos"), topics_of("uno")) == 1.0
 }
 
 test "words of one family match a little" {
