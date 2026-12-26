@@ -35,7 +35,7 @@ priv fn Rig.ticked(mut r: Rig, say: str) needs { std.sys.Clock, std.sys.Env, std
 }
 
 /// The next program to run, with what is over given out first.
-priv fn Rig.next_call(mut r: Rig) -> Option<Call> {
+priv fn Rig.next_call(mut r: Rig) -> Option<Call> needs { std.sys.Clock } {
     r.d.give_answers(r.q)
     while r.tasks.try_recv() is .Ok(job) { if job is .Call { call } { return .Some(call) } }
     .None
@@ -388,6 +388,139 @@ test "an ask takes a channel only when an agent begins it, so the owner never wa
             r.d.outbox.clear()
             r.write(3, 40, "/stop")
             assert r.sent().contains("I stopped what the agent had to do here for **talk**") && !r.sent().contains("Nothing is running") && asks_on_disk(home).ends_with("e:over:stopped")
+        }
+    }
+}
+
+test "a reply from a plugin that went off or was removed while running starts no new work" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            let p = talk(r)
+            assert (try r.d.store.switch_off("talk")).is_ok()
+            r.d.refresh_plugins(r.d.general_place())
+            r.d.outbox.clear()
+            r.replied(Call { plugin: p.clone(), request: core.PluginRequest { kind: .Tick } }, r#"[{"text":"late"},{"ask":"work","ref":"late"}]"#)
+            assert r.sent() == "" && asks_on_disk(home) == "" && r.next_ask() is .None
+
+            assert (try r.d.store.rollback("talk")).is_ok()
+            r.d.refresh_plugins(r.d.general_place())
+            assert (try r.d.store.remove("talk")).is_ok()
+            r.d.refresh_plugins(r.d.general_place())
+            r.d.outbox.clear()
+            r.replied(Call { plugin: p, request: core.PluginRequest { kind: .Tick } }, r#"[{"text":"gone"},{"ask":"work","ref":"gone"}]"#)
+            assert r.sent() == "" && asks_on_disk(home) == "" && r.next_ask() is .None
+        }
+    }
+}
+
+test "removing a plugin while its quiet turn runs keeps the owner informed until it ends, then forgets it" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            r.ticked(r#"[{"ask":"Look","ref":"a","quiet":true}]"#)
+            let job = r.next_ask() ?? return assert false
+            assert (try r.d.store.remove("talk")).is_ok()
+            r.d.refresh_plugins(r.d.general_place())
+            r.d.outbox.clear()
+            r.write(1, 20, "And me?")
+            assert r.sent().contains("in the background. Your message is next.")
+            assert r.d.work_of(job.chat).contains("working for **talk** in the background")
+            r.done(job, "done")
+            assert asks_on_disk(home) == "" && r.next_call() is .None
+        }
+    }
+}
+
+test "rolling a plugin back to a version without say stops its waiting asks" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            let src = std.path.join(home, "src-old")
+            assert (try std.sys.Fs.make_dir_all(src)).is_ok()
+            assert (try std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"talk","version":"0.9","run":["sh","-c","cat >/dev/null; echo '{}'"]}"#)).is_ok()
+            r.ticked(r#"[{"ask":"Look","ref":"a"},{"ask":"Next","ref":"b"}]"#)
+            let job = r.next_ask() ?? return assert false
+            assert (try r.d.store.install(src)).is_ok()
+            r.d.refresh_plugins(r.d.general_place())
+            assert asks_on_disk(home) == "a:open: b:over:stopped"
+            r.done(job, "done")
+            assert r.next_ask() is .None && r.next_call() is .None
+        }
+    }
+}
+
+test "an ask for a non-general channel that never got a topic does not hijack BBOT" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            let id = r.d.desk.updates()
+            for c in mut r.d.desk.channels { if c.id == id { c.tries = core.MAX_TOPIC_TRIES } }
+            r.ticked("[{\"channel\":$id,\"ask\":\"Check\",\"ref\":\"u\"}]")
+            assert r.next_ask() is .None && asks_on_disk(home) == "u:over:no channel"
+        }
+    }
+}
+
+test "a plugin cannot bypass the rate limit via text or error, nor spin forever on missing channels" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, _ =>
+            for _ in 0..40 {
+                r.d.calls += 1
+                on_event(mut r.d, r.q, .Replied { call: Call { plugin: talk(r), request: core.PluginRequest { kind: .Answer, name: "r" } }, reply: core.PluginReply { text: "spam", error: "boom" } })
+            }
+            assert r.sent().split(": spam\n").len() <= 32 && r.sent().split("boom").len() <= 32 && r.sent().split("says too much").len() == 2
+
+            // Retrying a deleted channel inside answer stops instead of spinning forever.
+            r.d.outbox.clear()
+            r.ticked(r#"[{"channel":999,"ask":"x","ref":"loop"}]"#)
+            let loops: u64 = 0
+            while loops < 200 {
+                let call = r.next_call() ?? break
+                loops += 1
+                r.replied(call, r#"[{"channel":999,"ask":"x","ref":"loop"}]"#)
+            }
+            assert loops <= 2 * core.MAX_PLUGIN_ASKS
+        }
+    }
+}
+
+test "a lost session notice does not become the answer text of a plugin ask" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-lost-")?
+        defer dir.close() ?? ()
+        let marker = std.path.join(dir.path(), "ran")
+        let script = "if [ ! -f '$marker' ]; then touch '$marker'; echo '{\"type\":\"result\",\"is_error\":true,\"result\":\"No conversation found with session ID: s1\"}'; exit 1; fi; echo '{\"type\":\"result\",\"result\":\"\"}'"
+        let events = std.sync.Channel.unbounded<Event>()
+        let stopped = std.sync.Shared.new_mutex(no_turns())
+        let job = TurnJob { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, request: core.TurnRequest { engine: .Claude, prompt: "x", system: "", cwd: "/", session: "s1" }, folder: "", ask: 1, quiet: true }
+        take_turn(Bot.new("1:T").quick(), job, { _ => sh_inv(script, "", "") }, events, stopped)
+        let ended = events.try_recv()
+        while ended is .Ok(.Began { .. }) { ended = events.try_recv() }
+        assert ended is .Ok(.Ended { answer, .. }) && answer.text.is_empty() && answer.error.is_empty()
+        std.sync.Shared.release_mutex(move stopped)
+        std.sync.Channel.release(move events)
+    }
+}
+
+test "stopping a turn ignores tool says from plugins that do not use say" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            r.write(1, 20, "hi")
+            let job = r.next_turn() ?? return assert false
+            let fake = core.ToolSay { plugin: "ghost", say: [core.Say { ask: "Go", ref: "g" }] }
+            assert (try leave_tool_say(job.folder, fake)).is_ok()
+            r.d.outbox.clear()
+            r.write(2, 20, "/stop")
+            assert !r.sent().contains("ghost") && asks_on_disk(home) == ""
+        }
+    }
+}
+
+test "first start persists heard so silence survives a restart before the owner writes" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            r.d.state.version = core.VERSION
+            r.d.state.heard = 0
+            r.d.save()
+            start(mut r.d)
+            assert saved(home).heard > 0
         }
     }
 }

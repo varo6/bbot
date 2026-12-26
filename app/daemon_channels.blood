@@ -138,14 +138,19 @@ pub fn Daemon.pointer_to_updates(d: Daemon, at: Place) -> str {
 pub fn Daemon.ask(mut d: Daemon, q: Queues, id: u64, prompt: str, ask: u64 = 0) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if d.wants_topic(id) { return d.waiting.push((id, .Ask { prompt: prompt.clone(), ask })) }
     let c = d.desk.find(id)
+    // A non-general channel that never got a topic has no conversation of its own; do not hijack BBOT.
+    if ask != 0 && d.has_channels() && (c is .None || c is .Some(found) && !found.is_general() && found.key == 0) {
+        return d.close_ask(ask, core.ASK_NO_CHANNEL)
+    }
     // One that never had a topic has no conversation either.
-    let key = if c is .Some(found) { found.key } else { 0 }
+    let key = if d.has_channels() && c is .Some(found) { found.key } else { 0 }
     let chat = d.chat_of(d.config.owner, key)
     if ask != 0 { return d.begin_ask(chat, ask, prompt) }
     d.feed(q, chat, .Message { text: prompt.clone() })
 }
 
 pub fn Daemon.on_plugin_said(mut d: Daemon, plugin: str, at: Option<Place>, text: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !d.may_say(plugin) { return }
     let note = Note { at: at ?? d.owner_place(), text: text.clone(), by: plugin.clone() }
     if at is .Some(_) { d.outbox.push(.Say { note }) } else { d.tell_home(plugin, move note) }
 }

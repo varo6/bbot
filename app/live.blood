@@ -116,6 +116,16 @@ pub fn Draft.apply(mut d: Draft, event: core.EngineEvent) {
     if changes { d.changed = true }
 }
 
+/// Starts over for a fresh session after the agent lost the previous one.
+pub fn Draft.on_lost_session(mut d: Draft, quiet: bool) {
+    d.reply = core.Reply.new()
+    if !quiet {
+        d.reply.apply(.Message { text: "🆕 The agent no longer has the previous conversation, so this is a new one." })
+        d.reply.skip_answer()
+        d.changed = true
+    }
+}
+
 /// Keeps the chat up to date with `draft` until `over`, and then leaves the final answer there. `bot`
 /// must be a `quick` one. Returns why the owner does not see the answer, if they do not.
 pub fn show_turn(bot: Bot, at: Place, draft: std.sync.Mutex<Draft>, over: std.sync.WaitFlag) -> Option<core.TelegramError>

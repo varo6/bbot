@@ -56,25 +56,32 @@ pub fn Daemon.call(mut d: Daemon, q: Queues, move call: Call) {
 pub fn Daemon.on_replied(mut d: Daemon, q: Queues, call: Call, reply: core.PluginReply) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.calls -= 1
     let name = call.plugin.name
+    let active = (try d.store.get(name)).ok()
+    let uses_say = active is .Some(p) && p.manifest.uses("say")
+    let keeps_asks = uses_say && reply.say.any({ s => !s.ask.is_empty() })
     if call.ask != 0 {
         // Saved with what it asks for next, so that a plugin that goes on from here loses nothing.
         d.asks.given(call.ask)
-        if !reply.say.any({ s => !s.ask.is_empty() }) { d.save_asks() }
+        if !keeps_asks { d.save_asks() }
     }
-    if !reply.text.trim().is_empty() { d.on_plugin_said(name, call.at, reply.text) }
-    if !reply.ask.trim().is_empty() { d.on_plugin_asked(q, name, call.at, reply.ask) }
-    d.say_all(q, name, call.at, call.message, reply.say)
+    if active is .Some(_) {
+        if !reply.text.trim().is_empty() { d.on_plugin_said(name, call.at, reply.text) }
+        if !reply.ask.trim().is_empty() { d.on_plugin_asked(q, name, call.at, reply.ask) }
+        if uses_say { d.say_all(q, name, call.at, call.message, reply.say) }
+    }
     if call.at is .Some(at) && call.message is .Some(message) {
         let left: Option<Vec<str>> = .None
-        for s in reply.say {
-            if !s.replace { continue }
-            let now: Vec<str> = []
-            for row in s.buttons { for b in row { now.push(b.data.clone()) } }
-            left = .Some(now)
+        if uses_say {
+            for s in reply.say {
+                if !s.replace { continue }
+                let now: Vec<str> = []
+                for row in s.buttons { for b in row { now.push(b.data.clone()) } }
+                left = .Some(now)
+            }
         }
         d.presses.end(at.chat, message, left)
     }
-    if call.request.kind is .Tick { d.on_ticked(name, reply.error) } else if !reply.error.is_empty() {
+    if call.request.kind is .Tick { d.on_ticked(name, reply.error) } else if active is .Some(_) && !reply.error.is_empty() && d.may_say(name) {
         let note = Note { at: call.at ?? d.general_place(), text: "⚠️ $name: ${reply.error}" }
         if call.at is .Some(_) { d.outbox.push(.Say { note }) } else { d.tell_home(name, move note) }
     }
@@ -136,12 +143,17 @@ priv fn Daemon.take_asks(mut d: Daemon, plugin: str, list: Vec<core.Say>, spots:
     begun
 }
 
-priv fn Daemon.say_one(mut d: Daemon, plugin: str, spot: Spot, pressed: Option<i64>, s: core.Say) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn Daemon.may_say(mut d: Daemon, plugin: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let count = d.talks.count(plugin, wall_seconds())
     if count > core.MAX_SAID_IN_MINUTE {
         if count == core.MAX_SAID_IN_MINUTE + 1 { d.tell_home(plugin, Note { at: d.general_place(), text: "⚠️ **$plugin** says too much, so I leave out the rest of this minute." }) }
-        return
+        return false
     }
+    true
+}
+
+priv fn Daemon.say_one(mut d: Daemon, plugin: str, spot: Spot, pressed: Option<i64>, s: core.Say) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !d.may_say(plugin) { return }
     let channel: u64 = match spot {
         .Channel { id } => id
         .Here { at } => if d.channel_at(at) is .Some(c) { c.id } else { 0 }
@@ -194,11 +206,13 @@ pub fn Daemon.step_chat(mut d: Daemon, chat: u64, input: core.TurnInput, answer:
 }
 
 /// Tells the plugins what became of what they asked for. One that is off hears it once it is back.
-pub fn Daemon.give_answers(mut d: Daemon, q: Queues) {
+pub fn Daemon.give_answers(mut d: Daemon, q: Queues) needs { std.sys.Clock } {
     if d.restart || d.asks.asks.is_empty() { return }
+    let now = wall_seconds()
     for p in d.plugins {
-        if !p.manifest.uses("say") { continue }
+        if !p.manifest.uses("say") || d.answers.at_limit(p.name, now, 2 * core.MAX_PLUGIN_ASKS) { continue }
         let a = d.asks.give(p.name) ?? continue
+        let _ = d.answers.count(p.name, now)
         let at = d.ask_place(a)
         let request = core.PluginRequest { kind: .Answer, name: a.ref, text: a.text, error: a.error }
         if d.has_channels() && d.desk.find(a.channel) is .Some(c) { request.channel = .Some(core.ChannelRef { id: c.id, name: c.name }) }
@@ -237,7 +251,8 @@ pub fn Daemon.forget_asks(mut d: Daemon, seen: PluginSurvey) needs { std.sys.Clo
     }
     for name in gone {
         d.unask(name)
-        d.asks.forget(name)
+        // Keep a running turn's record until it ends so quiet-turn notices and /stop still know it.
+        d.asks.asks.retain { a => a.plugin != name || d.turns.any({ t => t.ask == a.id }) }
         d.save_asks()
     }
 }
@@ -315,6 +330,7 @@ pub fn Daemon.do_tool_says(mut d: Daemon, q: Queues, chat: u64, asked: Asked) ne
 /// The owner stopped the turn, and with it what its tools had to say. What they asked for is over.
 pub fn Daemon.drop_tool_says(mut d: Daemon, chat: u64, asked: Asked) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     for (_, s) in asked.says {
+        if !d.plugins.any({ p => p.name == s.plugin && p.manifest.uses("say") }) { continue }
         let spots = s.say.map { one => d.spot_of(one, .Some(d.place(chat))) }
         for id in d.take_asks(s.plugin, s.say, spots) { if id != 0 { d.asks.close(id, core.Answer { error: core.ASK_STOPPED }) } }
         d.save_asks()

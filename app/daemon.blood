@@ -147,6 +147,7 @@ pub struct Daemon {
     line: core.AskLine = core.AskLine.new()
     presses: core.Presses = core.Presses.new()
     talks: core.Talks = core.Talks.new()
+    answers: core.Talks = core.Talks.new()
     /// What waits for the topic of a channel, by the number of the channel.
     waiting: Vec<(u64, Waiting)> = []
     /// Topics that went away since bbot started, and whose they were. Messages may still be on their way.
@@ -350,9 +351,12 @@ priv fn take_turn(bot: Bot, job: TurnJob, command: (core.TurnRequest) -> core.In
                     if event is .Session { id } {
                         let _ = events.send(.Began { chat: job.chat, turn: job.turn, session: id.clone(), told: core.prompt_mark(job.request.system) })
                     }
-                    if event is .Failed { message } && !session.is_empty() && core.is_lost_session(message, session) { is_gone = true }
-                    let shown = if is_gone { core.EngineEvent.Message { text: "🆕 The agent no longer has the previous conversation, so this is a new one." } } else { event }
-                    draft.with { mut d => d.apply(shown) }
+                    if event is .Failed { message } && !session.is_empty() && core.is_lost_session(message, session) {
+                        is_gone = true
+                        draft.with { mut d => d.on_lost_session(job.quiet) }
+                    } else {
+                        draft.with { mut d => d.apply(event) }
+                    }
                 }
                 if is_stopped(stopped, key) { cancel.cancel() }
             }
@@ -454,7 +458,10 @@ priv fn start(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } 
     d.plugins = d.store.list() catch { e => { log("could not list plugins: $e"); [] } }
     d.next_refresh = std.u64.saturating_add(std.sys.Clock.now(), WAKE_NS)
     // Since when the owner is silent is not known yet.
-    if d.state.heard == 0 { d.state.heard = wall_seconds() }
+    if d.state.heard == 0 {
+        d.state.heard = wall_seconds()
+        d.save()
+    }
     d.publish_commands()
     d.reschedule()
     // The answer decides where bbot greets.
@@ -623,6 +630,7 @@ pub fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, s
         for o in d.plugins { if o.name == p.name { before = .Some(o.active_version) } }
         if before == .Some(p.active_version) { continue }
         changed = true
+        if !p.manifest.uses("say") { d.unask(p.name) }
         let news = match before {
             .None => "🧩 New plugin **${p.name}** ${p.manifest.version}: ${p.manifest.description}"
             .Some(v) => if p.active_version > v { "🧩 **${p.name}** is now ${p.manifest.version}." } else { "↩️ **${p.name}** is back to ${p.manifest.version}." }
@@ -693,8 +701,12 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
             q.forget(TurnKey { chat, turn })
             d.on_answered(chat, at, reply, lost)
             d.refresh_plugins(d.place(chat))
+            let ask_id = d.turns[chat].ask
             let (anew, rest, rest_folder) = d.carry_out(q, chat, close_turn(turn_path(d, chat, turn)))
             d.feed(q, chat, .Ended { id: turn, anew, rest }, rest_folder, answer)
+            if ask_id != 0 && d.asks.find(ask_id) is .Some(a) && !d.plugins.any({ p => p.name == a.plugin }) {
+                if (try d.store.survey()).ok() is .Some(seen) { d.forget_asks(seen) }
+            }
         }
         .Say { at, text } => d.say(at, text)
         .Replied { call, reply } => d.on_replied(q, call, reply)
