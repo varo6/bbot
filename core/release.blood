@@ -389,10 +389,6 @@ pub fn parse_checksums(bytes: [u8]) -> Vec<ChecksumEntry> fails { ReleaseError }
             fail .InvalidChecksum { line: line_no, detail: "missing filename" }
         }
         let filename_view: view str = line[name_start..]
-        // Reject path traversal or leading/trailing control characters in asset filenames.
-        if filename_view.is_empty() {
-            fail .InvalidChecksum { line: line_no, detail: "empty filename" }
-        }
         let sha256 = try { digest_buf.to_str()? } catch { _ => fail .InvalidUtf8 }
         let filename = filename_view.to_owned()
         for existing in entries {
