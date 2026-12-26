@@ -32,7 +32,7 @@ pub struct Facts {
     pub has_issues: bool = true
 }
 
-pub const FACTS_FORM: str = "{branch:(.default_branch//\"\"),size:(.size//0),push:(.permissions.push//false),archived:(.archived//false),has_issues:(.has_issues//true)}|@json"
+pub const FACTS_FORM: str = "{branch:(.default_branch//\"\"),size:(.size//0),push:(.permissions.push//false),archived:(.archived//false),has_issues:(.has_issues!=false)}|@json"
 /// One issue. GitHub calls a pull request an issue too.
 pub const ISSUE_FORM: str = "{number:.number,title:.title,body:((.body//\"\")[0:16000]),open:(.state==\"open\"),pull:(.pull_request!=null)}|@json"
 pub const LIST_FORM: str = ".[]|{number:.number,title:.title,open:true,pull:(.pull_request!=null)}|@json"

@@ -35,7 +35,7 @@ priv fn process_gone(pid: u64) -> bool needs { std.sys.Process, std.tasks.Tasks 
     if pid == 0 {
         return true
     }
-    for _ in 0u64..100u64 {
+    for _ in 0u64..250u64 {
         let alive = try {
             std.sys.Process.kill(pid, 0)?
             true
