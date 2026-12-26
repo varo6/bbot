@@ -1,45 +1,41 @@
 ---
 title: Channels
-description: Organize your private chat into channels with separate conversations, plugins and pictures.
+description: Keep mail, work and ideas apart, each in a conversation of its own.
 ---
 
-Your private chat with bbot shows a sidebar of channels (Telegram forum topics). bbot turns them on automatically — no BotFather step is needed.
+Your chat with bbot has channels, which Telegram shows in a sidebar. bbot turns them on by itself.
 
-## Built-in channels
+- **🩸 BBOT** is where everything starts. It knows the other channels and manages them. What you write outside of any channel belongs to the same conversation.
+- **UPDATES** appears with the first news of a version. You can update, be told again in three days, or skip that version.
+- **Your own**, as many as 32. Each has its own conversation, agent, model and folder.
 
-- **🩸 BBOT** is the general channel where everything starts. It knows all your other channels, can manage them, and shares one conversation with off-topic messages. It cannot be deleted.
-- **UPDATES** appears when a new release is found. Release notes arrive there with **Update**, **Later** (reminds again in 3 days) and **Skip this version** buttons. Update results and **Update plugins** go there too.
+## Ask for what you want
 
-## Your own channels
-
-Create as many channels as you like, each with its own conversation, model, folder, optional purpose and pinned picture. Ask in plain words:
-
-- "Make a channel for my mail"
+- "Make a channel for my mail and tell me there"
 - "Tell me about mail in BBOT again"
-- "Rename this channel to Work"
-- "Read the last 10 messages in Mail"
-- "Ask Mail to summarize what arrived today"
+- "Rename this one to Work"
+- "In Ideas, always answer with three options"
+- "What did I ask you in Work yesterday?"
+- "Ask Mail to sum up what came today"
 - "Delete Work"
 
-Or run `/channels` to see your channels, delete one (with confirmation), or turn channels off and on again (`/channels off`, `/channels on`). Turning channels off returns to a single chat, keeps your layout for later, and loses no notices.
+bbot has you confirm that a channel is deleted, because its messages go too.
 
-## Plugins in channels
+`/channels` shows them all. `/channels off` goes back to a single chat, and `/channels on` brings them back as they were. No message gets lost on the way.
 
-Plugins such as **mail**, **calendar**, **remind**, **watch** and **t3code** suggest a channel when installed. bbot offers two buttons: create its own channel (with its picture pinned at the top) or keep it in **BBOT**.
+## Plugins
 
-- Until you press a button, the plugin speaks in **BBOT**.
-- You can move any plugin to any channel at any time, or point several plugins to one channel.
-- Periodic notices, scheduled `ask` tasks, and `bbot send` from a plugin go to its channel automatically. Slash commands still answer where you typed them.
+mail, calendar, remind, watch and t3code suggest a channel when you add or update them. Press a button to make it, or keep the plugin in **BBOT**, where it speaks until you decide. You can move a plugin later, and have several in one channel.
 
-## Channel pictures
+What a plugin says by itself comes in its channel. A command such as `/mail` is answered where you write it.
 
-Each channel can have a pinned picture shown as its thumbnail at the top bar:
+## Pictures
 
-- **🩸 BBOT** and **UPDATES** come with their own pictures.
-- Ready plugins that suggest a channel ship their own `channel.webp`.
-- For channels you create, bbot can pick one of eight stock pictures (`ideas`, `money`, `work`, `home`, `travel`, `health`, `study`, `news`), or you can send any WebP, PNG, JPEG or GIF and ask bbot to set it as the channel's picture.
+A channel can have a picture, pinned at the top. Send any WebP, PNG or JPEG image and say which channel it is for. For a new channel bbot can also choose one of its own: ideas, money, work, home, travel, health, study and news.
 
-## Secrets and groups
+## Good to know
 
-- When an agent asks for a secret, the card stays in your private chat, and typing the answer in **any** channel (or off-topic) is captured, saved to the plugin, deleted, and never recorded in channel history or passed to an agent.
-- Groups with topics keep working as before.
+- You cannot make or delete a channel with the menus of Telegram. Tell bbot instead.
+- If Telegram does not let your bot have channels, everything works in the single chat.
+- When bbot asks you for a password, you can write it in any channel. It is never kept in what bbot remembers of the channel.
+- Groups work as before.

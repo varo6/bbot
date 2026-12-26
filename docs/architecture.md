@@ -13,7 +13,7 @@ There is no resident agent process, so an idle bbot is a single process waiting 
 
 One loop owns all the state and never touches the network. A poller feeds it updates, a fixed set of workers runs agents and plugins, and one sender delivers what the loop says, in order. While a turn runs, a second task shows its progress, so a slow Telegram does not hold up the agent or `/stop`.
 
-Set `BBOT_TELEGRAM_API` to try the daemon against a fake Bot API on the same machine. Plain HTTP and private addresses are allowed only then, and ready plugins come from `/releases` on that server.
+Set `BBOT_TELEGRAM_API` to try the daemon against a fake Bot API on the same machine. Plain HTTP and private addresses are allowed only then, ready plugins come from `/releases` on that server, and the news of updates from `/latest`.
 
 ## Packages
 
@@ -56,16 +56,28 @@ This gives an agent that was misled by a page or a mail no power over the machin
 
 ### Channels
 
-In the owner's private chat, bbot enables Telegram forum topics via `setMySettings` (`has_topics_enabled: true`, `has_topic_sidebar: true`, `allows_users_to_create_topics: false`). If Telegram refuses the method, bbot runs as a single chat and retries only on the next start. `/channels off` returns to a single chat while keeping the saved channel layout and losing no notices; `/channels on` restores it.
+A channel is a topic in the owner's private chat, with a conversation, model, effort and folder of its own, as each topic of a group has. It may have a purpose, which goes into the instructions of its agent, a picture and plugins that speak in it. bbot turns topics on with `setMySettings` at every start. The owner cannot make topics in the client, because with that permission every message outside of a topic would open a new one.
 
-- **`🩸 BBOT`** (alias `BBOT`, red icon color `16478047`, no custom emoji) is the general channel. It cannot be deleted and shares one conversation, session and queue with off-topic messages (canonical thread `0`); every reply goes back where the message was written.
-- **`UPDATES`** is created lazily on the first available release, with release notes and **Update**, **Later** (reminds after 3 days) and **Skip this version** buttons. Update results and **Update plugins** also go there.
-- **Custom channels** each keep their own conversation, model, effort, folder, optional purpose, optional pinned picture, and list of bound plugins.
-- **Crash safety:** before calling `createForumTopic`, `ChannelDesk` persists `creating: true` to `state.json` (fsync + atomic rename); as soon as Telegram returns `message_thread_id`, `thread` is saved and `creating` is cleared. The residual window is only the milliseconds between Telegram's commit and the rename. If the daemon dies in that window, restart does not create a duplicate BBOT: the next message in the orphan topic adopts its `thread_id`, or `/channels` offers a button to create it if Telegram never saw the call.
-- **Vanished topics:** when sending or streaming hits `400 Bad Request: message thread not found`, a serialized recovery helper recreates the topic once across concurrent bursts (falling back to BBOT, and to no topic if BBOT itself fails to recreate) and retries the message so nothing is lost.
-- **Immediate vs queued `bbot channel`:** `list` and `read` answer at once by reading `state.json` and `channels/<id>.json`. All mutations (`new`, `rename`, `icon`, `purpose`, `plugins`, `picture`, `delete`, `on`, `off`) and `send`/`ask` follow the `bbot chat` security model: validated at once against `state.json` plus earlier queued ops in `BBOT_TURN` (`ch-0001`, `ch-0002`, ...) and carried out in order by the daemon when the turn ends. Pending follow-ups (`send`, `ask`, `picture`) wait for `createForumTopic` to finish, so an agent can create a channel and write to or ask it in the same turn. `ask` is depth-bounded like `--then` (`no-ask` / `no-rest`) so channels cannot chain forever.
-- **History:** `channels/<id>.json` (mode `0600`, bounded to 40 entries / 2,000 bytes per entry / 64 KiB total, deleted with the channel) records owner messages, bbot replies and plugin notices for `bbot channel read`. Forwarded messages and plugin notices are marked as untrusted external content. Secret answers never enter it.
-- **Pictures:** BBOT and UPDATES embed `core/assets/general.webp` and `core/assets/updates.webp`. Plugins may ship `channel.webp`. Custom channels can use one of eight hosted stock pictures (`ideas`, `money`, `work`, `home`, `travel`, `health`, `study`, `news`) via URL or any local WebP/PNG/JPEG/GIF (validated at the edge, <= 10 MiB). Sending or pinning a picture never blocks channel creation; failure falls back to the plain one-line caption.
+- The general channel, `🩸 BBOT`, shares conversation and queue with what is written outside of any topic. Each is answered where it was written. It cannot be deleted.
+- `UPDATES` is made when there is first something to tell about a version. The answer to `/update` comes where it was asked for.
+- If Telegram refuses topics, bbot works in the single chat and asks again at its next start. Without a network it keeps the channels it has. `/channels off` goes back to the single chat and keeps the list.
+
+`ChannelDesk` in `core/channel.blood` decides which channels there are and when one gets a topic. It is saved in `channels.json` and not in `state.json`, because an older bbot rewrites that file without what it does not know. The loop alone changes it, and the sender alone talks to Telegram about it, so messages, new topics and pictures leave in the order in which they were asked for:
+
+1. The channel is saved as `making`, and then the sender calls `createForumTopic`. What is said in the channel meanwhile waits.
+2. The answer goes to the loop before anything else is sent, and is saved at once. Then come the picture, which is pinned, and what waited. A channel without a picture, or whose picture fails, opens with a line instead.
+3. The call is repeated only if Telegram did not hear it or asked bbot to wait. If the answer gets lost, or bbot dies between the answer and the saved file, there may be a topic that bbot does not know. After two such tries it stops until the owner presses **Try again** in `/channels`, so there are never more than two copies. bbot answers what is written in one of them in `BBOT`, with a button to remove it.
+4. A message that a topic did not take comes back to the loop. If the topic is gone, the channel gets another one, once, however many messages come back. What cannot be said there goes to `BBOT`, and what cannot be said in that one, outside of any topic.
+
+The conversation of a channel is saved under the number of its first topic (`key`), so it goes on in another one, and what a running turn asked for is still found.
+
+`bbot channel list` and `read` answer at once. Everything else is checked at once, left as a file in the folder of the turn as `bbot chat` does, and done in order when the turn ends, so a new channel can be used by the commands after it. An agent can only propose to delete one: the owner confirms it with a button. A turn can `ask` other channels four times. The turns that this starts can write to other channels but not ask on, or two agents could keep each other going forever.
+
+`channels/ID.json` holds the last 40 messages of a channel for `bbot channel read`, each cut to 2,000 bytes. `read` marks every line, and says which messages pass on the words of others: those of plugins and forwarded ones. An answer to a request for a secret is taken before anything is recorded.
+
+A plugin speaks in the channel that has it on its list, or else in `BBOT`: with `text` and `ask` in the reply to a tick, and with `bbot send`, which knows the plugin by `BBOT_PLUGIN`. In a turn or a command `bbot send` writes where that was asked, which it knows by `BBOT_HERE`.
+
+The pictures of the two built-in channels are constants in `core/pictures.blood`, made from `core/assets`, because Blood cannot embed a file.
 
 ### Asking for a secret
 
@@ -105,8 +117,9 @@ The other ways were left out for what they need. A page served by bbot needs an 
 
 ```text
 config.json                 0600: token, owner id, channel id, default engine
-state.json                  per-chat session, engine, model; channels; Telegram offset; open secret requests
-channels/<id>.json          0600: bounded recent history of each channel, deleted with the channel
+state.json                  per-chat session, engine, model; Telegram offset; open requests for secrets, without values
+channels.json               0600: the channels of the private chat
+channels/<id>.json          0600: what was last said in a channel, deleted with it
 bin/bbot                    the running binary; bin/bbot.previous after an update
 bbot.log                    0600, macOS only: what the daemon printed; bbot.log.old before that
 workspace/                  where agents run: AGENTS.md, CLAUDE.md, src/<plugin>/
@@ -121,7 +134,7 @@ plugins/<name>/config.json     0600: settings and secrets
 plugins/<name>/data/           the plugin's own files, kept across versions
 ```
 
-Every write to `config.json`, `state.json` and the symlinks goes to a temporary name in the same folder, followed by a rename. A crash leaves the old file or the new one, never half of one.
+Every write to `config.json`, `state.json`, `channels.json` and the symlinks goes to a temporary name in the same folder, followed by a rename. A crash leaves the old file or the new one, never half of one.
 
 ## Plugins
 
@@ -166,7 +179,7 @@ Reply, on stdout:
 - `ask` starts an agent turn with this prompt.
 - `error` reports a failure.
 
-The program runs with its version folder as the working directory and with `BBOT_PLUGIN` (its plugin name, used to route `bbot send`), `BBOT_PLUGIN_CONFIG` (path of its config file), `BBOT_PLUGIN_DATA` (path of its data folder) and `BBOT_BIN`. It has 60 seconds to answer.
+The program runs with its version folder as the working directory and with `BBOT_PLUGIN` (its name), `BBOT_PLUGIN_CONFIG` (path of its config file), `BBOT_PLUGIN_DATA` (path of its data folder) and `BBOT_BIN`. It has 60 seconds to answer.
 
 ### Installing
 
@@ -198,7 +211,7 @@ bbot update [--check]          install the latest release; bbot rollback undoes 
 bbot chat [COMMAND]            for an agent: change the chat it answers in
 bbot channel [COMMAND]         for an agent: manage channels in the private chat
 bbot call PLUGIN TOOL [JSON]   call a plugin tool
-bbot send [--to CHAT/TOPIC|CHANNEL] [--file PATH] TEXT
+bbot send [--to CHANNEL|CHAT/TOPIC] [--file PATH] TEXT
                                message the owner; MP4 and MP3 arrive as videos and songs
 bbot plugin new|install|list|remove|rollback|config
 bbot plugin config NAME ask KEY --why TEXT
@@ -211,7 +224,7 @@ bbot plugin config NAME ask KEY --why TEXT
 
 ## Updates
 
-Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64`, `bbot-linux-arm64` and `bbot-macos-arm64`, a `SHA256SUMS` file and one archive for each system with the [ready plugins](#ready-plugins). bbot asks for the binary of its own system, so these names never change. The daemon checks every six hours, posts new release notes to the updates channel and offers the owner an update button. An update verifies the checksum, runs the new binary's `version` command, keeps the old binary as `bbot.previous` and ends, and the service starts the new one. That one says so to the owner, with a button for the plugins it brings later versions of. Each is updated by itself, and one that fails its `check` stays at the version it had.
+Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64`, `bbot-linux-arm64` and `bbot-macos-arm64`, a `SHA256SUMS` file and one archive for each system with the [ready plugins](#ready-plugins). bbot asks for the binary of its own system, so these names never change. The daemon checks every six hours, posts new release notes to the updates channel and offers the owner to update, to hear of it again in three days or to skip that version. An update verifies the checksum, runs the new binary's `version` command, keeps the old binary as `bbot.previous` and ends, and the service starts the new one. That one says so to the owner, with a button for the plugins it brings later versions of. Each is updated by itself, and one that fails its `check` stays at the version it had.
 
 ## Linux and macOS
 
@@ -235,12 +248,13 @@ Releases are GitHub releases with one binary for each system, `bbot-linux-x86_64
 | `core/plugin.blood`, `app/plugins.blood`, `sdk/` | Manifest, protocol, install and rollback |
 | `core/ready.blood`, `app/ready.blood` | The plugins that a release carries, their archives, where an installed version came from |
 | `core/turn.blood` | The per-chat turn state machine |
-| `core/channel.blood`, `core/channel_assets.blood` | Channel state machine, routing, CLI parsing, bounded history, embedded BBOT/UPDATES pictures |
+| `core/channel.blood` | Channels: which there are, when one gets its topic, what agents ask about them, their record |
 | `core/secret.blood` | Requests for secrets: their state machine and what the owner reads |
 | `core/release.blood`, `app/update.blood` | Versions, checksums, self-update |
 | `core/platform.blood` | What differs between Linux and macOS |
 | `core/reply.blood`, `core/command.blood`, `core/prompt.blood` | The answer being written, slash commands, what agents are told |
 | `app/config.blood` | Config and saved state |
-| `app/daemon.blood`, `app/live.blood` | The daemon loop and its workers, a running turn's messages |
-| `app/chat.blood`, `app/channel.blood` | `bbot chat`, `bbot channel`, `bbot plugin config NAME ask`, channel history, pictures and vanishing-topic recovery |
+| `app/daemon.blood`, `app/daemon_channels.blood` | The daemon loop and its workers, what it does about channels |
+| `app/sender.blood`, `app/live.blood` | What leaves for Telegram, a running turn's messages |
+| `app/chat.blood`, `app/channel.blood` | `bbot chat`, `bbot channel` and `bbot plugin config NAME ask`, and the folders in which they leave requests for the daemon |
 | `app/main.blood`, `app/setup.blood` | The command line, pairing and `doctor` |

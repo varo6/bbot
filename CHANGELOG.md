@@ -4,15 +4,15 @@ Each section is published as the notes of its GitHub release and in the updates 
 
 ## Next
 
-- Your private chat with bbot now has channels in Telegram's sidebar: **🩸 BBOT** is the general channel (sharing one conversation with off-topic messages), **UPDATES** appears when a new release is out (with **Update**, **Later** and **Skip this version** buttons), and you can create channels of your own — each with its own conversation, purpose, pinned picture and plugins.
-- Manage channels with `/channels` or in plain words ("make a channel for my mail", "rename this one", "delete Work", "turn channels off"). Turning channels off goes back to a single chat without losing your layout or any notice.
-- Each channel can show a pinned picture at the top: **🩸 BBOT**, **UPDATES** and the ready plugins bring their own, custom channels can pick from eight stock pictures (`ideas`, `money`, `work`, `home`, `travel`, `health`, `study`, `news`), or you can send any image.
-- Installing a plugin that suggests a channel offers two buttons — its own channel or **BBOT** — and routes its notices and scheduled tasks there automatically.
-- If a topic is deleted in Telegram, bbot recreates it once and delivers the message without losing it. Secrets typed in any channel of the private chat are still captured, deleted and kept out of channel history.
+- Your chat with bbot has channels, in a sidebar of Telegram. **🩸 BBOT** is the one where everything starts, and your conversation goes on there. **UPDATES** has the news of versions, which you can now also put off for three days or skip.
+- Make channels of your own, each with a conversation apart from the others: "make a channel for my mail and tell me there", "rename this one", "put this picture on Ideas", "what did I ask you in Work?", "delete Work". A channel is only deleted once you confirm it.
+- mail, calendar, remind, watch and t3code offer a channel of their own when you add or update them. Until you press the button they speak in BBOT.
+- `/channels` lists them, and `/channels off` goes back to a single chat without losing anything.
 
 ### Plugins
 
-- mail 0.2.2, calendar 0.2.2, remind 0.2.2, watch 0.2.1, t3code 0.1.2: suggest a channel of their own with a pinned picture.
+- mail 0.2.2, calendar 0.2.2, remind 0.2.2, watch 0.2.1, t3code 0.1.2: suggest a channel, with a picture.
+- `plugin.json` can have a `channel`, and a plugin finds its own name in `BBOT_PLUGIN`.
 
 ## 0.1.15
 
