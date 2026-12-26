@@ -883,14 +883,9 @@ priv fn Daemon.start_over(mut d: Daemon, q: Queues, chat: u64) needs { std.sys.C
     d.forget(q, chat)
 }
 
-/// Steps the requests for secrets, saves them and tells the owner. What only the caller can do, which
-/// has the message or the button, is left in what this returns.
-priv fn Daemon.step_secrets(mut d: Daemon, input: core.SecretInput) -> Vec<core.SecretEffect>
+priv fn Daemon.apply_secret_effects(mut d: Daemon, effects: [core.SecretEffect])
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
-    let before = d.state.secrets.clone()
-    let effects = d.state.secrets.step(input, wall_seconds())
-    if d.state.secrets != before { d.save() }
     for effect in effects {
         match effect {
             .Show { request } => d.show_secret(request)
@@ -899,6 +894,26 @@ priv fn Daemon.step_secrets(mut d: Daemon, input: core.SecretInput) -> Vec<core.
             _ => {}
         }
     }
+}
+
+/// Ends an expired open request before handling an incoming message, without opening the next one yet.
+priv fn Daemon.expire_secrets(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if d.state.secrets.open.is_none() { return }
+    let before = d.state.secrets.clone()
+    let effects = d.state.secrets.expire(wall_seconds())
+    if d.state.secrets != before { d.save() }
+    d.apply_secret_effects(effects.view_of())
+}
+
+/// Steps the requests for secrets, saves them and tells the owner. What only the caller can do, which
+/// has the message or the button, is left in what this returns.
+priv fn Daemon.step_secrets(mut d: Daemon, input: core.SecretInput) -> Vec<core.SecretEffect>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let before = d.state.secrets.clone()
+    let effects = d.state.secrets.step(input, wall_seconds())
+    if d.state.secrets != before { d.save() }
+    d.apply_secret_effects(effects.view_of())
     effects
 }
 
@@ -952,6 +967,7 @@ priv fn Daemon.keep_secret(mut d: Daemon, q: Queues, update: core.Update, file: 
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     if update.chat_id != d.config.owner { return false }
+    d.expire_secrets()
     let is_armed = d.state.secrets.armed
     let is_late = core.answers_secret(update)
     if !is_armed && !d.state.secrets.guard && !is_late { return false }
@@ -960,11 +976,11 @@ priv fn Daemon.keep_secret(mut d: Daemon, q: Queues, update: core.Update, file: 
     let is_stop = is_plain && core.Command.parse(update.text) is .Some(c) && c.name == "stop"
     if is_plain && !(is_armed && is_stop) && d.is_command(update.text) { return false }
     if !is_armed {
-        // Nobody writes a password into a photo or a voice note.
-        if update.attachment.is_some() { return false }
-        let effects = d.step_secrets(.Message { whole: core.is_whole(update) })
-        if !is_late && !effects.any({ e => e is .Withhold }) { return false }
-        d.withhold(at, update)
+        // Nobody writes a password into a photo or a voice note, unless they answered a request with it.
+        if !is_late && update.attachment.is_some() { return false }
+        let effects = d.step_secrets(.Message { whole: core.is_whole(update), reply: is_late })
+        if !effects.any({ e => e is .Withhold }) { return false }
+        d.withhold(at, update, file)
         return true
     }
     if is_plain && d.state.secrets.open is .Some(open) && (is_stop || core.is_stop_word(update.text)) {
@@ -977,10 +993,10 @@ priv fn Daemon.keep_secret(mut d: Daemon, q: Queues, update: core.Update, file: 
         d.erase(at, update, "Nothing was saved: $why.")
         return true
     }
-    for effect in d.step_secrets(.Message { whole: core.is_whole(update) }) {
+    for effect in d.step_secrets(.Message { whole: core.is_whole(update), reply: is_late }) {
         match effect {
             .Take { request } => d.keep(q, at, update, request)
-            .Withhold => d.withhold(at, update)
+            .Withhold => d.withhold(at, update, file)
             _ => {}
         }
     }
@@ -1007,7 +1023,8 @@ priv fn Daemon.keep(mut d: Daemon, q: Queues, at: Place, update: core.Update, re
     }
 }
 
-priv fn Daemon.withhold(mut d: Daemon, at: Place, update: core.Update) {
+priv fn Daemon.withhold(mut d: Daemon, at: Place, update: core.Update, file: str) needs { std.sys.Fs } {
+    if !file.is_empty() { discard_tree(file) }
     d.erase(at, update, "I did not use what you wrote or pass it on, in case it is a secret: I take one only right after you press the button. If it was not one, send it again. /secret shows the open request, if there is one.")
 }
 

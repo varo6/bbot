@@ -1209,3 +1209,75 @@ test "a request that a killed daemon had begun is not made twice, and a stopped 
         r.close()
     }
 }
+
+test "a split or attached reply to an old request, or an oversized attachment while armed, leaks nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        r.end(0, 1)
+
+        // A long reply to an old request is cut by Telegram: the second half has no quote and must still be withheld.
+        let part1 = core.Update { update_id: 2, kind: .Message, chat_id: 42, sender_id: .Some(42), message_id: .Some(2), text: "x".repeat(2_001), reply_to_text: "🔐 bbot asks for a secret" }
+        on_event(mut r.d, r.q, .Incoming { update: part1, file: "" })
+        r.message(3, "second-half-secret")
+        assert r.sent().contains("erase 2 in 42") && r.sent().contains("erase 3 in 42")
+        assert r.next_turn() is .None && !r.d.state.secrets.guard && files_with(dir.path(), "second-half-secret").is_empty()
+
+        // Replying to a secret prompt with a file deletes it from inbox and never sends it to an agent.
+        let key_file = std.path.join(dir.path(), "4-key.pem")
+        put(key_file, "PRIVATE KEY")
+        let late_doc = core.Update {
+            update_id: 4, kind: .Message, chat_id: 42, sender_id: .Some(42), message_id: .Some(4)
+            text: "passphrase", attachment: .Some(core.Attachment { kind: .Document, file_id: "f1" })
+            reply_to_text: "🔐 bbot asks for a secret"
+        }
+        on_event(mut r.d, r.q, .Incoming { update: late_doc, file: key_file.clone() })
+        assert r.sent().contains("erase 4 in 42") && (try std.sys.Fs.exists(key_file)).ok() == .Some(false) && r.next_turn() is .None
+
+        // While armed, an attachment with a caption over MAX_SECRET_BYTES is still removed from inbox.
+        r.message(5, "need password")
+        let _ = r.next_turn()
+        assert r.ask_secret(0, 2, ["password", "--why", "x"]) == ""
+        r.end(0, 2)
+        r.press(6, "secret:write:1")
+        let big_file = std.path.join(dir.path(), "7-key.pem")
+        put(big_file, "PRIVATE KEY")
+        let big_doc = core.Update {
+            update_id: 7, kind: .Message, chat_id: 42, sender_id: .Some(42), message_id: .Some(7)
+            text: "x".repeat(2_001), attachment: .Some(core.Attachment { kind: .Document, file_id: "f2" })
+        }
+        on_event(mut r.d, r.q, .Incoming { update: big_doc, file: big_file.clone() })
+        assert r.sent().contains("erase 7 in 42") && (try std.sys.Fs.exists(big_file)).ok() == .Some(false) && !r.is_set("password")
+        r.close()
+    }
+}
+
+test "an expired armed request does not ask again on a flawed message or leave guard set after cancel" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        assert r.ask_secret(0, 1, ["password", "--why", "x"]) == ""
+        r.end(0, 1)
+        r.press(2, "secret:write:1")
+        r.d.outbox.clear()
+        // Time runs out before run_due sees it, and the owner writes "cancel".
+        r.d.state.secrets.until = 1
+        r.message(3, "cancel")
+        assert r.sent().contains("ran out of time") && r.sent().contains("erase 3 in 42") && !r.d.state.secrets.guard
+        // Their next normal message reaches the agent instead of being eaten by a stale guard.
+        r.message(4, "hello")
+        assert r.next_turn() is .Some(j) && j.request.prompt == "hello"
+
+        // Same race with a formatted message: expires and withholds once, without asking to write again.
+        assert r.ask_secret(0, 2, ["password", "--why", "x"]) == ""
+        r.end(0, 2)
+        r.press(5, "secret:write:2")
+        r.d.outbox.clear()
+        r.d.state.secrets.until = 1
+        on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 6, kind: .Message, chat_id: 42, sender_id: .Some(42), message_id: .Some(6), text: "hunter2", formatted: true }, file: "" })
+        assert r.sent().contains("ran out of time") && !r.sent().contains("Nothing was saved: Telegram") && !r.d.state.secrets.guard
+        r.close()
+    }
+}
