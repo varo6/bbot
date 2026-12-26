@@ -49,7 +49,7 @@ pub fn make_team_note(team: [Member], shared: Book) -> str {
     let out = "This channel is of a team of the owner's crew. Answer as the one who is spoken to, or who fits best, with **Name:** in front. Say in `member` who it is when you use `propose` or `remember`. A yes or rule for one is none for another.\n$ASKING"
     let room = MAX_NOTE - 90
     let own = Book {}
-    let hidden = add_lines(mut out, "Who is here:", team.to_vec().map { m => "${m.name}: ${clip(one_line(m.job), 70)}" }, room)
+    let hidden = add_lines(mut out, "Who is here:", team.to_vec().map { m => "${clip(one_line(m.name), MAX_NAME)}: ${clip(one_line(m.job), 70)}" }, room)
     let nobody = hidden
     let asks = add_lines(mut out, "Always ask first:", orders(team, shared, own, .Ask), room)
     hidden = asks
@@ -64,6 +64,9 @@ pub fn make_team_note(team: [Member], shared: Book) -> str {
 /// The orders of one kind, each with whose it is.
 priv fn orders(team: [Member], shared: Book, own: Book, kind: Kind) -> Vec<str> {
     let out = texts(own, shared, kind).map { t => "all: $t" }
-    for m in team { for e in m.book.of(kind) { out.push("${m.name}: ${one_line(e.text)}") } }
+    for m in team {
+        let name = clip(one_line(m.name), MAX_NAME)
+        for e in m.book.of(kind) { out.push("$name: ${one_line(e.text)}") }
+    }
     out
 }

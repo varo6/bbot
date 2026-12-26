@@ -106,7 +106,7 @@ They are in the time zone of the machine, or in yours: `echo 'Europe/Madrid' | b
 - **On the 31st**, a month without one has its run on the last day.
 - **When the clocks change**, 02:30 comes at 03:30 on the day that has no 02:30, and once on the day that has two.
 - **If the machine was off**, the last time that was missed runs once, late, and the agent is told what time it was for. If the next one is less than an hour away, the missed one is left out and `/crew` says so. What came while a routine was paused does not count.
-- **If bbot restarts during a run**, you are told, with a button to run it again. It does not run again by itself, since nobody knows how much was done.
+- **If bbot restarts during a run**, you are told, with a button to run it again, except for a time run of a routine that comes every few minutes. It does not run again by itself, since nobody knows how much was done.
 
 ### Limits
 
