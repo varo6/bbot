@@ -367,7 +367,7 @@ test "what a script starts ends with it, and it gets no passwords and no more ti
             put("$locked/sub/file", "x")?
             std.sys.Fs.symlink(outside, "$locked/link")?
             let ch = std.sys.command("chmod")
-            for a in ["000", "--", "$locked/sub"] { std.sys.arg(mut ch, a) }
+            for a in ["000", "$locked/sub"] { std.sys.arg(mut ch, a) }
             assert (try std.sys.Process.run_status(ch)).ok() is .Some(out) && out.status == (.Code { code: 0 })
             remove_folder(locked)?
             assert !is_there(locked) && read(outside) == "keep"

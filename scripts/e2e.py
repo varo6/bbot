@@ -504,9 +504,9 @@ class Small:
         """An agent in that topic calls a tool."""
         ask(self.world, f"RUN call {plugin} {called} {shlex.quote(json.dumps(fields))}", expected, thread_id=topic, expect_thread=topic)
 
-    def item(self, text):
+    def item(self, text, timeout=30):
         """The last message with `text`."""
-        return until(f"there is a message with {text!r}", lambda: [i for i in self.world.said_items if text in i["text"]], timeout=30)[-1]
+        return until(f"there is a message with {text!r}", lambda: [i for i in self.world.said_items if text in i["text"]], timeout=timeout)[-1]
 
     def press(self, card, label, times=1):
         data = next(x["callback_data"] for row in card["reply_markup"]["inline_keyboard"] for x in row if label in x["text"])
@@ -1108,7 +1108,8 @@ def check_factory(built, version, factory):
         (b.root / "hold").unlink()
         b.start()
 
-        card = b.item("Review by a fresh agent")
+        # Two ticks lie between, and a Mac takes seconds to say what a script left running.
+        card = b.item("Review by a fresh agent", timeout=90)
         until("what was left running is gone", lambda: is_gone(int(held.read_text())))
         assert "fix: add what is to be added" in card["text"] and "1 file, +1 −1" in card["text"], card
         assert not factory_asked(b, "pr") and git_in(b.root / "origin.git", "branch", "--list") == "* main"

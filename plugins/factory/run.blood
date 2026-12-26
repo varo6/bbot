@@ -249,7 +249,7 @@ priv fn make_writable(folder: str) needs { std.sys.Fs, std.sys.Process } {
         let info = (try std.sys.Fs.lstat(folder)).ok() ?? return
         if !(info.kind is .Dir) { return }
         let cmd = std.sys.command("chmod")
-        for a in ["700", "--", folder.clone()] { std.sys.arg(mut cmd, a) }
+        for a in ["700", folder.clone()] { std.sys.arg(mut cmd, a) }
         std.sys.timeout(mut cmd, 10 * SECOND)
         if !((try std.sys.Process.run_status(cmd)).ok() is .Some(out) && out.status == (.Code { code: 0 })) { return }
     }
