@@ -134,6 +134,10 @@ pub fn Routine.want(mut r: Routine, cause: Cause) {
         if size + n.len() <= MAX_NEWS {
             size += n.len()
             all.news.push(n.clone())
+        } else if all.news.is_empty() {
+            let cut = clip(n, MAX_NEWS)
+            size += cut.len()
+            all.news.push(cut)
         } else {
             all.more = std.u64.saturating_add(all.more, 1)
         }
@@ -276,8 +280,20 @@ pub fn Routine.redo(mut r: Routine) {
     r.want(Cause { is_test: true, planned: 0, ..cause })
 }
 
-/// How many runs began after `since`. The last 20 are more than an hour may have.
-pub fn Routine.began_since(r: Routine, since: i64) -> u64 { r.past.count({ p => !(p.end is .Missed) && p.at > since }) + (if r.run is .Some(run) && run.began > since { 1 } else { 0 }) }
+/// How many runs began in `(since, until]`. The last 20 are more than an hour may have.
+pub fn Routine.began_since(r: Routine, since: i64, until: i64 = std.i64.MAX) -> u64 { r.past.count({ p => !(p.end is .Missed) && p.at > since && p.at <= until }) + (if r.run is .Some(run) && run.began > since && run.began <= until { 1 } else { 0 }) }
+
+/// An identifier without path or button delimiters.
+pub fn is_safe_id(id: str) -> bool {
+    let bytes: [u8] = id
+    if bytes.len() == 0 || bytes.len() > 32 { return false }
+    for c in bytes { if !std.text.is_ascii_alnum(c) { return false } }
+    true
+}
 
 /// Whether what is in a file can be used.
-pub fn Routine.is_sound(r: Routine) -> bool { !r.id.is_empty() && !r.owner.is_empty() && r.past.len() <= MAX_PAST_RUNS && r.triggers.len() <= MAX_TRIGGERS && !r.triggers.any({ t => !t.start.is_sound() }) }
+pub fn Routine.is_sound(r: Routine) -> bool {
+    if !is_safe_id(r.id) || r.owner.is_empty() || r.name.len() > MAX_ROUTINE_NAME || r.text.len() > MAX_TASK || r.only_if.len() > MAX_ONLY_IF || r.why.len() > 200 { return false }
+    if r.run is .Some(run) && (!run.ref.starts_with("r-${r.id}-") || run.ref.contains("/") || run.ref.contains("..")) { return false }
+    r.past.len() <= MAX_PAST_RUNS && r.triggers.len() <= MAX_TRIGGERS && !r.triggers.any({ t => !t.start.is_sound() })
+}

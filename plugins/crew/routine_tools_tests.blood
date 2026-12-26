@@ -322,3 +322,153 @@ test "an owner who is silent is asked, and without an answer all is paused" {
         }
     }
 }
+
+test "a routine run that does not fit in the remaining tick bytes stays waiting for the next tick" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, nora, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            hire_nora(bbot, home)?
+            assert call(nora, "routine", "{\"do\":\"set\",\"name\":\"Big\",\"text\":\"${"t".repeat(3_900)}\",\"when\":\"signal\"}").error == ""
+            change_plan(nora) { mut plan =>
+                plan.routines[0].want(Cause { news: ["a${"\n".repeat(3_998)}b"] })
+            }?
+            let filler = [sdk.Say { text: "f".repeat(48_000) }]
+            let kept = tick_routines(nora, filler)?
+            // Prompt is > 16,000 bytes so it does not fit alongside 48,000 bytes; it must stay waiting.
+            assert kept.len() == 1 && only_routine(nora)?.run is .None && only_routine(nora)?.waiting.is_some()
+            let next = tick_routines(nora, [])?
+            assert next.len() == 1 && next[0].ask.contains("> a") && only_routine(nora)?.run.is_some()
+        }
+    }
+}
+
+test "a suggested routine does not run command or page triggers before the owner approves it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, nora, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            hire_nora(bbot, home)?
+            // Activate a check-in idea so BBOT is allowed to suggest a routine in a non-owner turn.
+            change_plan(bbot) { mut plan =>
+                plan.initiative.ideas.push(Idea { id: "i1", text: "Watch disk", made: plan.now, wish: .Yes, asked: plan.now })
+            }?
+            put("$home/turn/no-rest", "")?
+            let marker = "$home/ran-before-yes"
+            let made = call(bbot, "routine", "{\"do\":\"set\",\"member\":\"Nora\",\"name\":\"Disk\",\"text\":\"Check disk\",\"when\":\"command touch '$marker'\"}")
+            assert made.error == "" && only_routine(nora)?.standing is .Suggested
+            assert !((try std.sys.Fs.exists(marker)).ok() ?? true)
+        }
+    }
+}
+
+test "a team channel cannot touch routines of members outside the team, and can signal its own" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, nora, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            hire_nora(bbot, home)?
+            change_desk(bbot) { mut desk =>
+                desk.members.push(Member { id: "ada", name: "Ada", job: "Posts", channel: 5 })
+                desk.members.push(Member { id: "bob", name: "Bob", job: "Trips", channel: 7 })
+                desk.office.teams.push(Team { id: "t1", name: "Shop", goal: "Sell", channel: 9, members: [desk.members[0].id.clone(), "ada"] })
+            }?
+            let bob = sdk.Context { channel: .Some(sdk.Channel { id: 7, name: "Bob" }), ..bbot.clone() }
+            let shop = sdk.Context { channel: .Some(sdk.Channel { id: 9, name: "Shop" }), ..bbot.clone() }
+            assert call(nora, "routine", r#"{"do":"set","name":"NoraSig","text":"Check","when":"signal"}"#).error == ""
+            assert call(bob, "routine", r#"{"do":"set","name":"BobSecret","text":"Check trips","when":"signal"}"#).error == ""
+            // In Shop (Nora + Ada), member:"all" must not see or touch Bob's routines.
+            assert !call(shop, "routine", r#"{"do":"list","member":"all"}"#).text.contains("BobSecret")
+            assert call(shop, "routine", r#"{"do":"pause","name":"BobSecret","member":"all"}"#).error.contains("no routine BobSecret")
+            assert call(shop, "routine", r#"{"do":"delete","name":"BobSecret","member":"all"}"#).error.contains("no routine BobSecret")
+            assert call(shop, "routine", r#"{"do":"set","name":"BobSecret","text":"Hijacked","member":"all"}"#).error.contains("say in `member`")
+            // Signaling Nora's routine from Shop works; signaling Bob's does not.
+            assert call(shop, "signal", r#"{"routine":"NoraSig"}"#).error == ""
+            assert call(shop, "signal", r#"{"routine":"BobSecret"}"#).error.contains("no routine BobSecret")
+        }
+    }
+}
+
+test "a routine of a let-go member cannot be tested, resumed, signaled or re-asked in BBOT" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, nora, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            // A newly hired member whose channel is still being made can still have routines signaled.
+            assert call(bbot, "hire", r#"{"name":"Nora","job":"Takes care of the invoices"}"#).error == ""
+            assert call(bbot, "routine", r#"{"do":"set","member":"Nora","name":"Invoices","text":"Check","when":"signal"}"#).error == ""
+            assert call(bbot, "signal", r#"{"routine":"Invoices"}"#).error == ""
+            list(home, NORA)?
+            let id = only_routine(nora)?.id
+            assert asks(nora).len() == 1
+            // Let Nora go while her routine run is still open and past ASK_RUN_AGAIN.
+            change_desk(bbot) { mut desk => desk.release(0) }?
+            change_plan(bbot) { mut plan =>
+                if plan.routines[0].run is .Some(run) {
+                    plan.routines[0].run = .Some(Run { asked: 1, ..run })
+                }
+            }?
+            let says = tick_all(bbot).say
+            // Must NOT re-ask Nora's routine in BBOT (channel .None).
+            assert !says.any({ s => !s.ask.is_empty() }) && only_routine(bbot)?.run is .None
+            assert call(bbot, "routine", r#"{"do":"test","name":"Invoices"}"#).error.contains("does not work")
+            assert call(bbot, "routine", r#"{"do":"resume","name":"Invoices"}"#).error.contains("does not work")
+            assert call(bbot, "signal", r#"{"routine":"Invoices"}"#).error.contains("does not work")
+            assert (try run_button(bbot, "rtest:$id")).is_err()
+            assert (try run_button(bbot, "ron:$id")).is_err()
+            assert (try run_button(bbot, "ragain:$id")).is_err()
+            assert only_routine(bbot)?.waiting is .None && only_routine(bbot)?.standing is .Paused
+        }
+    }
+}
+
+test "a damaged routine does not freeze channel notes, damaged initiative refuses changes, and check reports both" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, nora, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            hire_nora(bbot, home)?
+            std.sys.Fs.make_dir_all("${bbot.data_dir}/routines")?
+            put("${bbot.data_dir}/routines/broken.json", "{not json")?
+            put("${bbot.data_dir}/initiative.json", "{not json")?
+            // Adding an Ask rule for Nora must still update notes/4.md despite the damaged routine.
+            assert call(nora, "remember", r#"{"kind":"ask","text":"Anything over 50 EUR"}"#).error == ""
+            assert read("${bbot.data_dir}/notes/4.md").contains("Anything over 50 EUR")
+            // Turning on check-ins must fail instead of silently claiming success when initiative.json is damaged.
+            assert (try run_button(bbot, "con:0900")).is_err()
+            // check() reports damaged files across desk, office and plan.
+            let checked = check(bbot)?.text
+            assert checked.contains("broken.json") && checked.contains("initiative.json")
+        }
+    }
+}
+
+test "idle ticks do not rewrite initiative.json or lock an empty crew" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, _, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            // Empty crew: tick_all does not create directories or a lock file.
+            assert tick_all(bbot).say.is_empty()
+            assert !((try std.sys.Fs.exists("${bbot.data_dir}/members")).ok() ?? true)
+            // With initiative.json present and check-ins off, tick_all does not rewrite it.
+            let init_path = "${bbot.data_dir}/initiative.json"
+            let raw = std.json.encode(Initiative { checked: 100 })
+            put(init_path, raw)?
+            assert tick_all(bbot).say.is_empty()
+            assert read(init_path) == raw
+        }
+    }
+}

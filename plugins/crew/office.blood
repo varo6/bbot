@@ -48,7 +48,7 @@ pub fn load_office(root: str, mut damaged: Vec<str>) -> Office needs { std.sys.F
     let out = Office {
         errands: load_all<Errand>("$root/work", { e => if e.is_sound() { e.id.clone() } else { "" } }, mut lost)
         teams: load_all<Team>("$root/teams", { t => t.id.clone() }, mut damaged)
-        skills: load_all<KeptSkill>("$root/skills", { k => k.skill.id() }, mut lost)
+        skills: load_all<KeptSkill>("$root/skills", { k => if k.skill.face().len() <= MAX_SKILL_FACE { k.skill.id() } else { "" } }, mut lost)
         openings: load_all<Opening>("$root/openings", { o => o.id.clone() }, mut lost)
     }
     out.errands.sort_by { a, b => a.made.cmp(b.made) }

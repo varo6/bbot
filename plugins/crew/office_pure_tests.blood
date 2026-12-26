@@ -65,6 +65,17 @@ test "the note of a team fits, names whose each order is, and shows no yes while
         }
         note.len() <= MAX_NOTE && !(hides_ask && is_open) && (!hidden || note.contains("did not fit"))
     }
+    // Six members with multi-byte names, jobs and rules stay within 1,200 bytes and keep Allow hidden when Ask did not fit.
+    let big_team: Vec<Member> = []
+    let all = Book {}
+    for i in 0..MAX_TEAM {
+        let m = Member { id: "$i", name: "Ñoño$i ${"é".repeat(16)}", job: "Facturas y pedidos ${"ü".repeat(35)}", channel: i + 2 }
+        let _ = m.book.add("$i", .Ask, "Siempre preguntar antes de pagar $i ${"ñ".repeat(45)}", 1)?
+        let _ = m.book.add("$i", .Allow, "Enviar borrador $i", 1)?
+        big_team.push(m)
+    }
+    let big_note = make_team_note(big_team, all)
+    assert big_note.len() <= MAX_NOTE && big_note.contains("did not fit") && !big_note.contains("Needs no yes") && !big_note.contains("Enviar borrador")
 }
 
 test "what a turn is told stays under what bbot takes at once" {

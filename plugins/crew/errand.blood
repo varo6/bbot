@@ -132,8 +132,11 @@ pub struct Slots {
 pub fn Slots.of(errands: [Errand], now: i64, taken: [u64]) -> Slots {
     let out = Slots { taken: taken.to_vec() }
     for e in errands {
-        for j in e.jobs { if j.is_running { out.channels.push(j.channel) } }
-        for t in e.starts { if t > now.saturating_sub(HOUR) { out.hour += 1 } }
+        for j in e.jobs {
+            if j.is_running { out.channels.push(j.channel) }
+            else if j.step is .Waiting && !j.cards.is_empty() && !out.taken.contains(j.channel) { out.taken.push(j.channel) }
+        }
+        for t in e.starts { if t > now.saturating_sub(HOUR) && t <= now { out.hour += 1 } }
     }
     out
 }
@@ -148,7 +151,7 @@ pub fn Errand.begin(mut e: Errand, at: u64, now: i64, mut slots: Slots) {
     let turn = e.jobs[at].turn + 1
     for i in at + 1..e.jobs.len() { if e.jobs[i].from == at && e.jobs[i].step is .Over && e.jobs[i].told == 0 { e.jobs[i].told = turn } }
     e.jobs[at] = Job { step: .Asked, turn, is_running: true, since: now, asked: now, ..e.jobs[at].clone() }
-    e.starts.retain { t => t > now.saturating_sub(HOUR) }
+    e.starts.retain { t => t > now.saturating_sub(HOUR) && t <= now }
     e.starts.push(now)
     e.held = false
     slots.channels.push(e.jobs[at].channel)
@@ -246,7 +249,7 @@ pub enum Next {
 pub fn advance(mut errands: Vec<Errand>, now: i64, limits: Limits, most: u64, taken: [u64], is_over: |str| -> bool, is_here: |Job| -> bool) -> Vec<Next> {
     let out: Vec<Next> = []
     // Until then they count for the limit of the hour.
-    errands.retain { e => !e.closed || e.starts.any({ t => t > now.saturating_sub(HOUR) }) }
+    errands.retain { e => !e.closed || e.starts.any({ t => t > now.saturating_sub(HOUR) && t <= now }) }
     for e in mut errands {
         // From the last one, so that the others hear of it in the same round.
         for back in 0..e.jobs.len() {
@@ -266,7 +269,7 @@ pub fn advance(mut errands: Vec<Errand>, now: i64, limits: Limits, most: u64, ta
             } else if j.step is .Ready && slots.is_hour_full(limits) && !errands[n].held {
                 errands[n].held = true
                 out.push(.Held { errand: n })
-            } else if j.step is .Asked && !is_first && errands[n].ask_again(i, now) {
+            } else if j.step is .Asked && !is_first && out.len() < most && errands[n].ask_again(i, now) {
                 out.push(.Turn { errand: n, job: i, again: true })
             }
         }

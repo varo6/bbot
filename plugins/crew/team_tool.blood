@@ -23,7 +23,7 @@ pub fn change_team(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host
             if goal.is_empty() || come.len() < 2 { fail wrong("nothing was changed: there is no team $name. For a new one, say its goal and at least two of the crew") }
             if desk.office.teams.len() >= MAX_TEAMS { fail wrong("nothing was changed: there are $MAX_TEAMS teams already") }
             if there is .Some(place) {
-                if !place.kind.is_empty() || desk.index_at(place.id) is .Some(_) { fail wrong("nothing was changed: the channel ${place.name} is of somebody else. Choose another name") }
+                if !place.kind.is_empty() || desk.index_at(place.id) is .Some(_) || desk.office.team_at(place.id) is .Some(_) { fail wrong("nothing was changed: the channel ${place.name} is of somebody else. Choose another name") }
                 team.channel = place.id
             }
             let highest: u64 = 0
@@ -40,6 +40,7 @@ pub fn change_team(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host
         }
         if !goal.is_empty() { team.goal = goal.clone() }
         let there_now = desk.people(team)
+        if old is .None && there_now.len() < 2 { fail wrong("nothing was changed: a new team needs at least two different members of the crew") }
         if there_now.len() > MAX_TEAM { fail wrong("nothing was changed: a team has $MAX_TEAM members at most") }
         team.members = there_now.map { m => m.id.clone() }
         people = names_of(there_now)
@@ -73,6 +74,8 @@ pub fn Desk.look_at_teams(mut d: Desk) -> Vec<sdk.Say> needs { std.sys.Fs } {
     let says: Vec<sdk.Say> = []
     let places = d.places.clone()
     let now = d.now
+    let active: Vec<(str, u64)> = []
+    for t in d.office.teams { if t.channel != 0 { active.push((t.id.clone(), t.channel)) } }
     for news in settle_teams(mut d.office.teams, places, now, { turn => !((try std.sys.Fs.exists(turn)).ok() ?? true) }) {
         match news {
             .Ready { id } => {
@@ -86,5 +89,10 @@ pub fn Desk.look_at_teams(mut d: Desk) -> Vec<sdk.Say> needs { std.sys.Fs } {
     let here = d.members.filter({ m => m.is_here() }).map { m => m.id.clone() }
     for t in mut d.office.teams { t.members.retain { id => here.contains(id) } }
     d.office.teams.retain { t => !t.members.is_empty() }
+    for (tid, old_ch) in active {
+        if !d.office.teams.any({ t => t.id == tid }) {
+            for c in mut d.cards { if c.offer.channel == old_ch { c.cancel(now) } }
+        }
+    }
     says
 }

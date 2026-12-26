@@ -36,10 +36,12 @@ priv fn Reach.push(mut room: Reach, move say: sdk.Say) -> bool { push_say(mut ro
 /// The most that a run is told: the task, the news with its marks, and the rest.
 priv const MOST_OF_RUN: u64 = 16_000
 
-priv fn Desk.channel_of(d: Desk, member: str) -> u64 {
+pub fn Desk.channel_of(d: Desk, member: str) -> u64 {
     for m in d.members { if m.id == member && m.is_here() { return m.channel } }
     0
 }
+
+pub fn Desk.is_here(d: Desk, member: str) -> bool { d.members.any({ m => m.id == member && m.is_here() }) }
 
 /// The name of who has a routine.
 pub fn Desk.who(d: Desk, member: str) -> str {
@@ -106,15 +108,35 @@ priv fn Plan.mind_runs(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room:
     for r in mut p.routines {
         let channel = to_channel(desk.channel_of(r.owner))
         for i in 0..r.triggers.len() {
-            if !room.has(MAX_CARD_TEXT) || !r.triggers[i].tell_fault() { continue }
-            let _ = room.push(sdk.Say { channel, text: "⚠️ ${r.bold()} cannot look at this any more: ${plain(clip(r.triggers[i].start.write(), 300))}\n\n${plain(r.triggers[i].fault)}\n\nI go on trying, and say so once.", buttons: [[sdk.Button { text: "🔁 See it", data: "rt:${r.id}" }]] })
+            if r.triggers[i].faults < QUIET_FAULTS || r.triggers[i].is_fault_told { continue }
+            let notice = sdk.Say { channel, text: "⚠️ ${r.bold()} cannot look at this any more: ${plain(clip(r.triggers[i].start.write(), 300))}\n\n${plain(clip(r.triggers[i].fault, 200))}\n\nI go on trying, and say so once.", buttons: [[sdk.Button { text: "🔁 See it", data: "rt:${r.id}" }]] }
+            if room.push(notice) { let _ = r.triggers[i].tell_fault() }
         }
         let run = r.run.clone() ?? continue
-        if !room.has(MOST_OF_RUN) { continue }
-        match r.recheck(is_turn_open(root, run.ref), p.now) {
-            .Fine => {}
-            .Ask => { let _ = room.push(sdk.Say { channel, ask: r.prompt(run, zone), ref: run.ref.clone(), quiet: true }) }
-            .Lost => if r.last is .Some(ended) && r.report(ended, "", "") is .Some(say) { let _ = room.push(sdk.Say { channel, ..say.clone() }) }
+        let probe = r.clone()
+        match probe.recheck(is_turn_open(root, run.ref), p.now) {
+            .Fine => r = probe
+            .Ask => {
+                if channel is .None {
+                    close_turn(root, run.ref)
+                    let _ = probe.hear(run.ref, "", "restarted", p.now)
+                    if probe.last is .Some(ended) && probe.report(ended, "", "") is .Some(say) {
+                        if room.push(say) { r = probe }
+                    } else {
+                        r = probe
+                    }
+                } else {
+                    let next_run = probe.run.clone() ?? run
+                    if room.push(sdk.Say { channel, ask: probe.prompt(next_run, zone), ref: run.ref.clone(), quiet: true }) { r = probe }
+                }
+            }
+            .Lost => {
+                if probe.last is .Some(ended) && probe.report(ended, "", "") is .Some(say) {
+                    if room.push(sdk.Say { channel, ..say.clone() }) { r = probe }
+                } else {
+                    r = probe
+                }
+            }
         }
     }
 }
@@ -126,29 +148,33 @@ priv fn Plan.begin_runs(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room
     let begun: u64 = 0
     for r in p.routines {
         if r.run is .Some(_) { active += 1 }
-        begun += r.began_since(hour_ago)
+        begun += r.began_since(hour_ago, p.now)
     }
     let started: u64 = 0
     let is_full = false
     // Handed-over work goes on there: see `Desk.at_routines`.
-    let at_work = Slots.of(desk.office.errands, p.now, []).channels
+    let slots = Slots.of(desk.office.errands, p.now, [])
     for r in mut p.routines {
-        if r.waiting is .None || r.run is .Some(_) || started >= MAX_BEGIN || active >= MAX_ACTIVE || !room.has(MOST_OF_RUN) { continue }
+        if r.waiting is .None || r.run is .Some(_) || started >= MAX_BEGIN || active >= MAX_ACTIVE { continue }
         let channel = desk.channel_of(r.owner)
-        if channel == 0 || at_work.contains(channel) { continue }
-        if begun >= RUNS_IN_HOUR || r.began_since(hour_ago) >= RUNS_OF_ONE_IN_HOUR {
+        if channel == 0 || slots.channels.contains(channel) || slots.taken.contains(channel) { continue }
+        if begun >= RUNS_IN_HOUR || r.began_since(hour_ago, p.now) >= RUNS_OF_ONE_IN_HOUR {
             is_full = true
             continue
         }
-        if !r.begin(p.now) { continue }
-        let run = r.run.clone() ?? continue
+        let probe = r.clone()
+        if !probe.begin(p.now) { continue }
+        let run = probe.run.clone() ?? continue
+        let say = sdk.Say { channel: .Some(channel), ask: probe.prompt(run, zone), ref: run.ref.clone(), quiet: true }
+        if !room.has(say.ask.len()) { continue }
         open_turn(root, run.ref)?
+        r = probe
         started += 1
         active += 1
         begun += 1
-        let _ = room.push(sdk.Say { channel: .Some(channel), ask: r.prompt(run, zone), ref: run.ref.clone(), quiet: true })
+        let _ = room.push(say)
     }
-    if is_full && (p.initiative.full > p.now || p.now - p.initiative.full > DAY) && room.has(MAX_CARD_TEXT) {
+    if is_full && (p.initiative.full > p.now || p.now.saturating_sub(p.initiative.full) > DAY) && room.has(MAX_CARD_TEXT) {
         p.initiative.full = p.now
         let _ = room.push(sdk.Say { text: "🐢 The routines want to run more often than I let them: $RUNS_IN_HOUR times an hour in all, and $RUNS_OF_ONE_IN_HOUR for each. What is more waits. `/crew` shows them, in case one starts too easily." })
     }
@@ -187,7 +213,7 @@ priv fn Plan.mind_checks(mut p: Plan, root: str, desk: Desk, zone: Zone, mut roo
 pub fn tick_routines(ctx: sdk.Context, before: [sdk.Say]) -> Vec<sdk.Say> needs { Host } fails { Wrong } {
     let root = ctx.data_dir
     if list_ids("$root/routines").is_empty() && !((try std.sys.Fs.exists("$root/initiative.json")).ok() ?? false) { return before.to_vec() }
-    let desk = read_desk(ctx)?
+    let desk = read_desk(ctx, false)?
     let zone = find_zone(ctx)?
     let room = Reach { says: before.to_vec() }
     for s in before { room.bytes += s.text.len() + s.ask.len() }

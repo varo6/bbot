@@ -299,6 +299,125 @@ test "what does not fit in one reply is said in the next" {
     }
 }
 
+test "member news and unknown card epitaphs wait for the next tick when the reply is full" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let nora = with_nora(s)?
+            let running = Card {
+                offer: Offer { deed: .Run { command: Command { text: "echo hi", folder: s.home.clone(), what: "Say hi", reaches: "disk", can_undo: true, kind: "other" } }, owner: "m0", who: "M0", channel: 4, made: 10 }
+                state: .Running
+                since: 10
+                ran: true
+            }
+            change_desk(s.ctx) { mut desk =>
+                desk.members.clear()
+                for i in 0..18 { desk.members.push(Member { id: "m$i", name: "M$i", job: "Work", channel: 10 + i }) }
+                desk.cards.push(running.clone())
+                desk.places.at = 0
+            }?
+            // All 18 channels vanished while the running card died.
+            list(s.home, "")?
+            let first = tick(nora)?.say
+            assert first.len() == 16 && first.all({ x => x.text.contains("is gone") })
+            let second = tick(nora)?.say
+            assert second.count({ x => x.text.contains("is gone") }) == 2
+            assert second.any({ x => x.text.starts_with("❓ I do not know") })
+            assert second.any({ x => x.ask.contains("Nobody knows whether it was done") })
+            assert tick(nora)?.say.is_empty()
+        }
+    }
+}
+
+test "advance does not mark retried turns as asked when there is no room" {
+    let e = Errand { id: "00000001", by_owner: true, made: 1, jobs: [
+        Job { from: 0, member: "a", name: "Nora", channel: 4, step: .Waiting },
+        Job { from: 0, member: "b", name: "Ada", channel: 5, depth: 1, step: .Asked, turn: 1, is_running: true, since: 1, asked: 1 },
+    ] }
+    let list: Vec<Errand> = [e]
+    let moves = advance(mut list, 1 + ASK_AGAIN + 10, LIMITS, 0, [], { _ => true }, { _ => true })
+    assert moves.is_empty() && list[0].jobs[1].asked == 1
+    // A clock that stepped back does not lock out the hourly handover budget with future starts.
+    let future = Errand { id: "00000002", by_owner: true, made: 50_000, closed: true, starts: Vec.filled(LIMITS.hourly, 50_000), jobs: [Job { from: 0, member: "a", name: "Nora", channel: 4, step: .Over }] }
+    assert !Slots.of([future], 10_000, []).is_hour_full(LIMITS)
+}
+
+test "in a team channel, allow offers for different members do not merge into one card" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let _ = with_two(s)?
+            change_desk(s.ctx) { mut desk =>
+                desk.office.teams.push(Team { id: "t1", name: "Shop", goal: "Sell", channel: 9, members: [desk.members[0].id.clone(), desk.members[1].id.clone()] })
+            }?
+            let shop = at(s, 9, "Shop")
+            let c1 = call(shop, "remember", r#"{"kind":"allow","member":"Nora","text":"Send posts"}"#).say[0]
+            let c2 = call(shop, "remember", r#"{"kind":"allow","member":"Ada","text":"Send posts"}"#).say[0]
+            assert c1.text.contains("**Nora**") && c2.text.contains("**Ada**") && button(c1, "yes:") != button(c2, "yes:")
+        }
+    }
+}
+
+test "a channel whose job waits on a card does not start another errand or routine until the card is over" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let (nora, ada) = with_two(s)?
+            // Nora hands work to Ada; Ada proposes a command and finishes her turn so her job waits on the card.
+            let first = act(s, "c1", nora, "hand_over", r#"{"to":"Ada","task":"Send file"}"#)?
+            let card = act(s, "q2", ada, "propose", SEND)?.say[0]
+            let cid = button(card, "yes:")[4..].clone()
+            assert answered(s.ctx, first.say[0].ref, "Asked the owner")?.is_empty()
+            // Another errand for Ada and a routine of Ada must wait while Ada's job waits on the card.
+            let second = act(s, "c3", s.ctx, "hand_over", r#"{"to":"Ada","task":"Other task"}"#)?
+            assert second.say.is_empty() && second.text.contains("is still at other work")
+            assert act(s, "c4", ada, "routine", r#"{"do":"set","name":"Posts","text":"Check","when":"signal"}"#)?.error == ""
+            assert act(s, "c5", ada, "routine", r#"{"do":"test","name":"Posts"}"#)?.error == ""
+            assert tick_all(s.ctx).say.is_empty()
+            // Once the card is denied and reported, Ada's job settles and the waiting work proceeds.
+            assert press(s.ctx, "no:$cid").text.starts_with("🚫 You said no.")
+            let _ = answered(s.ctx, cid, "Left it.")?
+            assert !tick_all(s.ctx).say.is_empty()
+        }
+    }
+}
+
+test "letting go of all members clears empty teams, deleting a team channel cancels its cards, and duplicate team members are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let _ = with_two(s)?
+            assert call(s.ctx, "team", r#"{"name":"Solo","goal":"One","members":"Nora, Nora"}"#).error.contains("at least two")
+            assert call(s.ctx, "team", r#"{"name":"Shop","goal":"Sell","members":"Nora, Ada"}"#).error == ""
+            list(s.home, "$TWO$SHOP")?
+            assert tick(s.ctx)?.say.len() == 1
+            let shop = at(s, 6, "Shop")
+            // A waiting card in Shop is cancelled when Shop's channel is deleted.
+            assert call(shop, "propose", SEND.replace("\"folder\"", "\"member\":\"Nora\",\"folder\"")).say.len() == 1
+            list(s.home, TWO)?
+            change_desk(s.ctx) { mut desk => desk.places.at = 0 }?
+            assert tick(s.ctx)?.say.any({ x => x.text.contains("Shop") && x.text.contains("gone") })
+            assert read_desk(s.ctx)?.cards.is_empty()
+            // Re-create Shop, then let both members go: empty team and its note are removed at once.
+            assert call(s.ctx, "team", r#"{"name":"Shop","goal":"Sell","members":"Nora, Ada"}"#).error == ""
+            list(s.home, "$TWO$SHOP")?
+            assert tick(s.ctx)?.say.len() == 1
+            assert call(s.ctx, "let_go", r#"{"name":"Nora"}"#).error == ""
+            assert call(s.ctx, "let_go", r#"{"name":"Ada"}"#).error == ""
+            assert read_desk(s.ctx)?.office.teams.is_empty()
+            assert !((try std.sys.Fs.exists("${s.ctx.data_dir}/notes/6.md")).ok() ?? true)
+        }
+    }
+}
+
 test "a routine and handed-over work take turns in a channel" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("crew-")?

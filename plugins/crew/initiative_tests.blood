@@ -8,10 +8,15 @@ test "check-ins are off, or once or twice a day, and one that is late does not c
     let madrid = test_zone("Europe/Madrid")?
     let nine: i64 = 1_798_272_000
     let i = Initiative { checked: NOON }
+    let off_before = i.clone()
     std.test.assert_eq("off by itself", i.begin_check(madrid, nine), false)
+    std.test.assert_eq("idle off does not dirty", i, off_before)
     i.checks = [540]
     i.checked = NOON
-    std.test.assert_eq("its time", [i.begin_check(madrid, nine - 1), i.begin_check(madrid, nine + 9), i.begin_check(madrid, nine + 20)], [false, true, false])
+    let idle_before = i.clone()
+    std.test.assert_eq("idle wait does not dirty", i.begin_check(madrid, nine - 1), false)
+    std.test.assert_eq("unchanged before due", i, idle_before)
+    std.test.assert_eq("its time", [i.begin_check(madrid, nine + 9), i.begin_check(madrid, nine + 20)], [true, false])
     std.test.assert_eq("nothing", i.hear_check("c-1", "Nothing new.\nNOTHING_TO_TELL", nine + 60), .None)
     std.test.assert_eq("the machine was off until 14:00", i.begin_check(madrid, nine + DAY + 5 * HOUR), false)
     i.silence = .Asked

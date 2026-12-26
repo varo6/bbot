@@ -61,19 +61,27 @@ pub fn read_checks(text: str) -> Vec<i64> fails { Wrong } {
     out
 }
 
-pub fn Initiative.is_sound(i: Initiative) -> bool { i.checks.len() <= MAX_CHECKS && !i.checks.any({ m => m < 0 || m >= 1_440 }) && i.ideas.len() <= MAX_IDEAS }
+pub fn Initiative.is_sound(i: Initiative) -> bool {
+    let check_ok = i.check.is_empty() || (i.check.starts_with("c-") && !i.check.contains("/") && !i.check.contains(".."))
+    check_ok && i.checks.len() <= MAX_CHECKS && !i.checks.any({ m => m < 0 || m >= 1_440 }) && i.ideas.len() <= MAX_IDEAS && !i.ideas.any({ x => !is_safe_id(x.id) })
+}
 
 pub fn Initiative.say_checks(i: Initiative) -> str { std.text.join(i.checks.map({ m => show_clock(m) }), " and ") }
 
 /// Begins a check-in if its time has come.
 pub fn Initiative.begin_check(mut i: Initiative, zone: Zone, now: i64) -> bool {
+    if i.checks.is_empty() { return false }
     let is_due = false
-    if i.checked > now + HOUR { i.checked = now }
+    let passed = false
+    if i.checked == 0 || i.checked > now + HOUR { i.checked = now }
     for minute in i.checks {
         let timing = Timing.Days { mask: EVERY_DAY, minute }
-        if timing.due(zone, i.checked, now) is .Some(at) && now - at < CHECK_LATE { is_due = true }
+        if timing.due(zone, i.checked, now) is .Some(at) {
+            passed = true
+            if now - at < CHECK_LATE { is_due = true }
+        }
     }
-    i.checked = std.num.max<i64>(i.checked, now)
+    if passed { i.checked = std.num.max<i64>(i.checked, now) }
     if !is_due || !i.check.is_empty() || !(i.silence is .None) { return false }
     i.count = std.u64.saturating_add(i.count, 1)
     i.check = "c-${i.count}"

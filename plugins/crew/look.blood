@@ -93,10 +93,12 @@ pub fn look_for(ctx: sdk.Context, id: str) needs { Host } fails { Wrong } {
         let .New { source } = old.start.clone() else { continue }
         let sight = try see_source(ctx, source)
         let before = read_seen(ctx.data_dir, id, old.start)
+        let still_on = false
         change_plan(ctx) { mut plan =>
             for r in mut plan.routines {
                 // The owner may have changed or paused it meanwhile.
                 if r.id != id || !(r.standing is .On) { continue }
+                still_on = true
                 let cause: Option<Cause> = .None
                 for t in mut r.triggers {
                     if t.start != old.start || t.last != old.last { continue }
@@ -105,6 +107,6 @@ pub fn look_for(ctx: sdk.Context, id: str) needs { Host } fails { Wrong } {
                 if cause is .Some(news) { r.want(news) }
             }
         }?
-        if sight is .Ok(found) { write_seen(ctx.data_dir, id, old.start, found) }
+        if still_on && sight is .Ok(found) { write_seen(ctx.data_dir, id, old.start, found) }
     }
 }
