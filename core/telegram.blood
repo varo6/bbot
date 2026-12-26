@@ -288,6 +288,7 @@ priv const PLAIN_ENTITIES: [str; 9] = [
 
 priv fn decode_formatted(msg: view std.json.Value) -> bool {
     let .Some(entities) = msg.get_view("entities") else { return false }
+    if !entities.is_array() { return false }
     for i in 0u64..entities.len() {
         let .Some(entity) = entities.at_view(i) else { continue }
         let kind = json_field_str(entity, "type")

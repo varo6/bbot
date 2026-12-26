@@ -220,6 +220,8 @@ priv fn is_formatted(kinds: [str]) -> bool {
 test "a message says whether Telegram took signs out of it" {
     assert !is_formatted([]) && !is_formatted(["url", "bot_command", "email", "phone_number"])
     assert is_formatted(["bold"]) && is_formatted(["url", "code"]) && is_formatted(["one that is new"])
+    let non_array = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":2,"chat":{"id":42},"from":{"id":42},"text":"a","entities":"bold"}}]}"#
+    assert (decode_updates(std.bytes.of_str(non_array).view_of()) ?? []).all({ u => !u.formatted })
 }
 
 test "a message that wants an answer opens the keyboard" {

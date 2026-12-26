@@ -1281,3 +1281,30 @@ test "an expired armed request does not ask again on a flawed message or leave g
         r.close()
     }
 }
+
+test "broken waiting requests are skipped at once, /secret notices a removed plugin, and bogus secret buttons are ignored" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        let folder = turn_path(r.d, 0, 1)
+        put(std.path.join(folder, "secret-gone.password"), "x")
+        assert r.ask_secret(0, 1, ["password", "--why", "real"]) == ""
+        // One run_due skips the missing plugin and immediately opens the valid request behind it.
+        r.end(0, 1)
+        assert r.d.state.secrets.open is .Some(o) && o.ask.plugin == "post" && r.sent().contains("[secret:write:2]")
+
+        // Unknown callback action does not cancel the open request.
+        r.d.outbox.clear()
+        r.press(2, "secret:bogus:2")
+        assert r.d.state.secrets.open is .Some(o) && o.id == 2 && !r.sent().contains("Nothing was saved")
+
+        // If the plugin disappears later, /secret from a group reports no open request instead of pointing to private chat.
+        assert (try r.d.store.remove("post")).is_ok()
+        r.d.outbox.clear()
+        on_event(mut r.d, r.q, in_group(3, "/secret"))
+        assert r.d.state.secrets.open is .None
+        assert r.sent().contains("to -100: ${core.NO_SECRET_OPEN}") && !r.sent().contains("The request is in your private chat")
+        r.close()
+    }
+}

@@ -539,6 +539,8 @@ priv fn sleep_for(d: Daemon) -> u64 needs { std.sys.Clock } {
     if d.state.secrets.open.is_some() {
         let left = std.num.clamp<i64>(std.i64.saturating_sub(d.state.secrets.until, wall_seconds()), 0, 3_600)
         wait = std.num.min<u64>(wait, left.to_u64() * SECOND_NS)
+    } else if !d.state.secrets.waiting.is_empty() {
+        return 0
     }
     wait
 }
@@ -556,7 +558,7 @@ priv fn run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std
         sweep_inbox(std.path.join(d.home, "inbox"), wall_seconds())
         let _ = q.tasks.send(.Check { asked: .None })
     }
-    if !d.restart { let _ = d.step_secrets(.Tick) }
+    if !d.restart { let _ = d.advance_secrets() }
     let at = d.owner_place()
     let chat = d.chat_at(at)
     for i in 0..d.schedule.len() {
@@ -944,12 +946,25 @@ priv fn Daemon.show_secret(mut d: Daemon, request: core.SecretRequest) needs { s
     }
 }
 
+/// Expires any timed-out request and opens the next valid waiting one, skipping requests whose
+/// plugin changed or disappeared in the meantime. Returns whether a request was newly shown.
+priv fn Daemon.advance_secrets(mut d: Daemon) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let shown = d.step_secrets(.Tick).any({ e => e is .Show { .. } })
+    while d.state.secrets.open.is_none() && !d.state.secrets.waiting.is_empty() {
+        if d.step_secrets(.Tick).any({ e => e is .Show { .. } }) { shown = true }
+    }
+    shown && d.state.secrets.open.is_some()
+}
+
 /// `/secret`: the answer comes from bbot, so it tells a real request from a message that only looks like one.
 priv fn Daemon.show_open_secret(mut d: Daemon, at: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     // If its time is up, the owner hears that and gets the next one.
-    let is_shown = d.step_secrets(.Tick).any({ e => e is .Show { .. } })
-    let .Some(open) = d.state.secrets.open.clone() else { return d.say(at, core.NO_SECRET_OPEN) }
-    if !is_shown { d.show_secret(open) }
+    let is_shown = d.advance_secrets()
+    if !is_shown && d.state.secrets.open is .Some(open) {
+        d.show_secret(open.clone())
+        if d.state.secrets.open.is_none() { let _ = d.advance_secrets() }
+    }
+    if d.state.secrets.open.is_none() { return d.say(at, core.NO_SECRET_OPEN) }
     if at.chat != d.config.owner { d.say(at, "🔐 The request is in your private chat with me.") }
 }
 
@@ -1160,7 +1175,11 @@ priv fn Daemon.on_button(mut d: Daemon, q: Queues, update: core.Update)
         "secret" => {
             // No request has the number zero.
             let id = (try std.num.parse_u64(parts.get_cloned(2) ?? "")).ok() ?? 0
-            let input: core.SecretInput = if parts.get_cloned(1) == .Some("write") { .Arm { id } } else { .Cancel { id } }
+            let input: core.SecretInput = match parts.get_cloned(1) {
+                .Some("write") => .Arm { id }
+                .Some("cancel") => .Cancel { id }
+                _ => return
+            }
             for effect in d.step_secrets(input) {
                 if effect is .Stale { d.say(at, "That request is over. /secret shows whether there is another one.") }
             }
