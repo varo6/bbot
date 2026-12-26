@@ -203,16 +203,12 @@ export default function HomePage() {
             Plugins
           </h2>
           <p className="mt-3 max-w-[38rem] text-pretty leading-relaxed text-fd-muted-foreground">
-            These are ready: send /plugins and press the ones you want. For anything else, ask the agent or{' '}
-            <Link href="/docs/write-a-plugin" className={`text-fd-foreground ${link}`}>
-              write your own
-            </Link>
-            .
+            These are ready: send /plugins and press the ones you want.
           </p>
         </div>
         <ul className="grid grid-cols-2 md:grid-cols-3">
           {PLUGINS.map(({ name, text, color, dark }) => (
-            <li key={name} className="max-md:last:odd:col-span-2" style={{ background: color, color: dark ? '#fff5ec' : '#1c0a10' }}>
+            <li key={name} style={{ background: color, color: dark ? '#fff5ec' : '#1c0a10' }}>
               <Link href={`/docs/plugins/${name}`} className="group block h-full px-4 pb-5 pt-2 focus-visible:outline-3 focus-visible:-outline-offset-6 focus-visible:outline-current md:px-6 md:pb-7">
                 <Art name={name} className="mx-auto max-w-64" />
                 <span className="block text-2xl font-bold tracking-tight underline-offset-4 group-hover:underline md:text-3xl">{name}</span>
@@ -220,6 +216,14 @@ export default function HomePage() {
               </Link>
             </li>
           ))}
+          {/* As wide as the ten above leave free, in two columns and in three. */}
+          <li className="col-span-2" style={{ background: '#f9e29a', color: '#1c0a10' }}>
+            <Link href="/docs/write-a-plugin" className="group block h-full px-4 pb-5 pt-2 focus-visible:outline-3 focus-visible:-outline-offset-6 focus-visible:outline-current md:px-6 md:pb-7">
+              <img src="/channels/ideas.webp" alt="" width={560} height={560} loading="lazy" className="mx-auto w-full max-w-64" />
+              <span className="block text-2xl font-bold tracking-tight underline-offset-4 group-hover:underline md:text-3xl">yours</span>
+              <span className="mt-1 block text-pretty leading-snug">Say what you need, and bbot writes it</span>
+            </Link>
+          </li>
         </ul>
       </section>
 
