@@ -185,7 +185,7 @@ priv fn attachment_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { Host 
     let (account, uid) = message_argument(load_accounts(ctx)?, input)?
     let .Some(index) = number_argument(input, "index")? else { fail wrong("index is missing. Call read to see the attachments and their numbers") }
     let mark = random_text(8)?
-    let dir = data_path(ctx, "attachments")?
+    let dir = data_path(ctx, ATTACHMENTS)?
     let config = account.open()?
     std.sys.Fs.make_dir_all(dir) catch { e => fail wrong("could not create $dir: ${e.kind}") }
     let saved = Post.save(config, Limit.start(), folder_argument(input), uid, index, dir) catch { e => fail fault_in(account, e) }

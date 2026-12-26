@@ -2,6 +2,11 @@
 namespace mail
 
 priv const PROGRESS_FILE: str = "progress.json"
+/// Where the tool `attachment` saves, in the data folder.
+pub const ATTACHMENTS: str = "attachments"
+/// As long as bbot keeps a file that the owner sent. An agent uses an attachment in the turn that
+/// asked for it.
+priv const KEEP_ATTACHMENT_NS: i64 = 30 * 86_400 * 1_000_000_000
 
 /// What a tick says, and what to save once it was said.
 pub struct News {
@@ -13,10 +18,30 @@ pub struct News {
 /// `notice.blood`, and the model in its tests. What all accounts have to say goes out in one answer
 /// and is saved in one write, so for that order they count as one.
 pub fn tick(ctx: sdk.Context) needs { Host, std.sys.Stdio } fails { std.sys.IoError, sdk.Error } {
+    // First: after the answer, a disk that hangs would cost the notice of this tick.
+    if (try ctx.data_path(ATTACHMENTS)).ok() is .Some(dir) { forget_old_attachments(dir, std.sys.Clock.wall()) }
     let known = read_progress(ctx)
     let news = try { look_for_news(ctx, known)? } catch { e => News { reply: sdk.Reply.err(e.message), known: known.clone() } }
     say(news.reply)?
     if news.known != known { save_progress(ctx, news.known)? }
+}
+
+/// Whether a file that was last written at `written` has had its time. A clock that went back makes
+/// a file younger, never older.
+pub fn is_old_attachment(now: std.time.Timestamp, written: std.time.Timestamp) -> bool {
+    now.ns.saturating_sub(written.ns) > KEEP_ATTACHMENT_NS
+}
+
+/// Deletes the attachments that were saved long ago, which nothing else does. A file that cannot be
+/// looked at or deleted is left for the next tick: that is no news for the owner, and must not cost
+/// them the news of this one.
+pub fn forget_old_attachments(dir: str, now: std.time.Timestamp) needs { std.sys.Fs } {
+    for entry in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        let path = std.path.join(dir, entry.name)
+        let .Some(file) = (try std.sys.Fs.stat(path)).ok() else { continue }
+        // Nothing here makes folders or links, so whoever did knows what for.
+        if file.kind is .File && is_old_attachment(now, file.modified) { std.sys.Fs.remove(path) ?? () }
+    }
 }
 
 pub fn say(reply: sdk.Reply) needs { std.sys.Stdio } fails { std.sys.IoError } {

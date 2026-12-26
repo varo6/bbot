@@ -108,7 +108,7 @@ A message is called by its account and its number, such as `work:412`, because `
 
 - It needs a server with TLS 1.3. TLS is Blood's own and has not had an independent audit.
 - A call ends within 60 seconds. It has 40 seconds to work, so a big attachment on a slow line can fail.
-- Attachments can be up to 50 MB. They are saved in the `attachments` folder of the plugin's data folder, and stay there until you delete them, also after you remove the account.
+- Attachments can be up to 50 MB. They are saved in the `attachments` folder of the plugin's data folder and deleted 30 days later, so move the ones you want to keep.
 - `read` gives the first 60 KB of text. `list` and `search` give 50 messages of each account at most.
 - It sends plain text, without attachments, to 50 people at most. Addresses with characters outside ASCII are not supported.
 - Whether a copy appears in your sent folder depends on the provider. Gmail keeps one.
