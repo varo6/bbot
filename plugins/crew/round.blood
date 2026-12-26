@@ -41,8 +41,12 @@ pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
         if seen is .Some(places) {
             let active: Vec<(str, u64)> = []
             for m in desk.members { if m.is_here() { active.push((m.id.clone(), m.channel)) } }
+            let room = MAX_SAY.saturating_sub(says.len())
             desk.places = places.clone()
-            for news in settle(mut desk.members, places, now, { turn => !((try std.sys.Fs.exists(turn)).ok() ?? true) }) { let _ = push_say(mut says, mut say_bytes, say_news(news, desk.members)) }
+            let news = settle(mut desk.members, places, now, { turn => !((try std.sys.Fs.exists(turn)).ok() ?? true) }, room)
+            // More may be left to settle, so look again on the next tick.
+            if news.len() >= room { desk.places.at = 0 }
+            for n in news { let _ = push_say(mut says, mut say_bytes, say_news(n, desk.members)) }
             for (mid, old_ch) in active {
                 if !desk.members.any({ m => m.id == mid && m.is_here() }) {
                     for c in mut desk.cards { if c.offer.owner == mid || (old_ch != 0 && c.offer.channel == old_ch) { c.cancel(now) } }
@@ -51,13 +55,24 @@ pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
             // One thing for each at most. What does not fit now is looked for again in the next round.
             if says.len() + desk.office.teams.len() <= MAX_SAY { for s in desk.look_at_teams() { let _ = push_say(mut says, mut say_bytes, s.clone()) } }
         }
-        for s in desk.open_doors(std.num.min<u64>(MAX_DOORS, MAX_SAY - says.len())) { let _ = push_say(mut says, mut say_bytes, s.clone()) }
+        let dropped_doors: Vec<str> = []
+        for s in desk.open_doors(std.num.min<u64>(MAX_DOORS, MAX_SAY - says.len())) {
+            if !push_say(mut says, mut say_bytes, s.clone()) { dropped_doors.push(s.ref.clone()) }
+        }
+        if !dropped_doors.is_empty() {
+            for o in mut desk.office.openings { if dropped_doors.contains("$OPENING_REF${o.id}:${o.turn}") { o.asked = 0 } }
+        }
         let reports: u64 = 0
         for c in mut desk.cards {
             let id = c.offer.id()
             // Only of these does it matter, and it is a file for each.
             let is_alive = c.state is .Allowed | .Running && is_running(ctx, id)?
             let was_running = c.state is .Running
+            if was_running && !is_alive {
+                let probe = c.clone()
+                let _ = probe.look(now, false)
+                if says.len() >= MAX_SAY || say_bytes + probe.epitaph().len() > MAX_SAY_BYTES { continue }
+            }
             if c.look(now, is_alive) { starts.push(id.clone()) }
             // The agent may not get to it, and this the owner has to know.
             if was_running && c.state is .Unknown { let _ = push_say(mut says, mut say_bytes, sdk.Say { channel: turn_about(c).channel, text: c.epitaph() }) }

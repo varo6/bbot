@@ -227,7 +227,7 @@ priv fn Member.join(mut m: Member, h: Hiring, places: Places, taken: Vec<u64>, n
 }
 
 /// Brings the members in line with the channels there are. `is_over` says whether a turn has ended.
-pub fn settle(mut members: Vec<Member>, places: Places, now: i64, is_over: |str| -> bool) -> Vec<News> {
+pub fn settle(mut members: Vec<Member>, places: Places, now: i64, is_over: |str| -> bool, most: u64 = std.u64.MAX) -> Vec<News> {
     let news: Vec<News> = []
     // Without the general one this is no list to act on.
     if places.general() == 0 { return news }
@@ -237,7 +237,6 @@ pub fn settle(mut members: Vec<Member>, places: Places, now: i64, is_over: |str|
         let m = members[i].clone()
         if m.gone != 0 { continue }
         let news_of: Option<News> = if members[i].hiring is .Some(h) { m.join(h, places, taken, now, is_over(h.turn)) } else { .None }
-        if m.channel != 0 && !taken.contains(m.channel) { taken.push(m.channel) }
         if m.hiring is .None && m.gone == 0 {
             match places.find(m.channel) {
                 .Some(place) => {
@@ -250,6 +249,8 @@ pub fn settle(mut members: Vec<Member>, places: Places, now: i64, is_over: |str|
                 }
             }
         }
+        if news_of.is_some() && news.len() >= most { continue }
+        if m.channel != 0 && !taken.contains(m.channel) { taken.push(m.channel) }
         if news_of is .Some(News.Missed { .. }) { missed.push(m.id.clone()) }
         if news_of is .Some(what) { news.push(what.clone()) }
         members[i] = m

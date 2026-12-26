@@ -322,3 +322,25 @@ test "an owner who is silent is asked, and without an answer all is paused" {
         }
     }
 }
+
+test "a routine run that does not fit in the remaining tick bytes stays waiting for the next tick" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, nora, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            hire_nora(bbot, home)?
+            assert call(nora, "routine", "{\"do\":\"set\",\"name\":\"Big\",\"text\":\"${"t".repeat(3_900)}\",\"when\":\"signal\"}").error == ""
+            change_plan(nora) { mut plan =>
+                plan.routines[0].want(Cause { news: ["a${"\n".repeat(3_998)}b"] })
+            }?
+            let filler = [sdk.Say { text: "f".repeat(48_000) }]
+            let kept = tick_routines(nora, filler)?
+            // Prompt is > 16,000 bytes so it does not fit alongside 48,000 bytes; it must stay waiting.
+            assert kept.len() == 1 && only_routine(nora)?.run is .None && only_routine(nora)?.waiting.is_some()
+            let next = tick_routines(nora, [])?
+            assert next.len() == 1 && next[0].ask.contains("> a") && only_routine(nora)?.run.is_some()
+        }
+    }
+}

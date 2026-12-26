@@ -299,6 +299,48 @@ test "what does not fit in one reply is said in the next" {
     }
 }
 
+test "member news and unknown card epitaphs wait for the next tick when the reply is full" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let nora = with_nora(s)?
+            let running = Card {
+                offer: Offer { deed: .Run { command: Command { text: "echo hi", folder: s.home.clone(), what: "Say hi", reaches: "disk", can_undo: true, kind: "other" } }, owner: "m0", who: "M0", channel: 4, made: 10 }
+                state: .Running
+                since: 10
+                ran: true
+            }
+            change_desk(s.ctx) { mut desk =>
+                desk.members.clear()
+                for i in 0..18 { desk.members.push(Member { id: "m$i", name: "M$i", job: "Work", channel: 10 + i }) }
+                desk.cards.push(running.clone())
+                desk.places.at = 0
+            }?
+            // All 18 channels vanished while the running card died.
+            list(s.home, "")?
+            let first = tick(nora)?.say
+            assert first.len() == 16 && first.all({ x => x.text.contains("is gone") })
+            let second = tick(nora)?.say
+            assert second.count({ x => x.text.contains("is gone") }) == 2
+            assert second.any({ x => x.text.starts_with("❓ I do not know") })
+            assert second.any({ x => x.ask.contains("Nobody knows whether it was done") })
+            assert tick(nora)?.say.is_empty()
+        }
+    }
+}
+
+test "advance does not mark retried turns as asked when there is no room" {
+    let e = Errand { id: "00000001", by_owner: true, made: 1, jobs: [
+        Job { from: 0, member: "a", name: "Nora", channel: 4, step: .Waiting },
+        Job { from: 0, member: "b", name: "Ada", channel: 5, depth: 1, step: .Asked, turn: 1, is_running: true, since: 1, asked: 1 },
+    ] }
+    let list: Vec<Errand> = [e]
+    let moves = advance(mut list, 1 + ASK_AGAIN + 10, LIMITS, 0, [], { _ => true }, { _ => true })
+    assert moves.is_empty() && list[0].jobs[1].asked == 1
+}
+
 test "a routine and handed-over work take turns in a channel" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("crew-")?

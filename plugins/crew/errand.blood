@@ -266,7 +266,7 @@ pub fn advance(mut errands: Vec<Errand>, now: i64, limits: Limits, most: u64, ta
             } else if j.step is .Ready && slots.is_hour_full(limits) && !errands[n].held {
                 errands[n].held = true
                 out.push(.Held { errand: n })
-            } else if j.step is .Asked && !is_first && errands[n].ask_again(i, now) {
+            } else if j.step is .Asked && !is_first && out.len() < most && errands[n].ask_again(i, now) {
                 out.push(.Turn { errand: n, job: i, again: true })
             }
         }

@@ -106,15 +106,25 @@ priv fn Plan.mind_runs(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room:
     for r in mut p.routines {
         let channel = to_channel(desk.channel_of(r.owner))
         for i in 0..r.triggers.len() {
-            if !room.has(MAX_CARD_TEXT) || !r.triggers[i].tell_fault() { continue }
-            let _ = room.push(sdk.Say { channel, text: "⚠️ ${r.bold()} cannot look at this any more: ${plain(clip(r.triggers[i].start.write(), 300))}\n\n${plain(r.triggers[i].fault)}\n\nI go on trying, and say so once.", buttons: [[sdk.Button { text: "🔁 See it", data: "rt:${r.id}" }]] })
+            if r.triggers[i].faults < QUIET_FAULTS || r.triggers[i].is_fault_told { continue }
+            let notice = sdk.Say { channel, text: "⚠️ ${r.bold()} cannot look at this any more: ${plain(clip(r.triggers[i].start.write(), 300))}\n\n${plain(clip(r.triggers[i].fault, 200))}\n\nI go on trying, and say so once.", buttons: [[sdk.Button { text: "🔁 See it", data: "rt:${r.id}" }]] }
+            if room.push(notice) { let _ = r.triggers[i].tell_fault() }
         }
         let run = r.run.clone() ?? continue
-        if !room.has(MOST_OF_RUN) { continue }
-        match r.recheck(is_turn_open(root, run.ref), p.now) {
-            .Fine => {}
-            .Ask => { let _ = room.push(sdk.Say { channel, ask: r.prompt(run, zone), ref: run.ref.clone(), quiet: true }) }
-            .Lost => if r.last is .Some(ended) && r.report(ended, "", "") is .Some(say) { let _ = room.push(sdk.Say { channel, ..say.clone() }) }
+        let probe = r.clone()
+        match probe.recheck(is_turn_open(root, run.ref), p.now) {
+            .Fine => r = probe
+            .Ask => {
+                let next_run = probe.run.clone() ?? run
+                if room.push(sdk.Say { channel, ask: probe.prompt(next_run, zone), ref: run.ref.clone(), quiet: true }) { r = probe }
+            }
+            .Lost => {
+                if probe.last is .Some(ended) && probe.report(ended, "", "") is .Some(say) {
+                    if room.push(sdk.Say { channel, ..say.clone() }) { r = probe }
+                } else {
+                    r = probe
+                }
+            }
         }
     }
 }
@@ -133,20 +143,24 @@ priv fn Plan.begin_runs(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room
     // Handed-over work goes on there: see `Desk.at_routines`.
     let at_work = Slots.of(desk.office.errands, p.now, []).channels
     for r in mut p.routines {
-        if r.waiting is .None || r.run is .Some(_) || started >= MAX_BEGIN || active >= MAX_ACTIVE || !room.has(MOST_OF_RUN) { continue }
+        if r.waiting is .None || r.run is .Some(_) || started >= MAX_BEGIN || active >= MAX_ACTIVE { continue }
         let channel = desk.channel_of(r.owner)
         if channel == 0 || at_work.contains(channel) { continue }
         if begun >= RUNS_IN_HOUR || r.began_since(hour_ago) >= RUNS_OF_ONE_IN_HOUR {
             is_full = true
             continue
         }
-        if !r.begin(p.now) { continue }
-        let run = r.run.clone() ?? continue
+        let probe = r.clone()
+        if !probe.begin(p.now) { continue }
+        let run = probe.run.clone() ?? continue
+        let say = sdk.Say { channel: .Some(channel), ask: probe.prompt(run, zone), ref: run.ref.clone(), quiet: true }
+        if !room.has(say.ask.len()) { continue }
         open_turn(root, run.ref)?
+        r = probe
         started += 1
         active += 1
         begun += 1
-        let _ = room.push(sdk.Say { channel: .Some(channel), ask: r.prompt(run, zone), ref: run.ref.clone(), quiet: true })
+        let _ = room.push(say)
     }
     if is_full && (p.initiative.full > p.now || p.now - p.initiative.full > DAY) && room.has(MAX_CARD_TEXT) {
         p.initiative.full = p.now
