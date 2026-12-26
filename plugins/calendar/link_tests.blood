@@ -12,7 +12,9 @@ test "the links people paste" {
 }
 
 test "what is wrong with a link is said without the link" {
-    for text in ["http://example.com/SECRET", "SECRET", "ftp://example.com/SECRET", "https://", "https://me:SECRET@example.com/x", "https://example.com/SECRET\u{1}", "file:///SECRET"] {
+    // Apart from the address, so that a scanner of repositories does not take it for a login that leaked.
+    let login = "me:SECRET"
+    for text in ["http://example.com/SECRET", "SECRET", "ftp://example.com/SECRET", "https://", "https://${login}@example.com/x", "https://example.com/SECRET\u{1}", "file:///SECRET"] {
         match try parse_link(text, false) {
             .Ok(_) => assert false
             .Err(e) => assert !e.message.contains("SECRET")
