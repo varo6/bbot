@@ -195,23 +195,12 @@ priv fn cmp_u64(a: u64, b: u64) -> Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
-priv fn cmp_ascii(a: str, b: str) -> Ordering {
-    let n = if a.len() < b.len() { a.len() } else { b.len() }
-    for i in 0..n {
-        let ab = a.byte(i)
-        let bb = b.byte(i)
-        if ab < bb { return .Less }
-        if ab > bb { return .Greater }
-    }
-    cmp_u64(a.len(), b.len())
-}
-
 priv fn cmp_numeric_str(a: str, b: str) -> Ordering {
     // Validated SemVer numeric prerelease identifiers have no leading zeros, so length compares magnitude first.
     if a.len() != b.len() {
         return cmp_u64(a.len(), b.len())
     }
-    cmp_ascii(a, b)
+    std.text.cmp(a, b)
 }
 
 priv fn cmp_prerelease(a: str, b: str) -> Ordering {
@@ -234,7 +223,7 @@ priv fn cmp_prerelease(a: str, b: str) -> Ordering {
         } else if b_num {
             .Greater
         } else {
-            cmp_ascii(ai, bi)
+            std.text.cmp(ai, bi)
         }
         if !(ord is .Equal) { return ord }
     }
@@ -427,22 +416,5 @@ pub fn lookup_checksum(entries: Vec<ChecksumEntry>, filename: str) -> Option<str
     .None
 }
 
-priv fn nibble_hex_str(n: u8) -> str {
-    match n {
-        0 => "0", 1 => "1", 2 => "2", 3 => "3",
-        4 => "4", 5 => "5", 6 => "6", 7 => "7",
-        8 => "8", 9 => "9", 10 => "a", 11 => "b",
-        12 => "c", 13 => "d", 14 => "e", _ => "f",
-    }
-}
-
 /// Formats a 32-byte SHA-256 digest as 64 lowercase hexadecimal characters.
-pub fn sha256_hex(digest: [u8; 32]) -> str {
-    let out: str = ""
-    for i in 0u64..32u64 {
-        let b = digest[i]
-        out.push(nibble_hex_str(b >> 4u8))
-        out.push(nibble_hex_str(b & 15u8))
-    }
-    out
-}
+pub fn sha256_hex(digest: [u8; 32]) -> str { std.enc.hex_str(digest) }

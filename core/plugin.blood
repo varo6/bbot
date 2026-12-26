@@ -934,19 +934,6 @@ priv struct PromptToolRow {
     line: str
 }
 
-priv fn cmp_str(a: str, b: str) -> Ordering {
-    let n = std.num.min<u64>(a.len(), b.len())
-    for i in 0..n {
-        let ab = a.byte(i)
-        let bb = b.byte(i)
-        if ab < bb { return .Less }
-        if ab > bb { return .Greater }
-    }
-    if a.len() < b.len() { .Less }
-    else if a.len() > b.len() { .Greater }
-    else { .Equal }
-}
-
 /// Characters of one description that the system prompt repeats.
 priv const MAX_TOOL_TEXT: u64 = 300
 
@@ -975,8 +962,8 @@ pub fn describe_tools(manifests: [Manifest]) -> str {
     }
     if rows.is_empty() { return "" }
     rows.sort_by { a, b =>
-        match cmp_str(a.plugin, b.plugin) {
-            .Equal => cmp_str(a.tool, b.tool)
+        match std.text.cmp(a.plugin, b.plugin) {
+            .Equal => std.text.cmp(a.tool, b.tool)
             other => other
         }
     }
@@ -1031,7 +1018,7 @@ pub fn mask_config_entries(manifest: Manifest, values: Map<str, str>) -> Vec<Con
         }
         if !declared { extra_keys.push(k.clone()) }
     }
-    extra_keys.sort_by { a, b => cmp_str(a, b) }
+    extra_keys.sort()
     for k in move extra_keys {
         out.push(ConfigEntryView {
             key: k,

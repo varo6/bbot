@@ -417,27 +417,12 @@ pub fn Bot.download(b: Bot, file_id: str, dest_path: str) -> u64
     written
 }
 
-priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
-    if needle.len() == 0u64 { return true }
-    if needle.len() > haystack.len() { return false }
-    let last: u64 = haystack.len() - needle.len()
-    for i in 0u64..=last {
-        let matched: bool = for j in 0u64..needle.len() {
-            if haystack[i + j] != needle[j] { break false }
-        } else {
-            true
-        }
-        if matched { return true }
-    }
-    false
-}
-
 priv fn choose_boundary(file_bytes: [u8], caption: str, filename: str) -> str {
     let n: u64 = 0u64
     loop {
         let cand: str = "----bbot-multipart-$n"
-        let cb: [u8] = cand
-        if !bytes_contains(file_bytes, cb) && !caption.contains(cand) && !filename.contains(cand) {
+        let in_file = std.bytes.find(file_bytes, 0, file_bytes.len(), cand) < file_bytes.len()
+        if !in_file && !caption.contains(cand) && !filename.contains(cand) {
             return cand
         }
         n += 1u64
