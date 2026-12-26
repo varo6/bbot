@@ -172,7 +172,8 @@ priv fn Rule.choose(r: Rule, mut days: Vec<i64>) {
 priv const LAST_DAY: i64 = 2_932_896
 
 /// Days a walk may look at before it gives up. It is shared by all the events of a question, so a
-/// hostile file cannot make it take long.
+/// hostile file cannot make it take long. A day counts once more for each BYSETPOS and each numbered
+/// weekday of its rule, because it is compared with every one of them.
 pub const FUEL: i64 = 60_000_000
 
 /// The days from `from` to `last` on which an event that began on `start` happens again. That first day
@@ -210,6 +211,7 @@ pub fn Rule.walk(r: Rule, start: i64, from: i64, last: i64, mut fuel: i64, mut o
         period = passed / r.interval * r.interval
     }
     let days: Vec<i64> = []
+    let weight = 1 + (r.nth.len() + r.positions.len()).to_i64()
     while true {
         days.clear()
         let first = match r.every {
@@ -229,21 +231,21 @@ pub fn Rule.walk(r: Rule, start: i64, from: i64, last: i64, mut fuel: i64, mut o
         if fuel <= 0 { return false }
         match r.every {
             .Day => {
-                fuel -= 1
+                fuel -= weight
                 this.keep_days(first, 1, mut days)
             }
             .Week => {
-                fuel -= 7
+                fuel -= 7 * weight
                 this.keep_days(first, 7, mut days)
             }
             .Month => {
-                fuel -= 31
+                fuel -= 31 * weight
                 let at = month + period
                 let length = month_length(at / 12, at % 12 + 1)
                 this.keep_month(at / 12, at % 12 + 1, first, first + length - 1, mut days)
             }
             .Year => {
-                fuel -= 366
+                fuel -= 366 * weight
                 let year = date.year.to_i64() + period
                 let year_end = month_begin(year, 12) + 30
                 for m in 1i64..=12 {

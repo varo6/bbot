@@ -54,6 +54,19 @@ test "a rule that never comes true ends" {
     assert !rule.walk(-700_000, 20_000, 20_010, mut fuel, mut days) && days.is_empty()
 }
 
+test "a rule pays for the lists each of its days is compared with" {
+    let at = Stamp { wall: Wall { day: 0, second: 0 }, clock: .Whole }
+    let positions = "1"
+    for p in 2..=366u64 { positions.push(",$p") }
+    let .Some(plain) = parse_rule("FREQ=DAILY;COUNT=999999", at) else { assert false; return }
+    let .Some(heavy) = parse_rule("FREQ=DAILY;COUNT=999999;BYSETPOS=$positions", at) else { assert false; return }
+    let days: Vec<i64> = []
+    let fuel: i64 = 10_000
+    assert plain.walk(0, 1, 5_000, mut fuel, mut days) && days.len() == 5_000
+    fuel = 10_000
+    assert !heavy.walk(0, 1, 5_000, mut fuel, mut days)
+}
+
 priv fn draw_rule(mut t: std.Tape) -> str {
     let parts: Vec<str> = ["FREQ=${["DAILY", "WEEKLY", "MONTHLY", "YEARLY", "HOURLY"][t.pick(5)]}"]
     for _ in 0..t.pick(5) {
