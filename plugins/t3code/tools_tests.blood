@@ -87,7 +87,7 @@ priv fn tick_later(ctx: sdk.Context) needs { Host } fails { Wrong } {
 }
 
 test "threads are listed, read and written to, and the owner hears how it ends" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("t3code-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.path()
@@ -130,7 +130,7 @@ test "threads are listed, read and written to, and the owner hears how it ends" 
 }
 
 test "a new thread gets what was asked for, and is followed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("t3code-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.path()
@@ -185,7 +185,7 @@ test "a new thread gets what was asked for, and is followed" {
 }
 
 test "a whole project is followed until it is not" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("t3code-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.path()
@@ -210,7 +210,7 @@ test "a whole project is followed until it is not" {
 }
 
 test "T3 on another machine, while one more is off" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("t3code-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.path()
@@ -242,7 +242,7 @@ test "T3 on another machine, while one more is off" {
 }
 
 test "a thread that the list leaves out is asked for, and one that is gone is let go" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("t3code-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.path()
@@ -281,7 +281,7 @@ test "a thread that the list leaves out is asked for, and one that is gone is le
 }
 
 test "every mistake says what to do" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("t3code-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.path()
@@ -316,7 +316,7 @@ test "every mistake says what to do" {
 }
 
 test "property: any input is answered" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("t3code-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (ctx, _) = prepare(tmp.path())?

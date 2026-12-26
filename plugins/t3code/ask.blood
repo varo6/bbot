@@ -1,7 +1,7 @@
 /// Asks T3 through its command `t3`, on this machine or on others.
 namespace t3code
 
-bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
 
 pub struct Ask {
     pub machine: Machine

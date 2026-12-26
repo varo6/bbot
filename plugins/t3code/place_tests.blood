@@ -34,7 +34,7 @@ test "what says where a project is" {
 }
 
 test "property: a shell gives every word back as it was" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         // Many words for each shell, because starting one takes longer than all the rest.
         for seed in 0u64..4u64 {
             let words: Vec<str> = ["", "'", "\\", "\\'", "'\\''", "a b", "$$HOME `id` $$(id) \"x\" !! * ~ ;|&<>", "-n", "é\n'\t\\\\"]

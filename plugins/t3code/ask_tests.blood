@@ -31,7 +31,7 @@ test "property: whatever a program says when it fails, one short line of it is s
 }
 
 test "programs run at once, and one that hangs or floods does not touch the others" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let started = std.sys.Clock.now()
         let shell = [("echo half; sleep 20", 1u64), ("yes", 9), ("sleep 0.5; echo done", 5)]
         let jobs: Vec<Job> = [Job { argv: ["/no/such/program"], seconds: 5 }, Job { argv: ["sh", "-c", "cat; echo no >&2; exit 3"], input: "é".repeat(50_000), seconds: 5 }]
@@ -43,5 +43,20 @@ test "programs run at once, and one that hangs or floods does not touch the othe
         assert all[1] == Done { out: "é".repeat(50_000), err: "no\n", ended: .Code(3) }
         assert all[2] == Done { out: "half\n", ended: .Late } && all[3].ended is .Broken
         assert all[4] == Done { out: "done\n", ended: .Code(0) }
+    }
+}
+
+test "a program that uses up its time takes none from those behind it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let started = std.sys.Clock.now()
+        // The last one writes more than a pipe holds, a piece at a time, and needs most of a second.
+        let slow = "for i in 0 1 2 3 4 5 6 7; do head -c 60000 /dev/zero | tr '\\0' o; sleep 0.1; done"
+        let jobs: Vec<Job> = []
+        for script in ["sleep 20", "echo hi", "echo no >&2; exit 3", slow] { jobs.push(Job { argv: ["sh", "-c", script.clone()], seconds: 3 }) }
+        let all = run_all(jobs)
+        assert std.sys.Clock.now() - started < 5_000_000_000
+        assert all[0] == Done { ended: .Late }
+        assert all[1] == Done { out: "hi\n", ended: .Code(0) } && all[2] == Done { err: "no\n", ended: .Code(3) }
+        assert all[3] == Done { out: "o".repeat(480_000), ended: .Code(0) }
     }
 }

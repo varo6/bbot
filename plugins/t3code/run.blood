@@ -25,14 +25,10 @@ pub struct Done {
     pub ended: Ended
 }
 
-priv linear struct Child { process: std.sys.IoChild }
-
 /// The list of a project with thousands of threads.
 priv const MAX_OUTPUT: u64 = 16_777_216
 priv const MAX_ERRORS: u64 = 65_536
 priv const SECOND: u64 = 1_000_000_000
-/// For a program whose time ran out while others were waited for: what it wrote is still read.
-priv const LAST_LOOK: u64 = 20_000_000
 
 /// What a program gets. The rest of the variables of bbot is none of its business.
 priv fn environment() -> Vec<str> needs { std.sys.Env } {
@@ -43,45 +39,36 @@ priv fn environment() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-/// The results are in the order of the jobs. Those with the least time go first: a program that
-/// writes much stops until somebody reads it.
-pub fn run_all(jobs: [Job]) -> Vec<Done> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+/// The results are in the order of the jobs. Each program has a worker of its own that reads it from
+/// the start. Read one after the other, a program that is waited for until its time is over leaves
+/// none to those behind it, which also stop when they have written what a pipe holds.
+pub fn run_all(jobs: [Job]) -> Vec<Done> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let started = std.sys.Clock.now()
-    let children: Vec<Option<Child>> = Vec.new_linear<Option<Child>>()
-    for job in jobs {
-        let cmd = std.sys.argv_command(job.argv)
-        cmd.env = .Some(environment())
-        std.sys.timeout(mut cmd, job.seconds * SECOND)
-        let options = std.sys.SpawnOptions.piped()
-        // The daemon kills the group of a plugin, and these must not outlive it.
-        options.own_group = false
-        match move try std.sys.spawn_io(cmd, options) {
-            .Ok(process) => {
-                // One that ends before it listened still says why.
-                let _ = (try process.write_all(std.bytes.of_str(job.input).view_of())).ok()
-                process.close_stdin()
-                children.push_linear(.Some(Child { process }))
-            }
-            .Err(_) => children.push_linear(.None)
-        }
-    }
-    let out: Vec<Done> = []
-    let i: u64 = 0
-    children.drain_with { move child =>
-        match move child {
-            .Some(Child { process }) => {
-                out.push(finish(mut process, started + jobs[i].seconds * SECOND))
-                process.abort()
-            }
-            .None => out.push(Done { ended: .Missing })
-        }
-        i += 1
-    }
-    out
+    let env = environment()
+    std.tasks.for_n_bounded(jobs.len(), std.num.max<u64>(jobs.len(), 1)) { i => run_one(jobs[i], env, started + jobs[i].seconds * SECOND) }
 }
 
-priv fn finish(mut child: std.sys.IoChild, deadline: u64) -> Done needs { std.sys.Clock } {
-    let end = std.num.max<u64>(deadline, std.sys.Clock.now() + LAST_LOOK)
+priv fn run_one(job: Job, env: Vec<str>, deadline: u64) -> Done needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.argv_command(job.argv)
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, job.seconds * SECOND)
+    let options = std.sys.SpawnOptions.piped()
+    // The daemon kills the group of a plugin, and these must not outlive it.
+    options.own_group = false
+    match move try std.sys.spawn_io(cmd, options) {
+        .Ok(process) => {
+            // One that ends before it listened still says why.
+            let _ = (try process.write_all(std.bytes.of_str(job.input).view_of())).ok()
+            process.close_stdin()
+            let done = finish(mut process, deadline)
+            process.abort()
+            done
+        }
+        .Err(_) => Done { ended: .Missing }
+    }
+}
+
+priv fn finish(mut child: std.sys.IoChild, end: u64) -> Done needs { std.sys.Clock } {
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
     let is_open = true

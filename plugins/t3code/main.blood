@@ -32,5 +32,5 @@ priv fn reply_once() needs { Host, std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } { if (try reply_once()).is_ok() { 0 } else { 1 } }
+    provide { std.sys.Host, std.tasks.PoolTasks } { if (try reply_once()).is_ok() { 0 } else { 1 } }
 }
