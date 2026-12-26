@@ -105,7 +105,7 @@ priv fn carry_out(mut w: World, mistake: Mistake, event: Move) {
 impl verify.Model<World, Move> for NoticeModel {
     fn init(_m: Self, mut out: Vec<World>) {
         let disk = Agenda {}
-        disk.renew("one", 10 * MINUTE, model_coming())
+        disk.renew("one", 0, 10 * MINUTE, model_coming())
         out.push(World { disk })
     }
 
@@ -153,8 +153,8 @@ impl verify.Model<World, Move> for NoticeModel {
             .DiskHasRoom => w.disk_full = false
             .CalendarChanges => if m.mistake is .ForgetsOnChange {
                 w.disk = Agenda {}
-                w.disk.renew("two", 10 * MINUTE, model_coming())
-            } else { w.disk.renew("two", 10 * MINUTE, model_coming()) }
+                w.disk.renew("two", 0, 10 * MINUTE, model_coming())
+            } else { w.disk.renew("two", 0, 10 * MINUTE, model_coming()) }
         }
         .Some(w)
     }
@@ -204,8 +204,27 @@ test "what a notice says" {
 
 test "a notice is due from its time until a while after the start" {
     let a = Agenda {}
-    a.renew("x", DAY, [Coming { key: "a", start: 10_000, title: "x" }])
+    a.renew("x", 0, DAY, [Coming { key: "a", start: 10_000, title: "x" }])
     for (now, ahead, wanted) in [(9_099i64, 900i64, false), (9_100, 900, true), (10_599, 900, true), (10_600, 900, false), (9_999, 0, false), (10_000, 0, true)] {
         assert a.due(now, ahead).is_empty() != wanted
     }
+}
+
+test "an agenda is worked out again when it ends soon, when a calendar changed, and when the clock went back" {
+    let a = Agenda {}
+    // Worked out at 50 000 by a clock that was hours ahead.
+    a.renew("x", 50_000 - GRACE, 50_000 + DAY, [])
+    assert a.covers("x", 50_000, 900)
+    assert a.covers("x", 50_000 + DAY - 901, 900)
+    assert !a.covers("x", 50_000 + DAY - 900, 900)
+    assert !a.covers("y", 50_000, 900)
+    // The clock is right again, and what starts at 40 000 is not in it.
+    assert !a.covers("x", 39_100, 900)
+    assert !a.covers("x", 49_999, 900)
+}
+
+test "an agenda of before it said where it starts is used as it was" {
+    let old = (try std.json.decode<Agenda>("{\"made_from\":\"x\",\"until\":90000,\"coming\":[],\"told\":[{\"key\":\"a\",\"start\":5}]}")).ok() ?? Agenda {}
+    assert old.since == 0 && old.told.len() == 1
+    assert old.covers("x", 1_000, 900)
 }

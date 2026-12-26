@@ -46,13 +46,13 @@ priv fn tell(ctx: sdk.Context, settings: Settings, zone: Zone, ahead: i64) needs
     let agenda = load_agenda(ctx)?
     let now = now_seconds()
     let from = sources(ctx, settings, zone)?
-    if agenda.made_from != from || agenda.until <= now + ahead {
+    if !agenda.covers(from, now, ahead) {
         let books: Vec<Book> = []
         for source in settings.calendars { if open_book(ctx, source, zone)? is .Some(book) { books.push(book) } }
         let until = now + ahead + AGENDA_AHEAD
         let w = Window { first: zone.wall(now).day, last: zone.wall(until).day, start: now - GRACE, end: until }
         let (coming, end) = coming_up(look(books, zone, w, []), until)
-        agenda.renew(from, end, coming)
+        agenda.renew(from, w.start, end, coming)
         save_agenda(ctx, agenda)?
     }
     let due = agenda.due(now, ahead)

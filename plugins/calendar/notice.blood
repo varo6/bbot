@@ -28,7 +28,9 @@ pub struct Told { pub key: str, pub start: i64 }
 pub struct Agenda {
     /// What it was worked out from. When that changes, it is worked out again.
     pub made_from: str = ""
-    /// It has everything that starts before this.
+    /// It has everything that starts from here on and before `until`. An agenda saved before this
+    /// was written down has 0.
+    pub since: i64 = 0
     pub until: i64 = 0
     pub coming: Vec<Coming> = []
     pub told: Vec<Told> = []
@@ -73,9 +75,16 @@ pub fn Agenda.settle(mut a: Agenda, due: [Coming], sent: bool) {
     }
 }
 
+/// Whether a tick at `now` can go by this agenda. Not when the clock of the machine was set back to
+/// before the moment it starts at: what begins until then is not in it, and nobody would be told.
+pub fn Agenda.covers(a: Agenda, made_from: str, now: i64, ahead: i64) -> bool {
+    a.made_from == made_from && a.until > now.saturating_add(ahead) && a.since <= now.saturating_sub(GRACE)
+}
+
 /// Another agenda for the same owner, who has heard what they have heard.
-pub fn Agenda.renew(mut a: Agenda, made_from: str, until: i64, move coming: Vec<Coming>) {
+pub fn Agenda.renew(mut a: Agenda, made_from: str, since: i64, until: i64, move coming: Vec<Coming>) {
     a.made_from = made_from.clone()
+    a.since = since
     a.until = until
     a.coming = coming
 }
