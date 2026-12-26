@@ -79,7 +79,7 @@ priv fn base64_forms(value: [u8]) -> Vec<Needle> {
         let whole = std.enc.base64_str(padded.view_of(), .Standard)
         let from = (before * 8 + 5) / 6
         let to = padded.len() * 8 / 6
-        if to < from + 5 { continue }
+        if to < from + 4 { continue }
         let form: str = whole[from..to].clone()
         let before = std.num.min<u64>(before, 1)
         let after = std.num.min<u64>(padded.len() * 8 % 6, 1)
@@ -119,7 +119,10 @@ priv fn find_secrets(raw: [u8], secrets: [Secret]) -> Vec<Hidden> {
         find_all(decoded, Needle { text: squeezed(secret.value.replace(" ", "+")) }, secret.name, mut found)
         let quoted = std.json.encode(secret.value)
         find_all(same, Needle { text: squeezed(quoted[1..quoted.len() - 1]) }, secret.name, mut found)
-        for form in base64_forms(value) { find_all(same, form, secret.name, mut found) }
+        for form in base64_forms(value) {
+            find_all(same, form, secret.name, mut found)
+            find_all(decoded, form, secret.name, mut found)
+        }
         find_all(small, Needle { text: std.bytes.of_str(std.enc.hex_str(value)) }, secret.name, mut found)
     }
     found.sort_by { a, b => a.from.cmp(b.from) }

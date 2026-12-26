@@ -99,8 +99,14 @@ priv fn opencode_invocation(req: TurnRequest) -> Invocation {
     }
     if !req.model.is_empty() {
         // Effort levels are variants of a model, so without a model there is no way to name one.
+        let model = if req.effort.is_empty() {
+            req.model.clone()
+        } else {
+            let base = match try std.text.split_once(req.model, "#") { .Ok(h) => h.before.clone(), .Err(_) => req.model.clone() }
+            "$base#${req.effort}"
+        }
         args.push("--model")
-        args.push(if req.effort.is_empty() { req.model.clone() } else { "${req.model}#${req.effort}" })
+        args.push(model)
     }
     Invocation {
         program: "opencode",
@@ -425,6 +431,16 @@ priv fn extract_error_field(v: std.json.Value) -> str {
             if !msg.is_empty() {
                 return msg
             }
+            if err.get_view("data") is .Some(data) && data.is_object() {
+                let dmsg = field_str(data, "message")
+                if !dmsg.is_empty() {
+                    return dmsg
+                }
+            }
+            let name = field_str(err, "name")
+            if !name.is_empty() {
+                return name
+            }
         }
     }
     ""
@@ -658,7 +674,7 @@ priv fn decode_opencode(mut d: Decoder, root: std.json.Value, mut out: Vec<Engin
     record_session(mut d, field_str(root, "sessionID"), mut out)
     let kind = field_str(root, "type")
     if kind == "error" {
-        d.last_error = first_non_empty([extract_error_field(root), "opencode turn failed"])
+        d.last_error = first_non_empty([extract_error_field(root), d.last_error.clone(), "opencode turn failed"])
         return
     }
     let .Some(part) = root.get_view("part") else { return }

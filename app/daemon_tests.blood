@@ -442,6 +442,10 @@ test "an effort of opencode needs its model, and goes with it" {
         assert r.d.state.chats[0].effort == "high"
         r.message(4, "/model default")
         assert r.d.state.chats[0].effort == "" && r.d.state.chats[0].model == ""
+        r.message(5, "/model openai/gpt")
+        r.message(6, "/effort high")
+        r.message(7, "/model openai/gpt#low")
+        assert r.d.state.chats[0].model == "openai/gpt#low" && r.d.state.chats[0].effort == ""
         r.close()
     }
 }
