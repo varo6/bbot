@@ -28,11 +28,12 @@ priv fn say_news(news: News, members: [Member]) -> sdk.Say {
 }
 
 pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
-    let before = read_desk(ctx)?
+    let before = read_desk(ctx, false)?
     let is_waiting = before.members.any({ m => m.is_here() && m.hiring is .Some(_) }) || before.office.teams.any({ t => t.hiring is .Some(_) })
     let has_crew = !before.shared.entries.is_empty() || before.members.any({ m => m.is_here() }) || !before.office.teams.is_empty()
     let seen: Option<Places> = .None
     if is_waiting || (has_crew && (before.places.at > before.now || before.now.saturating_sub(before.places.at) >= LOOK_EVERY)) { seen = (try look_at_channels(ctx)).ok() }
+    if seen is .None && before.cards.is_empty() && before.office.openings.is_empty() && before.office.errands.is_empty() { return sdk.Reply.ok() }
     let starts: Vec<str> = []
     let says: Vec<sdk.Say> = []
     change_desk(ctx) { mut desk =>

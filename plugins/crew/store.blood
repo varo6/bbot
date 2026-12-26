@@ -101,7 +101,7 @@ priv fn read_card(path: str, id: str, mut damaged: Vec<str>) -> Option<Card> nee
     .None
 }
 
-priv fn load(root: str) -> Desk needs { std.sys.Fs, std.sys.Clock } {
+priv fn load(root: str, with_routines: bool = true) -> Desk needs { std.sys.Fs, std.sys.Clock } {
     let desk = Desk { now: unix_now(), today: today() }
     for id in list_ids("$root/members") { if read_json<Member>("$root/members/$id.json", mut desk.damaged) is .Some(m) { if m.id == id && m.id != EVERYBODY { desk.members.push(m.clone()) } else { desk.damaged.push("$root/members/$id.json") } } }
     desk.shared = read_json<Book>("$root/all.json", mut desk.damaged) ?? Book {}
@@ -112,7 +112,7 @@ priv fn load(root: str) -> Desk needs { std.sys.Fs, std.sys.Clock } {
     desk.places = read_json<Places>("$root/channels.json", mut old) ?? Places {}
     desk.office = load_office(root, mut desk.damaged)
     // A damaged routine does not affect channel notes, so it goes with the other non-note files.
-    desk.routines = load_routines(root, mut desk.office.damaged)
+    if with_routines { desk.routines = load_routines(root, mut desk.office.damaged) }
     desk
 }
 
@@ -198,9 +198,9 @@ pub fn change_desk<R>(ctx: sdk.Context, change: |mut Desk| -> R fails E) -> R ne
 }
 
 /// What is there, without changing it.
-pub fn read_desk(ctx: sdk.Context) -> Desk needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+pub fn read_desk(ctx: sdk.Context, with_routines: bool = true) -> Desk needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
     if ctx.data_dir.is_empty() { fail wrong("BBOT_PLUGIN_DATA is not set: run this through bbot") }
-    load(ctx.data_dir)
+    load(ctx.data_dir, with_routines)
 }
 
 /// A card that is over.

@@ -450,3 +450,23 @@ test "a damaged routine does not freeze channel notes, damaged initiative refuse
         }
     }
 }
+
+test "idle ticks do not rewrite initiative.json or lock an empty crew" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, _, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            // Empty crew: tick_all does not create directories or a lock file.
+            assert tick_all(bbot).say.is_empty()
+            assert !((try std.sys.Fs.exists("${bbot.data_dir}/members")).ok() ?? true)
+            // With initiative.json present and check-ins off, tick_all does not rewrite it.
+            let init_path = "${bbot.data_dir}/initiative.json"
+            let raw = std.json.encode(Initiative { checked: 100 })
+            put(init_path, raw)?
+            assert tick_all(bbot).say.is_empty()
+            assert read(init_path) == raw
+        }
+    }
+}

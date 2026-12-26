@@ -211,7 +211,7 @@ priv fn Plan.mind_checks(mut p: Plan, root: str, desk: Desk, zone: Zone, mut roo
 pub fn tick_routines(ctx: sdk.Context, before: [sdk.Say]) -> Vec<sdk.Say> needs { Host } fails { Wrong } {
     let root = ctx.data_dir
     if list_ids("$root/routines").is_empty() && !((try std.sys.Fs.exists("$root/initiative.json")).ok() ?? false) { return before.to_vec() }
-    let desk = read_desk(ctx)?
+    let desk = read_desk(ctx, false)?
     let zone = find_zone(ctx)?
     let room = Reach { says: before.to_vec() }
     for s in before { room.bytes += s.text.len() + s.ask.len() }
