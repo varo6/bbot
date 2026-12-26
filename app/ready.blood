@@ -145,7 +145,7 @@ pub fn install_ready_in_child(store: PluginStore, bbot: str, wants: Vec<ReadyWan
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
     if wants.is_empty() { return [] }
-    // Unit tests pass a stub HTTP client and a placeholder binary path like "/b/bbot".
+    // Without a program to start, such as in the tests, it happens here and the memory stays.
     if !((try std.sys.Fs.exists(bbot)).ok() ?? false) {
         let archive: Vec<u8> = []
         let results: Vec<(str, Result<InstalledPlugin, PluginError>)> = []
