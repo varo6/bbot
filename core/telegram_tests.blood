@@ -199,6 +199,8 @@ test "property: arbitrary bytes never trap update or error decoders" {
         let slice: [u8] = raw.view_of()
         let _ = try decode_updates(slice)
         let _ = try decode_bot_user(slice)
+        let _ = try decode_topic_id(slice)
+        let _ = try decode_topic_icon_stickers(slice)
         let _ = try decode_message_id(slice)
         let _ = try decode_file_info(slice)
         let status: u16 = t.uint_span(100u64, 599u64).to_u16()
@@ -227,4 +229,49 @@ test "a message says whether Telegram took signs out of it" {
 test "a message that wants an answer opens the keyboard" {
     assert build_send_message(42, "x", .None, .None, [], true).contains(r#""reply_markup":{"force_reply":true}"#)
     assert !build_send_message(42, "x").contains("reply_markup")
+}
+
+test "topic API decoders, builders, icon lookup and ThreadNotFound errors" {
+    let me = decode_bot_user(r#"{"ok":true,"result":{"id":7,"username":"b","first_name":"B","has_topics_enabled":true,"has_topic_sidebar":true,"allows_users_to_create_topics":false}}"#)?
+    assert me.has_topics_enabled && me.has_topic_sidebar && !me.allows_users_to_create_topics
+
+    assert decode_topic_id(r#"{"ok":true,"result":{"message_thread_id":42,"name":"BBOT"}}"#)? == 42i64
+    assert (try decode_topic_id(r#"{"ok":true,"result":{"message_thread_id":0}}"#)).is_err()
+
+    let stickers = decode_topic_icon_stickers(r#"{"ok":true,"result":[{"emoji":"⚡️","custom_emoji_id":"531"},{"emoji":"💬","custom_emoji_id":"532"},{"emoji":"bad"}]}"#)?
+    assert stickers.len() == 2u64
+    assert lookup_topic_icon_id(stickers.view_of(), "⚡️") == .Some("531")
+    // Variation selector U+FE0F is optional when matching.
+    assert lookup_topic_icon_id(stickers.view_of(), "⚡") == .Some("531")
+    assert lookup_topic_icon_id(stickers.view_of(), "💬") == .Some("532")
+    assert lookup_topic_icon_id(stickers.view_of(), "🩸") == .None
+
+    let e_gone = decode_api_error(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: message thread not found"}"#)
+    assert e_gone.is_thread_not_found()
+    let e_inv = decode_api_error(400u16, r#"{"ok":false,"error_code":400,"description":"Bad Request: TOPIC_ID_INVALID"}"#)
+    assert e_inv.is_thread_not_found()
+
+    let settings_v = std.json.Value.parse(build_set_my_settings(BotSettings { has_topics_enabled: true, has_topic_sidebar: true, allows_users_to_create_topics: false }))?
+    assert settings_v.get_view("has_topics_enabled") is .Some(v) && v.as_bool() == .Some(true)
+    assert settings_v.get_view("has_topic_sidebar") is .Some(v) && v.as_bool() == .Some(true)
+    assert settings_v.get_view("allows_users_to_create_topics") is .Some(v) && v.as_bool() == .Some(false)
+
+    let ct_v = std.json.Value.parse(build_create_forum_topic(42i64, "BBOT", .Some(16478047i64)))?
+    assert ct_v.get_view("name") is .Some(v) && v.as_str() == .Some("BBOT")
+    assert ct_v.get_view("icon_color") is .Some(v) && v.as_i64() == .Some(16478047i64)
+    assert ct_v.get_view("icon_custom_emoji_id").is_none()
+
+    let et_clear = std.json.Value.parse(build_edit_forum_topic(42i64, 10i64, .Some("Mail"), .Some("")))?
+    assert et_clear.get_view("name") is .Some(v) && v.as_str() == .Some("Mail")
+    assert et_clear.get_view("icon_custom_emoji_id") is .Some(v) && v.as_str() == .Some("")
+
+    let dt_v = std.json.Value.parse(build_delete_forum_topic(42i64, 10i64))?
+    assert dt_v.get_view("message_thread_id") is .Some(v) && v.as_i64() == .Some(10i64)
+
+    let pin_v = std.json.Value.parse(build_pin_chat_message(42i64, 55i64, true))?
+    assert pin_v.get_view("message_id") is .Some(v) && v.as_i64() == .Some(55i64)
+    assert pin_v.get_view("disable_notification") is .Some(v) && v.as_bool() == .Some(true)
+
+    let unpin_v = std.json.Value.parse(build_unpin_chat_message(42i64, 55i64))?
+    assert unpin_v.get_view("message_id") is .Some(v) && v.as_i64() == .Some(55i64)
 }

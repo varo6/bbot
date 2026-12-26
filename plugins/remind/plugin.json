@@ -1,7 +1,7 @@
 {
   "api": 1,
   "name": "remind",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Reminders and scheduled work",
   "run": ["./remind"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o remind"],
@@ -40,6 +40,11 @@
     }
   ],
   "every": 15,
+  "channel": {
+    "name": "Reminders",
+    "icon": "📝",
+    "purpose": "Manage your reminders and scheduled tasks."
+  },
   "config": [
     { "key": "timezone", "description": "Where the owner lives, such as Europe/Madrid (default: the server's)", "secret": false, "required": false }
   ]

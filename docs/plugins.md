@@ -7,9 +7,11 @@ bbot runs one process per event, writes one JSON object to stdin, reads one JSON
 
 - **Working directory:** the plugin's immutable version folder (`$BBOT_HOME/plugins/<name>/versions/<n>`).
 - **Environment variables:**
+  - `BBOT_PLUGIN` — the plugin's own name (used automatically by `bbot send` to route notices to the plugin's assigned channel).
   - `BBOT_PLUGIN_CONFIG` — path to `$BBOT_HOME/plugins/<name>/config.json` (mode `0600`, JSON object of string values; may not exist until a key is set).
   - `BBOT_PLUGIN_DATA` — path to `$BBOT_HOME/plugins/<name>/data/` (persists across upgrades and rollbacks).
   - `BBOT_BIN` — path to the `bbot` binary.
+- **Channel picture:** a plugin that suggests a channel may also ship a `channel.webp` file beside `plugin.json`. When the owner creates that channel from the suggestion, bbot sends `channel.webp` with the one-line purpose as caption and pins it.
 - **Note for the agents:** what a plugin writes to `prompt.md` in its data folder is added to the instructions of every conversation, up to 1,200 bytes. It costs tokens in all of them, so keep it for what must always count, and never put text from outside in it.
 - **Limits:** 60 seconds per invocation, 1 MiB maximum stdout reply. On timeout, oversized reply, or exit, bbot kills the entire process group. The reply counts when the program exits, so a child left in the background does not delay it, but does not survive either.
 - **Systems:** bbot runs on Linux and macOS. A plugin that cannot work on one of them, or lacks a program it needs, says so in its answer to `check`, and is then not installed.
@@ -51,10 +53,11 @@ Validation rules:
 - `version`: required, non-empty string without control characters.
 - `run`: required, non-empty array of strings (`run[0]` is the executable).
 - `build`, `test`: optional string arrays, run in the staging folder during install.
-- `commands`: optional array of `{ "name", "description" }`. Names match `[a-z][a-z0-9_]{0,31}`, cannot collide with another plugin or with core commands (`start`, `new`, `stop`, `engine`, `model`, `effort`, `cd`, `plugins`, `update`, `status`, `help`).
+- `commands`: optional array of `{ "name", "description" }`. Names match `[a-z][a-z0-9_]{0,31}`, cannot collide with another plugin or with core commands (`start`, `new`, `stop`, `engine`, `model`, `effort`, `cd`, `channels`, `plugins`, `secret`, `update`, `status`, `help`).
 - `tools`: optional array of `{ "name", "description", "input" }`. Names match `[a-z][a-z0-9_]{0,31}`. `input` maps argument names to plain-text descriptions; agents call tools via `bbot call <plugin> <tool> '<json>'`.
 - `every`: optional integer seconds for periodic `tick` events. `0` disables ticks; any nonzero value must be `>= 15`.
 - `config`: optional array of `{ "key", "description", "secret", "required" }`. Keys match `[a-zA-Z_][a-zA-Z0-9_.-]{0,63}`.
+- `channel`: optional suggestion `{ "name", "icon", "purpose" }` for a dedicated channel in the owner's private chat (`icon` and `purpose` are optional; `BBOT` and `UPDATES` are reserved). When installed, bbot offers buttons to create that channel or keep the plugin in BBOT.
 - Unknown fields and duplicate keys are rejected.
 
 ## Wire protocol

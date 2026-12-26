@@ -47,8 +47,18 @@ test "going back to this version works with the files of a later one" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/h")?
         std.sys.write_text("/h/state.json", r#"{"offset":7,"new":1,"chats":[{"chat":42,"session":"s","new":{}}]}"#)?
-        assert load_state("/h")?.chats == [Chat { chat: 42, session: "s" }]
+        let loaded = load_state("/h")?
+        assert loaded.chats == [Chat { chat: 42, session: "s" }]
+        assert loaded.channels == core.ChannelDesk {}
+        assert loaded.update_skip == "" && loaded.update_remind_at == 0
         std.sys.write_text("/h/config.json", r#"{"token":"1:x","owner":42,"new":[]}"#)?
         assert load_config("/h")?.owner == 42
+    }
+}
+
+test "embedded channel pictures match core/assets/general.webp and updates.webp" {
+    provide { std.sys.Host } {
+        assert core.general_picture() == std.sys.Fs.read("core/assets/general.webp")?
+        assert core.updates_picture() == std.sys.Fs.read("core/assets/updates.webp")?
     }
 }

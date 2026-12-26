@@ -75,6 +75,33 @@ test "bot get_me, get_updates, send, edit, answer_callback, set_commands, typing
 
         http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/deleteMessage", 200u16, r#"{"ok":true,"result":true}"#)
         bot.delete_message(42i64, 555i64)?
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/setMySettings", 200u16, r#"{"ok":true,"result":true}"#)
+        bot.set_my_settings(core.BotSettings { has_topics_enabled: true, has_topic_sidebar: true, allows_users_to_create_topics: false })?
+
+        http.ClientStubCtrl.on_get("/bot111:TEST_TOKEN/getForumTopicIconStickers", 200u16, r#"{"ok":true,"result":[{"emoji":"💬","custom_emoji_id":"532"}]}"#)
+        let stickers = bot.get_topic_icon_stickers()?
+        assert stickers == [core.TopicIconSticker { emoji: "💬", custom_emoji_id: "532" }]
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/createForumTopic", 200u16, r#"{"ok":true,"result":{"message_thread_id":77,"name":"BBOT"}}"#)
+        assert bot.create_forum_topic(42i64, "BBOT", .Some(16478047i64))? == 77i64
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/editForumTopic", 200u16, r#"{"ok":true,"result":true}"#)
+        bot.edit_forum_topic(42i64, 77i64, .Some("Mail"), .Some("532"))?
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/deleteForumTopic", 200u16, r#"{"ok":true,"result":true}"#)
+        bot.delete_forum_topic(42i64, 77i64)?
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/sendPhoto", 200u16, r#"{"ok":true,"result":{"message_id":888}}"#)
+        let webp = std.bytes.of_str("RIFF\x24\x00\x00\x00WEBPVP8 ")
+        assert bot.send_photo_bytes(42i64, webp.view_of(), "Mail channel", .Some("HTML"), .Some(77i64))? == 888i64
+        assert (try bot.send_photo_bytes(42i64, std.bytes.of_str("not-img").view_of())).is_err()
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/pinChatMessage", 200u16, r#"{"ok":true,"result":true}"#)
+        bot.pin_message(42i64, 888i64, true)?
+
+        http.ClientStubCtrl.on_post("/bot111:TEST_TOKEN/unpinChatMessage", 200u16, r#"{"ok":true,"result":true}"#)
+        bot.unpin_message(42i64, 888i64)?
     }
 }
 

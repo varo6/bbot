@@ -1,7 +1,7 @@
 {
   "api": 1,
   "name": "t3code",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Handles your T3 Code threads, and tells you when one finishes, fails or waits for an answer",
   "run": ["./t3code"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build --release -o t3code"],
@@ -51,6 +51,11 @@
     }
   ],
   "every": 30,
+  "channel": {
+    "name": "T3 Code",
+    "icon": "🤖",
+    "purpose": "Follow, read, answer, and start your T3 Code threads."
+  },
   "config": [
     { "key": "projects", "description": "Folders of projects to know from the start, with commas in between: ~/code/app, pc:~/code/web", "secret": false, "required": false },
     { "key": "machines", "description": "Other machines with T3 Code, reached over ssh: pc=me@192.168.1.20, laptop=laptop", "secret": false, "required": false }

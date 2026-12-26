@@ -5,6 +5,8 @@ namespace core
 pub const TELEGRAM_MAX_FILE_BYTES: u64 = 20u64 * 1024u64 * 1024u64
 /// Maximum file size Telegram allows bots to upload (50 MiB).
 pub const TELEGRAM_MAX_UPLOAD_BYTES: u64 = 50u64 * 1024u64 * 1024u64
+/// Maximum photo size Telegram allows bots to upload via `sendPhoto` (10 MiB).
+pub const TELEGRAM_MAX_PHOTO_BYTES: u64 = 10u64 * 1024u64 * 1024u64
 
 /// Kind of incoming Telegram update.
 @derive(Copy, Eq, Show)
@@ -75,6 +77,16 @@ pub struct BotUser {
     pub id: i64
     pub username: str = ""
     pub first_name: str = ""
+    pub has_topics_enabled: bool = false
+    pub has_topic_sidebar: bool = false
+    pub allows_users_to_create_topics: bool = false
+}
+
+/// One allowed forum topic icon sticker returned by `getForumTopicIconStickers`.
+@derive(Eq, Show)
+pub struct TopicIconSticker {
+    pub emoji: str
+    pub custom_emoji_id: str
 }
 
 /// File metadata returned by `getFile`.
@@ -94,6 +106,8 @@ pub enum TelegramError {
     NotModified
     /// Telegram 400 "can't parse entities".
     BadHtml { description: str }
+    /// Telegram 400 "message thread not found" or "TOPIC_ID_INVALID".
+    ThreadNotFound { description: str }
     /// HTTP 401 Unauthorized (invalid token).
     Unauthorized { description: str }
     /// Any other Telegram API error.
@@ -126,6 +140,11 @@ pub fn TelegramError.is_bad_html(err: TelegramError) -> bool {
     err is .BadHtml { .. }
 }
 
+/// Whether `err` means the target forum topic no longer exists.
+pub fn TelegramError.is_thread_not_found(err: TelegramError) -> bool {
+    err is .ThreadNotFound { .. }
+}
+
 /// Human-readable description of `err`.
 pub fn TelegramError.describe(err: TelegramError) -> str {
     match err {
@@ -135,6 +154,8 @@ pub fn TelegramError.describe(err: TelegramError) -> str {
         .NotModified => "message is not modified"
         .BadHtml { description } =>
             if description.is_empty() { "can't parse entities" } else { description.clone() }
+        .ThreadNotFound { description } =>
+            if description.is_empty() { "message thread not found" } else { description.clone() }
         .Unauthorized { description } =>
             if description.is_empty() { "unauthorized (401)" } else { "unauthorized (401): $description" }
         .Api { code, description } =>
@@ -191,6 +212,13 @@ priv fn json_field_u64(obj: view std.json.Value, key: str) -> Option<u64> {
     match obj.get_view(key) {
         .Some(v) => v.as_u64()
         .None => .None
+    }
+}
+
+priv fn json_field_bool(obj: view std.json.Value, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
     }
 }
 
@@ -456,6 +484,9 @@ priv fn classify_api_error(code: u16, move description: str, retry_after: Option
     if ascii_contains_ci(description, "can't parse entities") {
         return .BadHtml { description }
     }
+    if ascii_contains_ci(description, "message thread not found") || ascii_contains_ci(description, "topic_id_invalid") {
+        return .ThreadNotFound { description }
+    }
     .Api { code, description }
 }
 
@@ -524,7 +555,74 @@ pub fn decode_bot_user(body: [u8]) -> BotUser fails { TelegramError } {
         id
         username: json_field_str(res, "username")
         first_name: json_field_str(res, "first_name")
+        has_topics_enabled: json_field_bool(res, "has_topics_enabled")
+        has_topic_sidebar: json_field_bool(res, "has_topic_sidebar")
+        allows_users_to_create_topics: json_field_bool(res, "allows_users_to_create_topics")
     }
+}
+
+/// Decodes a `createForumTopic` response body, returning its `message_thread_id`.
+pub fn decode_topic_id(body: [u8]) -> i64 fails { TelegramError } {
+    let root: std.json.Value = parse_json_envelope(body)?
+    let .Some(res) = root.get_view("result") else {
+        fail .Decode { detail: "missing 'result' field" }
+    }
+    if !res.is_object() {
+        fail .Decode { detail: "'result' is not an object" }
+    }
+    let .Some(tid) = json_field_i64(res, "message_thread_id") else {
+        fail .Decode { detail: "missing 'message_thread_id'" }
+    }
+    if tid <= 0i64 {
+        fail .Decode { detail: "non-positive 'message_thread_id'" }
+    }
+    tid
+}
+
+/// Decodes a `getForumTopicIconStickers` response body.
+pub fn decode_topic_icon_stickers(body: [u8]) -> Vec<TopicIconSticker> fails { TelegramError } {
+    let root: std.json.Value = parse_json_envelope(body)?
+    let .Some(res) = root.get_view("result") else {
+        fail .Decode { detail: "missing 'result' field" }
+    }
+    if !res.is_array() {
+        fail .Decode { detail: "'result' is not an array" }
+    }
+    let out: Vec<TopicIconSticker> = []
+    for i in 0u64..res.len() {
+        let .Some(item) = res.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let emoji: str = json_field_str(item, "emoji")
+        let custom_emoji_id: str = json_field_str(item, "custom_emoji_id")
+        if !emoji.is_empty() && !custom_emoji_id.is_empty() {
+            out.push(TopicIconSticker { emoji, custom_emoji_id })
+        }
+    }
+    out
+}
+
+priv fn strip_variation_selector(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c != 0xFE0Fu32 { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// Looks up Telegram's `custom_emoji_id` for `emoji` from the stickers returned by
+/// `getForumTopicIconStickers`. Matches exact first, then ignoring U+FE0F variation selectors.
+pub fn lookup_topic_icon_id(stickers: [TopicIconSticker], emoji: str) -> Option<str> {
+    let wanted = emoji.trim()
+    if wanted.is_empty() { return .None }
+    for s in stickers {
+        if s.emoji == wanted { return .Some(s.custom_emoji_id.clone()) }
+    }
+    let norm = strip_variation_selector(wanted)
+    if norm.is_empty() { return .None }
+    for s in stickers {
+        if strip_variation_selector(s.emoji) == norm { return .Some(s.custom_emoji_id.clone()) }
+    }
+    .None
 }
 
 /// Decodes the response body of `sendMessage` or of a file that was sent, returning its `message_id`.
@@ -707,6 +805,126 @@ pub fn build_delete_message(chat_id: i64, message_id: i64) -> str {
     w.object { mut w =>
         w.field_i64("chat_id", chat_id)
         w.field_i64("message_id", message_id)
+    }
+    w.finish()
+}
+
+/// Settings passed to `setMySettings` (Bot API 10.5).
+@derive(Copy, Eq, Show)
+pub struct BotSettings {
+    pub has_topics_enabled: bool
+    pub has_topic_sidebar: bool
+    pub allows_users_to_create_topics: bool
+}
+
+/// Builds the JSON request body for `setMySettings` (Bot API 10.5).
+pub fn build_set_my_settings(settings: BotSettings) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("has_topics_enabled", settings.has_topics_enabled)
+        w.field_bool("has_topic_sidebar", settings.has_topic_sidebar)
+        w.field_bool("allows_users_to_create_topics", settings.allows_users_to_create_topics)
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `createForumTopic`.
+pub fn build_create_forum_topic(
+    chat_id: i64,
+    name: str,
+    icon_color: Option<i64> = .None,
+    icon_custom_emoji_id: str = "",
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_str("name", name)
+        if icon_color is .Some(color) {
+            w.field_i64("icon_color", color)
+        }
+        if !icon_custom_emoji_id.is_empty() {
+            w.field_str("icon_custom_emoji_id", icon_custom_emoji_id)
+        }
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `editForumTopic`.
+/// `icon_custom_emoji_id: .Some("")` clears the custom emoji; `.None` leaves it unchanged.
+pub fn build_edit_forum_topic(
+    chat_id: i64,
+    thread_id: i64,
+    name: Option<str> = .None,
+    icon_custom_emoji_id: Option<str> = .None,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_i64("message_thread_id", thread_id)
+        if name is .Some(n) && !n.is_empty() {
+            w.field_str("name", n)
+        }
+        if icon_custom_emoji_id is .Some(eid) {
+            w.field_str("icon_custom_emoji_id", eid)
+        }
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `deleteForumTopic`.
+pub fn build_delete_forum_topic(chat_id: i64, thread_id: i64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_i64("message_thread_id", thread_id)
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `pinChatMessage`.
+pub fn build_pin_chat_message(chat_id: i64, message_id: i64, disable_notification: bool = true) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_i64("message_id", message_id)
+        if disable_notification {
+            w.field_bool("disable_notification", true)
+        }
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `unpinChatMessage`.
+pub fn build_unpin_chat_message(chat_id: i64, message_id: i64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_i64("message_id", message_id)
+    }
+    w.finish()
+}
+
+/// Builds the JSON request body for `sendPhoto` with a remote URL (Telegram fetches it itself).
+pub fn build_send_photo_url(
+    chat_id: i64,
+    photo_url: str,
+    caption: str = "",
+    parse_mode: Option<str> = .Some("HTML"),
+    thread_id: Option<i64> = .None,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_str("photo", photo_url)
+        if thread_id is .Some(tid) {
+            w.field_i64("message_thread_id", tid)
+        }
+        if !caption.is_empty() {
+            w.field_str("caption", caption)
+            if parse_mode is .Some(mode) && !mode.is_empty() {
+                w.field_str("parse_mode", mode)
+            }
+        }
     }
     w.finish()
 }

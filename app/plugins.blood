@@ -49,6 +49,7 @@ pub struct PluginStore {
     /// Git repository the starters take the `sdk` package from, at the tag of this version of bbot.
     pub sdk_url: str = DEFAULT_SDK_GIT_URL
     pub releases_url: str = core.RELEASES_URL
+    pub latest_url: str = core.LATEST_RELEASE_URL
 }
 
 priv fn capture_host_env() -> Vec<str> needs { std.sys.Env } {
@@ -57,7 +58,7 @@ priv fn capture_host_env() -> Vec<str> needs { std.sys.Env } {
     for entry in entries {
         let k = (try std.text.from_utf8_slice(entry.key.view_of())).ok() ?? ""
         if k.is_empty() { continue }
-        if k == "BBOT_PLUGIN_CONFIG" || k == "BBOT_PLUGIN_DATA" || k == "BBOT_BIN" {
+        if k == "BBOT_PLUGIN_CONFIG" || k == "BBOT_PLUGIN_DATA" || k == "BBOT_BIN" || k == "BBOT_PLUGIN" {
             continue
         }
         // A Blood store belongs to one folder. With this set, `blood build` in any other folder
@@ -92,7 +93,11 @@ pub fn PluginStore.from_env() -> PluginStore needs { std.sys.Env, std.sys.Proces
         .Some(api) => "$api/releases"
         .None => core.RELEASES_URL
     }
-    PluginStore { home, bbot_bin, base_env: capture_host_env(), sdk_url, releases_url }
+    let latest_url = match std.sys.Env.var("BBOT_TELEGRAM_API") {
+        .Some(api) => "$api/latest"
+        .None => core.LATEST_RELEASE_URL
+    }
+    PluginStore { home, bbot_bin, base_env: capture_host_env(), sdk_url, releases_url, latest_url }
 }
 
 /// Metadata for one installed and active plugin discovered under `<home>/plugins/`.
@@ -547,11 +552,12 @@ priv fn switch_symlink_atomic(link_path: str, target: str) needs { std.sys.Fs } 
 }
 
 /// Atomically writes `text` to `path`, readable only by the owner from the start.
-priv fn build_plugin_env(base_env: [str], config_path: str, data_dir: str, bbot_bin: str) -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity(base_env.len() + 3)
+priv fn build_plugin_env(base_env: [str], plugin_name: str, config_path: str, data_dir: str, bbot_bin: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(base_env.len() + 4)
     for entry in base_env {
         out.push(entry.clone())
     }
+    out.push("BBOT_PLUGIN=${plugin_name}")
     out.push("BBOT_PLUGIN_CONFIG=${config_path}")
     out.push("BBOT_PLUGIN_DATA=${data_dir}")
     out.push("BBOT_BIN=${bbot_bin}")
@@ -703,7 +709,7 @@ priv fn invoke_in_dir(
     timeout_ns: u64,
     max_reply_bytes: u64,
 ) -> core.PluginReply needs { std.sys.Process, std.sys.Clock } fails { PluginError } {
-    let cmd = make_command(run_argv, work_dir, build_plugin_env(base_env, config_path, data_dir, bbot_bin))?
+    let cmd = make_command(run_argv, work_dir, build_plugin_env(base_env, plugin_name, config_path, data_dir, bbot_bin))?
     let run = run_program(cmd, "${core.encode_request(request)}\n", timeout_ns, .Some(max_reply_bytes)) catch { e => fail io_err(e) }
     match run.ending {
         .Exited { exit } => if (exit != .Code { code: 0 }) {
@@ -812,7 +818,7 @@ pub fn PluginStore.install(
     let cfg_path = plugin_config_path(p_root)
     let data_dir = plugin_data_dir(p_root)
     std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
-    let env = build_plugin_env(store.base_env.view_of(), cfg_path, data_dir, store.bbot_bin)
+    let env = build_plugin_env(store.base_env.view_of(), source.name, cfg_path, data_dir, store.bbot_bin)
     // Blood builds for newer arm64 processors than that of a Raspberry Pi 4, and the program would crash.
     let is_arm = std.os.target() is .Linux && std.os.host_arch_raw() is .Some(.Aarch64)
     if is_arm && !env.any({ e => e.starts_with("BLOOD_CPU=") }) { env.push("BLOOD_CPU=generic") }

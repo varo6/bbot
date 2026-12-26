@@ -21,7 +21,7 @@ pub const PLUGIN_MAX_REPLY_BYTES: u64 = 1_048_576
 pub const SECRET_MASK: str = "***"
 
 /// Slash commands reserved by the bbot core (without leading `/`).
-pub const CORE_COMMANDS: [str; 12] = [
+pub const CORE_COMMANDS: [str; 13] = [
     "start",
     "new",
     "stop",
@@ -29,6 +29,7 @@ pub const CORE_COMMANDS: [str; 12] = [
     "model",
     "effort",
     "cd",
+    "channels",
     "plugins",
     "secret",
     "update",
@@ -67,6 +68,14 @@ pub struct ConfigSpec {
     pub required: bool = false
 }
 
+/// Optional channel suggestion declared in `plugin.json`.
+@derive(Eq, Show)
+pub struct ChannelHint {
+    pub name: str
+    pub icon: str = ""
+    pub purpose: str = ""
+}
+
 /// Parsed and validated `plugin.json` manifest.
 @derive(Eq, Show)
 pub struct Manifest {
@@ -81,6 +90,7 @@ pub struct Manifest {
     pub tools: Vec<ToolSpec> = []
     pub every: u64 = 0
     pub config: Vec<ConfigSpec> = []
+    pub channel: Option<ChannelHint> = .None
 }
 
 /// Actionable manifest parse or validation failure, identifying the offending field.
@@ -534,6 +544,58 @@ priv fn parse_config_specs(v: std.json.Value) -> Vec<ConfigSpec> fails { Manifes
     out
 }
 
+priv fn parse_channel_hint(v: std.json.Value) -> ChannelHint fails { ManifestError } {
+    let .Object { keys, values } = v else {
+        fail manifest_err("channel", "expected an object, got ${value_kind_name(v)}")
+    }
+    let m = std.num.min<u64>(keys.len(), values.len())
+    check_no_dup_keys(keys, m, "channel")?
+    let name: Option<str> = .None
+    let icon: str = ""
+    let purpose: str = ""
+    for i in 0..m {
+        let k = keys.get(i)
+        let val = values.get(i)
+        match k {
+            "name" => {
+                let .Str { value } = val else {
+                    fail manifest_err("channel.name", "expected string, got ${value_kind_name(val)}")
+                }
+                let .Some(clean) = clean_channel_name(value) else {
+                    fail manifest_err("channel.name", "invalid channel name '${value}'")
+                }
+                if is_reserved_channel_name(clean) {
+                    fail manifest_err("channel.name", "channel name '${clean}' is reserved")
+                }
+                name = .Some(clean)
+            }
+            "icon" => {
+                let .Str { value } = val else {
+                    fail manifest_err("channel.icon", "expected string, got ${value_kind_name(val)}")
+                }
+                let .Some(clean) = clean_channel_icon(value) else {
+                    fail manifest_err("channel.icon", "invalid channel icon")
+                }
+                icon = clean
+            }
+            "purpose" => {
+                let .Str { value } = val else {
+                    fail manifest_err("channel.purpose", "expected string, got ${value_kind_name(val)}")
+                }
+                if has_nul_byte(value) {
+                    fail manifest_err("channel.purpose", "purpose must not contain NUL bytes")
+                }
+                purpose = clean_channel_purpose(value)
+            }
+            _ => fail manifest_err("channel.${k}", "unknown field '${k}' in channel hint (allowed: name, icon, purpose)")
+        }
+    }
+    let .Some(ch_name) = name else {
+        fail manifest_err("channel.name", "missing required field 'name'")
+    }
+    ChannelHint { name: ch_name, icon, purpose }
+}
+
 /// Parses and validates a `plugin.json` manifest from UTF-8 text.
 pub fn parse_manifest(text: str) -> Manifest fails { ManifestError } {
     let root = std.json.Value.parse(text) catch {
@@ -556,6 +618,7 @@ pub fn parse_manifest(text: str) -> Manifest fails { ManifestError } {
     let tools: Vec<ToolSpec> = []
     let every: u64 = 0
     let config: Vec<ConfigSpec> = []
+    let channel: Option<ChannelHint> = .None
 
     for i in 0..m {
         let k = keys.get(i)
@@ -621,7 +684,10 @@ pub fn parse_manifest(text: str) -> Manifest fails { ManifestError } {
             "config" => {
                 config = parse_config_specs(val)?
             }
-            _ => fail manifest_err(k, "unknown field '${k}' in manifest (allowed: api, name, version, description, run, build, test, commands, tools, every, config)")
+            "channel" => {
+                channel = .Some(parse_channel_hint(val)?)
+            }
+            _ => fail manifest_err(k, "unknown field '${k}' in manifest (allowed: api, name, version, description, run, build, test, commands, tools, every, config, channel)")
         }
     }
 
@@ -650,6 +716,7 @@ pub fn parse_manifest(text: str) -> Manifest fails { ManifestError } {
         tools,
         every,
         config,
+        channel,
     }
 }
 

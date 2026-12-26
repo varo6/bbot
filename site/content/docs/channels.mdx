@@ -1,0 +1,45 @@
+---
+title: Channels
+description: Organize your private chat into channels with separate conversations, plugins and pictures.
+---
+
+Your private chat with bbot shows a sidebar of channels (Telegram forum topics). bbot turns them on automatically — no BotFather step is needed.
+
+## Built-in channels
+
+- **🩸 BBOT** is the general channel where everything starts. It knows all your other channels, can manage them, and shares one conversation with off-topic messages. It cannot be deleted.
+- **UPDATES** appears when a new release is found. Release notes arrive there with **Update**, **Later** (reminds again in 3 days) and **Skip this version** buttons. Update results and **Update plugins** go there too.
+
+## Your own channels
+
+Create as many channels as you like, each with its own conversation, model, folder, optional purpose and pinned picture. Ask in plain words:
+
+- "Make a channel for my mail"
+- "Tell me about mail in BBOT again"
+- "Rename this channel to Work"
+- "Read the last 10 messages in Mail"
+- "Ask Mail to summarize what arrived today"
+- "Delete Work"
+
+Or run `/channels` to see your channels, delete one (with confirmation), or turn channels off and on again (`/channels off`, `/channels on`). Turning channels off returns to a single chat, keeps your layout for later, and loses no notices.
+
+## Plugins in channels
+
+Plugins such as **mail**, **calendar**, **remind**, **watch** and **t3code** suggest a channel when installed. bbot offers two buttons: create its own channel (with its picture pinned at the top) or keep it in **BBOT**.
+
+- Until you press a button, the plugin speaks in **BBOT**.
+- You can move any plugin to any channel at any time, or point several plugins to one channel.
+- Periodic notices, scheduled `ask` tasks, and `bbot send` from a plugin go to its channel automatically. Slash commands still answer where you typed them.
+
+## Channel pictures
+
+Each channel can have a pinned picture shown as its thumbnail at the top bar:
+
+- **🩸 BBOT** and **UPDATES** come with their own pictures.
+- Ready plugins that suggest a channel ship their own `channel.webp`.
+- For channels you create, bbot can pick one of eight stock pictures (`ideas`, `money`, `work`, `home`, `travel`, `health`, `study`, `news`), or you can send any WebP, PNG, JPEG or GIF and ask bbot to set it as the channel's picture.
+
+## Secrets and groups
+
+- When an agent asks for a secret, the card stays in your private chat, and typing the answer in **any** channel (or off-topic) is captured, saved to the plugin, deleted, and never recorded in channel history or passed to an agent.
+- Groups with topics keep working as before.

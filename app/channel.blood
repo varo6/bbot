@@ -1,0 +1,648 @@
+/// Host-side channel management: `bbot channel`, bounded 0600 channel history,
+/// validated channel pictures, icon sticker resolution, and vanishing-topic recovery.
+namespace app
+
+/// Folder holding per-channel bounded history files (`<id>.json`, mode 0600).
+pub fn channels_dir(home: str) -> str { std.path.join(home, "channels") }
+
+pub fn channel_history_path(home: str, channel_id: u64) -> str {
+    std.path.join(channels_dir(home), "${channel_id}.json")
+}
+
+/// Reads the bounded history of `channel_id`. Never fails on missing or damaged files.
+pub fn read_channel_history(home: str, channel_id: u64) -> Vec<core.HistoryEntry> needs { std.sys.Fs } {
+    let path = channel_history_path(home, channel_id)
+    let raw = (try std.sys.Fs.read_regular_bounded_nofollow(path, core.MAX_HISTORY_FILE_BYTES * 2)).ok() ?? return []
+    core.decode_history(raw.view_of())
+}
+
+/// Appends one message to `channel_id`'s 0600 history file under an exclusive lock.
+pub fn record_channel_history(home: str, channel_id: u64, at: i64, from: str, external: bool, text: str)
+    needs { std.sys.Fs }
+{
+    if text.trim().is_empty() { return }
+    let dir = channels_dir(home)
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return }
+    let path = channel_history_path(home, channel_id)
+    let lk = (try std.sys.Fs.lock_path(path, .Exclusive)).ok() ?? return
+    defer std.sys.Fs.Lock.release(move lk)
+    let entries = read_channel_history(home, channel_id)
+    core.append_history(mut entries, at, from, external, text)
+    if (try write_private(path, core.encode_history(entries.view_of()))) is .Err(_) { return }
+}
+
+/// Deletes the history file (and its lock file) for a deleted channel.
+pub fn delete_channel_history(home: str, channel_id: u64) needs { std.sys.Fs } {
+    let path = channel_history_path(home, channel_id)
+    if (try std.sys.Fs.remove(path)) is .Err(_) {}
+    if (try std.sys.Fs.remove("${path}.lock")) is .Err(_) {}
+}
+
+// --- Ordered queued channel ops inside a turn folder (`ch-0001`, `ch-0002`, ...) ---
+
+priv fn format_op_name(seq: u64) -> str {
+    let digits = "$seq"
+    let padded = if digits.len() < 4 { "${"0".repeat(4 - digits.len())}$digits" } else { digits }
+    "${core.CHANNEL_OP_PREFIX}$padded"
+}
+
+/// Reads all valid queued channel ops in `folder`, ordered by filename (`ch-0001`, `ch-0002`, ...).
+pub fn read_turn_channel_ops(folder: str) -> Vec<(str, core.ChannelOp)> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in (try std.sys.Fs.list(folder)).ok() ?? [] {
+        if entry.name.starts_with(core.CHANNEL_OP_PREFIX) && !entry.name.ends_with(".tmp") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    let out: Vec<(str, core.ChannelOp)> = []
+    for name in names {
+        let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, name), 2 * core.MAX_ASK_BYTES)).ok() ?? continue
+        if core.ChannelOp.decode(bytes.view_of()) is .Some(op) {
+            out.push((name.clone(), op))
+        }
+    }
+    out
+}
+
+/// Appends one channel op into an open turn folder (`BBOT_TURN`) under the next sequence name.
+pub fn append_turn_channel_op(folder: str, op: core.ChannelOp) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let existing = read_turn_channel_ops(folder)
+    let next_seq: u64 = existing.len() + 1
+    loop {
+        let file = format_op_name(next_seq)
+        let full = std.path.join(folder, file)
+        if !((try std.sys.Fs.exists(full)).ok() ?? false) {
+            write_private(full, op.encode())?
+            return file
+        }
+        next_seq += 1
+    }
+}
+
+/// Applies queued channel ops to a copy of `base` so later commands in the same turn validate
+/// against channels just created, renamed or deleted in that turn.
+pub fn project_channel_desk(base: core.ChannelDesk, ops: [(str, core.ChannelOp)]) -> core.ChannelDesk {
+    let d = base.clone()
+    for pair in ops {
+        let op = pair.1
+        match op.op {
+            "on" => { let _ = d.step(.TurnOn) }
+            "off" => { let _ = d.step(.TurnOff) }
+            "new" => {
+                let _ = d.step(.CreateCustom {
+                    name: op.name.clone()
+                    icon: op.icon.clone()
+                    purpose: op.purpose.clone()
+                    plugins: op.plugins.clone()
+                })
+            }
+            "rename" => if d.find_by_name(op.name) is .Some(ch) {
+                let _ = d.step(.Rename { channel_id: ch.id, new_name: op.new_name.clone() })
+            }
+            "icon" => if d.find_by_name(op.name) is .Some(ch) {
+                let _ = d.step(.SetIcon { channel_id: ch.id, icon: op.icon.clone(), icon_id: "" })
+            }
+            "purpose" => if d.find_by_name(op.name) is .Some(ch) {
+                let _ = d.step(.SetPurpose { channel_id: ch.id, purpose: op.purpose.clone() })
+            }
+            "plugins" => if d.find_by_name(op.name) is .Some(ch) {
+                let next_plugins = compute_next_plugins(ch, op)
+                let _ = d.step(.SetPlugins { channel_id: ch.id, plugins: next_plugins })
+            }
+            "delete" => if d.find_by_name(op.name) is .Some(ch) {
+                let _ = d.step(.Delete { channel_id: ch.id })
+            }
+            _ => {}
+        }
+    }
+    d
+}
+
+/// Resolves the final plugin list for a `plugins` op (`set`, `add`, `remove`, `clear`).
+pub fn compute_next_plugins(ch: core.Channel, op: core.ChannelOp) -> Vec<str> {
+    if ch.is_general() {
+        // For BBOT, listed plugins are detached from custom channels.
+        return op.plugins.clone()
+    }
+    match op.plugins_mode {
+        "clear" => []
+        "add" => {
+            let out = ch.plugins.clone()
+            for p in op.plugins { if !out.contains(p) { out.push(p.clone()) } }
+            out
+        }
+        "remove" => {
+            let out: Vec<str> = []
+            for p in ch.plugins { if !op.plugins.contains(p) { out.push(p.clone()) } }
+            out
+        }
+        _ => op.plugins.clone()
+    }
+}
+
+// --- Channel pictures (stock URL, embedded bytes, or local validated file) ---
+
+pub enum PictureSource {
+    None
+    Url { url: str }
+    Bytes { data: Vec<u8> }
+    File { path: str }
+}
+
+/// Resolves a `--picture` / `picture` argument at the edge: either one of the 8 hosted stock words
+/// or an existing local image file (validated for size <= 10 MiB and WebP/PNG/JPEG/GIF magic bytes).
+pub fn resolve_picture_arg(raw: str, user_home: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { fail Failure { message: "picture path or word cannot be empty" } }
+    if core.channel_picture_url(trimmed).is_some() {
+        return std.text.lower(trimmed)
+    }
+    let full = if trimmed == "~" || trimmed.starts_with("~/") {
+        "$user_home${trimmed[1..trimmed.len()]}"
+    } else {
+        trimmed
+    }
+    let real = std.sys.Fs.resolve(full) catch {
+        _ => fail Failure { message: "picture file `$trimmed` does not exist (stock words: ideas, money, work, home, travel, health, study, news)" }
+    }
+    let _ = load_validated_picture(real)?
+    real
+}
+
+/// Loads and validates a local image file at the edge (bounded <= 10 MiB, valid WebP/PNG/JPEG/GIF).
+pub fn load_validated_picture(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failure } {
+    let st = std.sys.Fs.stat(path) catch {
+        e => fail Failure { message: "could not read picture `$path`: ${e.kind}" }
+    }
+    if !(st.kind is .File) {
+        fail Failure { message: "`$path` is not a regular file" }
+    }
+    if st.len == 0 || st.len > core.TELEGRAM_MAX_PHOTO_BYTES {
+        fail Failure { message: "picture `$path` must be between 1 byte and 10 MiB" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, core.TELEGRAM_MAX_PHOTO_BYTES) catch {
+        e => fail Failure { message: "could not read picture `$path`: ${e.kind}" }
+    }
+    let vec = std.bytes.Bytes.into_vec(move bytes)
+    if core.detect_photo(vec.view_of()).is_none() {
+        fail Failure { message: "`$path` is not a supported image (expected WebP, PNG, JPEG or GIF)" }
+    }
+    vec
+}
+
+/// Resolves a stored `file` string (stock word or file path) into a [[PictureSource]].
+pub fn picture_source_from_spec(spec: str) -> PictureSource {
+    if spec.is_empty() { return .None }
+    if core.channel_picture_url(spec) is .Some(url) { return .Url { url } }
+    .File { path: spec.clone() }
+}
+
+/// Default picture for a built-in channel or a plugin's `channel.webp`.
+pub fn default_channel_picture(kind: str, plugin_dir: str = "") -> PictureSource needs { std.sys.Fs } {
+    if kind == "general" { return .Bytes { data: core.general_picture() } }
+    if kind == "updates" { return .Bytes { data: core.updates_picture() } }
+    if !plugin_dir.is_empty() {
+        let path = std.path.join(plugin_dir, "channel.webp")
+        if (try std.sys.Fs.exists(path)).ok() ?? false {
+            if (try load_validated_picture(path)).ok() is .Some(data) {
+                return .Bytes { data }
+            }
+        }
+    }
+    .None
+}
+
+/// Sends a channel picture and pins it silently, unpinning `old_pinned_id` if present.
+/// Never blocks channel creation: if sending the photo fails and `fallback_plain` is true, sends
+/// `caption` as plain text instead.
+pub fn send_and_pin_picture(
+    bot: Bot,
+    chat_id: i64,
+    thread_id: i64,
+    source: PictureSource,
+    caption: str,
+    old_pinned_id: i64 = 0,
+    fallback_plain: bool = true,
+) -> Result<i64, str>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let cap_html = if caption.is_empty() { "" } else {
+        core.escape_html(core.clip(caption, 200))
+    }
+    let sent: Result<i64, str> = match source {
+        .None => .Err("no picture")
+        .Url { url } => (try bot.send_photo_url(chat_id, url, cap_html, .Some("HTML"), .Some(thread_id))).map_err { move e => e.describe() }
+        .Bytes { data } => (try bot.send_photo_bytes(chat_id, data.view_of(), cap_html, .Some("HTML"), .Some(thread_id))).map_err { move e => e.describe() }
+        .File { path } => match try load_validated_picture(path) {
+            .Ok(data) => (try bot.send_photo_bytes(chat_id, data.view_of(), cap_html, .Some("HTML"), .Some(thread_id))).map_err { move e => e.describe() }
+            .Err(f) => .Err(f.message)
+        }
+    }
+    match sent {
+        .Ok(msg_id) => {
+            if (try bot.pin_message(chat_id, msg_id, true)) is .Err(e) {
+                log("could not pin channel picture: ${e.describe()}")
+            }
+            if old_pinned_id > 0 && old_pinned_id != msg_id {
+                if (try bot.unpin_message(chat_id, old_pinned_id)) is .Err(e) {
+                    log("could not unpin old channel picture: ${e.describe()}")
+                }
+            }
+            .Ok(msg_id)
+        }
+        .Err(why) => {
+            if fallback_plain && !cap_html.is_empty() {
+                if (try bot.send(chat_id, cap_html, .Some("HTML"), .Some(thread_id))) is .Err(e) {
+                    log("could not send channel caption fallback: ${e.describe()}")
+                }
+            }
+            .Err(why)
+        }
+    }
+}
+
+// --- Shared topic directory & concurrent vanishing-topic recovery ---
+
+@derive(Eq, Show)
+pub struct TopicSpec {
+    pub channel_id: u64
+    pub thread: i64
+    pub name: str
+    pub is_general: bool
+    pub icon: str
+    pub icon_id: str
+    pub color: i64
+    pub caption: str
+    pub kind: str
+}
+
+pub struct TopicDirectory {
+    pub owner: i64 = 0
+    pub enabled: bool = false
+    pub channels: Vec<TopicSpec> = []
+    /// Maps a dead thread_id -> replacement thread_id (or .None if fell back to off-topic).
+    pub remapped: Map<i64, Option<i64>> = Map.new()
+    pub stickers: Vec<core.TopicIconSticker> = []
+    pub stickers_loaded: bool = false
+}
+
+pub fn TopicDirectory.sync(mut dir: TopicDirectory, owner: i64, desk: core.ChannelDesk, unsupported: bool) {
+    dir.owner = owner
+    dir.enabled = desk.is_on() && !unsupported
+    dir.channels.clear()
+    for c in desk.channels {
+        dir.channels.push(TopicSpec {
+            channel_id: c.id
+            thread: c.thread
+            name: c.name.clone()
+            is_general: c.is_general()
+            icon: c.icon.clone()
+            icon_id: c.icon_id.clone()
+            color: c.color
+            caption: core.channel_caption(c)
+            kind: c.kind.clone()
+        })
+    }
+}
+
+/// Applies any already-known vanishing-topic remap before sending so a burst never hits the dead topic again.
+pub fn TopicDirectory.resolve_place(dir: TopicDirectory, at: Place) -> Place {
+    if at.chat != dir.owner { return at }
+    let .Some(tid) = at.thread else { return at }
+    match dir.remapped.lookup(tid) {
+        .Some(replacement) => Place { chat: at.chat, thread: replacement }
+        .None => at
+    }
+}
+
+pub fn TopicDirectory.general_thread(dir: TopicDirectory) -> Option<i64> {
+    if !dir.enabled { return .None }
+    for c in dir.channels {
+        if c.is_general && c.thread > 0 { return .Some(c.thread) }
+    }
+    .None
+}
+
+/// Resolves an emoji to Telegram's `custom_emoji_id`, fetching `getForumTopicIconStickers` once lazily.
+/// Unknown emoji return `""` so topic creation never fails on a disallowed emoji.
+pub fn resolve_icon_id(
+    bot: Bot,
+    dir: std.sync.Shared<std.sync.Mutex<TopicDirectory>>,
+    emoji: str,
+) -> str
+    needs { http.Client, std.sys.Clock }
+{
+    if emoji.trim().is_empty() { return "" }
+    let (loaded, found) = std.sync.Shared.with_mutex(dir) { mut d =>
+        (d.stickers_loaded, core.lookup_topic_icon_id(d.stickers.view_of(), emoji))
+    }
+    if loaded { return found ?? "" }
+    let fetched = (try bot.get_topic_icon_stickers()).ok() ?? []
+    std.sync.Shared.with_mutex(dir) { mut d =>
+        if !fetched.is_empty() {
+            d.stickers = fetched.clone()
+            d.stickers_loaded = true
+        }
+        core.lookup_topic_icon_id(d.stickers.view_of(), emoji) ?? ""
+    }
+}
+
+/// Calls `createForumTopic` honoring rate limits and transient retries (just like `deliver`).
+pub fn create_topic_with_retry(
+    bot: Bot,
+    chat_id: i64,
+    name: str,
+    color: i64,
+    icon_id: str,
+) -> Result<i64, core.TelegramError>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+{
+    let backoff: u64 = 1
+    let server_errors: u64 = 0
+    loop {
+        let made = try bot.create_forum_topic(chat_id, name, .Some(color), icon_id)
+        match move made {
+            .Ok(tid) => return .Ok(tid)
+            .Err(e) => {
+                if e is .Api { .. } { server_errors += 1 }
+                // Rate limits and transient network errors wait; permanent 400/403/404 fail fast.
+                let retryable = e.retry_after().is_some() || is_transient_retryable(e)
+                if !retryable || server_errors > MAX_SERVER_ERRORS { return .Err(e) }
+                if !pause(e, backoff) { return .Err(e) }
+                backoff = std.num.min<u64>(backoff * 2, MAX_BACKOFF_SECONDS)
+            }
+        }
+    }
+}
+
+/// Recovers a vanished private-chat topic (`message thread not found`) ONCE across any concurrent
+/// burst of notices or streaming turns. Recreates the topic (or falls back to BBOT, or to no topic).
+pub fn recover_vanished_topic(
+    bot: Bot,
+    dir: std.sync.Shared<std.sync.Mutex<TopicDirectory>>,
+    recover_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    old_thread: i64,
+    events: std.sync.Channel<Event>,
+) -> Option<i64>
+    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    std.sync.Shared.with_mutex(recover_lock) { mut _busy =>
+        // If another notice in the burst already recovered `old_thread`, reuse it at once.
+        let already: Option<Option<i64>> = std.sync.Shared.with_mutex(dir) { mut d => d.remapped.lookup(old_thread) }
+        if already is .Some(mapped) { return mapped }
+
+        let (owner, enabled, spec_opt, bbot_thread) = std.sync.Shared.with_mutex(dir) { mut d =>
+            let found: Option<TopicSpec> = .None
+            for c in d.channels {
+                if c.thread == old_thread {
+                    found = .Some(c.clone())
+                    break
+                }
+            }
+            (d.owner, d.enabled, found, d.general_thread())
+        }
+        if !enabled {
+            std.sync.Shared.with_mutex(dir) { mut d => d.remapped.insert(old_thread, .None) }
+            return .None
+        }
+        let .Some(spec) = spec_opt else {
+            let fallback: Option<i64> = if bbot_thread != .Some(old_thread) { bbot_thread } else { .None }
+            std.sync.Shared.with_mutex(dir) { mut d => d.remapped.insert(old_thread, fallback) }
+            return fallback
+        }
+
+        let icon_id = if !spec.icon_id.is_empty() {
+            spec.icon_id.clone()
+        } else if !spec.icon.is_empty() {
+            resolve_icon_id(bot, dir, spec.icon)
+        } else {
+            ""
+        }
+        match create_topic_with_retry(bot, owner, spec.name, spec.color, icon_id) {
+            .Ok(new_tid) => {
+                std.sync.Shared.with_mutex(dir) { mut d =>
+                    d.remapped.insert(old_thread, .Some(new_tid))
+                    for i in 0..d.channels.len() {
+                        if d.channels[i].channel_id == spec.channel_id {
+                            d.channels[i].thread = new_tid
+                            d.channels[i].icon_id = icon_id.clone()
+                        }
+                    }
+                }
+                let _ = events.send(.TopicRecovered { channel_id: spec.channel_id, old_thread, new_thread: new_tid, icon_id })
+                .Some(new_tid)
+            }
+            .Err(e) => {
+                log("could not recreate vanished topic ${spec.name}: ${e.describe()}")
+                let fallback: Option<i64> = if !spec.is_general && bbot_thread != .Some(old_thread) { bbot_thread } else { .None }
+                std.sync.Shared.with_mutex(dir) { mut d => d.remapped.insert(old_thread, fallback) }
+                fallback
+            }
+        }
+    }
+}
+
+// --- `bbot channel` CLI for agents ---
+
+/// Resolves which channel the current turn is running in (empty if outside a turn or in a group).
+priv fn current_channel_name(config: Config, state: State, folder: str) -> str {
+    let .Some((chat_id, thread)) = core.turn_folder_chat(std.path.file_name(folder) ?? "") else { return "" }
+    if chat_id != config.owner { return "" }
+    if thread == 0 {
+        return match state.channels.general() { .Some(g) => g.name.clone(), .None => core.GENERAL_ALIAS }
+    }
+    match state.channels.find_by_thread(thread) {
+        .Some(c) => c.name.clone()
+        .None => core.GENERAL_ALIAS
+    }
+}
+
+/// `bbot channel`, for agents managing channels in the owner's private chat.
+/// `list` and `read` answer at once; mutations and `ask`/`send` are validated against the staged
+/// channel state and queued in order inside `BBOT_TURN`.
+pub fn channel_command(store: PluginStore, args: [str])
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Failure }
+{
+    let config = open_config(store.home)?
+    let state = load_state(store.home) catch { e => fail Failure { message: e.describe() } }
+    let folder = std.sys.Env.var(TURN_VAR) ?? ""
+    let current = current_channel_name(config, state, folder)
+    let cmd = match core.parse_channel_cmd(args, current) {
+        .Ok(c) => c
+        .Err(msg) => fail Failure { message: msg }
+    }
+    match cmd {
+        .Help => print(core.channel_guide(store.bbot_bin))
+        .List => print_channel_list(state)
+        .Read { name, last } => {
+            let .Some(ch) = state.channels.find_by_name(name) else {
+                fail Failure { message: "There is no channel `$name`." }
+            }
+            let entries = read_channel_history(store.home, ch.id)
+            print(core.format_channel_history(ch.name, entries.view_of(), last))
+        }
+        .Queue { op } => {
+            let queued = op
+            queue_channel_op(store, config, state, folder, current, mut queued)?
+        }
+    }
+}
+
+priv fn print_channel_list(state: State) needs { std.sys.Stdio } {
+    if state.channels.channels.is_empty() {
+        let mode = if state.channels.is_off() { "Channels are off." } else { "No channels yet." }
+        return print(mode)
+    }
+    let header = if state.channels.is_off() { "Channels (currently off):" } else { "Channels:" }
+    print(header)
+    for c in state.channels.channels {
+        let plugins = if c.is_general() {
+            " (default for unbound plugins)"
+        } else if c.plugins.is_empty() {
+            ""
+        } else {
+            " [plugins: ${std.text.join(c.plugins, ", ")}]"
+        }
+        let purpose = if c.purpose.is_empty() { "" } else { " — ${core.clip(c.purpose, 80)}" }
+        print("- ${c.label()}$plugins$purpose")
+    }
+}
+
+priv fn queue_channel_op(store: PluginStore, config: Config, state: State, folder: str, current: str, mut op: core.ChannelOp)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Failure }
+{
+    let .Some((chat_id, _)) = core.turn_folder_chat(std.path.file_name(folder) ?? "") else {
+        fail Failure { message: "`bbot channel` changes can only be requested by an agent during a turn" }
+    }
+    if chat_id != config.owner {
+        fail Failure { message: "Channels exist only in the owner's private chat." }
+    }
+    if !((try std.sys.Fs.exists(folder)).ok() ?? false) {
+        fail Failure { message: "Nothing was changed: the turn of this agent is over" }
+    }
+
+    let prior = read_turn_channel_ops(folder)
+    let projected = project_channel_desk(state.channels, prior.view_of())
+    let user_home = std.sys.Env.var("HOME") ?? "/"
+
+    match op.op {
+        "on" | "off" => {}
+        "new" => {
+            if !projected.is_on() {
+                fail Failure { message: "Channels are off. Run `${store.bbot_bin} channel on` first." }
+            }
+            let .Some(clean_name) = core.clean_channel_name(op.name) else {
+                fail Failure { message: "Channel name must be 1 to 128 characters without control characters." }
+            }
+            if core.is_reserved_channel_name(clean_name) {
+                fail Failure { message: "`$clean_name` is a reserved channel name." }
+            }
+            if projected.find_by_name(clean_name).is_some() {
+                fail Failure { message: "Channel **$clean_name** already exists." }
+            }
+            if projected.channels.len() >= core.MAX_CHANNELS {
+                fail Failure { message: "You already have ${core.MAX_CHANNELS} channels." }
+            }
+            if core.clean_channel_icon(op.icon).is_none() {
+                fail Failure { message: "Invalid channel icon." }
+            }
+            for p in op.plugins {
+                if !core.is_valid_plugin_name(p) {
+                    fail Failure { message: "Invalid plugin name `$p`." }
+                }
+            }
+            if !op.file.is_empty() {
+                op.file = resolve_picture_arg(op.file, user_home)?
+            }
+            op.name = clean_name
+            op.purpose = core.clean_channel_purpose(op.purpose)
+        }
+        "rename" => {
+            let .Some(ch) = projected.find_by_name(op.name) else {
+                fail Failure { message: "There is no channel `${op.name}`." }
+            }
+            if !ch.is_custom() { fail Failure { message: "${ch.name} cannot be renamed." } }
+            let .Some(clean_new) = core.clean_channel_name(op.new_name) else {
+                fail Failure { message: "Channel name must be 1 to 128 characters without control characters." }
+            }
+            if core.is_reserved_channel_name(clean_new) {
+                fail Failure { message: "`$clean_new` is a reserved channel name." }
+            }
+            if projected.find_by_name(clean_new) is .Some(other) && other.id != ch.id {
+                fail Failure { message: "Channel **$clean_new** already exists." }
+            }
+            op.new_name = clean_new
+        }
+        "icon" => {
+            if projected.find_by_name(op.name).is_none() {
+                fail Failure { message: "There is no channel `${op.name}`." }
+            }
+            if core.clean_channel_icon(op.icon).is_none() {
+                fail Failure { message: "Invalid channel icon." }
+            }
+        }
+        "purpose" => {
+            if projected.find_by_name(op.name).is_none() {
+                fail Failure { message: "There is no channel `${op.name}`." }
+            }
+            op.purpose = core.clean_channel_purpose(op.purpose)
+        }
+        "plugins" => {
+            if projected.find_by_name(op.name).is_none() {
+                fail Failure { message: "There is no channel `${op.name}`." }
+            }
+            for p in op.plugins {
+                if !core.is_valid_plugin_name(p) {
+                    fail Failure { message: "Invalid plugin name `$p`." }
+                }
+            }
+        }
+        "picture" => {
+            if projected.find_by_name(op.name).is_none() {
+                fail Failure { message: "There is no channel `${op.name}`." }
+            }
+            op.file = resolve_picture_arg(op.file, user_home)?
+        }
+        "delete" => {
+            let .Some(ch) = projected.find_by_name(op.name) else {
+                fail Failure { message: "There is no channel `${op.name}`." }
+            }
+            if ch.is_general() {
+                fail Failure { message: "${ch.name} cannot be deleted." }
+            }
+        }
+        "ask" => {
+            if is_no_ask(folder) {
+                fail Failure { message: "Nothing was queued: this turn was already started by another channel or --then, so it cannot ask another channel." }
+            }
+            let prior_asks: u64 = 0
+            for pair in prior { if pair.1.op == "ask" { prior_asks += 1 } }
+            if prior_asks >= core.MAX_CHANNEL_ASKS_PER_TURN {
+                fail Failure { message: "At most ${core.MAX_CHANNEL_ASKS_PER_TURN} channel asks are allowed per turn." }
+            }
+            let .Some(ch) = projected.find_by_name(op.name) else {
+                fail Failure { message: "There is no channel `${op.name}`." }
+            }
+            if !current.is_empty() && ch.matches_name(current) {
+                fail Failure { message: "You are already in channel ${ch.name}; do the work here." }
+            }
+        }
+        "send" => {
+            if projected.find_by_name(op.name).is_none() {
+                fail Failure { message: "There is no channel `${op.name}`." }
+            }
+        }
+        _ => fail Failure { message: "unknown channel operation" }
+    }
+
+    let _ = append_turn_channel_op(folder, op) catch {
+        e => fail Failure { message: if e.kind is .NotFound { "Nothing was changed: the turn of this agent is over" } else { "Nothing was changed: $e" } }
+    }
+    print("Noted: channel ${op.op} ${op.name}. bbot will carry it out when your turn ends and confirm in the chat.".trim())
+}
