@@ -1,0 +1,284 @@
+/// Work that somebody of the crew does by itself, from what starts a run until its end is told. Pure.
+///
+///     nothing -> waiting -> run -> its end, in `past`
+///
+/// Every step is saved before what follows from it is done. A run is a turn that bbot is asked for by
+/// a name of its own, and bbot does nothing for a name that it has already. So asking twice is safe
+/// until the answer has come, and after that it would run twice. Whether it has come is kept apart, in
+/// a file for each run that the answer deletes first of all: see [[Routine.recheck]].
+///
+/// There is one run at most, and what comes meanwhile waits and becomes the next one.
+namespace crew
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Standing {
+    On
+    Paused
+    /// An agent would like it, and the owner has not said yes.
+    Suggested
+    /// Nothing can start it any more.
+    Over
+}
+
+/// What starts a run.
+@derive(std.Json, Eq, Hash, Show)
+pub struct Cause {
+    /// The time it was planned for, or 0.
+    pub planned: i64 = 0
+    /// The owner wants it now, also when it is paused.
+    pub is_test: bool = false
+    pub news: Vec<str> = []
+    /// News for which there was no room.
+    pub more: u64 = 0
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Run {
+    pub ref: str
+    pub began: i64
+    /// When bbot was last asked for it.
+    pub asked: i64
+    pub cause: Cause
+    /// Since when its answer has come and nothing was made of it, or 0.
+    pub stray: i64 = 0
+}
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum End {
+    Told
+    /// There was nothing to tell.
+    Quiet
+    Failed
+    /// By the owner.
+    Stopped
+    /// bbot or the plugin ended in the middle of it.
+    Lost
+    /// The machine was off, and the next one was near.
+    Missed
+}
+
+/// A run that is over.
+@derive(std.Json, Eq, Hash, Show)
+pub struct Past { pub at: i64, pub seconds: i64 = 0, pub start: str, pub end: End, pub note: str = "" }
+
+/// The last run, in case bbot gives its answer again or the owner wants it again.
+@derive(std.Json, Eq, Hash, Show)
+pub struct Ended {
+    pub ref: str
+    pub cause: Cause
+    pub end: End
+    /// Whether the owner hears how it ended.
+    pub is_loud: bool
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Routine {
+    pub id: str
+    /// The one who does it, by the id of the member.
+    pub owner: str
+    pub name: str
+    pub text: str
+    /// Which news counts, for the agent to judge.
+    pub only_if: str = ""
+    pub triggers: Vec<Trigger> = []
+    pub standing: Standing = .On
+    /// Why it is paused.
+    pub why: str = ""
+    pub made: i64 = 0
+    /// When it came to stand like this.
+    pub since: i64 = 0
+    /// Runs until now, for their names.
+    pub count: u64 = 0
+    pub waiting: Option<Cause> = .None
+    pub run: Option<Run> = .None
+    pub last: Option<Ended> = .None
+    pub past: Vec<Past> = []
+    /// The owner knows that it fails, and hears of it again when it worked in between.
+    pub is_failing: bool = false
+}
+
+pub const MAX_PAST_RUNS: u64 = 20
+/// All the news of a run together.
+pub const MAX_NEWS: u64 = 4_000
+/// bbot looks after a plugin every 15 seconds. What is later than this was missed.
+pub const LATE: i64 = 600
+
+pub fn Cause.word(c: Cause) -> str { if c.is_test { "test" } else if !c.news.is_empty() { "news" } else { "time" } }
+
+pub fn Routine.set_standing(mut r: Routine, standing: Standing, why: str, now: i64) {
+    r.standing = standing
+    r.why = why.clone()
+    r.since = now
+    r.waiting = .None
+}
+
+/// Starts it, or starts it again. What came while it was paused does not count.
+pub fn Routine.resume(mut r: Routine, now: i64) {
+    r.set_standing(.On, "", now)
+    for t in mut r.triggers {
+        t.last = if t.start is .At { .. } { now } else { 0 }
+        t.is_seen = false
+        t.fault = ""
+        t.faults = 0
+    }
+}
+
+/// Adds to what the next run is for.
+pub fn Routine.want(mut r: Routine, cause: Cause) {
+    let all = r.waiting.clone() ?? Cause {}
+    all.planned = std.num.max<i64>(all.planned, cause.planned)
+    all.is_test = all.is_test || cause.is_test
+    all.more = std.u64.saturating_add(all.more, cause.more)
+    let size: u64 = 0
+    for n in all.news { size += n.len() }
+    for n in cause.news {
+        if size + n.len() <= MAX_NEWS {
+            size += n.len()
+            all.news.push(n.clone())
+        } else {
+            all.more = std.u64.saturating_add(all.more, 1)
+        }
+    }
+    r.waiting = .Some(all)
+}
+
+priv fn Routine.keep(mut r: Routine, past: Past) {
+    r.past.push(past.clone())
+    if r.past.len() > MAX_PAST_RUNS { r.past = r.past.slice(r.past.len() - MAX_PAST_RUNS, r.past.len()) }
+}
+
+/// The next time that is set, or nothing.
+pub fn Routine.next_time(r: Routine, zone: Zone, now: i64) -> Option<i64> {
+    let out: Option<i64> = .None
+    if !(r.standing is .On) { return out }
+    for t in r.triggers {
+        let .At { timing } = t.start else { continue }
+        let last = if timing is .Minutes { .. } { t.last } else { std.num.max<i64>(t.last, now) }
+        if timing.next(zone, last) is .Some(at) && (out is .None || at < (out ?? at)) { out = .Some(at) }
+    }
+    out
+}
+
+/// What the clock makes of it.
+pub fn Routine.look(mut r: Routine, zone: Zone, now: i64) {
+    if !(r.standing is .On) { return }
+    let can_start = false
+    for i in 0..r.triggers.len() {
+        let .At { timing } = r.triggers[i].start else {
+            can_start = true
+            continue
+        }
+        // The clock of the machine was wrong, and nothing would come until then.
+        if r.triggers[i].last > now + HOUR { r.triggers[i].last = now }
+        if timing.due(zone, r.triggers[i].last, now) is .Some(at) {
+            r.triggers[i].last = if timing is .Minutes { .. } { at } else { now }
+            let next = timing.next(zone, r.triggers[i].last)
+            // After a night without power, the one of yesterday is no use just before the one of today.
+            let is_near = !(timing is .Minutes { .. }) && now - at > LATE && next is .Some(n) && n - now <= HOUR
+            if is_near { r.keep(Past { at, start: "time", end: .Missed }) } else { r.want(Cause { planned: at }) }
+        }
+        if timing.next(zone, r.triggers[i].last) is .Some(_) { can_start = true }
+    }
+    if !can_start && r.waiting is .None && r.run is .None { r.set_standing(.Over, "", now) }
+}
+
+/// Begins the next run, if there is something for it to do and no other one goes on.
+pub fn Routine.begin(mut r: Routine, now: i64) -> bool {
+    if r.run is .Some(_) { return false }
+    let cause = r.waiting.clone() ?? return false
+    r.waiting = .None
+    if !(r.standing is .On) && !cause.is_test { return false }
+    r.count = std.u64.saturating_add(r.count, 1)
+    r.run = .Some(Run { ref: "r-${r.id}-${r.count}", began: now, asked: now, cause })
+    true
+}
+
+/// bbot forgets a turn that it had not noted down when it died, and says nothing of it.
+pub const ASK_RUN_AGAIN: i64 = 300
+/// Far longer than the program that has the answer waits for its turn to save.
+pub const STRAY: i64 = 90
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Recheck { Fine, Ask, Lost }
+
+/// Looks after the run. `is_open` says that no answer to it has come, which is also so while bbot does
+/// not know of it, and then it has to be asked for again. Without that, asking could run it twice.
+pub fn Routine.recheck(mut r: Routine, is_open: bool, now: i64) -> Recheck {
+    let run = r.run.clone() ?? return .Fine
+    if is_open {
+        if run.asked <= now && now.saturating_sub(run.asked) < ASK_RUN_AGAIN { return .Fine }
+        run.asked = now
+        r.run = .Some(run)
+        return .Ask
+    }
+    // The program with the answer is most likely about to save it.
+    if run.stray == 0 || run.stray > now {
+        run.stray = now
+        r.run = .Some(run)
+        return .Fine
+    }
+    if now.saturating_sub(run.stray) < STRAY { return .Fine }
+    r.finish(.Lost, "", now)
+    .Lost
+}
+
+priv fn Routine.finish(mut r: Routine, end: End, note: str, now: i64) {
+    let run = r.run.clone() ?? return
+    let is_loud = run.cause.is_test || match end {
+        .Told => true
+        .Failed => !r.is_failing
+        // What is planned comes again. News does not.
+        .Lost => !run.cause.news.is_empty() || !r.triggers.any({ t => t.start is .At { timing: .Minutes { .. } } })
+        .Quiet | .Stopped | .Missed => false
+    }
+    r.is_failing = if end is .Failed { true } else if end is .Told | .Quiet { false } else { r.is_failing }
+    r.keep(Past { at: run.began, seconds: std.num.max<i64>(now.saturating_sub(run.began), 0), start: run.cause.word(), end, note: clip(one_line(note), 160) })
+    r.last = .Some(Ended { ref: run.ref.clone(), cause: run.cause.clone(), end, is_loud })
+    r.run = .None
+}
+
+/// The last line of a run that has nothing to tell. No language has it as a word.
+pub const NOTHING: str = "NOTHING_TO_TELL"
+
+/// What is left to tell of the answer of an agent. They like to explain why there is nothing.
+pub fn told_in(answer: str) -> str {
+    for line in answer.split("\n") { if line.trim_matches(" \t\r*_`.\"'") == NOTHING { return "" } }
+    answer.trim()
+}
+
+/// The turn called `ref` is over. Says how, or nothing if that is none of its runs or it is to be
+/// asked for again. bbot gives an answer again if it died while it gave it.
+pub fn Routine.hear(mut r: Routine, ref: str, text: str, error: str, now: i64) -> Option<Ended> {
+    let run = r.run.clone() ?? Run { ref: "", began: 0, asked: 0, cause: Cause {} }
+    if run.ref != ref { return if r.last is .Some(last) && last.ref == ref { .Some(last.clone()) } else { .None } }
+    // It never began.
+    if error == "busy" {
+        let after = r.waiting.clone()
+        r.run = .None
+        r.waiting = .Some(run.cause.clone())
+        if after is .Some(more) { r.want(more) }
+        return .None
+    }
+    match error {
+        "" => {
+            let told = told_in(text)
+            r.finish(if told.is_empty() { .Quiet } else { .Told }, told, now)
+        }
+        "stopped" => r.finish(.Stopped, "", now)
+        "restarted" => r.finish(.Lost, "", now)
+        _ => r.finish(.Failed, error, now)
+    }
+    r.last.clone()
+}
+
+/// Does the last run once more, with the news it had.
+pub fn Routine.redo(mut r: Routine) {
+    let cause = match r.last { .Some(last) => last.cause.clone(), .None => Cause {} }
+    r.want(Cause { is_test: true, planned: 0, ..cause })
+}
+
+/// How many runs began after `since`. The last 20 are more than an hour may have.
+pub fn Routine.began_since(r: Routine, since: i64) -> u64 { r.past.count({ p => !(p.end is .Missed) && p.at > since }) + (if r.run is .Some(run) && run.began > since { 1 } else { 0 }) }
+
+/// Whether what is in a file can be used.
+pub fn Routine.is_sound(r: Routine) -> bool { !r.id.is_empty() && !r.owner.is_empty() && r.past.len() <= MAX_PAST_RUNS && r.triggers.len() <= MAX_TRIGGERS && !r.triggers.any({ t => !t.start.is_sound() }) }

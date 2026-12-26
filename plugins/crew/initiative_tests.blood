@@ -1,0 +1,71 @@
+namespace crew
+
+test "check-ins are off, or once or twice a day, and one that is late does not come" {
+    std.test.assert_eq("one", read_checks("09:00 daily")?, [540])
+    std.test.assert_eq("two", read_checks("18:00 and 09:00")?, [540, 1_080])
+    std.test.assert_eq("off", read_checks("off")?, [])
+    for text in ["", "daily", "morning", "08:00 12:00 18:00", "every 5 minutes", "25:00"] { std.test.assert_eq(text, (try read_checks(text)).is_err(), true) }
+    let madrid = test_zone("Europe/Madrid")?
+    let nine: i64 = 1_798_272_000
+    let i = Initiative { checked: NOON }
+    std.test.assert_eq("off by itself", i.begin_check(madrid, nine), false)
+    i.checks = [540]
+    i.checked = NOON
+    std.test.assert_eq("its time", [i.begin_check(madrid, nine - 1), i.begin_check(madrid, nine + 9), i.begin_check(madrid, nine + 20)], [false, true, false])
+    std.test.assert_eq("nothing", i.hear_check("c-1", "Nothing new.\nNOTHING_TO_TELL", nine + 60), .None)
+    std.test.assert_eq("the machine was off until 14:00", i.begin_check(madrid, nine + DAY + 5 * HOUR), false)
+    i.silence = .Asked
+    std.test.assert_eq("nobody is there", i.begin_check(madrid, nine + 2 * DAY), false)
+}
+
+test "an offer comes once, and never again after a no" {
+    let i = Initiative { check: "c-1" }
+    let idea = i.hear_check("c-1", "Shall I send the **May invoice** to Ana every month?", 100) ?? Idea { id: "", text: "", made: 0 }
+    std.test.assert_eq("bbot gives the answer again", i.hear_check("c-1", "x", 101), .Some(idea.clone()))
+    std.test.assert_eq("no", [i.decide(idea.id, false, 102), i.decide(idea.id, true, 103), i.is_at_work()], [true, false, false])
+    i.check = "c-2"
+    std.test.assert_eq("in other words", i.hear_check("c-2", "I could send Ana the May invoice each month", 90 * DAY), .None)
+    i.check = "c-3"
+    let other = i.hear_check("c-3", "Shall I look at the flights to Lisbon?", 90 * DAY) ?? idea
+    std.test.assert_eq("yes", [i.decide(other.id, true, 5), i.is_at_work()], [true, true])
+    i.check = "c-4"
+    std.test.assert_eq("nobody answered", i.hear_check("c-4", "", 90 * DAY), .None)
+    for n in 5..200 {
+        i.check = "c-$n"
+        let _ = i.hear_check("c-$n", "idea$n topic$n thing$n", 90 * DAY)
+    }
+    std.test.assert_eq("bounded, and it knows the no", (i.is_sound(), i.idea(idea.id).is_some()), (true, true))
+}
+
+/// Every silence and every look at it: one question for each silence, a pause only three days after it.
+test "a silent owner is asked once, and after three days without an answer all is paused" {
+    let i = Initiative {}
+    let fortnight = SILENT_FOR
+    std.test.assert_eq("not yet", i.hush(fortnight - 1, true, 0), .Nothing)
+    std.test.assert_eq("nothing goes on", i.hush(fortnight, false, 0), .Nothing)
+    std.test.assert_eq("asks once", [i.hush(fortnight, true, 1_000), i.hush(fortnight + 15, true, 1_015)], [Hush.Ask, .Nothing])
+    std.test.assert_eq("wrote", [i.hush(5, true, 90_000), i.hush(fortnight, true, 2_000_000)], [Hush.Nothing, .Ask])
+    std.test.assert_eq("no answer", [i.hush(fortnight, true, 2_000_000 + 3 * DAY - 1), i.hush(fortnight, true, 2_000_000 + 3 * DAY), i.hush(fortnight, true, 2_000_000 + 9 * DAY)], [Hush.Nothing, .Pause, .Nothing])
+    verify.property(seed: 61, trials: 300) { mut t =>
+        let s = Initiative {}
+        let now: i64 = 0
+        let silent: u64 = 0
+        let asked: i64 = -1
+        let is_well = true
+        for _ in 0..40 {
+            let step = t.pick(5 * 86_400)
+            now += step.to_i64()
+            silent = if t.pick(8) == 0 { 0 } else { silent + step }
+            if silent < SILENT_FOR { asked = -1 }
+            match s.hush(silent, true, now) {
+                .Ask => {
+                    is_well = is_well && asked < 0 && silent >= SILENT_FOR
+                    asked = now
+                }
+                .Pause => is_well = is_well && asked >= 0 && now - asked >= 3 * DAY
+                .Nothing => {}
+            }
+        }
+        is_well
+    }
+}

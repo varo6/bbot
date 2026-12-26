@@ -1,0 +1,215 @@
+/// Every order in which ticks, news, presses, answers and turns can come, with a death of the plugin or
+/// of bbot between any two steps. The steps on the disk are the ones of [[Routine]]. The world adds what
+/// bbot has noted down, the file that says that an answer has not come, and what really ran.
+namespace crew
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Slip {
+    None
+    /// A run without an answer is asked for again, also if the answer came and got lost.
+    TrustsTheClock
+    /// What was cut off by a restart is begun again.
+    RunsAgain
+    /// The run is asked for before it is saved.
+    AsksFirst
+    /// The file of a run is deleted only after its end is saved.
+    MarksLate
+    /// What comes during a run begins at once.
+    NeverWaits
+}
+
+/// How far the program is that has the answer.
+@derive(Copy, Eq, Hash, Show)
+priv enum Teller { None, Reads, Saved }
+
+/// What bbot knows of a turn.
+@derive(Eq, Hash, Show)
+priv struct Deal { pub run: Run, pub is_over: bool = false, pub error: str = "" }
+
+@derive(Eq, Hash, Show)
+priv struct Stand {
+    pub r: Routine
+    pub clock: u8 = 0
+    pub deals: Vec<Deal> = []
+    /// The files of the runs without an answer.
+    pub open: Vec<str> = []
+    pub teller: Teller = .None
+    pub news: u8 = 0
+    pub deaths: u8 = 2
+    /// The runs and the news that an agent has worked on, as often as it did.
+    pub ran: Vec<str> = []
+    pub worked: Vec<str> = []
+    /// News of which the owner heard that it was lost.
+    pub told: Vec<str> = []
+    pub is_double: bool = false
+}
+
+priv fn Stand.now(w: Stand) -> i64 { w.clock.to_i64() * 310 + 1 }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Move { News, Tick, TickIsLost, TickDies, Turn, TurnFails, Tell, Say, PluginDies, BbotDies, Wait }
+
+@derive(Copy)
+priv struct RoutineModel { priv slip: Slip }
+
+impl verify.Model<Stand, Move> for RoutineModel {
+    fn init(_m: Self, mut out: Vec<Stand>) { out.push(Stand { r: Routine { id: "a", owner: "m", name: "", text: "", triggers: [Trigger { start: .Signal }] } }) }
+
+    fn actions(_m: Self, w: Stand, mut out: Vec<Move>) {
+        if w.news < 2 { out.push(.News) }
+        for a in [Move.Tick, .TickIsLost, .TickDies] { if a is .Tick || w.deaths > 0 { out.push(a) } }
+        if w.deals.any({ d => !d.is_over }) {
+            out.push(.Turn)
+            out.push(.TurnFails)
+        }
+        if w.teller is .None && w.deals.any({ d => d.is_over }) { out.push(.Tell) }
+        if !(w.teller is .None) { out.push(.Say) }
+        if w.deaths > 0 {
+            if !(w.teller is .None) { out.push(.PluginDies) }
+            out.push(.BbotDies)
+        }
+        if w.clock < 4 { out.push(.Wait) }
+    }
+
+    fn step(m: Self, w: Stand, act: Move) -> Option<Stand> {
+        let next = w.clone()
+        match act {
+            .News => {
+                next.news += 1
+                next.r.want(Cause { news: ["n${next.news}"] })
+            }
+            .Tick => next.tick(m, true)
+            .TickIsLost => {
+                next.deaths -= 1
+                next.tick(m, false)
+            }
+            // Between the file of the run and the save. With the slip, bbot has the reply by then.
+            .TickDies => {
+                next.deaths -= 1
+                let done = w.clone()
+                done.tick(m, m.slip is .AsksFirst)
+                next.open = done.open.clone()
+                next.deals = done.deals.clone()
+            }
+            .Turn => next.end_turn("")
+            .TurnFails => next.end_turn("failed: x")
+            .Tell => {
+                next.teller = .Reads
+                if !(m.slip is .MarksLate) { next.open.clear() }
+            }
+            .Say => {
+                let at = next.deals.find_index({ d => d.is_over }) ?? return .None
+                let d = next.deals[at].clone()
+                if next.teller is .Reads {
+                    let heard = next.r.hear(d.run.ref, "x", d.error, w.now())
+                    if heard is .Some(e) && e.end is .Lost { for n in e.cause.news { next.told.push(n.clone()) } }
+                    if m.slip is .RunsAgain && d.error == "restarted" && next.r.waiting is .None { next.r.waiting = .Some(d.run.cause.clone()) }
+                    next.teller = .Saved
+                } else {
+                    next.open.clear()
+                    next.deals.retain { other => other.run.ref != d.run.ref }
+                    next.teller = .None
+                }
+            }
+            // bbot takes a plugin that failed as told.
+            .PluginDies => {
+                next.deaths -= 1
+                let at = next.deals.find_index({ d => d.is_over }) ?? return .None
+                let ref = next.deals[at].run.ref.clone()
+                next.deals.retain { other => other.run.ref != ref }
+                next.teller = .None
+            }
+            .BbotDies => {
+                next.deaths -= 1
+                next.teller = .None
+                // It may have run up to its end.
+                while next.deals.any({ d => !d.is_over }) { next.end_turn("restarted") }
+            }
+            .Wait => next.clock += 1
+        }
+        next.is_double = next.is_double || next.deals.count({ d => !d.is_over }) > 1
+        if next == w { .None } else { .Some(next) }
+    }
+
+    fn check(_m: Self, w: Stand, mut broken: Vec<verify.FailureId>) {
+        let fault = if w.is_double {
+            "two_at_once"
+        } else if has_twice(w.ran) {
+            "same_run_twice"
+        } else if has_twice(w.worked) {
+            "same_news_twice"
+        } else if w.has_vanished() {
+            "vanished"
+        } else {
+            return
+        }
+        broken.push(verify.FailureId.invariant("routine", .Custom(fault)))
+    }
+}
+
+/// The first turn that is open works on what it is for, and is over.
+priv fn Stand.end_turn(mut w: Stand, error: str) {
+    let at = w.deals.find_index({ d => !d.is_over }) ?? return
+    let run = w.deals[at].run.clone()
+    w.ran.push(run.ref.clone())
+    for n in run.cause.news { w.worked.push(n.clone()) }
+    w.deals[at] = Deal { run, is_over: true, error: error.clone() }
+}
+
+priv fn has_twice(list: [str]) -> bool {
+    for i in 0..list.len() { for j in 0..i { if list[i] == list[j] { return true } } }
+    false
+}
+
+/// Whether there is news that nobody worked on, that waits for nothing and of which nobody was told.
+priv fn Stand.has_vanished(w: Stand) -> bool {
+    for i in 0..w.news {
+        let n = "n${i + 1}"
+        let waits = w.r.waiting is .Some(c) && c.news.contains(n)
+        let runs = w.r.run is .Some(run) && run.cause.news.contains(n)
+        if !waits && !runs && !w.worked.contains(n) && !w.told.contains(n) { return true }
+    }
+    false
+}
+
+/// A tick as [[tick_routines]] does it.
+priv fn Stand.tick(mut w: Stand, m: RoutineModel, arrives: bool) {
+    let now = w.now()
+    if m.slip is .NeverWaits && w.r.waiting is .Some(_) { w.r.run = .None }
+    let is_open = if w.r.run is .Some(run) { m.slip is .TrustsTheClock || w.open.contains(run.ref) } else { false }
+    let asks = match w.r.recheck(is_open, now) {
+        .Ask => true
+        .Fine => false
+        .Lost => {
+            if w.r.last is .Some(last) { for n in last.cause.news { w.told.push(n.clone()) } }
+            false
+        }
+    }
+    if w.r.begin(now) {
+        asks = true
+        w.open.clear()
+        if w.r.run is .Some(run) { w.open.push(run.ref.clone()) }
+    }
+    if !asks || !arrives { return }
+    let run = w.r.run.clone() ?? return
+    // What bbot has already is kept as it is.
+    if !w.deals.any({ d => d.run.ref == run.ref }) { w.deals.push(Deal { run: run.clone() }) }
+}
+
+impl verify.Named<Move> for RoutineModel {
+    fn action_name(_m: Self, a: Move) -> str { "$a" }
+}
+
+priv fn routine_proof(slip: Slip) -> verify.Proof<Move> { verify.spec<RoutineModel, Stand, Move>(RoutineModel { slip }).try_explore(.{ name: "crew_routine" }).verdict }
+
+test "exhaustive model: one run at a time, none twice, and no news gets lost in silence" { routine_proof(.None).assert_proved() }
+
+test "the model sees what goes wrong in other ways to run a routine" {
+    verify.assert_all_break([
+        verify.breaks("trusts_the_clock", routine_proof(.TrustsTheClock), .{}),
+        verify.breaks("runs_again", routine_proof(.RunsAgain), .{ kind: .Some(.Custom("same_news_twice")) }),
+        verify.breaks("asks_first", routine_proof(.AsksFirst), .{}),
+        verify.breaks("marks_late", routine_proof(.MarksLate), .{}),
+        verify.breaks("never_waits", routine_proof(.NeverWaits), .{ kind: .Some(.Custom("two_at_once")) }),
+    ])
+}
