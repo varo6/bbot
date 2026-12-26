@@ -315,6 +315,8 @@ priv fn prove(ctx: sdk.Context, live: Setting, old: Report) needs { Host } fails
     }
     let (head, size, diff) = made
     write_file("${ctx.data_dir}/reports/$id.diff", diff)?
+    // Keep a separate copy for the reviewer so nothing points it at `reports/`.
+    write_file("$place/change.diff", diff)?
     r.gone.clear()
     r.checks.clear()
     r.problem = ""

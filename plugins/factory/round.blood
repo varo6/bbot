@@ -71,7 +71,7 @@ priv fn prompt_of(live: Setting, r: Report, place: str, root: str) -> str needs 
         .Triage => triage_prompt(live, r, "$place/tree")
         .Writing => script_prompt(live, r, "$place/tree", "$place/script.sh")
         .Fixing => fix_prompt(live, r, "$place/tree")
-        _ => review_prompt(live, r, "$place/review", (try std.sys.Fs.read_text("$root/reports/${r.id}.diff")).ok() ?? "", "$root/reports/${r.id}.diff")
+        _ => review_prompt(live, r, "$place/review", (try std.sys.Fs.read_text("$root/reports/${r.id}.diff")).ok() ?? "", "$place/change.diff")
     }
 }
 

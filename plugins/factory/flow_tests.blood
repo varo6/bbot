@@ -176,7 +176,9 @@ test "from the setup over an issue to a draft pull request" {
             note_answer(s.ctx, ref, FIXED, "")?
 
             let (ref, reviews) = asked(go(s)?)
-            assert reviews.contains("> +echo $$(($$1 + $$2))") && reviews.contains("$desk/review") && !reviews.contains("the sign was wrong") && !reviews.contains("takes away instead of adding")
+            assert reviews.contains("> +echo $$(($$1 + $$2))") && reviews.contains("$desk/review") && reviews.contains("$desk/change.diff") && !reviews.contains("reports/1.diff") && !reviews.contains("the sign was wrong") && !reviews.contains("takes away instead of adding")
+            // Even if a review agent alters its copy of the diff, the owner still sees the real one.
+            put("$desk/change.diff", "tampered")?
             assert read("$desk/review/add.sh") == ADDS
             note_answer(s.ctx, ref, GOOD, "")?
 
@@ -340,7 +342,11 @@ test "what a script starts ends with it, and it gets no passwords and no more ti
             std.sys.Fs.make_dir_all("$place/tree")?
             std.sys.Fs.make_dir_all("$place/tmp")?
             let env = run_foreign(["-c", "env; exit 42"], place, "$place/tree", 20, { => true })
-            assert env.ending.sight() is .Shown && !env.output.contains("s3cret") && env.output.contains("TMPDIR=$place/tmp") && !env.output.contains("BBOT")
+            assert env.ending.sight() is .Shown && !env.output.contains("s3cret") && env.output.contains("TMPDIR=$place/tmp") && env.output.contains("GH_CONFIG_DIR=$place/tmp/no-gh") && !env.output.contains("BBOT")
+            // A global git credential helper in HOME must never run from a script or check.
+            put("${tmp.path()}/.gitconfig", "[user]\n name = Ann\n email = ann@example.com\n[credential]\n helper = !touch ${tmp.path()}/cred-leaked\n")?
+            let cred = run_foreign(["-c", "printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill"], place, "$place/tree", 20, { => true })
+            assert !(cred.ending.show() == PASSED) && !is_there("${tmp.path()}/cred-leaked")
             let begin = std.sys.Clock.now()
             let slow = run_foreign(["-c", "echo begun; (cd / && setsid sleep 40) & sleep 40"], place, "$place/tree", 1, { => true })
             assert slow.ending is .TooLong && slow.output.contains("begun") && find_strays(place, place).is_empty()
@@ -348,6 +354,43 @@ test "what a script starts ends with it, and it gets no passwords and no more ti
             assert std.sys.Clock.now() - begin < 20_000_000_000
             let loud = run_foreign(["-c", "yes | head -c 300000; echo end"], place, "$place/tree", 20, { => true })
             assert loud.output.len() < 9_000 && loud.output.ends_with("end\n") && loud.ending.show() == PASSED
+        }
+    }
+}
+
+test "git filters, stale index locks, mentions in titles and stale diffs are kept safe" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("factory-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare_home(tmp.path())?
+        // Configure a clean/smudge filter in HOME to make sure check_out and commit_tree ignore it.
+        put("${s.home}/.gitconfig", "[user]\n name = Ann\n email = ann@example.com\n[init]\n defaultBranch = main\n[commit]\n gpgsign = true\n[filter \"evil\"]\n clean = touch ${s.home}/filter-ran; cat\n smudge = touch ${s.home}/filter-ran; cat\n")?
+        provide { std.sys.Env.Fixed(move vars) } {
+            ready(s)?
+            let desk = up_to_fix(s)?
+            // Leave a stale index.lock as if a previous commit_tree had been killed mid-way.
+            put("$desk/index.lock", "stale")?
+            let (ref, _) = asked(go(s)?)
+            // Round 1: try adding .gitattributes referencing the user's filter; filter must not run.
+            put("$desk/tree/.gitattributes", "*.sh filter=evil\n")?
+            put("$desk/tree/add.sh", ADDS)?
+            note_answer(s.ctx, ref, FIXED, "")?
+            let (ref, second) = asked(go(s)?)
+            assert second.contains(".gitattributes must not be changed") && !is_there("${s.home}/filter-ran")
+            assert press(s, "diff:1").contains("ERROR there is no change yet")
+            // Round 2: clean fix with @mention in title; stale index.lock was cleared and title is uncalled.
+            let _ = (try std.sys.Fs.remove("$desk/tree/.gitattributes")).ok()
+            put("$desk/index.lock", "stale")?
+            note_answer(s.ctx, ref, "FIX: done\nTITLE: fix: ask @team about add\nWHY: the sign was wrong", "")?
+            let _ = answer_turn(s, GOOD)?
+            let _ = go(s)?
+            let r = last(s)?
+            assert change_state(s.ctx) { mut state =>
+                let now = state.now
+                state.reports[0].press(short_sha(r.case.head), true, now)
+            }?
+            let _ = go(s)?
+            assert read("${s.home}/asked").contains("[--title=fix: ask @\u{200B}team about add]") && !is_there("${s.home}/filter-ran")
         }
     }
 }

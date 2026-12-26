@@ -250,6 +250,7 @@ priv fn send_change(ctx: sdk.Context, id: u64) -> sdk.Reply needs { Host } fails
     let state = read_state(ctx)?
     let at = state.index_of(id) ?? fail wrong("I do not have this report any more")
     let r = state.reports[at]
+    if r.case.head.is_empty() { fail wrong("there is no change yet") }
     let diff = (try std.sys.Fs.read_text("${ctx.data_dir}/reports/$id.diff")).ok() ?? fail wrong("there is no change yet")
     let path = "${ctx.data_dir}/change-$id-${std.sys.Process.pid()}.md"
     write_file(path, r.change_file(diff))?

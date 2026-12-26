@@ -19,12 +19,12 @@ priv const DISK_EVERY: u64 = 20
 priv const WANTED_EVERY: u64 = 2
 
 /// Words in the names of variables that hold what a script has no business with.
-priv const SECRET_WORDS: [str; 8] = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY", "PRIVATE"]
+priv const SECRET_WORDS: [str; 13] = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE", "AUTH", "BEARER", "COOKIE", "NETRC"]
 
 /// Whether a command that the factory runs for a repository gets this variable.
 pub fn is_harmless(name: str) -> bool {
     let upper = std.text.upper(name)
-    if upper.starts_with("BBOT") || upper.starts_with("GIT_") || upper.starts_with("GH_") || upper == "SSH_AUTH_SOCK" || upper == "SSH_AGENT_PID" || upper.ends_with("_KEY") || upper.ends_with("_PAT") { return false }
+    if upper.starts_with("BBOT") || upper.starts_with("GIT_") || upper.starts_with("GH_") || upper == "SSH_AUTH_SOCK" || upper == "SSH_AGENT_PID" || upper == "SSH_ASKPASS" || upper == "DBUS_SESSION_BUS_ADDRESS" || upper == "GPG_AGENT_INFO" || upper.ends_with("_KEY") || upper.ends_with("_PAT") { return false }
     !SECRET_WORDS.any({ w => upper.contains(w) })
 }
 
@@ -41,7 +41,8 @@ priv fn own_environment(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env 
 priv fn foreign_environment(tmp: str) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     for (name, value) in std.sys.Env.vars() { if is_harmless(name) && name != "TMPDIR" && name != "CI" { out.push("$name=$value") } }
-    for line in ["TMPDIR=$tmp", "CI=true", "GIT_TERMINAL_PROMPT=0"] { out.push(line.clone()) }
+    // Point gh away from the owner's config and clear global git credential helpers.
+    for line in ["TMPDIR=$tmp", "CI=true", "GIT_TERMINAL_PROMPT=0", "GH_PROMPT_DISABLED=1", "GH_CONFIG_DIR=$tmp/no-gh", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=credential.helper", "GIT_CONFIG_VALUE_0="] { out.push(line.clone()) }
     out
 }
 

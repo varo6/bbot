@@ -55,6 +55,12 @@ test "arbitrary bytes are no answer, and nothing in this folder stops at them" {
     }
 }
 
+priv fn measure(raw: str, stat: str, diff: str) -> Size fails { Wrong } {
+    let size = measure_files(raw, stat)?
+    measure_diff(diff)?
+    size
+}
+
 priv fn raw(path: str, mode: str = "100644") -> str { ":100644 $mode aaaa bbbb M\0$path\0" }
 
 priv fn refusal(raw: str, stat: str = "1\t1\tx\0", diff: str = "+x") -> str { match try measure(raw, stat, diff) { .Ok(_) => "", .Err(why) => why.message.clone() } }
@@ -65,7 +71,7 @@ test "a change is small, is text and stays away from what runs by itself" {
     assert refusal("").contains("nothing") && refusal(raw("a.png"), "-\t-\ta.png\0").contains("not text")
     assert refusal(raw("a"), "300\t101\ta\0").contains("401 lines") && refusal(raw("a"), "1\t1\ta\0", "x".repeat(MAX_DIFF + 1)).contains("too long")
     assert refusal(raw("a", "120000")).contains("link") && refusal(raw("a", "160000")).contains("repository of its own")
-    for path in [".github/workflows/ci.yml", ".GitHub/x", "sub/.github/x", ".gitlab-ci.yml", "Jenkinsfile", ".env", "a/.env.local", "a/key.pem", ".gitattributes", ".gitmodules", ".claude/settings.json", ".husky/pre-commit", ".npmrc"] { assert refusal(raw(path)) != "" }
+    for path in [".github/workflows/ci.yml", ".GitHub/x", "sub/.github/x", ".gitlab-ci.yml", ".gitlab-ci.yaml", "Jenkinsfile", "sub/Jenkinsfile", ".env", "a/.env.local", "a/key.pem", ".gitattributes", ".gitmodules", ".lfsconfig", ".GIT/hooks/post-checkout", "sub/.git/config", ".claude/settings.json", "sub/.mcp.json", ".husky/pre-commit", ".githooks/pre-push", ".pre-commit-config.yaml", "lefthook.yml", ".envrc", ".devcontainer/devcontainer.json", ".gemini/settings.json", ".npmrc", ".pypirc"] { assert refusal(raw(path)) != "" }
     for path in ["github/x", "src/env.c", ".env.example", "docs/keys.md", ".gitignore"] { assert refusal(raw(path)) == "" }
     assert refusal(raw("a"), "1\t1\ta\0", "+k = ghp_abcdefghijklmnopqrstuvwxyz").contains("token") && refusal(raw("a"), "1\t1\ta\0", "-k = ghp_abcdefghijklmnopqrstuvwxyz") == ""
     let many = ""
@@ -100,7 +106,7 @@ test "nobody is called by a pull request, and its script cannot end its block" {
 }
 
 test "variables that look like a password stay away from scripts" {
-    for name in ["GH_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY", "npm_config_password", "SSH_AUTH_SOCK", "BBOT_TURN", "GIT_DIR", "X_PAT"] { assert !is_harmless(name) }
+    for name in ["GH_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "OPENAI_API_KEY", "DOCKER_AUTH_CONFIG", "npm_config_password", "SSH_AUTH_SOCK", "SSH_ASKPASS", "DBUS_SESSION_BUS_ADDRESS", "GPG_AGENT_INFO", "NETRC", "BBOT_TURN", "GIT_DIR", "X_PAT"] { assert !is_harmless(name) }
     for name in ["PATH", "HOME", "LANG", "GOPATH", "CARGO_HOME", "KEYBOARD"] { assert is_harmless(name) }
 }
 

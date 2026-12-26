@@ -52,23 +52,29 @@ priv fn read_stat(out: str) -> Option<Size> {
 
 /// Folders and files that say what a machine of somebody else runs, or who may do what. Compared
 /// without case, as some disks do.
-priv const CI_PATHS: [str; 18] = [
-    ".github/", ".gitlab/", ".gitlab-ci.yml", ".circleci/", ".buildkite/", ".woodpecker/", ".woodpecker.yml", ".drone.yml", ".travis.yml",
-    ".forgejo/", ".gitea/", ".teamcity/", "azure-pipelines.yml", "bitbucket-pipelines.yml", "jenkinsfile", "appveyor.yml", "codeowners", "docs/codeowners",
+priv const CI_PATHS: [str; 24] = [
+    ".github/", ".gitlab/", ".gitlab-ci.yml", ".gitlab-ci.yaml", ".circleci/", ".buildkite/", ".woodpecker/", ".woodpecker.yml", ".woodpecker.yaml",
+    ".drone.yml", ".drone.yaml", ".travis.yml", ".travis.yaml", ".forgejo/", ".gitea/", ".teamcity/",
+    "azure-pipelines.yml", "azure-pipelines.yaml", "bitbucket-pipelines.yml", "jenkinsfile", "appveyor.yml", "appveyor.yaml", "codeowners", "docs/codeowners",
 ]
-/// What an agent of the next one who opens the repository does or runs without being asked.
-priv const AGENT_PATHS: [str; 6] = [".claude/", ".codex/", ".cursor/", ".vscode/", ".husky/", ".mcp.json"]
+/// Folders whose contents run by themselves on the machine of who opens the repository.
+priv const AGENT_DIRS: [str; 10] = [".claude/", ".codex/", ".cursor/", ".gemini/", ".windsurf/", ".vscode/", ".devcontainer/", ".husky/", ".githooks/", ".git-hooks/"]
+/// Files that run hooks, environment loaders or agent tools anywhere in the tree.
+priv const AUTO_FILES: [str; 10] = [".mcp.json", ".envrc", ".pre-commit-config.yaml", ".pre-commit-config.yml", ".lefthook.yml", "lefthook.yml", ".lefthook.yaml", "lefthook.yaml", ".cursorrules", ".clinerules"]
 priv const SECRET_ENDS: [str; 9] = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".ppk", "id_rsa", "id_ed25519"]
 priv const TOKEN_STARTS: [str; 15] = ["ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA", "ASIA", "AIza", "sk_live_", "sk-ant-", "npm_", "AGE-SECRET-KEY-"]
 
 /// Why nobody but the owner should change this file, or nothing.
 priv fn forbids(path: str) -> Option<str> {
     let low = std.text.lower(path)
-    for start in CI_PATHS { if low == start || (start.ends_with("/") && (low.starts_with(start) || low.contains("/$start"))) { return .Some("belongs to the CI of the repository") } }
-    for start in AGENT_PATHS { if low == start || (start.ends_with("/") && (low.starts_with(start) || low.contains("/$start"))) { return .Some("can run by itself on the machine of who opens the repository") } }
+    if low.split("/").any({ seg => seg == ".git" }) { return .Some("changes how git reads the repository") }
     let name = std.path.file_name(low) ?? low
-    if name == ".gitmodules" || name == ".gitattributes" { return .Some("changes how git reads the repository") }
-    if name == ".env" || (name.starts_with(".env.") && !name.ends_with(".example") && !name.ends_with(".sample")) || name == ".npmrc" || name == ".netrc" { return .Some("is a place for secrets") }
+    if name == "jenkinsfile" { return .Some("belongs to the CI of the repository") }
+    for start in CI_PATHS { if low == start || (start.ends_with("/") && (low.starts_with(start) || low.contains("/$start"))) { return .Some("belongs to the CI of the repository") } }
+    for start in AGENT_DIRS { if low.starts_with(start) || low.contains("/$start") { return .Some("can run by itself on the machine of who opens the repository") } }
+    if AUTO_FILES.any({ f => name == f }) { return .Some("can run by itself on the machine of who opens the repository") }
+    if name == ".gitmodules" || name == ".gitattributes" || name == ".lfsconfig" { return .Some("changes how git reads the repository") }
+    if name == ".env" || (name.starts_with(".env.") && !name.ends_with(".example") && !name.ends_with(".sample")) || name == ".npmrc" || name == ".netrc" || name == ".pypirc" { return .Some("is a place for secrets") }
     for end in SECRET_ENDS { if name.ends_with(end) { return .Some("looks like a key") } }
     .None
 }
@@ -91,8 +97,8 @@ priv fn has_token(line: str) -> bool {
     false
 }
 
-/// Measures a change, or says to the agent why it cannot be taken.
-pub fn measure(raw: str, stat: str, diff: str) -> Size fails { Wrong } {
+/// Checks the changed files, modes and line counts before generating a full patch.
+pub fn measure_files(raw: str, stat: str) -> Size fails { Wrong } {
     let touched = read_raw(raw) ?? fail wrong("git listed the change in a way that is not known")
     if touched.is_empty() { fail wrong("nothing in the repository was changed") }
     if touched.len() > MAX_FILES { fail wrong("it changes ${touched.len()} files, and $MAX_FILES is the most. Files that a build made may have come along: delete them") }
@@ -107,9 +113,13 @@ pub fn measure(raw: str, stat: str, diff: str) -> Size fails { Wrong } {
     if size.files != touched.len() { fail wrong("git counted other files than it listed") }
     let lines = std.u64.saturating_add(size.added, size.removed)
     if lines > MAX_LINES { fail wrong("it changes $lines lines, and $MAX_LINES is the most") }
+    size
+}
+
+/// Checks the full diff size and looks for secrets in added lines.
+pub fn measure_diff(diff: str) fails { Wrong } {
     if diff.len() > MAX_DIFF { fail wrong("its lines are too long: ${show_size(diff.len())}, and ${show_size(MAX_DIFF)} is the most") }
     for line in diff.split("\n") { if line.starts_with("+") && has_token(line) { fail wrong("a line that it adds looks like a token or a key") } }
-    size
 }
 
 pub fn Size.show(s: Size) -> str { "${plural(s.files, "file")}, +${s.added} −${s.removed}" }
