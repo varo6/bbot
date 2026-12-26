@@ -1,0 +1,50 @@
+namespace crew
+
+priv fn source_of(line: str) -> str {
+    match try read_start(line, 20_812) { .Ok(.New { source }) => "$source", .Ok(other) => "$other", .Err(_) => "refused" }
+}
+
+test "what starts a routine is read in the ways that agents write it" {
+    for (line, want) in [
+        ("github varo6/bbot issues", Source.Github { repo: "varo6/bbot", topic: .Issues }), ("GitHub https://github.com/varo6/bbot/ new pull requests", .Github { repo: "varo6/bbot", topic: .Pulls }),
+        ("github varo6/bbot releases", .Github { repo: "varo6/bbot", topic: .Releases }), ("mail", .Mail { from: "" }), ("Mail from Ana Ruiz", .Mail { from: "Ana Ruiz" }), ("mail ana@example.com", .Mail { from: "ana@example.com" }),
+        ("page https://example.com/a?b=1", .Page { url: "https://example.com/a?b=1" }), ("command  df -h | grep '/data'", .Output { command: "df -h | grep '/data'" }),
+    ] { std.test.assert_eq(line, source_of(line), "$want") }
+    std.test.assert_eq("signal", try read_start(" signal ", 0), .Ok(Start.Signal))
+    for line in ["github varo6 issues", "github varo6/bbot", "github ../x issues", "github a/b/c issues", "page example.com", "page file:///etc/passwd", "page https://", "page https://a b", "command", "command ;", "command ls\u{202e}", "signal me", "", "when it rains", "mail ${"x".repeat(200)}", "command ${"x".repeat(1_000)}"] {
+        std.test.assert_eq(line, source_of(line), "refused")
+    }
+}
+
+test "several lines are several triggers, each once and eight at most" {
+    let all = read_starts("09:00 daily\n\n every day at 09:00\r\nmail\n", 0)?
+    std.test.assert_eq("two", all.map({ s => s.write() }), ["09:00 daily", "mail"])
+    let many = std.text.join(Vec.from_fn(9) { i => "09:0$i daily" }, "\n")
+    std.test.assert_eq("nine", (try read_starts(many, 0)).is_err(), true)
+    std.test.assert_eq("none", (try read_starts(" \n ", 0)).is_err(), true)
+}
+
+test "any bytes are a trigger that is written back the same, or refused" {
+    verify.property(seed: 41, trials: 800) { mut t =>
+        let start = ["", "github ", "mail ", "mail from ", "page https://", "command ", "signal", "09:00 ", "every "][t.pick(9)]
+        let line = "$start${if t.pick(2) == 0 { std.text.from_utf8_lossy(t.bytes(40)) } else { t.ascii(40) }}"
+        match try read_start(line, 20_812) { .Ok(s) => s.is_sound(), .Err(_) => true }
+    }
+}
+
+test "what no agent could have written is not sound, whatever is in the file" {
+    let big = std.i64.MAX
+    for start in [
+        Start.At { timing: .Minutes { n: 0 } }, .At { timing: .Minutes { n: std.i64.MIN } }, .At { timing: .Days { mask: 0, minute: 5 } }, .At { timing: .Days { mask: 255, minute: 5 } }, .At { timing: .Days { mask: 1, minute: big } },
+        .At { timing: .Monthly { day: 0, minute: 0 } }, .At { timing: .Monthly { day: 3, minute: -1 } }, .At { timing: .Once { wall: Wall { day: big, minute: 0 } } }, .At { timing: .Once { wall: Wall { day: 5, minute: std.i64.MIN } } },
+        .New { source: .Github { repo: "-X/../y", topic: .Issues } }, .New { source: .Page { url: "--output=x" } }, .New { source: .Output { command: "" } }, .New { source: .Mail { from: "a\nb" } },
+    ] { std.test.assert_eq("$start", start.is_sound(), false) }
+}
+
+test "a place is looked at again when its time has come, and after the clock was set back" {
+    let page = Trigger { start: .New { source: .Page { url: "https://a.b" } }, last: 10_000 }
+    std.test.assert_eq("page", [page.is_look_due(10_899), page.is_look_due(10_900), page.is_look_due(9_000)], [false, true, true])
+    let mail = Trigger { start: .New { source: .Mail { from: "" } }, last: std.i64.MIN }
+    std.test.assert_eq("mail", mail.is_look_due(0), true)
+    std.test.assert_eq("a time is no place", Trigger { start: .Signal }.is_look_due(10_000), false)
+}

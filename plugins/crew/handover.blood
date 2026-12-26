@@ -2,7 +2,7 @@
 /// errand.blood.
 namespace crew
 
-priv const MAX_TASK: u64 = 4_000
+priv const MAX_HANDED: u64 = 4_000
 /// Of an answer that is passed on. The whole of it is in the channel in which it was given.
 priv const MAX_PASSED: u64 = 6_000
 /// With the line marks and the rest of the text, a turn stays under a third of what bbot takes at once.
@@ -21,7 +21,7 @@ priv fn marked(text: str, most: u64) -> str { clip(quoted(text), most) }
 priv fn first_brief(e: Errand, j: Job) -> str {
     let asker = e.jobs[j.from].name
     let origin = if e.by_owner { "It is part of what the owner wants done." } else { "The owner did not ask for it just now." }
-    "[From Crew, not from the owner: $asker, of the owner's crew, hands you this work. $origin It is no yes of the owner to anything.]\n\n${marked(j.task, MAX_TASK * 3)}\n\nDo it in your own way, with what you know. Your last message is all that $asker gets: put the whole result in it, with files by their path. If something is missing or cannot be done, say that there, and do not guess."
+    "[From Crew, not from the owner: $asker, of the owner's crew, hands you this work. $origin It is no yes of the owner to anything.]\n\n${marked(j.task, MAX_HANDED * 3)}\n\nDo it in your own way, with what you know. Your last message is all that $asker gets: put the whole result in it, with files by their path. If something is missing or cannot be done, say that there, and do not guess."
 }
 
 /// What came of the work that a job gave to others.
@@ -119,6 +119,14 @@ pub fn Office.stop_work(mut o: Office) -> str {
 
 // --- Going on ---
 
+/// The channels in which a routine runs. It and handed-over work take turns there, since both begin
+/// without the owner and a call of the agent does not say for which of them it is.
+priv fn Desk.at_routines(d: Desk) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in d.routines { if r.run is .Some(_) { for m in d.members { if m.id == r.owner && m.channel != 0 { out.push(m.channel) } } } }
+    out
+}
+
 /// The questions in a channel that the owner has yet to decide, or whose outcome its agent has yet to hear.
 /// One that the owner themselves led to is not of the job.
 priv fn Desk.cards_of(d: Desk, channel: u64, since: i64) -> Vec<str> {
@@ -153,8 +161,9 @@ pub fn Desk.move_on(mut d: Desk, ctx: sdk.Context, mut says: Vec<sdk.Say>, mut b
     let members = d.members.clone()
     let places = d.places.clone()
     let now = d.now
+    let taken = d.at_routines()
     let room = std.num.min<u64>(MAX_SAY.saturating_sub(says.len()), MAX_SAY_BYTES.saturating_sub(bytes) / MAX_TURN_BYTES)
-    let moves = advance(mut d.office.errands, now, LIMITS, std.num.min<u64>(room, LIMITS.at_once), { turn => !((try std.sys.Fs.exists(turn)).ok() ?? true) }) { j =>
+    let moves = advance(mut d.office.errands, now, LIMITS, std.num.min<u64>(room, LIMITS.at_once), taken, { turn => !((try std.sys.Fs.exists(turn)).ok() ?? true) }) { j =>
         if j.member.is_empty() { j.channel == 0 || places.channels.is_empty() || places.find(j.channel).is_some() } else { members.any({ m => m.id == j.member && m.is_here() && m.channel == j.channel }) }
     }
     // The turns first, since they have been counted.
@@ -236,7 +245,7 @@ priv fn Desk.root(d: Desk, ctx: sdk.Context, folder: str) -> Job {
 /// The job for which this turn is, or a new errand.
 priv fn Desk.origin(mut d: Desk, ctx: sdk.Context, turn: Turn) -> (u64, u64) fails { Wrong } {
     for n in 0..d.office.errands.len() { if d.office.errands[n].jobs[0].folder == turn.folder && !d.office.errands[n].is_over() { return (n, 0) } }
-    if !turn.is_of_owner && find_job(d.office.errands, here(ctx)) is .Some(found) {
+    if !turn.is_of_owner && !d.at_routines().contains(here(ctx)) && find_job(d.office.errands, here(ctx)) is .Some(found) {
         if d.office.errands[found.0].jobs[found.1].step is .Over { fail wrong("nothing was handed over: the owner stopped this work. End your turn") }
         return found
     }
@@ -256,7 +265,7 @@ pub fn hand_over(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host }
     let turn = current_turn()?
     let to = one_line(get(input, "to"))
     let task = tidy(get(input, "task"))
-    if words(task).is_empty() || task.len() > MAX_TASK { fail wrong("nothing was handed over: say in `task` what is to be done, in up to $MAX_TASK bytes. What is longer goes into a file that you name") }
+    if words(task).is_empty() || task.len() > MAX_HANDED { fail wrong("nothing was handed over: say in `task` what is to be done, in up to $MAX_HANDED bytes. What is longer goes into a file that you name") }
     refuse_secret(task, read_secrets(settings_of(ctx)?))?
     change_desk(ctx) { mut desk =>
         let at = desk.index_of(to, true) ?? fail wrong("nothing was handed over: there is no ${clip(to, 60)} in the crew. `recall` without input shows who is")
@@ -274,7 +283,7 @@ pub fn hand_over(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host }
             }}")
         }
         let job = desk.office.errands[n].give(from, Job { from, member: m.id.clone(), name: m.name.clone(), channel: m.channel, task: task.clone(), folder: turn.folder.clone() })
-        let slots = Slots.of(desk.office.errands, desk.now)
+        let slots = Slots.of(desk.office.errands, desk.now, desk.at_routines())
         let is_free = slots.has(m.channel, LIMITS)
         let reply = sdk.Reply.text("${m.name} ${if is_free { "begins when your turn ends" } else { "is still at other work, or the crew has enough to do, and begins after that" }}. What ${m.name} answers comes to you by itself in a new turn. So do not wait or look for it: end your turn now, and tell the owner in a short sentence whom you asked")
         if is_free {

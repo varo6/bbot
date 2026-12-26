@@ -65,7 +65,7 @@ test "the note of a team fits, names whose each order is, and shows no yes while
 
 test "what a turn is told stays under what bbot takes at once" {
     verify.property(seed: 35, trials: 100) { mut t =>
-        let task = "t${["\n", "*", "\n*"][t.pick(3)].repeat(t.pick(MAX_TASK / 2))}"
+        let task = "t${["\n", "*", "\n*"][t.pick(3)].repeat(t.pick(MAX_HANDED / 2))}"
         let e = Errand { id: "00000000", by_owner: true, made: 0, jobs: [Job { from: 0, member: "", name: "BBOT", channel: 1, step: .Asked, turn: 1, tries: 1 }] }
         for i in 0..1 + t.pick(LIMITS.jobs) { let _ = e.give(0, Job { from: 0, member: "$i", name: "M$i", channel: i + 2, task: task.clone(), step: .Over, told: t.pick(2), text: "a${"\n".repeat(t.pick(8_000))}" }) }
         [0u64, 1].all({ at => e.say(at, false).text.len() + e.say(at, false).ask.len() <= MAX_TURN_BYTES })

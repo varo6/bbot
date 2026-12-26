@@ -5,20 +5,22 @@ priv fn check(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
     if std.sys.which("sh", .AllowScripts) is .None { fail wrong("the program sh is missing on this machine, and commands run with it") }
     // Without a folder of its own it is a trial of the program, and not of a place.
     if ctx.data_dir.is_empty() || !((try std.sys.Fs.exists(ctx.data_dir)).ok() ?? false) { return sdk.Reply.ok() }
+    // Shows here, and not only when the first routine does not come.
+    if !(ctx.config_str("timezone") ?? "").is_empty() { let _ = find_zone(ctx)? }
     let damaged = change_desk(ctx) { mut desk => desk.damaged.clone() }?
     sdk.Reply.text(if damaged.is_empty() { "" } else { "These files cannot be read, and are left alone: ${std.text.join(damaged, ", ")}" })
 }
 
 priv fn answer(ctx: sdk.Context, request: sdk.Request) -> sdk.Reply needs { Host } {
-    let full = sdk.Context { channel: request.channel.clone(), ..ctx.clone() }
+    let full = sdk.Context { channel: request.channel.clone(), silent: request.silent, ..ctx.clone() }
     try {
         match request.kind {
             .Check => check(full)?
             .Command => run_crew(full, request.text)?
             .Tool => run_tool(full, request.name, request.input)?
-            .Tick => tick(full)?
+            .Tick => tick_all(full)
             .Button => run_button(full, request.name)?
-            .Answer => hear_turn(full, request)?
+            .Answer => if is_of_plan(request.name) { hear_plan(full, request.name, request.text, request.error)? } else { hear_turn(full, request)? }
         }
     } catch { Wrong { message } => sdk.Reply.err(message) }
 }
@@ -42,8 +44,13 @@ pub fn main() -> u8 {
             bbot_bin: std.sys.Env.var("BBOT_BIN") ?? "bbot",
         }
         let args = std.os.args()
-        // Crew starts itself like this: see `work.blood`.
-        let done = if args.get_cloned(0) == .Some("work") { (try work(ctx, args.get_cloned(1) ?? "")).is_ok() } else { (try reply_once(ctx)).is_ok() }
+        // Crew starts itself like this: see `work.blood` and `look.blood`.
+        let id = args.get_cloned(1) ?? ""
+        let done = match args.get_cloned(0) ?? "" {
+            "work" => (try work(ctx, id)).is_ok()
+            "look" => (try look_for(ctx, id)).is_ok()
+            _ => (try reply_once(ctx)).is_ok()
+        }
         if done { 0 } else { 1 }
     }
 }

@@ -13,7 +13,6 @@ pub const TEMPLATE_VERSION: u64 = 1
 pub const MAX_TEMPLATE_FILE: u64 = 131_072
 /// Each is shown in a message of its own before the owner says yes.
 pub const MAX_TEMPLATE_SKILLS: u64 = 5
-priv const MAX_ROUTINES: u64 = 50
 
 @derive(std.Json, Eq, Hash, Show)
 pub struct Template {

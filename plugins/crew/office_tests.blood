@@ -295,3 +295,30 @@ test "what does not fit in one reply is said in the next" {
         }
     }
 }
+
+test "a routine and handed-over work take turns in a channel" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let (nora, ada) = with_two(s)?
+            assert call(ada, "routine", r#"{"do":"set","name":"Posts","text":"Look for ideas","when":"signal"}"#).error == ""
+            assert call(ada, "routine", r#"{"do":"test","name":"Posts"}"#).error == ""
+            let run = tick_all(s.ctx).say
+            assert run.len() == 1 && is_of_plan(run[0].ref)
+            // What the routine hands over is no part of anything else, and what comes for Ada waits.
+            assert call(nora, "hand_over", r#"{"to":"Ada","task":"One"}"#).text.contains("is still at other work")
+            end_turn(s)
+            assert tick_all(s.ctx).say.is_empty()
+            assert hear_plan(s.ctx, run[0].ref, "Three ideas", "")?.error == ""
+            let work = tick_all(s.ctx).say
+            assert work.len() == 1 && work[0].text.contains("One")
+
+            assert act(s, "t30", ada, "routine", r#"{"do":"test","name":"Posts"}"#)?.error == "" && tick_all(s.ctx).say.is_empty()
+            assert answered(s.ctx, work[0].ref, "Done")?.len() == 1
+            let after = tick_all(s.ctx).say
+            assert after.len() == 1 && is_of_plan(after[0].ref)
+        }
+    }
+}

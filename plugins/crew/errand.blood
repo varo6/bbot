@@ -34,7 +34,7 @@ pub const LIMITS: Limits = Limits {}
 pub enum Step { Ready, Asked, Waiting, Over }
 
 @derive(Copy, std.Json, Eq, Hash, Show)
-pub enum End { Done, Stopped, Failed }
+pub enum JobEnd { Done, Stopped, Failed }
 
 @derive(std.Json, Eq, Hash, Show)
 pub struct Job {
@@ -61,7 +61,7 @@ pub struct Job {
     pub cards: Vec<str> = []
     /// The turn of the asker that has the answer in it, or 0.
     pub told: u64 = 0
-    pub end: End = .Done
+    pub end: JobEnd = .Done
     /// The last answer, or why there is none.
     pub text: str = ""
 }
@@ -79,8 +79,6 @@ pub struct Errand {
     /// It is over, and whoever has to know was told.
     pub closed: bool = false
 }
-
-pub const HOUR: i64 = 3_600
 
 /// Whether what a file says can be worked with. Anybody can write into it.
 pub fn Errand.is_sound(e: Errand) -> bool {
@@ -126,11 +124,13 @@ pub fn Errand.give(mut e: Errand, from: u64, job: Job) -> u64 {
 /// What the turns that go on leave for another one.
 pub struct Slots {
     pub channels: Vec<u64> = []
+    /// Where another turn goes on that the owner did not start, such as a routine.
+    pub taken: Vec<u64> = []
     pub hour: u64 = 0
 }
 
-pub fn Slots.of(errands: [Errand], now: i64) -> Slots {
-    let out = Slots {}
+pub fn Slots.of(errands: [Errand], now: i64, taken: [u64]) -> Slots {
+    let out = Slots { taken: taken.to_vec() }
     for e in errands {
         for j in e.jobs { if j.is_running { out.channels.push(j.channel) } }
         for t in e.starts { if t > now.saturating_sub(HOUR) { out.hour += 1 } }
@@ -141,7 +141,7 @@ pub fn Slots.of(errands: [Errand], now: i64) -> Slots {
 pub fn Slots.is_hour_full(s: Slots, limits: Limits) -> bool { s.hour >= limits.hourly }
 
 /// One turn at a time in a channel: only so it is known which job a call of its agent belongs to.
-pub fn Slots.has(s: Slots, channel: u64, limits: Limits) -> bool { s.channels.len() < limits.at_once && !s.is_hour_full(limits) && !s.channels.contains(channel) }
+pub fn Slots.has(s: Slots, channel: u64, limits: Limits) -> bool { s.channels.len() < limits.at_once && !s.is_hour_full(limits) && !s.channels.contains(channel) && !s.taken.contains(channel) }
 
 /// Asks for the next turn of a job that is `Ready`.
 pub fn Errand.begin(mut e: Errand, at: u64, now: i64, mut slots: Slots) {
@@ -165,7 +165,7 @@ pub fn Errand.ask_again(mut e: Errand, at: u64, now: i64) -> bool {
 }
 
 /// Ends a job, and what it had others do: nobody waits for that any more.
-pub fn Errand.finish(mut e: Errand, at: u64, end: End, text: str) {
+pub fn Errand.finish(mut e: Errand, at: u64, end: JobEnd, text: str) {
     if e.jobs[at].step is .Over { return }
     e.jobs[at] = Job { step: .Over, end, text: text.clone(), cards: [], ..e.jobs[at].clone() }
     for i in at + 1..e.jobs.len() {
@@ -233,7 +233,7 @@ pub fn Errand.settle(mut e: Errand) {
 
 /// What has to follow once the errands are saved.
 @derive(Copy, Eq, Show)
-pub enum Move {
+pub enum Next {
     /// bbot is asked for the turn of a job, for the first time or once more.
     Turn { errand: u64, job: u64, again: bool }
     Held { errand: u64 }
@@ -243,8 +243,8 @@ pub enum Move {
 
 /// Goes on with all of them, with `most` new turns at most. `is_over` says whether the turn of a folder
 /// has ended, and `is_here` whether somebody still works where they did.
-pub fn advance(mut errands: Vec<Errand>, now: i64, limits: Limits, most: u64, is_over: |str| -> bool, is_here: |Job| -> bool) -> Vec<Move> {
-    let out: Vec<Move> = []
+pub fn advance(mut errands: Vec<Errand>, now: i64, limits: Limits, most: u64, taken: [u64], is_over: |str| -> bool, is_here: |Job| -> bool) -> Vec<Next> {
+    let out: Vec<Next> = []
     // Until then they count for the limit of the hour.
     errands.retain { e => !e.closed || e.starts.any({ t => t > now.saturating_sub(HOUR) }) }
     for e in mut errands {
@@ -255,7 +255,7 @@ pub fn advance(mut errands: Vec<Errand>, now: i64, limits: Limits, most: u64, is
         }
         e.settle()
     }
-    let slots = Slots.of(errands, now)
+    let slots = Slots.of(errands, now, taken)
     for n in 0..errands.len() {
         for i in 0..errands[n].jobs.len() {
             let j = errands[n].jobs[i]

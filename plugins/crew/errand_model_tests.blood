@@ -4,7 +4,7 @@
 namespace crew
 
 @derive(Copy, Eq, Hash, Show)
-priv enum Slip {
+priv enum ErrandSlip {
     None
     /// An answer counts whichever turn it is of.
     AnyAnswer
@@ -63,10 +63,10 @@ priv struct Yard {
 priv fn Yard.now(b: Yard) -> i64 { [1i64, 400, 1_000][b.clock.to_u64()] }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum Deal { Hand { to: u64 }, OwnerEnds, OwnerStopped, Begin { at: u64 }, HandOn { at: u64, to: u64 }, End { at: u64, life: Life, card: bool }, Hear { at: u64, dies: bool }, Decide, Tick { dies: bool }, Die, Wait, LetGo, StopAll }
+priv enum ErrandDeal { Hand { to: u64 }, OwnerEnds, OwnerStopped, Begin { at: u64 }, HandOn { at: u64, to: u64 }, End { at: u64, life: Life, card: bool }, Hear { at: u64, dies: bool }, Decide, Tick { dies: bool }, Die, Wait, LetGo, StopAll }
 
 @derive(Copy)
-priv struct ErrandModel { priv slip: Slip = .None, priv deaths: u8 = 0, priv stops: u8 = 0, priv cards: u8 = 0 }
+priv struct ErrandModel { priv slip: ErrandSlip = .None, priv deaths: u8 = 0, priv stops: u8 = 0, priv cards: u8 = 0 }
 
 /// Notes down what a plugin asks for. One that is there already is not asked for again.
 priv fn Yard.take(mut b: Yard, says: Vec<(u64, u64)>, life: Life) {
@@ -93,7 +93,7 @@ priv fn Yard.pump(mut b: Yard, m: ErrandModel, dies: bool) {
     if b.is_open { open.push("owner") }
     let gone = b.gone
     let trusts = m.slip is .AsksTooSoon
-    let moves = advance(mut b.errands, b.now(), FEW, 3, { f => trusts || !open.contains(f) }, { j => !gone || j.channel != 3 })
+    let moves = advance(mut b.errands, b.now(), FEW, 3, [], { f => trusts || !open.contains(f) }, { j => !gone || j.channel != 3 })
     let says: Vec<(u64, u64)> = []
     for move_ in moves {
         match move_ {
@@ -117,7 +117,7 @@ priv fn Yard.hand(mut b: Yard, m: ErrandModel, from: u64, to: u64, folder: str) 
     let refusal = b.errands[0].refuses(from, to, FEW)
     if refusal is .Some(why) && !(m.slip is .NoCircle && why is .Circle { .. }) { return .None }
     let at = b.errands[0].give(from, Job { from, member: "m", name: "m", channel: to, folder: folder.clone() })
-    let slots = Slots.of(b.errands, b.now())
+    let slots = Slots.of(b.errands, b.now(), [])
     if slots.has(to, FEW) {
         let now = b.now()
         b.errands[0].begin(at, now, mut slots)
@@ -126,7 +126,7 @@ priv fn Yard.hand(mut b: Yard, m: ErrandModel, from: u64, to: u64, folder: str) 
     .Some([])
 }
 
-impl verify.Model<Yard, Deal> for ErrandModel {
+impl verify.Model<Yard, ErrandDeal> for ErrandModel {
     fn init(m: Self, mut out: Vec<Yard>) {
         let e = Errand { id: "e", by_owner: true, made: 0, jobs: [Job { from: 0, member: "", name: "o", channel: 1, step: .Waiting, folder: "owner" }] }
         for to: u64 in [2u64, 3] {
@@ -136,7 +136,7 @@ impl verify.Model<Yard, Deal> for ErrandModel {
         }
     }
 
-    fn actions(_m: Self, b: Yard, mut out: Vec<Deal>) {
+    fn actions(_m: Self, b: Yard, mut out: Vec<ErrandDeal>) {
         // It is forgotten an hour after its end.
         if b.errands.is_empty() { return }
         if b.is_open && !b.errands[0].is_over() {
@@ -177,7 +177,7 @@ impl verify.Model<Yard, Deal> for ErrandModel {
         }
     }
 
-    fn step(m: Self, b: Yard, deal: Deal) -> Option<Yard> {
+    fn step(m: Self, b: Yard, deal: ErrandDeal) -> Option<Yard> {
         let next = b.clone()
         match deal {
             .Hand { to } => {
@@ -276,7 +276,7 @@ priv fn Yard.goes_on(b: Yard, m: ErrandModel) -> bool {
     next.clock = 2
     next.pump(m, false)
     let e = next.errands.get_cloned(0) ?? return true
-    e.is_over() || !next.asks.is_empty() || e.jobs.any({ j => !j.cards.is_empty() }) || Slots.of(next.errands, next.now()).is_hour_full(FEW)
+    e.is_over() || !next.asks.is_empty() || e.jobs.any({ j => !j.cards.is_empty() }) || Slots.of(next.errands, next.now(), []).is_hour_full(FEW)
 }
 
 /// Whether somebody at work waits, over others, for the same channel.
@@ -303,11 +303,11 @@ priv fn hides_answer(b: Yard, e: Errand) -> bool {
     false
 }
 
-impl verify.Named<Deal> for ErrandModel {
-    fn action_name(_m: Self, d: Deal) -> str { "$d" }
+impl verify.Named<ErrandDeal> for ErrandModel {
+    fn action_name(_m: Self, d: ErrandDeal) -> str { "$d" }
 }
 
-priv fn explore(m: ErrandModel) -> verify.Proof<Deal> { verify.spec<ErrandModel, Yard, Deal>(m).try_explore(.{ name: "crew_errand", max_states: .Some(400_000) }).verdict }
+priv fn explore(m: ErrandModel) -> verify.Proof<ErrandDeal> { verify.spec<ErrandModel, Yard, ErrandDeal>(m).try_explore(.{ name: "crew_errand", max_states: .Some(400_000) }).verdict }
 
 test "exhaustive model: work that is handed over is done once and heard of, over the death of bbot" { explore(ErrandModel { deaths: 2 }).assert_proved() }
 

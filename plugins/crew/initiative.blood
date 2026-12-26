@@ -1,0 +1,155 @@
+/// What Crew does without being asked: check-ins, and the question whether to go on when the owner is
+/// silent for long. Pure.
+namespace crew
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Wish { Open, Yes, No }
+
+/// Something that the agent of BBOT offered to take over.
+@derive(std.Json, Eq, Hash, Show)
+pub struct Idea {
+    pub id: str
+    /// What the owner read, and all that is done after a yes.
+    pub text: str
+    pub made: i64
+    pub wish: Wish = .Open
+    /// When bbot was last asked for the turn that does it, or 0 when that is over.
+    pub asked: i64 = 0
+}
+
+/// How far the question is whether to go on.
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Silence { None, Asked, Paused }
+
+@derive(std.Json, Eq, Show)
+pub struct Initiative {
+    /// Minutes of the day at which the agent of BBOT looks for something to offer. Off without any.
+    pub checks: Vec<i64> = []
+    /// The moment up to which all check-ins are dealt with.
+    pub checked: i64 = 0
+    /// Check-ins until now, for the names of their turns.
+    pub count: u64 = 0
+    /// The turn that looks, and when bbot was last asked for it.
+    pub check: str = ""
+    pub check_asked: i64 = 0
+    pub ideas: Vec<Idea> = []
+    pub silence: Silence = .None
+    pub silent_since: i64 = 0
+    /// When the owner last heard that there are too many runs.
+    pub full: i64 = 0
+}
+
+pub const MAX_CHECKS: u64 = 2
+priv const MAX_IDEAS: u64 = 60
+/// One that is not begun by then would come at an odd time.
+priv const CHECK_LATE: i64 = 7_200
+/// Nobody answers a question of last week, so it may be asked again in other words.
+priv const IDEA_LIFE: i64 = 604_800
+pub const MAX_IDEA: u64 = 800
+
+/// The times of check-ins as an agent writes them. "off" is none.
+pub fn read_checks(text: str) -> Vec<i64> fails { Wrong } {
+    let out: Vec<i64> = []
+    for word in std.text.split_whitespace(std.text.ascii_lower_str(text).replace(",", " ").replace(";", " ")) {
+        if ["off", "daily", "and", "every", "day", "at"].any({ w => w == word }) { continue }
+        let minute = read_clock(word) ?? fail wrong("nothing was changed: `when` for check-ins is one or two times of the day, such as \"09:00\" or \"09:00 18:00\", or off")
+        if !out.contains(minute) { out.push(minute) }
+    }
+    if out.len() > MAX_CHECKS { fail wrong("nothing was changed: there are $MAX_CHECKS check-ins a day at most") }
+    if out.is_empty() && !std.text.ascii_lower_str(text).contains("off") { fail wrong("say in `when` at what time of the day, or off") }
+    out.sort()
+    out
+}
+
+pub fn Initiative.is_sound(i: Initiative) -> bool { i.checks.len() <= MAX_CHECKS && !i.checks.any({ m => m < 0 || m >= 1_440 }) && i.ideas.len() <= MAX_IDEAS }
+
+pub fn Initiative.say_checks(i: Initiative) -> str { std.text.join(i.checks.map({ m => show_clock(m) }), " and ") }
+
+/// Begins a check-in if its time has come.
+pub fn Initiative.begin_check(mut i: Initiative, zone: Zone, now: i64) -> bool {
+    let is_due = false
+    if i.checked > now + HOUR { i.checked = now }
+    for minute in i.checks {
+        let timing = Timing.Days { mask: EVERY_DAY, minute }
+        if timing.due(zone, i.checked, now) is .Some(at) && now - at < CHECK_LATE { is_due = true }
+    }
+    i.checked = std.num.max<i64>(i.checked, now)
+    if !is_due || !i.check.is_empty() || !(i.silence is .None) { return false }
+    i.count = std.u64.saturating_add(i.count, 1)
+    i.check = "c-${i.count}"
+    i.check_asked = now
+    true
+}
+
+/// The answer of a check-in: something to offer, if there is anything new in it.
+pub fn Initiative.hear_check(mut i: Initiative, ref: str, text: str, now: i64) -> Option<Idea> {
+    // bbot gives an answer again if it died while it gave it.
+    let id = mark_of(ref, 8)
+    if i.check != ref { return i.idea(id) }
+    i.check = ""
+    // The owner can only say yes to what they see whole.
+    let told = one_line(told_in(text))
+    if words(told).is_empty() || told.len() > MAX_IDEA { return .None }
+    let topics = topics_of(told)
+    for old in i.ideas {
+        let is_live = !(old.wish is .Open) || now.saturating_sub(old.made) < IDEA_LIFE
+        if is_live && likeness(topics, topics_of(old.text)) >= 0.6 { return .None }
+    }
+    let idea = Idea { id, text: told, made: now }
+    i.ideas.push(idea.clone())
+    // What got a no stays the longest.
+    while i.ideas.len() > MAX_IDEAS {
+        let at = i.ideas.find_index({ x => !(x.wish is .No) }) ?? 0
+        let _ = i.ideas.remove(at) catch { NotFound => break }
+    }
+    .Some(idea)
+}
+
+pub fn Initiative.idea(i: Initiative, id: str) -> Option<Idea> {
+    for x in i.ideas { if x.id == id { return .Some(x.clone()) } }
+    .None
+}
+
+/// The first press counts. Says whether it was this one.
+pub fn Initiative.decide(mut i: Initiative, id: str, is_yes: bool, now: i64) -> bool {
+    for x in mut i.ideas {
+        if x.id != id || !(x.wish is .Open) { continue }
+        x.wish = if is_yes { .Yes } else { .No }
+        x.asked = if is_yes { now } else { 0 }
+        return true
+    }
+    false
+}
+
+/// Whether an agent does now what the owner said yes to.
+pub fn Initiative.is_at_work(i: Initiative) -> bool { i.ideas.any({ x => x.wish is .Yes && x.asked != 0 }) }
+
+pub const SILENT_FOR: u64 = 1_209_600
+priv const SILENT_ANSWER: i64 = 259_200
+
+@derive(Copy, Eq, Show)
+pub enum Hush { Nothing, Ask, Pause }
+
+/// What to do about the owner, who has been silent for `silent` seconds. `is_busy` says that something
+/// goes on by itself.
+pub fn Initiative.hush(mut i: Initiative, silent: u64, is_busy: bool, now: i64) -> Hush {
+    if silent < SILENT_FOR {
+        i.silence = .None
+        return .Nothing
+    }
+    match i.silence {
+        .None => {
+            if !is_busy { return .Nothing }
+            i.silence = .Asked
+            i.silent_since = now
+            .Ask
+        }
+        .Asked => {
+            if i.silent_since > now { i.silent_since = now }
+            if now.saturating_sub(i.silent_since) < SILENT_ANSWER { return .Nothing }
+            i.silence = .Paused
+            .Pause
+        }
+        .Paused => .Nothing
+    }
+}
