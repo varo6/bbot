@@ -29,6 +29,8 @@ pub struct Desk {
     pub shared: Book = Book {}
     pub cards: Vec<Card> = []
     pub places: Places = Places {}
+    /// Only for the pages. They are changed in `plan_store.blood`.
+    pub routines: Vec<Routine> = []
     /// Files that could not be read.
     pub damaged: Vec<str> = []
     pub now: i64 = 0
@@ -104,6 +106,7 @@ priv fn load(root: str) -> Desk needs { std.sys.Fs, std.sys.Clock } {
     desk.shared = read_json<Book>("$root/all.json", mut desk.damaged) ?? Book {}
     for id in list_ids("$root/cards") { if read_card("$root/cards/$id.json", id, mut desk.damaged) is .Some(c) { desk.cards.push(c.clone()) } }
     desk.cards.sort_by { a, b => a.offer.made.cmp(b.offer.made) }
+    desk.routines = load_routines(root, mut desk.damaged)
     // It is only a copy, and the next look at the channels makes another.
     let old: Vec<str> = []
     desk.places = read_json<Places>("$root/channels.json", mut old) ?? Places {}

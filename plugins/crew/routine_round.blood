@@ -1,0 +1,243 @@
+/// What happens by itself with routines and check-ins: at every tick, and when one of their turns is
+/// over.
+namespace crew
+
+/// Runs that go on at the same time. bbot works on two of them, and the others wait in their channels.
+priv const MAX_ACTIVE: u64 = 8
+/// Runs that begin at one tick: what they are told has to fit into one reply.
+priv const MAX_BEGIN: u64 = 3
+pub const RUNS_IN_HOUR: u64 = 60
+pub const RUNS_OF_ONE_IN_HOUR: u64 = 12
+/// How long a routine that is over, or that nobody said yes to, is kept.
+priv const KEEP_DONE: i64 = 604_800
+/// Programs that look at places at the same time, for one tick.
+priv const MAX_LOOKS: u64 = 4
+
+pub const SILENT_WHY: str = "you had not written for more than two weeks"
+
+/// Both halves of a tick. One that fails does not stop the other.
+pub fn tick_all(ctx: sdk.Context) -> sdk.Reply needs { Host } {
+    let reply = tick(ctx) catch { Wrong { message } => sdk.Reply.err(message) }
+    match try tick_routines(ctx, reply.say) {
+        .Ok(says) => reply.say = says
+        .Err(why) => if reply.error.is_empty() { reply.error = why.message.clone() }
+    }
+    reply
+}
+
+/// All that this tick says, and its bytes.
+priv struct Reach { pub says: Vec<sdk.Say>, bytes: u64 = 0 }
+
+/// Asked before anything is noted down as said.
+priv fn Reach.has(room: Reach, bytes: u64) -> bool { room.says.len() < MAX_SAY && room.bytes + bytes <= MAX_SAY_BYTES }
+
+priv fn Reach.push(mut room: Reach, move say: sdk.Say) -> bool { push_say(mut room.says, mut room.bytes, move say) }
+
+/// The most that a run is told: the task, the news with its marks, and the rest.
+priv const MOST_OF_RUN: u64 = 16_000
+
+priv fn Desk.channel_of(d: Desk, member: str) -> u64 {
+    for m in d.members { if m.id == member && m.is_here() { return m.channel } }
+    0
+}
+
+/// The name of who has a routine.
+pub fn Desk.who(d: Desk, member: str) -> str {
+    for m in d.members { if m.id == member { return m.name.clone() } }
+    "nobody"
+}
+
+priv fn to_channel(channel: u64) -> Option<u64> { if channel == 0 { .None } else { .Some(channel) } }
+
+/// The routines of who was let go stop. Those of who is forgotten for good go too.
+priv fn Plan.follow_members(mut p: Plan, desk: Desk, root: str) needs { std.sys.Fs } {
+    let gone: Vec<str> = []
+    for r in mut p.routines {
+        let owner = r.owner.clone()
+        match desk.members.find_index({ m => m.id == owner }) {
+            .Some(at) => if !desk.members[at].is_here() && !(r.standing is .Paused | .Over) { r.set_standing(.Paused, "${desk.members[at].name} does not work for you any more", p.now) }
+            // Only if it is sure: a list that could not be read is empty too.
+            .None => if (try std.sys.Fs.exists("$root/members")).ok() == .Some(true) && (try std.sys.Fs.exists("$root/members/$owner.json")).ok() == .Some(false) { gone.push(r.id.clone()) }
+        }
+    }
+    p.routines.retain { r => !gone.contains(r.id) }
+}
+
+priv fn Plan.is_busy(p: Plan) -> bool { !p.initiative.checks.is_empty() || p.routines.any({ r => r.standing is .On }) }
+
+/// Asks whether to go on when the owner is not there, and pauses all without an answer.
+priv fn Plan.mind_silence(mut p: Plan, silent: u64, mut room: Reach) {
+    if !room.has(MAX_CARD_TEXT) { return }
+    match p.initiative.hush(silent, p.is_busy(), p.now) {
+        .Nothing => {}
+        .Ask => {
+            let names: Vec<str> = []
+            let count: u64 = 0
+            for r in p.routines {
+                if !(r.standing is .On) { continue }
+                count += 1
+                if names.len() < 20 { names.push(r.bold()) }
+            }
+            if count > names.len() { names.push("and ${count - names.len()} more") }
+            let what = if names.is_empty() { "my check-ins" } else { "these routines: ${std.text.join(names, ", ")}" }
+            let _ = room.push(sdk.Say { text: "🕯 You have not written for two weeks. Shall I go on with $what? They cost turns of your agent. Without an answer I pause them in three days.", buttons: [[sdk.Button { text: "▶️ Go on", data: "hgo" }, sdk.Button { text: "⏸ Pause them", data: "hno" }]] })
+        }
+        .Pause => {
+            let _ = room.push(p.pause_all())
+        }
+    }
+}
+
+/// Pauses what goes on by itself. Check-ins do not come while the owner is silent, and are over if they
+/// say so.
+pub fn Plan.pause_all(mut p: Plan) -> sdk.Say {
+    let count: u64 = 0
+    for r in mut p.routines {
+        if !(r.standing is .On) { continue }
+        r.set_standing(.Paused, SILENT_WHY, p.now)
+        count += 1
+    }
+    if count == 0 { return sdk.Say { text: "⏸ My check-ins rest until you write again." } }
+    sdk.Say { text: "⏸ I paused ${plural(count, "routine")}. `/crew` shows them.", buttons: [[sdk.Button { text: "▶️ Go on with them", data: "hback" }]] }
+}
+
+/// Looks after the runs that go on, and tells what could not be looked at.
+priv fn Plan.mind_runs(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room: Reach) needs { std.sys.Fs } {
+    for r in mut p.routines {
+        let channel = to_channel(desk.channel_of(r.owner))
+        for i in 0..r.triggers.len() {
+            if !room.has(MAX_CARD_TEXT) || !r.triggers[i].tell_fault() { continue }
+            let _ = room.push(sdk.Say { channel, text: "⚠️ ${r.bold()} cannot look at this any more: ${plain(clip(r.triggers[i].start.write(), 300))}\n\n${plain(r.triggers[i].fault)}\n\nI go on trying, and say so once.", buttons: [[sdk.Button { text: "🔁 See it", data: "rt:${r.id}" }]] })
+        }
+        let run = r.run.clone() ?? continue
+        if !room.has(MOST_OF_RUN) { continue }
+        match r.recheck(is_turn_open(root, run.ref), p.now) {
+            .Fine => {}
+            .Ask => { let _ = room.push(sdk.Say { channel, ask: r.prompt(run, zone), ref: run.ref.clone(), quiet: true }) }
+            .Lost => if r.last is .Some(ended) && r.report(ended, "", "") is .Some(say) { let _ = room.push(sdk.Say { channel, ..say.clone() }) }
+        }
+    }
+}
+
+/// Begins what waits, within the limits.
+priv fn Plan.begin_runs(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room: Reach) needs { std.sys.Fs } fails { Wrong } {
+    let hour_ago = p.now - HOUR
+    let active: u64 = 0
+    let begun: u64 = 0
+    for r in p.routines {
+        if r.run is .Some(_) { active += 1 }
+        begun += r.began_since(hour_ago)
+    }
+    let started: u64 = 0
+    let is_full = false
+    for r in mut p.routines {
+        if r.waiting is .None || r.run is .Some(_) || started >= MAX_BEGIN || active >= MAX_ACTIVE || !room.has(MOST_OF_RUN) { continue }
+        let channel = desk.channel_of(r.owner)
+        if channel == 0 { continue }
+        if begun >= RUNS_IN_HOUR || r.began_since(hour_ago) >= RUNS_OF_ONE_IN_HOUR {
+            is_full = true
+            continue
+        }
+        if !r.begin(p.now) { continue }
+        let run = r.run.clone() ?? continue
+        open_turn(root, run.ref)?
+        started += 1
+        active += 1
+        begun += 1
+        let _ = room.push(sdk.Say { channel: .Some(channel), ask: r.prompt(run, zone), ref: run.ref.clone(), quiet: true })
+    }
+    if is_full && (p.initiative.full > p.now || p.now - p.initiative.full > DAY) && room.has(MAX_CARD_TEXT) {
+        p.initiative.full = p.now
+        let _ = room.push(sdk.Say { text: "🐢 The routines want to run more often than I let them: $RUNS_IN_HOUR times an hour in all, and $RUNS_OF_ONE_IN_HOUR for each. What is more waits. `/crew` shows them, in case one starts too easily." })
+    }
+}
+
+/// The turns of check-ins, and of what the owner said yes to.
+priv fn Plan.mind_checks(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room: Reach) needs { std.sys.Fs } fails { Wrong } {
+    if !room.has(2 * MOST_OF_RUN) { return }
+    let now = p.now
+    let begins = p.initiative.begin_check(zone, now)
+    let ref = p.initiative.check.clone()
+    if begins { open_turn(root, ref)? }
+    if !ref.is_empty() && (begins || p.initiative.check_asked > now || now.saturating_sub(p.initiative.check_asked) >= ASK_RUN_AGAIN) {
+        if begins || is_turn_open(root, ref) {
+            p.initiative.check_asked = now
+            let lines: Vec<str> = []
+            for r in p.routines { if lines.len() < 30 && !(r.standing is .Over) { lines.push(clip(r.describe(desk.who(r.owner), zone, now, false), 200)) } }
+            let _ = room.push(sdk.Say { channel: to_channel(desk.places.general()), ask: check_prompt(p.initiative.ideas, std.text.join(lines, "\n")), ref, quiet: true })
+        } else {
+            // Its answer got lost, and the next check-in finds the same.
+            p.initiative.check = ""
+        }
+    }
+    for idea in mut p.initiative.ideas {
+        if idea.asked == 0 || (idea.asked <= now && now.saturating_sub(idea.asked) < ASK_RUN_AGAIN) || !room.has(MAX_CARD_TEXT) { continue }
+        if is_turn_open(root, "o-${idea.id}") {
+            idea.asked = now
+            let _ = room.push(sdk.Say { channel: to_channel(desk.places.general()), ask: idea.task(), ref: "o-${idea.id}" })
+        } else {
+            idea.asked = 0
+        }
+    }
+}
+
+/// Adds what there is to say to `before`, which is what the other half of the tick says.
+pub fn tick_routines(ctx: sdk.Context, before: [sdk.Say]) -> Vec<sdk.Say> needs { Host } fails { Wrong } {
+    let root = ctx.data_dir
+    if list_ids("$root/routines").is_empty() && !((try std.sys.Fs.exists("$root/initiative.json")).ok() ?? false) { return before.to_vec() }
+    let desk = read_desk(ctx)?
+    let zone = find_zone(ctx)?
+    let room = Reach { says: before.to_vec() }
+    for s in before { room.bytes += s.text.len() + s.ask.len() }
+    let looks: Vec<str> = []
+    change_plan(ctx) { mut plan =>
+        let now = plan.now
+        plan.follow_members(desk, root)
+        plan.mind_silence(ctx.silent ?? 0, mut room)
+        for r in mut plan.routines { r.look(zone, now) }
+        plan.routines.retain { r => !(r.standing is .Over | .Suggested) || r.since > now || now.saturating_sub(r.since) < KEEP_DONE }
+        plan.mind_runs(root, desk, zone, mut room)
+        plan.begin_runs(root, desk, zone, mut room)?
+        plan.mind_checks(root, desk, zone, mut room)?
+        for r in plan.routines { if r.standing is .On && r.triggers.any({ t => t.is_look_due(now) }) { looks.push(r.id.clone()) } }
+    }?
+    for i in 0..looks.len() { if i < MAX_LOOKS { start_program(ctx, ["look", looks[i].clone()])? } }
+    room.says.clone()
+}
+
+/// Whether a turn is one of these, by its name. The others are called after their card.
+pub fn is_of_plan(ref: str) -> bool { ref.starts_with("r-") || ref.starts_with("c-") || ref.starts_with("o-") }
+
+/// A turn is over that was asked for here.
+pub fn hear_plan(ctx: sdk.Context, ref: str, text: str, error: str) -> sdk.Reply needs { Host } fails { Wrong } {
+    // First of all, and without the lock: from here on nobody asks for it again.
+    close_turn(ctx.data_dir, ref)
+    let says: Vec<sdk.Say> = []
+    let id = ref.split("-").get_cloned(1) ?? ""
+    change_plan(ctx) { mut plan =>
+        let now = plan.now
+        if ref.starts_with("r-") {
+            for r in mut plan.routines { if r.id == id && r.hear(ref, text, error, now) is .Some(ended) && r.report(ended, text, error) is .Some(say) { says.push(say.clone()) } }
+        } else if ref.starts_with("c-") {
+            if error.is_empty() {
+                if plan.initiative.hear_check(ref, text, now) is .Some(idea) && idea.wish is .Open { says.push(idea.card()) }
+            } else if plan.initiative.check == ref {
+                plan.initiative.check = ""
+            }
+        } else {
+            for idea in mut plan.initiative.ideas {
+                if idea.id != id { continue }
+                if error == "busy" {
+                    // It never began, and the next tick asks for it again.
+                    open_turn(ctx.data_dir, ref)?
+                    idea.asked = 1
+                    continue
+                }
+                idea.asked = 0
+                // The rest the owner has seen in the chat.
+                if error == "restarted" { says.push(sdk.Say { text: "⚠️ This was cut off when bbot restarted, and I do not know how much of it was done: ${plain(idea.text)}" }) }
+            }
+        }
+    }?
+    sdk.Reply.say(says)
+}

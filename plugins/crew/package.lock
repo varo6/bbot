@@ -9,6 +9,16 @@ Lock {
       path: "sdk"
     }
     LockedDep {
+      name: "time"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:77c104f67109230cecd1e69c4fdac04f2d4949f0c59130bb6dcb35da6a4e48e7"
+      path: "pkg/time"
+      caps: [.Fs]
+    }
+    LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

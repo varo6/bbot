@@ -1,0 +1,110 @@
+/// Looks at the places that can start a routine. That can take longer than bbot waits for a plugin, so
+/// Crew starts itself once more for it, as `crew look ID`, for one routine at a time.
+namespace crew
+
+/// The time for one place, and in all for the ones that are new when a routine is made.
+priv const LOOK_SECONDS: u64 = 20
+priv const FIRST_LOOKS: u64 = 45
+priv const MAX_LOOK_BYTES: u64 = 2_097_152
+/// What a page can change by itself between two looks, it has changed by then.
+priv const PAGE_REST: i64 = 1
+
+priv fn run_look(program: str, args: [str], folder: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Wrong } {
+    let cmd = std.sys.command(std.sys.which(program, .AllowScripts) ?? fail wrong("the program $program is not on this machine"))
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, folder)
+    cmd.env = .Some(environment([]))
+    std.sys.timeout(mut cmd, LOOK_SECONDS * SECOND)
+    let out = std.sys.run_bytes(cmd, MAX_LOOK_BYTES) catch {
+        e => fail wrong(if e.kind is .TimedOut { "it took more than $LOOK_SECONDS seconds" } else { "$program could not be started: ${e.kind}" })
+    }
+    if out.truncated { fail wrong("there is more than ${show_size(MAX_LOOK_BYTES)} to read") }
+    if !(out.status is .Code { code: 0 }) {
+        let said = clip(one_line(std.text.from_utf8_lossy(out.stderr.view_of())), 300)
+        fail wrong(if said.is_empty() { "${std.path.file_name(program) ?? "it"} failed and did not say why" } else { said })
+    }
+    std.text.from_utf8_lossy(out.stdout.view_of())
+}
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "/" }
+
+/// Reads the page as it is without a browser. Only the web: a page could send curl to a file.
+priv fn read_page(url: str) -> Sight needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Wrong } {
+    let out = run_look("curl", ["-fsSLg", "--proto", "=http,https", "--max-redirs", "10", "--compressed", "--max-time", "${LOOK_SECONDS - 2}", "-A", "Mozilla/5.0 (compatible; crew)", "--", url.clone()], home())?
+    .Lines { lines: page_lines(out) }
+}
+
+pub fn see_source(ctx: sdk.Context, source: Source) -> Sight needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Wrong } {
+    match source {
+        .Github { repo, topic } => {
+            let (path, form) = github_query(repo, topic)
+            read_github(run_look("gh", ["api", path, "--jq", form], home())?)?
+        }
+        .Mail { from } => {
+            let input = if from.is_empty() { "{\"limit\":\"30\"}" } else { "{\"limit\":\"30\",\"from\":${std.json.encode(from)}}" }
+            read_mail(run_look(ctx.bbot_bin, ["call", "mail", if from.is_empty() { "list" } else { "search" }, input], home())?)?
+        }
+        .Page { url } => read_page(url)?
+        .Output { command } => .Lines { lines: plain_lines(run_look("sh", ["-c", command.clone()], home())?) }
+    }
+}
+
+/// The first look at the places of a new routine, so that what is there does not count, and one that
+/// cannot be looked at is said at once.
+pub fn first_looks(ctx: sdk.Context, id: str, mut triggers: Vec<Trigger>) needs { Host } fails { Wrong } {
+    let end = std.sys.Clock.now() + FIRST_LOOKS * SECOND
+    for t in mut triggers {
+        let .New { source } = t.start.clone() else { continue }
+        if t.is_seen { continue }
+        let place = t.start.write()
+        if std.sys.Clock.now() + LOOK_SECONDS * SECOND / 2 > end { fail wrong("nothing was saved: looking at all of `when` takes too long. Make it with fewer lines") }
+        let sight = see_source(ctx, source) catch { e => fail wrong("nothing was saved: \"${clip(place, 200)}\" cannot be looked at: ${e.message}") }
+        if source is .Page { .. } && sight is .Lines { lines } {
+            std.time.sleep(std.time.seconds(PAGE_REST))
+            if (try see_source(ctx, source)) is .Ok(.Lines { lines: again }) && print_of(again) != print_of(lines) {
+                fail wrong("nothing was saved: that page is another one each time it is read, so it would start a run every time. Use a line with command instead, which prints only the part that matters")
+            }
+            if lines.is_empty() { fail wrong("nothing was saved: that page is empty without a browser. Use a line with command instead, which prints the part that matters") }
+        }
+        t.last = unix_now()
+        let _ = t.see(sight, [])
+        write_seen(ctx.data_dir, id, t.start, sight)
+    }
+}
+
+/// Looks at the places of one routine whose time has come.
+pub fn look_for(ctx: sdk.Context, id: str) needs { Host } fails { Wrong } {
+    let lock = try_run_lock(ctx, "look-$id")? ?? return
+    defer lock.release()
+    let due: Vec<Trigger> = []
+    change_plan(ctx) { mut plan =>
+        let now = plan.now
+        for r in mut plan.routines {
+            if r.id != id || !(r.standing is .On) { continue }
+            for t in mut r.triggers {
+                if !t.is_look_due(now) { continue }
+                // Saved before: a place that kills this program would do so on every tick.
+                t.last = now
+                due.push(t.clone())
+            }
+        }
+    }?
+    for old in due {
+        let .New { source } = old.start.clone() else { continue }
+        let sight = try see_source(ctx, source)
+        let before = read_seen(ctx.data_dir, id, old.start)
+        change_plan(ctx) { mut plan =>
+            for r in mut plan.routines {
+                // The owner may have changed or paused it meanwhile.
+                if r.id != id || !(r.standing is .On) { continue }
+                let cause: Option<Cause> = .None
+                for t in mut r.triggers {
+                    if t.start != old.start || t.last != old.last { continue }
+                    match sight { .Ok(found) => cause = t.see(found, before), .Err(why) => t.miss(why.message) }
+                }
+                if cause is .Some(news) { r.want(news) }
+            }
+        }?
+        if sight is .Ok(found) { write_seen(ctx.data_dir, id, old.start, found) }
+    }
+}

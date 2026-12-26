@@ -1,0 +1,244 @@
+/// What the places say that Crew looks at, and what of it is new. All of it was written by others.
+/// Pure.
+namespace crew
+
+/// A thing with a number that only grows: an issue, a comment, a mail.
+@derive(Eq, Show)
+pub struct Item {
+    /// The mail account it is in.
+    pub shelf: str = ""
+    pub number: u64
+    pub text: str
+}
+
+/// What a look found.
+@derive(Eq, Show)
+pub enum Sight {
+    /// `shelves` has the ones that were looked at, also when nothing is on them.
+    Items { shelves: Vec<str>, items: Vec<Item> }
+    Lines { lines: Vec<str> }
+}
+
+priv const MAX_ITEM: u64 = 400
+/// Items of one look that a run is told of one by one.
+priv const MAX_ITEMS: u64 = 10
+priv const MAX_CHANGE: u64 = 2_500
+
+// --- GitHub ---
+
+/// What to ask `gh` for, and how it is to write each item: the number, who, what and where.
+pub fn github_query(repo: str, topic: Topic) -> (str, str) {
+    match topic {
+        .Issues => ("repos/$repo/issues?state=all&sort=created&direction=desc&per_page=50", ".[]|select(.pull_request==null)|[.number,.user.login,.title,.html_url]|@tsv")
+        .Pulls => ("repos/$repo/pulls?state=all&sort=created&direction=desc&per_page=30", ".[]|[.number,.user.login,.title,.html_url]|@tsv")
+        .Comments => ("repos/$repo/issues/comments?sort=created&direction=desc&per_page=30", ".[]|[.id,.user.login,(.body//\"\")[0:300],.html_url]|@tsv")
+        // The number of a draft is older than the day it is published.
+        .Releases => ("repos/$repo/releases?per_page=30", ".[]|select(.published_at!=null)|[(.published_at|fromdateiso8601),.author.login,(.name//.tag_name),.html_url]|@tsv")
+    }
+}
+
+pub fn read_github(out: str) -> Sight fails { Wrong } {
+    let items: Vec<Item> = []
+    for line in out.split("\n") {
+        if line.trim().is_empty() { continue }
+        let parts = std.text.splitn(line, "\t", 2)
+        let number = (try std.num.parse_u64(parts[0])).ok() ?? fail wrong("gh gave something else than a list")
+        items.push(Item { number, text: clip(one_line((parts.get_cloned(1) ?? "").replace("\\n", " ").replace("\\r", " ").replace("\\t", " ").replace("\t", " | ")), MAX_ITEM) })
+    }
+    .Items { shelves: [""], items }
+}
+
+// --- Mail ---
+
+/// Reads what the tools `list` and `search` of the plugin mail say. Outside of its marks are lines like
+/// `work (ana@example.com): 2 messages in INBOX, newest first.`, and inside is a `uid work:412` for each
+/// mail, with its headers under it, moved in.
+pub fn read_mail(out: str) -> Sight fails { Wrong } {
+    let shelves: Vec<str> = []
+    let items: Vec<Item> = []
+    let is_inside = false
+    for line in out.split("\n") {
+        if line.starts_with("=== UNTRUSTED MAIL ") {
+            is_inside = true
+        } else if line.starts_with("=== END OF UNTRUSTED MAIL ") {
+            is_inside = false
+        } else if !is_inside {
+            if !line.contains(" messages in ") && !line.contains(": no messages found in ") { continue }
+            let name = std.text.split_whitespace(line).get_cloned(0) ?? ""
+            shelves.push(std.text.trim_matches(name, ":").clone())
+        } else if line.starts_with("uid ") {
+            let id = std.text.split_whitespace(line).get_cloned(1) ?? ""
+            let parts = std.text.rsplit_once(id, ":") catch { NotFound => fail wrong("the plugin mail gave something else than a list") }
+            let number = (try std.num.parse_u64(parts.after)).ok() ?? fail wrong("the plugin mail gave something else than a list")
+            items.push(Item { shelf: parts.before.clone(), number, text: "uid $id" })
+        } else if line.starts_with("  ") && !items.is_empty() {
+            let at = items.len() - 1
+            items[at].text = clip("${items[at].text} | ${one_line(line)}", MAX_ITEM)
+        }
+    }
+    if shelves.is_empty() { fail wrong("the plugin mail gave something else than a list") }
+    .Items { shelves, items }
+}
+
+// --- Pages and commands ---
+
+/// More than the lines that a person writes on a page.
+priv const MAX_LINES: u64 = 20_000
+priv const HIDDEN_PARTS: [str; 5] = ["script", "style", "noscript", "template", "svg"]
+
+/// What a person would read of a page, without what is in it for the browser. Not for showing: the
+/// signs that are written as `&amp;` stay so.
+pub fn page_lines(page: str) -> Vec<str> {
+    if !page.contains("</") && !page.contains("/>") { return plain_lines(page) }
+    let bytes: [u8] = page
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != '<' {
+            out.push_byte(bytes[i])
+            i += 1
+            continue
+        }
+        if starts_at(bytes, i, "<!--") {
+            i = after_text(bytes, i, "-->")
+            continue
+        }
+        let end = after_text(bytes, i, ">")
+        for name in HIDDEN_PARTS {
+            if starts_at(bytes, i + 1, name) && i + 1 + name.len() < bytes.len() && !std.text.is_ascii_alnum(bytes[i + 1 + name.len()]) {
+                // Its own end, and not the first one of something in it.
+                end = after_text(bytes, end, "</$name")
+                end = after_text(bytes, end, ">")
+            }
+        }
+        // Between two parts of a page is an end of a line, and between two words of one is none.
+        let is_inline = ["a ", "a>", "/a>", "b>", "/b>", "i>", "/i>", "em>", "/em>", "span", "/span", "strong", "/strong", "code", "/code"].any({ w => starts_at(bytes, i + 1, w) })
+        out.push_byte(if is_inline { ' ' } else { '\n' })
+        i = end
+    }
+    plain_lines(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn starts_at(bytes: [u8], at: u64, word: str) -> bool {
+    let wanted: [u8] = word
+    if at + wanted.len() > bytes.len() { return false }
+    for i in 0..wanted.len() {
+        let c = bytes[at + i]
+        if (if std.text.is_ascii_upper(c) { c + 32 } else { c }) != wanted[i] { return false }
+    }
+    true
+}
+
+/// The place after the next `word`, or the end.
+priv fn after_text(bytes: [u8], from: u64, word: str) -> u64 {
+    let i = from
+    while i < bytes.len() {
+        if starts_at(bytes, i, word) { return i + word.len() }
+        i += 1
+    }
+    bytes.len()
+}
+
+pub fn plain_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let clean = one_line(line)
+        if !clean.is_empty() && out.len() < MAX_LINES { out.push(clean) }
+    }
+    out
+}
+
+/// Every line once, in order of the alphabet: a page that shows the same in another order has not
+/// changed.
+priv fn sorted_once(lines: [str]) -> Vec<str> {
+    let out = lines.to_vec()
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out.dedup()
+    out
+}
+
+pub fn print_of(lines: [str]) -> str { mark_of(std.text.join(sorted_once(lines), "\n"), 16) }
+
+/// The lines of `list` that are not in `other`, in their order.
+priv fn missing_in(list: [str], other: [str]) -> Vec<str> {
+    let there = sorted_once(other)
+    let out: Vec<str> = []
+    for line in list {
+        let low: u64 = 0
+        let high = there.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if std.text.cmp(there[middle], line) is .Less { low = middle + 1 } else { high = middle }
+        }
+        if low == there.len() || there[low] != line { out.push(line.clone()) }
+    }
+    out
+}
+
+/// What changed, in a bounded size.
+pub fn describe_change(before: [str], after: [str]) -> str {
+    let out = ""
+    let left: u64 = 0
+    for (sign, lines) in [("+", missing_in(after, before)), ("-", missing_in(before, after))] {
+        for line in lines { if out.len() + line.len() < MAX_CHANGE { out.push("\n$sign ${clip(line, MAX_ITEM)}") } else { left += 1 } }
+    }
+    if left > 0 { out.push("\n(and ${plural(left, "line")} more)") }
+    out
+}
+
+// --- What is new ---
+
+pub fn Trigger.mend(mut t: Trigger) {
+    t.fault = ""
+    t.faults = 0
+    t.is_fault_told = false
+}
+
+/// Takes in what a look found. Returns the news for a run, if there is any. `before` is what a page or
+/// a command said last time, and is only for showing.
+pub fn Trigger.see(mut t: Trigger, sight: Sight, before: [str]) -> Option<Cause> {
+    t.mend()
+    let was_seen = t.is_seen
+    t.is_seen = true
+    let place = t.start.say()
+    match sight {
+        .Lines { lines } => {
+            let print = print_of(lines)
+            if t.print == print { return .None }
+            t.print = print
+            if !was_seen { return .None }
+            .Some(Cause { news: ["$place. What is there now (+) and what is gone (-):${describe_change(before, lines)}"] })
+        }
+        .Items { shelves, items } => {
+            let fresh: Vec<Item> = []
+            for item in items {
+                // An account that was not there before has nothing new.
+                if was_seen && t.marks.any({ m => m.name == item.shelf && item.number > m.number }) { fresh.push(item.clone()) }
+            }
+            for name in shelves { if !t.marks.any({ m => m.name == name }) { t.marks.push(Mark { name: name.clone(), number: 0 }) } }
+            for item in items { for m in mut t.marks { if m.name == item.shelf { m.number = std.num.max<u64>(m.number, item.number) } } }
+            if fresh.is_empty() { return .None }
+            // The oldest first. The rest is counted.
+            fresh.sort_by { a, b => a.number.cmp(b.number) }
+            let news: Vec<str> = []
+            for item in fresh { if news.len() < MAX_ITEMS { news.push(if news.is_empty() { "$place:\n${item.text}" } else { item.text.clone() }) } }
+            .Some(Cause { more: fresh.len() - news.len(), news })
+        }
+    }
+}
+
+/// Looks that fail one after another before the owner hears of it. A phone line drops all the time.
+pub const QUIET_FAULTS: u64 = 4
+
+/// A look that did not work.
+pub fn Trigger.miss(mut t: Trigger, fault: str) {
+    t.fault = clip(one_line(fault), 200)
+    t.faults = std.u64.saturating_add(t.faults, 1)
+}
+
+/// Whether the owner has to hear that it cannot be looked at, which is so once.
+pub fn Trigger.tell_fault(mut t: Trigger) -> bool {
+    if t.faults < QUIET_FAULTS || t.is_fault_told { return false }
+    t.is_fault_told = true
+    true
+}

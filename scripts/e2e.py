@@ -7,6 +7,7 @@ Another plays Claude Code. On macOS launchd runs the daemon, as it does for a us
 is in a temporary folder, and nothing leaves the machine.
 """
 import base64
+import concurrent.futures
 import functools
 import hashlib
 import html
@@ -61,7 +62,18 @@ else:
     counter.write_text(str(n))
     sid = f"s{n}"
 emit({"type": "system", "subtype": "init", "session_id": sid})
-if "WORK" in prompt:
+if "[From Crew" in prompt and "DO:" in prompt or "a check-in" in prompt:
+    # A routine says after DO: what this does in it. A check-in gives what is in a file.
+    offer = root / "offer"
+    words = (offer.read_text() if offer.exists() else "NOTHING_TO_TELL") if "a check-in" in prompt else prompt.split("DO:")[1].split("\n")[0]
+    if words.startswith("CALL "):
+        done = subprocess.run([str(root / ".bbot/bin/bbot"), "call", *shlex.split(words[5:])], capture_output=True, text=True)
+        words = done.stdout + done.stderr
+    elif words == "HOLD":
+        with open(root / "held", "a") as f: f.write("held\n")
+        time.sleep(300)
+    text(words)
+elif "WORK" in prompt:
     child = subprocess.Popen(["sh", "-c", 'sleep 300 & echo $! > "$1"; wait', "sh", str(root / "grandchild")])
     while not (root / "grandchild").exists() or not (root / "grandchild").read_text().strip(): time.sleep(0.05)
     (root / "tree").write_text(f"{os.getpid()} {child.pid} {(root / 'grandchild').read_text()}")
@@ -698,14 +710,14 @@ def built_crew(folder, packed):
         shutil.rmtree(folder / "source")
     manifest = json.loads((folder / "plugin.json").read_text())
     (folder / "plugin.json").write_text(json.dumps({k: v for k, v in manifest.items() if k not in ("build", "test")}))
+    return folder
 
 
-def check_crew(built, version, packed=None):
+def check_crew(built, version, crew):
     """Somebody is hired, remembers and asks first. Commands run once, as shown, over the death of bbot."""
     secret = "Perro.Verde+/7"
     with Small(built) as b:
-        built_crew(b.root / "crew", packed)
-        done = subprocess.run([str(b.home / "bin/bbot"), "plugin", "install", str(b.root / "crew")], env=b.env, capture_output=True, text=True)
+        done = subprocess.run([str(b.home / "bin/bbot"), "plugin", "install", str(crew.result())], env=b.env, capture_output=True, text=True)
         assert done.returncode == 0, done
         data, desk = b.home / "plugins/crew/data", b.root / "desk"
         desk.mkdir()
@@ -806,22 +818,100 @@ def check_crew(built, version, packed=None):
         assert not any(f.decode() in html.unescape(said) for said in b.world.said for f in forms)
 
 
+def check_routines(built, version, crew):
+    """Routines start by a signal, by news and by hand, and one that dies with bbot is told and not run again."""
+    with Small(built) as b:
+        gh = b.root / ".local/bin/gh"
+        gh.write_text(f"#!/bin/sh\ncat '{b.root}/releases'\n")
+        gh.chmod(0o755)
+        (b.root / "releases").write_text("1\tv1\n")
+        done = subprocess.run([str(b.home / "bin/bbot"), "plugin", "install", str(crew.result())], env=b.env, capture_output=True, text=True)
+        assert done.returncode == 0, done
+        data = b.home / "plugins/crew/data"
+
+        def tool(topic, called, expected, **fields):
+            ask(b.world, f"RUN call crew {called} {shlex.quote(json.dumps(fields))}", expected, thread_id=topic, expect_thread=topic)
+
+        def item(text, topic):
+            found = lambda: [i for i in b.world.said_items if text in html.unescape(i["text"]) and i["thread_id"] == topic]
+            return until(f"there is a message with {text!r}", found, timeout=45)[-1]
+
+        def button(card, label):
+            return next(x["callback_data"] for row in card["reply_markup"]["inline_keyboard"] for x in row if label in x["text"])
+
+        def signal(name):
+            done = subprocess.run([str(b.home / "bin/bbot"), "call", "crew", "signal", json.dumps({"routine": name, "text": "from outside"})], env=b.env, capture_output=True, text=True)
+            assert "runs within half a minute" in done.stdout, done
+
+        def routine(name):
+            return next(r for p in (data / "routines").glob("*.json") if (r := json.loads(p.read_text()))["name"] == name)
+
+        b.start()
+        bbot = b.topic("BBOT")
+        tool(bbot, "hire", "Nora is hired", name="Nora", job="Takes care of the invoices")
+        nora = b.topic("Nora")
+        card = json.dumps({"what": "Send May", "command": "true", "folder": str(b.root), "reaches": "Ana", "undo": "no", "kind": "send"})
+        made = {"Due": "DO:Two are due", "Calm": "DO:NOTHING_TO_TELL", "Send": f"DO:CALL crew propose {shlex.quote(card)}", "Dead": "DO:HOLD"}
+        for name, words in made.items():
+            tool(bbot, "routine", "Saved.", do="set", name=name, member="Nora", text=words, when="signal")
+        tool(nora, "routine", "Saved.", do="set", name="News", member="Nora", text="DO:A new release", when="github a/b releases\nmonthly 31 09:00")
+
+        for name in ("Calm", "Due", "Send"):
+            signal(name)
+        item("Two are due", nora)
+        item("it ends after 30 minutes", nora)
+        until("the quiet one has run", lambda: routine("Calm")["past"])
+        assert not any("NOTHING_TO_TELL" in t or "Calm</b> ran" in t for t in b.world.texts(nora)), b.world.texts(nora)
+        seen = [json.loads(line)[1] for line in (b.root / "seen").read_text().splitlines()]
+        assert sum('your routine "Due"' in s and "> from outside" in s for s in seen) == 1, seen
+
+        # bbot dies in the middle of one. Meanwhile there is news, and a check-in is due.
+        signal("Dead")
+        until("a run goes on", lambda: (b.root / "held").exists(), timeout=45)
+        b.stop()
+        (b.root / "releases").write_text("2\tv2\n1\tv1\n")
+        news = routine("News")
+        news["triggers"][0]["last"] = 5
+        (data / f"routines/{news['id']}.json").write_text(json.dumps(news))
+        minute = int(time.time()) // 60 % 1440
+        (data / "initiative.json").write_text(json.dumps({"checks": [minute], "checked": int(time.time()) - 600}))
+        (b.home / "plugins/crew/config.json").write_text(json.dumps({"timezone": "UTC"}))
+        (b.root / "offer").write_text("DO:The train is booked")
+        b.start()
+        item("was cut off", nora)
+        item("A new release", nora)
+        offer = item("💡 DO:The train is booked", bbot)
+        ask(b.world, button(offer, "Do it"), "✅ I do it", button=True, thread_id=bbot)
+        until("the offer is done, where it was made", lambda: "DO:" not in b.world.texts(bbot)[-1] and "The train is booked" in b.world.texts(bbot)[-1], timeout=30)
+        assert (b.root / "held").read_text() == "held\n"
+
+        ask(b.world, "/crew Nora", "🔁 Due: on a signal", thread_id=bbot)
+        for label, expected in (("Routines", "Routines of Nora"), ("Due", "Last runs"), ("Pause", "<b>Now:</b> paused"), ("Delete", "Delete the routine"), ("Delete", "Routines of Nora")):
+            ask(b.world, button(b.world.said_items[-1], label), expected, button=True, thread_id=bbot)
+        assert len(list((data / "routines").glob("*.json"))) == 4
+
+
 def check_small(built, version, packed):
     """All at once: each has a Telegram of its own, and most of the time is spent waiting."""
-    checks = [check_old_state, check_refused, check_interrupted, check_gone, check_slow_telegram, check_off_and_delete, check_pieces, functools.partial(check_crew, packed=packed)]
+    folder = Path(tempfile.mkdtemp(prefix="bbot-crew-")).resolve()
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+    crew = pool.submit(built_crew, folder / "crew", packed)
+    checks = [check_old_state, check_refused, check_interrupted, check_gone, check_slow_telegram, check_off_and_delete, check_pieces]
+    checks += [functools.partial(check_crew, crew=crew), functools.partial(check_routines, crew=crew)]
     failed = []
 
     def run(check):
         try:
             check(built, version)
         except BaseException:
-            failed.append(f"{getattr(check, '__name__', 'check_crew')}:\n{traceback.format_exc()}")
+            failed.append(f"{getattr(check, 'func', check).__name__}:\n{traceback.format_exc()}")
 
     threads = [threading.Thread(target=run, args=(c,)) for c in checks]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    shutil.rmtree(folder)
     assert not failed, "\n".join(failed)
 
 

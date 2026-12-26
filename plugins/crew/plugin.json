@@ -1,6 +1,6 @@
 {
   "api": 1,
-  "needs_bbot": ["say", "channel"],
+  "needs_bbot": ["say", "channel", "silent"],
   "name": "crew",
   "version": "0.1.0",
   "description": "A team of assistants, each with a job, a channel and a memory, who ask you before what cannot be undone",
@@ -64,10 +64,28 @@
       "name": "run",
       "description": "Run a command that needs no yes but a secret of the crew, for up to 50 s. You get what it prints without the secret. The owner gives one with: bbot plugin config crew ask password.NAME --why TEXT",
       "input": { "command": "for sh, with each secret as $NAME", "folder": "whole path of the folder it runs in", "secrets": "names, with commas" }
+    },
+    {
+      "name": "routine",
+      "description": "Work that somebody of the crew does by itself, at set times or when something new comes. Only when the owner wants it. Tell them the next time that it answers with",
+      "input": {
+        "do": "set (makes or changes one), list (with its last runs), test (runs it now), pause, resume, delete, or checkins (you look now and then for what you could take over)",
+        "name": "short, in the owner's language",
+        "member": "who does it (default: whose channel this is)",
+        "text": "what to do each time, complete, and what is worth telling. When you change one, leave out what stays",
+        "when": "one per line: 09:00 daily, or weekdays, mon,thu, monthly 31. 2027-03-01 09:00. every 30 minutes. github OWNER/REPO issues, or pulls, comments, releases. mail from WHO. page URL. command CMD (its output changes). signal. For checkins: 09:00 18:00, or off",
+        "if": "which news counts, in words, or none"
+      }
+    },
+    {
+      "name": "signal",
+      "description": "Start a routine that has signal in `when`. Works in any terminal or script too",
+      "input": { "routine": "its name", "text": "what happened" }
     }
   ],
   "every": 15,
   "config": [
-    { "key": "password", "description": "A secret for the commands of the crew. Each has a name: password.NAME", "secret": true, "required": false }
+    { "key": "password", "description": "A secret for the commands of the crew. Each has a name: password.NAME", "secret": true, "required": false },
+    { "key": "timezone", "description": "Where you live, for the times of routines, such as Europe/Madrid. Without it: the zone of the machine", "required": false }
   ]
 }

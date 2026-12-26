@@ -1,0 +1,182 @@
+/// What starts a routine: a time, a signal, or something new in a place that Crew looks at. Pure.
+namespace crew
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Topic { Issues, Pulls, Comments, Releases }
+
+/// A place that Crew looks at from time to time.
+@derive(std.Json, Eq, Hash, Show)
+pub enum Source {
+    Github { repo: str, topic: Topic }
+    /// Of the plugin mail. Empty for mail from anybody.
+    Mail { from: str }
+    Page { url: str }
+    /// What a command prints.
+    Output { command: str }
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub enum Start {
+    At { timing: Timing }
+    New { source: Source }
+    Signal
+}
+
+/// How far a place with numbered things was seen.
+@derive(std.Json, Eq, Hash, Show)
+pub struct Mark { pub name: str, pub number: u64 }
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Trigger {
+    pub start: Start
+    /// For a time, the moment up to which all is dealt with. For a place, when it was last looked at.
+    pub last: i64 = 0
+    /// Whether what is there was seen, so that what comes after it is new.
+    pub is_seen: bool = false
+    pub marks: Vec<Mark> = []
+    /// What a page or a command said, as a mark.
+    pub print: str = ""
+    /// Why it could not be looked at, and how often in a row.
+    pub fault: str = ""
+    pub faults: u64 = 0
+    pub is_fault_told: bool = false
+}
+
+pub const MAX_TRIGGERS: u64 = 8
+pub const MAX_PAGES: u64 = 5
+priv const PAGE_EVERY: i64 = 900
+priv const LOOK_AGAIN: i64 = 300
+priv const MAX_LINE_BYTES: u64 = 1_000
+
+pub fn Source.every(s: Source) -> i64 { if s is .Page { .. } { PAGE_EVERY } else { LOOK_AGAIN } }
+
+pub fn Trigger.is_page(t: Trigger) -> bool { t.start is .New { source: .Page { .. } } }
+
+/// Whether it is time to look at the place.
+pub fn Trigger.is_look_due(t: Trigger, now: i64) -> bool {
+    let .New { source } = t.start else { return false }
+    t.last > now || now.saturating_sub(t.last) >= source.every()
+}
+
+// --- Reading and writing ---
+
+priv const TOPICS: [(str, Topic); 9] = [
+    ("issues", .Issues), ("issue", .Issues), ("pulls", .Pulls), ("pull", .Pulls), ("prs", .Pulls), ("comments", .Comments), ("comment", .Comments), ("releases", .Releases), ("release", .Releases),
+]
+
+pub fn Topic.word(t: Topic) -> str { match t { .Issues => "issues", .Pulls => "pulls", .Comments => "comments", .Releases => "releases" } }
+
+priv fn is_repo_part(text: str) -> bool {
+    if text.is_empty() || text.len() > 100 || text == "." || text == ".." { return false }
+    for c in std.bytes.of_str(text) { if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { return false } }
+    true
+}
+
+/// `OWNER/REPO`, also as the address of its page.
+priv fn read_repo(text: str) -> Option<str> {
+    let rest = text.clone()
+    for start in ["https://", "http://", "www.", "github.com/"] { if rest.starts_with(start) { rest = rest[start.len()..].clone() } }
+    let parts = std.text.trim_matches(rest, "/").split("/")
+    if parts.len() != 2 || !is_repo_part(parts[0]) || !is_repo_part(parts[1]) { return .None }
+    .Some("${parts[0]}/${parts[1]}")
+}
+
+priv fn is_web_address(text: str) -> bool {
+    let host_at: u64 = if text.starts_with("https://") { 8 } else if text.starts_with("http://") { 7 } else { return false }
+    if text.len() == host_at || text[host_at..].starts_with("/") { return false }
+    for c in std.bytes.of_str(text) { if c <= ' ' || c >= 0x7F || c == '"' || c == '\\' { return false } }
+    true
+}
+
+priv fn rest_after(line: str, word: str) -> str { line[word.len()..].trim() }
+
+/// Reads one line as an agent writes it. `today` is the day where the owner is.
+pub fn read_start(raw: str, today: i64) -> Start fails { Wrong } {
+    let line = raw.trim()
+    let shown = clip(one_line(line), 100)
+    if line.len() > MAX_LINE_BYTES { fail wrong("a line of `when` has ${line.len()} bytes, and $MAX_LINE_BYTES are the most: \"$shown\"") }
+    for c in line.chars() { if is_unseen(c) { fail wrong("a line of `when` has a sign in it that nobody can see: \"$shown\"") } }
+    let head = std.text.lower(std.text.split_whitespace(line).get_cloned(0) ?? "")
+    match head {
+        "github" => {
+            let words = std.text.split_whitespace(line)
+            let repo: Option<str> = .None
+            let topic: Option<Topic> = .None
+            for i in 1..words.len() {
+                let word = std.text.ascii_lower_str(words[i])
+                if read_repo(words[i]) is .Some(found) { repo = .Some(found.clone()) }
+                for (name, value) in TOPICS { if name == word { topic = .Some(value) } }
+            }
+            if repo is .Some(r) && topic is .Some(t) { return .New { source: .Github { repo: r.clone(), topic: t } } }
+            fail wrong("\"$shown\" has to be: github OWNER/REPO issues, or pulls, comments or releases. One line for each")
+        }
+        "mail" => {
+            let from = rest_after(line, head)
+            if std.text.ascii_lower_str(from).starts_with("from ") { from = from[5..].trim() }
+            if from.len() > 100 { fail wrong("\"$shown\" has to be: mail, or mail from WHO, with a part of the name or the address") }
+            return .New { source: .Mail { from: one_line(from) } }
+        }
+        "page" => {
+            let url = rest_after(line, head)
+            if is_web_address(url) { return .New { source: .Page { url } } }
+            fail wrong("\"$shown\" has to be: page https://ADDRESS")
+        }
+        "command" => {
+            let command = rest_after(line, head)
+            if words(command).is_empty() { fail wrong("\"$shown\" has to be: command CMD, one that only reads") }
+            return .New { source: .Output { command } }
+        }
+        "signal" if line.len() == head.len() => return .Signal
+        _ => {}
+    }
+    .At { timing: read_timing(line, today) ?? fail wrong("`when` has a line that I cannot read: \"$shown\". A time is \"09:00 daily\", \"09:00 weekdays\", \"09:00 mon,thu\", \"09:00 monthly 31\", \"2027-03-01 09:00\" or \"every 30 minutes\" (5 or more), where the owner is. The others begin with github, mail, page, command or signal") }
+}
+
+/// In words that [[read_start]] reads back.
+pub fn Start.write(s: Start) -> str {
+    match s {
+        .At { timing } => timing.write()
+        .Signal => "signal"
+        .New { source } => match source {
+            .Github { repo, topic } => "github $repo ${topic.word()}"
+            .Mail { from } => if from.is_empty() { "mail" } else { "mail from $from" }
+            .Page { url } => "page $url"
+            .Output { command } => "command $command"
+        }
+    }
+}
+
+/// For people.
+pub fn Start.say(s: Start) -> str {
+    match s {
+        .At { timing } => timing.say()
+        .Signal => "on a signal from the terminal"
+        .New { source } => match source {
+            .Github { repo, topic } => "on new ${match topic { .Issues => "issues", .Pulls => "pull requests", .Comments => "comments", .Releases => "releases" }} in $repo"
+            .Mail { from } => if from.is_empty() { "on new mail" } else { "on new mail from $from" }
+            .Page { url } => "when $url changes"
+            .Output { command } => "when what this prints changes: $command"
+        }
+    }
+}
+
+/// Whether it can come from [[read_start]]. A file of Crew is plain text, and somebody may write
+/// anything into it: this has to be so before any of it is used.
+pub fn Start.is_sound(s: Start) -> bool {
+    if s is .At { timing: .Once { wall } } && (wall.day < 0 || wall.day > 2_900_000) { return false }
+    if s is .At { timing: .Days { minute, .. } } && (minute < 0 || minute >= 1_440) { return false }
+    match try read_start(s.write(), 0) { .Ok(again) => again == s, .Err(_) => false }
+}
+
+/// Reads `when`: one line for each trigger.
+pub fn read_starts(text: str, today: i64) -> Vec<Start> fails { Wrong } {
+    let out: Vec<Start> = []
+    for line in text.replace("\r", "\n").split("\n") {
+        if line.trim().is_empty() { continue }
+        let start = read_start(line, today)?
+        if !out.contains(start) { out.push(start) }
+    }
+    if out.is_empty() { fail wrong("say in `when` what starts it") }
+    if out.len() > MAX_TRIGGERS { fail wrong("a routine has $MAX_TRIGGERS lines in `when` at most, and this one ${out.len()}") }
+    out
+}

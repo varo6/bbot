@@ -1,0 +1,176 @@
+namespace crew
+
+/// A time zone from its rule alone, in the format of the files of the system (RFC 9636). The tests then
+/// do not depend on what is installed.
+pub fn test_zone(name: str) -> Zone fails { time.TzError } {
+    let rule = match name {
+        "Europe/Madrid" => "CET-1CEST,M3.5.0,M10.5.0/3"
+        "America/New_York" => "EST5EDT,M3.2.0,M11.1.0"
+        "Australia/Lord_Howe" => "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0"
+        "America/Santiago" => "<-04>4<-03>,M9.1.6/24,M4.1.6/24"
+        "Asia/Kolkata" => "IST-5:30"
+        _ => "UTC0"
+    }
+    let file = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        file.push_str("TZif2")
+        for _ in 0..15 { file.push_byte(0) }
+        for count in [0u32, 0, 0, 0, 1, 1] { file.push_u32_be(count) }
+        // One type, UTC, with an empty name.
+        for _ in 0..7 { file.push_byte(0) }
+    }
+    file.push_str("\n$rule\n")
+    Zone { name: name.clone(), rules: time.TimeZone.parse(file.view_of())? }
+}
+
+/// Fri 25 Dec 2026, 10:31:40 in Madrid.
+pub const NOON: i64 = 1_798_191_100
+priv const TODAY: i64 = 20_812
+
+priv fn timing_of(text: str) -> Timing { read_timing(text, TODAY) ?? .Minutes { n: -1 } }
+
+/// The next times one after another.
+priv fn series(zone: Zone, text: str, last: i64, count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = last
+    for _ in 0..count {
+        from = timing_of(text).next(zone, from) ?? break
+        out.push(say_moment(zone, from))
+    }
+    out
+}
+
+test "a time on the wall is the instant Python's zoneinfo gives" {
+    let cases: Vec<(str, str, i64)> = [
+        ("Europe/Madrid", "2027-01-01 09:00", 1_798_790_400)
+        ("Europe/Madrid", "2027-03-28 02:30", 1_806_197_400)
+        ("Europe/Madrid", "2027-03-28 09:00", 1_806_217_200)
+        ("Europe/Madrid", "2027-10-31 02:30", 1_824_942_600)
+        ("Europe/Madrid", "2027-10-31 09:00", 1_824_969_600)
+        ("America/New_York", "2027-03-14 02:30", 1_805_009_400)
+        ("America/New_York", "2027-11-07 01:30", 1_825_565_400)
+        ("Australia/Lord_Howe", "2027-04-04 01:45", 1_806_763_500)
+        ("Australia/Lord_Howe", "2027-10-03 02:15", 1_822_491_900)
+        ("Asia/Kolkata", "2027-03-28 02:30", 1_806_181_200)
+    ]
+    for (name, text, unix) in cases { std.test.assert_eq("$name $text", timing_of(text).next(test_zone(name)?, NOON), .Some(unix)) }
+}
+
+test "agents write times in more than one way, and what is not clear is refused" {
+    let nine: i64 = 540
+    for (text, want) in [
+        ("09:00 daily", Timing.Days { mask: EVERY_DAY, minute: nine }), ("every day at 9:00", .Days { mask: EVERY_DAY, minute: nine }), ("09:00 weekdays", .Days { mask: WORKDAYS, minute: nine }),
+        ("Mon, Thu 09:00", .Days { mask: 0b1001, minute: nine }), ("on Mondays at 09:00", .Days { mask: 1, minute: nine }), ("09:00 weekends", .Days { mask: WEEKEND, minute: nine }),
+        ("09:00 monthly 31", .Monthly { day: 31, minute: nine }), ("monthly on day 1 at 09:00", .Monthly { day: 1, minute: nine }), ("every 30 minutes", .Minutes { n: 30 }), ("every hour", .Minutes { n: 60 }),
+        ("every 2 hours", .Minutes { n: 120 }), ("2027-03-01 09:00", .Once { wall: Wall { day: 20_878, minute: nine } }), ("2027-03-01T09:00", .Once { wall: Wall { day: 20_878, minute: nine } }),
+        ("tomorrow 09:00", .Once { wall: Wall { day: TODAY + 1, minute: nine } }),
+    ] { std.test.assert_eq(text, read_timing(text, TODAY), .Some(want)) }
+    for text in ["", "09:00", "daily", "every 4 minutes", "every 0 minutes", "every 99999 hours", "25:00 daily", "09:60 daily", "09:00 18:00 daily", "09:00 monthly 32", "09:00 monthly 0", "2027-02-30 09:00", "09:00 every blue moon", "-5 minutes"] {
+        std.test.assert_eq(text, read_timing(text, TODAY), .None)
+    }
+}
+
+test "09:00 stays at 09:00 when the clocks change, a skipped time moves and a repeated one comes once" {
+    let madrid = test_zone("Europe/Madrid")?
+    // Fri 26 Mar 2027 and Fri 29 Oct 2027, at noon.
+    let spring: i64 = 1_806_058_800
+    let autumn: i64 = 1_824_804_000
+    std.test.assert_eq("spring", series(madrid, "09:00 daily", spring, 3), ["Sat 27 Mar 2027, 09:00 CET", "Sun 28 Mar 2027, 09:00 CEST", "Mon 29 Mar 2027, 09:00 CEST"])
+    std.test.assert_eq("autumn", series(madrid, "09:00 daily", autumn, 3), ["Sat 30 Oct 2027, 09:00 CEST", "Sun 31 Oct 2027, 09:00 CET", "Mon 1 Nov 2027, 09:00 CET"])
+    std.test.assert_eq("skipped", series(madrid, "02:30 daily", spring, 3), ["Sat 27 Mar 2027, 02:30 CET", "Sun 28 Mar 2027, 03:30 CEST", "Mon 29 Mar 2027, 02:30 CEST"])
+    std.test.assert_eq("repeated", series(madrid, "02:30 daily", autumn, 3), ["Sat 30 Oct 2027, 02:30 CEST", "Sun 31 Oct 2027, 02:30 CEST", "Mon 1 Nov 2027, 02:30 CET"])
+    // In Chile the clocks go forward at midnight, so 00:00 is not on that Sunday.
+    std.test.assert_eq("midnight", series(test_zone("America/Santiago")?, "00:00 daily", 1_819_983_600, 3), ["Sat 4 Sep 2027, 00:00 -04", "Sun 5 Sep 2027, 01:00 -03", "Mon 6 Sep 2027, 00:00 -03"])
+    std.test.assert_eq("hours are time that passes", series(madrid, "every hour", 1_824_937_200, 3), ["Sun 31 Oct 2027, 02:00 CEST", "Sun 31 Oct 2027, 02:00 CET", "Sun 31 Oct 2027, 03:00 CET"])
+}
+
+test "the 31st is the last day of a shorter month, and the 31st again after it" {
+    let madrid = test_zone("Europe/Madrid")?
+    std.test.assert_eq("2028", series(madrid, "09:00 monthly 31", 1_830_300_000, 4), ["Mon 31 Jan 2028, 09:00 CET", "Tue 29 Feb 2028, 09:00 CET", "Fri 31 Mar 2028, 09:00 CEST", "Sun 30 Apr 2028, 09:00 CEST"])
+    std.test.assert_eq("2027", series(madrid, "09:00 monthly 30", 1_801_400_000, 2), ["Sun 28 Feb 2027, 09:00 CET", "Tue 30 Mar 2027, 09:00 CEST"])
+}
+
+test "weekdays, and a day that is over" {
+    let madrid = test_zone("Europe/Madrid")?
+    std.test.assert_eq("Friday to Monday", series(madrid, "09:00 weekdays", NOON, 2), ["Mon 28 Dec 2026, 09:00 CET", "Tue 29 Dec 2026, 09:00 CET"])
+    std.test.assert_eq("today", series(madrid, "11:00 weekdays", NOON, 1), ["Fri 25 Dec 2026, 11:00 CET"])
+    std.test.assert_eq("over", series(madrid, "today 09:00", NOON, 1), [])
+}
+
+pub fn draw_timing(mut t: std.Tape) -> Timing {
+    let minute = t.pick(1_440).to_i64()
+    match t.pick(4) {
+        0 => .Once { wall: Wall { day: 20_000 + t.pick(3_000).to_i64(), minute } }
+        1 => .Minutes { n: LEAST_MINUTES + t.pick(2_000).to_i64() }
+        2 => .Days { mask: t.pick(127).to_u8() + 1, minute }
+        _ => .Monthly { day: t.pick(31).to_i64() + 1, minute }
+    }
+}
+
+priv fn all_zones() -> Vec<Zone> fails { time.TzError } { [test_zone("Europe/Madrid")?, test_zone("America/New_York")?, test_zone("Australia/Lord_Howe")?, test_zone("America/Santiago")?] }
+
+test "what is written is read back, and any bytes are a time or refused" {
+    verify.property(seed: 31, trials: 400) { mut t =>
+        let timing = draw_timing(mut t)
+        read_timing(timing.write(), TODAY) == .Some(timing)
+    }
+    verify.property(seed: 32, trials: 600) { mut t =>
+        let words = ["09:00", "every", "monthly", "31", "mon", "2027-02-29", ":", "minutes", "99999", "\u{e9}"]
+        let text = if t.pick(2) == 0 { std.text.from_utf8_lossy(t.bytes(40)) } else { "${words[t.pick(10)]} ${words[t.pick(10)]} ${words[t.pick(10)]}" }
+        match read_timing(text, TODAY) { .Some(timing) => read_timing(timing.write(), TODAY) == .Some(timing), .None => true }
+    }
+}
+
+/// How the clock on the wall shows the time a timing falls on, found one minute after another.
+priv fn comes_at(timing: Timing, zone: Zone, unix: i64) -> bool {
+    let wall = zone.wall(unix)
+    if unix % 60 != 0 { return false }
+    let minute: i64 = match timing { .Once { wall: w } => w.minute, .Days { minute: m, .. } => m, .Monthly { minute: m, .. } => m, .Minutes { .. } => return false }
+    // The one the plugin says is this one: the first instant of that wall time, or the one it was moved to.
+    for day in [wall.day, wall.day - 1] { if timing.falls_on(day) && zone.unix(Wall { day, minute }) == unix { return true } }
+    false
+}
+
+test "the next time is the first after the last one, and what is due is the last one before now" {
+    let all = all_zones()?
+    verify.property(seed: 33, trials: 250) { mut t =>
+        let zone = all[t.pick(all.len())]
+        let timing = draw_timing(mut t)
+        let last = 20_000 * DAY + t.pick(3_000 * 86_400).to_i64()
+        let now = last + t.pick(70 * 86_400).to_i64()
+        let due = timing.due(zone, last, now)
+        match timing.next(zone, last) {
+            .None => due is .None && timing is .Once { .. }
+            .Some(next) => {
+                let is_next = if timing is .Minutes { n } { next == last + n * 60 } else {
+                    // Whole minutes between the two, except for the seconds of `last`.
+                    let minute = last - last % 60 + 60
+                    let is_first = next > last && comes_at(timing, zone, next)
+                    // Hours apart are enough to meet every time of the same minute of the hour.
+                    let at = next - (next - minute) / 3_600 * 3_600
+                    while at < next && is_first {
+                        if at > last && comes_at(timing, zone, at) { is_first = false }
+                        at += 3_600
+                    }
+                    is_first
+                }
+                let is_due = match due {
+                    .None => next > now
+                    .Some(at) => at > last && at <= now && (timing.next(zone, at) is .None || (timing.next(zone, at) ?? 0) > now)
+                }
+                is_next && is_due
+            }
+        }
+    }
+}
+
+test "the clock on the wall and back" {
+    let all = all_zones()?
+    verify.property(seed: 34, trials: 500) { mut t =>
+        let zone = all[t.pick(all.len())]
+        let wall = Wall { day: t.pick(80_000).to_i64(), minute: t.pick(1_440).to_i64() }
+        let shown = zone.wall(zone.unix(wall))
+        // A skipped time shows up later the same day, and by an hour at most.
+        shown == wall || (shown.day == wall.day && shown.minute > wall.minute && shown.minute - wall.minute <= 60)
+    }
+}

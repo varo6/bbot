@@ -1,0 +1,145 @@
+namespace crew
+
+pub fn routine_with(when: str, last: i64) -> Routine fails { Wrong } {
+    Routine { id: "ab12", owner: "m", name: "Due", text: "Tell me what is due", triggers: read_starts(when, 20_812)?.map { s => Trigger { start: s.clone(), last } } }
+}
+
+priv const NINE: i64 = 1_798_272_000
+
+test "a time that comes starts one run, also when the machine slept through many of them" {
+    let madrid = test_zone("Europe/Madrid")?
+    // From Fri 25 Dec, 10:31, to Sat 26 Dec, 09:00.
+    let r = routine_with("09:00 daily", NOON)?
+    r.look(madrid, NINE - 1)
+    std.test.assert_eq("not yet", r.waiting, .None)
+    r.look(madrid, NINE + 5)
+    std.test.assert_eq("on time", r.waiting, .Some(Cause { planned: NINE }))
+    std.test.assert_eq("begins", [r.begin(NINE + 5), r.begin(NINE + 5)], [true, false])
+    r.look(madrid, NINE + 20)
+    std.test.assert_eq("only once", r.waiting, .None)
+    // Off for three days, and on again at 14:00.
+    r.look(madrid, NINE + 3 * DAY + 5 * HOUR)
+    std.test.assert_eq("the latest", r.waiting, .Some(Cause { planned: NINE + 3 * DAY }))
+    std.test.assert_eq("not beside the other", r.begin(NINE + 3 * DAY + 5 * HOUR), false)
+
+    let near = routine_with("09:00 daily", NOON)?
+    near.look(madrid, NINE + 2 * DAY - 1_800)
+    std.test.assert_eq("the next one is near", (near.waiting.clone(), near.past.map({ p => (p.at, p.end) })), (.None, [(NINE + DAY, End.Missed)]))
+    near.look(madrid, NINE + 2 * DAY)
+    std.test.assert_eq("and comes", near.waiting, .Some(Cause { planned: NINE + 2 * DAY }))
+
+    let often = routine_with("every 30 minutes", NOON)?
+    often.look(madrid, NOON + 5 * HOUR + 100)
+    std.test.assert_eq("half hours", (often.waiting.clone(), often.triggers[0].last), (.Some(Cause { planned: NOON + 5 * HOUR }), NOON + 5 * HOUR))
+}
+
+test "what comes once is over after it, however late it was" {
+    let madrid = test_zone("Europe/Madrid")?
+    let r = routine_with("2026-12-26 09:00", NOON)?
+    r.look(madrid, NINE + 40 * DAY)
+    std.test.assert_eq("late", r.waiting, .Some(Cause { planned: NINE }))
+    std.test.assert_eq("begins", r.begin(NINE + 40 * DAY), true)
+    r.look(madrid, NINE + 40 * DAY)
+    std.test.assert_eq("still at it", r.standing, .On)
+    let _ = r.hear("r-ab12-1", "Done", "", NINE + 40 * DAY + 9)
+    r.look(madrid, NINE + 40 * DAY + 10)
+    std.test.assert_eq("over", (r.standing, r.next_time(madrid, NINE)), (.Over, .None))
+}
+
+test "a clock that was years ahead does not silence a routine, and a small step back runs nothing twice" {
+    let madrid = test_zone("Europe/Madrid")?
+    let r = routine_with("09:00 daily", NINE + 900 * DAY)?
+    r.look(madrid, NOON)
+    r.look(madrid, NINE)
+    std.test.assert_eq("runs", r.waiting.is_some(), true)
+    r.waiting = .None
+    r.look(madrid, NINE - 30)
+    r.look(madrid, NINE + 5)
+    std.test.assert_eq("once", r.waiting, .None)
+}
+
+test "paused, nothing starts it but the owner, and what came meanwhile does not count" {
+    let madrid = test_zone("Europe/Madrid")?
+    let r = routine_with("09:00 daily\nmail", NOON)?
+    r.set_standing(.Paused, "", NOON)
+    r.look(madrid, NINE + DAY)
+    r.want(Cause { news: ["a mail"] })
+    std.test.assert_eq("paused", (r.begin(NINE + DAY), r.waiting.clone()), (false, .None))
+    r.want(Cause { is_test: true })
+    std.test.assert_eq("a test", r.begin(NINE + DAY), true)
+    r.triggers[1].is_seen = true
+    r.resume(NINE + DAY + 60)
+    r.look(madrid, NINE + DAY + 90)
+    std.test.assert_eq("on again", (r.waiting.clone(), r.triggers[1].is_seen), (.None, false))
+}
+
+priv fn ended(r: Routine) -> (End, bool) { match r.last { .Some(l) => (l.end, l.is_loud), .None => (.Missed, false) } }
+
+/// Runs it once, for `cause`.
+priv fn run_once(mut r: Routine, cause: Cause, text: str, error: str) -> (End, bool) {
+    r.want(cause)
+    let _ = r.begin(100)
+    let ref = "r-ab12-${r.count}"
+    let first = r.hear(ref, text, error, 160)
+    // bbot can give the same answer again.
+    assert r.hear(ref, text, error, 160) == first
+    ended(r)
+}
+
+test "how a run ended, and what of it the owner hears" {
+    let r = routine_with("09:00 daily", 0)?
+    let news = Cause { news: ["x"] }
+    std.test.assert_eq("told", run_once(mut r, news, "Two are due", ""), (.Told, true))
+    std.test.assert_eq("nothing", run_once(mut r, news, "I looked everywhere.\n\n**NOTHING_TO_TELL**.", ""), (.Quiet, false))
+    std.test.assert_eq("failed", run_once(mut r, news, "", "failed: no quota"), (.Failed, true))
+    std.test.assert_eq("failed again", run_once(mut r, news, "", "failed: no quota"), (.Failed, false))
+    std.test.assert_eq("stopped", run_once(mut r, news, "", "stopped"), (.Stopped, false))
+    std.test.assert_eq("works", run_once(mut r, news, "", ""), (.Quiet, false))
+    std.test.assert_eq("failed anew", run_once(mut r, news, "", "failed: no quota"), (.Failed, true))
+    std.test.assert_eq("cut off", run_once(mut r, news, "", "restarted"), (.Lost, true))
+    std.test.assert_eq("a test tells all", run_once(mut r, Cause { is_test: true }, NOTHING, ""), (.Quiet, true))
+    std.test.assert_eq("of another", r.hear("r-ab12-99", "x", "", 200), .None)
+    let often = routine_with("every 5 minutes", 0)?
+    std.test.assert_eq("the next one is near", run_once(mut often, Cause { planned: 5 }, "", "restarted"), (.Lost, false))
+    r.redo()
+    std.test.assert_eq("again", r.waiting, .Some(Cause { is_test: true }))
+}
+
+test "a run for which there was no room waits, with what came after it" {
+    let r = routine_with("mail", 0)?
+    r.want(Cause { news: ["one"] })
+    let _ = r.begin(100)
+    r.want(Cause { news: ["two"] })
+    std.test.assert_eq("no answer", r.hear("r-ab12-1", "", "busy", 101), .None)
+    std.test.assert_eq("both", (r.waiting.clone(), r.past.len()), (.Some(Cause { news: ["one", "two"] }), 0))
+}
+
+test "news and past runs are bounded" {
+    let r = routine_with("mail", 0)?
+    for i in 0..30 { r.want(Cause { news: ["$i ${"x".repeat(300)}"], more: 1 }) }
+    let c = r.waiting ?? Cause {}
+    let size: u64 = 0
+    for n in c.news { size += n.len() }
+    std.test.assert_eq("news", size <= MAX_NEWS && c.news.len() + c.more == 60, true)
+    for _ in 0..30 { let _ = run_once(mut r, Cause {}, "x", "") }
+    std.test.assert_eq("past", (r.past.len(), r.began_since(99), r.began_since(100)), (20, 20, 0))
+}
+
+test "no number in a file stops the program" {
+    let madrid = test_zone("Europe/Madrid")?
+    let numbers = [std.i64.MIN, -1, 0, 1_800_000_000, std.i64.MAX]
+    for a in numbers { for b in numbers { for when in ["09:00 monthly 31", "every 5 minutes", "2027-01-01 09:00", "mail"] {
+        let r = routine_with(when, a)?
+        r.count = std.u64.MAX
+        r.since = b
+        r.run = .Some(Run { ref: "x", began: a, asked: b, cause: Cause { planned: a, more: std.u64.MAX }, stray: b })
+        r.look(madrid, 1_800_000_000)
+        let _ = r.next_time(madrid, 1_800_000_000)
+        let _ = r.recheck(a > b, 1_800_000_000)
+        let _ = r.hear("x", "y", "", 1_800_000_000)
+        r.want(Cause { more: 5, planned: b })
+        let _ = r.begin(1_800_000_000)
+        let _ = r.began_since(1_799_996_400)
+        assert !say_moment(madrid, a).is_empty() && r.is_sound()
+    } } }
+}

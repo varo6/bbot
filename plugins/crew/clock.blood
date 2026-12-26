@@ -1,0 +1,275 @@
+/// Times as the owner says them, and when they come next. Pure.
+///
+/// Nothing here keeps "the next time". A trigger keeps the moment up to which all is dealt with, and
+/// the next time is the first one after it. So 09:00 is still 09:00 after the clocks change, after new
+/// rules for the time zone and after another setting, and however long the machine slept, what went by
+/// is found in one step.
+namespace crew
+
+pub const MINUTE: i64 = 60
+pub const HOUR: i64 = 3_600
+pub const DAY: i64 = 86_400
+/// The last second of the year 9999.
+priv const LAST_SECOND: i64 = 253_402_300_799
+
+/// Routines that come more often than this cost more than they tell.
+pub const LEAST_MINUTES: i64 = 5
+/// Two weeks. A longer one has days.
+priv const MOST_MINUTES: i64 = 20_160
+
+pub struct Zone {
+    pub name: str
+    pub rules: time.TimeZone
+    /// False when it is only the one of the machine, which need not be where the owner lives.
+    pub is_chosen: bool = true
+}
+
+/// What the clock and the calendar of the owner show.
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub struct Wall {
+    /// Days since 1970-01-01.
+    pub day: i64
+    /// Minutes since midnight.
+    pub minute: i64
+}
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Timing {
+    Once { wall: Wall }
+    /// Time that passes, whatever the clock on the wall does.
+    Minutes { n: i64 }
+    /// Bit 0 is Monday. Never empty.
+    Days { mask: u8, minute: i64 }
+    /// Shorter months use their last day.
+    Monthly { day: i64, minute: i64 }
+}
+
+pub const EVERY_DAY: u8 = 0b111_1111
+pub const WORKDAYS: u8 = 0b1_1111
+pub const WEEKEND: u8 = 0b110_0000
+
+pub fn Zone.wall(z: Zone, unix: i64) -> Wall {
+    let local = unix + z.rules.offset_at(unix).offset_secs.to_i64()
+    Wall { day: std.i64.div_floor(local, DAY), minute: std.i64.rem_floor(local, DAY) / MINUTE }
+}
+
+/// The instant a clock on the wall shows `w`. When it shows it twice, the first one. When it never
+/// does, because the clocks went forward, as much later as they were moved: 02:30 becomes 03:30.
+pub fn Zone.unix(z: Zone, w: Wall) -> i64 {
+    let local = w.day * DAY + w.minute * MINUTE
+    let info = match z.rules.resolve_local(local) {
+        .Unique(only) => only
+        .Ambiguous { earlier, .. } => earlier
+        .Gap { before, .. } => before
+    }
+    local - info.offset_secs.to_i64()
+}
+
+/// 0 is Monday. 1970 began on a Thursday.
+pub fn weekday_of(day: i64) -> i64 { std.i64.rem_floor(day + 3, 7) }
+
+/// Any number as a moment that the calendar has. The files are plain text, and somebody may write
+/// anything into them.
+pub fn sane_moment(unix: i64) -> i64 { std.num.clamp<i64>(unix, 0, LAST_SECOND) }
+
+/// Whether it falls on `day`.
+pub fn Timing.falls_on(t: Timing, day: i64) -> bool {
+    match t {
+        .Once { wall } => wall.day == day
+        .Minutes { .. } => false
+        .Days { mask, .. } => (mask >> weekday_of(day).to_u8()) & 1 == 1
+        .Monthly { day: wanted, .. } => {
+            let date = std.time.civil_from_days(day)
+            date.day.to_i64() == std.num.min<i64>(wanted, std.time.days_in_month(date.year, date.month).to_i64())
+        }
+    }
+}
+
+/// The first time after `last`, or nothing if there is none left.
+pub fn Timing.next(t: Timing, zone: Zone, last: i64) -> Option<i64> {
+    let after = sane_moment(last)
+    let minute: i64 = match t {
+        .Once { wall } => {
+            let at = zone.unix(wall)
+            return if at > after { .Some(at) } else { .None }
+        }
+        .Minutes { n } => return .Some(after + n * MINUTE)
+        .Days { minute, .. } => minute
+        .Monthly { minute, .. } => minute
+    }
+    // From the day before: a time that the clocks skip can come after midnight.
+    let day = zone.wall(after).day - 1
+    // Two months have every day of a month.
+    for _ in 0..64 {
+        if t.falls_on(day) {
+            let at = zone.unix(Wall { day, minute })
+            if at > after { return .Some(at) }
+        }
+        day += 1
+    }
+    .None
+}
+
+/// More than any time between two that are kept apart by the calendar.
+priv const LONGEST_GAP: i64 = 5_356_800
+
+/// The latest time after `last` that has come by `now`, or nothing.
+pub fn Timing.due(t: Timing, zone: Zone, last: i64, now: i64) -> Option<i64> {
+    let from = sane_moment(last)
+    if now <= from { return .None }
+    if t is .Minutes { n } {
+        let passed = (now - from) / (n * MINUTE)
+        return if passed > 0 { .Some(from + passed * n * MINUTE) } else { .None }
+    }
+    if !(t is .Once { .. }) { from = std.num.max<i64>(from, now - LONGEST_GAP) }
+    let found: Option<i64> = .None
+    loop {
+        let at = t.next(zone, from) ?? break
+        if at > now { break }
+        found = .Some(at)
+        from = at
+    }
+    found
+}
+
+// --- Reading and writing ---
+
+priv const DAY_NAMES: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+priv const DAY_SHORT: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+/// Words that agents add and that change nothing.
+priv const SMALL_WORDS: [str; 9] = ["every", "each", "at", "on", "and", "the", "of", "once", "day"]
+
+/// A number of one to `digits` digits.
+priv fn small_number(text: str, digits: u64) -> Option<i64> {
+    if text.is_empty() || text.len() > digits { return .None }
+    let n: i64 = 0
+    for b in std.bytes.of_str(text) {
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// "09:00" as minutes since midnight.
+pub fn read_clock(text: str) -> Option<i64> {
+    let parts = text.split(":")
+    if parts.len() != 2 || parts[1].len() != 2 { return .None }
+    let hour = small_number(parts[0], 2)?
+    let minute = small_number(parts[1], 2)?
+    if hour > 23 || minute > 59 { return .None }
+    .Some(hour * 60 + minute)
+}
+
+/// "2027-01-31" as days since 1970.
+priv fn read_date(text: str) -> Option<i64> {
+    if text.len() != 10 { return .None }
+    let day = std.time.days_from_civil((try std.time.parse_date(text)).ok()?)
+    if day < 0 { .None } else { .Some(day) }
+}
+
+priv fn read_weekday(word: str) -> Option<u8> {
+    // "mondays" too.
+    let name = if word.len() > 5 && word.ends_with("s") { word[..word.len() - 1].clone() } else { word.clone() }
+    for i in 0..DAY_NAMES.len() { if name.len() >= 3 && DAY_NAMES[i].starts_with(name) { return .Some(i.to_u8()) } }
+    .None
+}
+
+priv fn read_span(words: [str]) -> Option<i64> {
+    let count: i64 = 1
+    let unit: str = ""
+    match words.len() {
+        1 => unit = words[0].clone()
+        2 => {
+            count = small_number(words[0], 5)?
+            unit = words[1].clone()
+        }
+        _ => return .None
+    }
+    let minutes = match unit {
+        "minute" | "minutes" | "min" => count
+        "hour" | "hours" | "h" => count * 60
+        "hourly" if words.len() == 1 => 60
+        _ => return .None
+    }
+    if minutes >= LEAST_MINUTES && minutes <= MOST_MINUTES { .Some(minutes) } else { .None }
+}
+
+/// Reads a time as an agent writes it: "09:00 weekdays". `today` is the day where the owner is.
+pub fn read_timing(text: str, today: i64) -> Option<Timing> {
+    if text.len() > 200 { return .None }
+    let words: Vec<str> = []
+    // 2027-01-31T09:00 is what many programs write.
+    let flat = std.text.ascii_lower_str(text).replace(",", " ")
+    let whole = std.text.split_whitespace(flat)
+    if whole.len() == 1 && whole[0].len() == 16 && read_date(whole[0].split("t")[0]) is .Some(_) { whole = whole[0].split("t") }
+    let has_day = false
+    let clock: Option<i64> = .None
+    for word in whole {
+        if word == "day" { has_day = true }
+        if SMALL_WORDS.any({ w => w == word }) { continue }
+        if word.contains(":") {
+            // Two times are two triggers.
+            if clock is .Some(_) { return .None }
+            clock = .Some(read_clock(word)?)
+            continue
+        }
+        words.push(word.clone())
+    }
+    let minute = clock ?? return .Some(.Minutes { n: read_span(words)? })
+    if words.is_empty() { return if has_day { .Some(.Days { mask: EVERY_DAY, minute }) } else { .None } }
+    if words.len() == 2 && (words[0] == "monthly" || words[0] == "month") {
+        let day = small_number(words[1], 2)?
+        return if day >= 1 && day <= 31 { .Some(.Monthly { day, minute }) } else { .None }
+    }
+    if words.len() == 1 {
+        match words[0] {
+            "daily" | "days" => return .Some(.Days { mask: EVERY_DAY, minute })
+            "weekday" | "weekdays" | "workdays" => return .Some(.Days { mask: WORKDAYS, minute })
+            "weekend" | "weekends" => return .Some(.Days { mask: WEEKEND, minute })
+            "today" => return .Some(.Once { wall: Wall { day: today, minute } })
+            "tomorrow" => return .Some(.Once { wall: Wall { day: today + 1, minute } })
+            other => if read_date(other) is .Some(day) { return .Some(.Once { wall: Wall { day, minute } }) }
+        }
+    }
+    let mask: u8 = 0
+    for word in words { mask |= 1u8 << read_weekday(word)? }
+    .Some(.Days { mask, minute })
+}
+
+priv fn two_digits(n: i64) -> str { if n >= 0 && n < 10 { "0$n" } else { "$n" } }
+
+pub fn show_clock(minute: i64) -> str { "${two_digits(minute / 60)}:${two_digits(minute % 60)}" }
+
+priv fn day_list(mask: u8, between: str) -> str {
+    let names: Vec<str> = []
+    for i in 0..DAY_SHORT.len() { if (mask >> i.to_u8()) & 1 == 1 { names.push(DAY_SHORT[i].clone()) } }
+    std.text.join(names, between)
+}
+
+/// In words that [[read_timing]] reads back.
+pub fn Timing.write(t: Timing) -> str {
+    match t {
+        .Once { wall } => "${show_day(wall.day)} ${show_clock(wall.minute)}"
+        .Minutes { n } => "every $n minutes"
+        .Days { mask, minute } => "${show_clock(minute)} ${match mask { 0b111_1111 => "daily", 0b1_1111 => "weekdays", _ => std.text.ascii_lower_str(day_list(mask, ",")) }}"
+        .Monthly { day, minute } => "${show_clock(minute)} monthly $day"
+    }
+}
+
+/// For people.
+pub fn Timing.say(t: Timing) -> str {
+    match t {
+        .Once { wall } => "once, on ${show_day(wall.day)} at ${show_clock(wall.minute)}"
+        .Minutes { n } => if n == 60 { "every hour" } else if n % 60 == 0 { "every ${n / 60} hours" } else { "every $n minutes" }
+        .Days { mask, minute } => "${match mask { 0b111_1111 => "every day", 0b1_1111 => "Monday to Friday", _ => "every ${day_list(mask, ", ")}" }} at ${show_clock(minute)}"
+        .Monthly { day, minute } => "every month on day $day${if day > 28 { ", or the last day of a shorter month," } else { "" }} at ${show_clock(minute)}"
+    }
+}
+
+/// "Fri 1 Jan 2027, 09:00 CET"
+pub fn say_moment(zone: Zone, unix: i64) -> str {
+    let at = sane_moment(unix)
+    let wall = zone.wall(at)
+    let date = std.time.civil_from_days(wall.day)
+    "${DAY_SHORT[weekday_of(wall.day).to_u64()]} ${date.day.to_u64()} ${std.time.month_short(date.month)} ${date.year}, ${show_clock(wall.minute)} ${zone.rules.offset_at(at).abbrev}"
+}
