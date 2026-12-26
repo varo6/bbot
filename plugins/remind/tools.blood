@@ -57,13 +57,17 @@ priv fn add_tool(ctx: sdk.Context, task: bool, input: sdk.Input) -> str needs { 
 }
 
 priv fn remove_entry(ctx: sdk.Context, id: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
-    let zone = find_zone(ctx)?
     let gone = change_book(ctx) { mut book =>
         let .Some(entry) = book.find(id) else { fail Wrong { message: "there is no reminder or task $id. It may have happened already" } }
         book.remove(id)
         entry
     }?
-    removed(gone, zone, now_seconds())
+    // The zone is only for the answer. This is how the owner stops what goes wrong, and with a setting
+    // that is wrong every tick fails, so that is when it has to work.
+    match try find_zone(ctx) {
+        .Ok(zone) => removed(gone, zone, now_seconds())
+        .Err(e) => removed_without_time(gone, e.message)
+    }
 }
 
 pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> str needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {

@@ -45,6 +45,11 @@ pub fn removed(e: Entry, zone: Zone, now: i64) -> str {
     "Removed ${std.text.ascii_lower_str(kind_of(e.task))} ${e.id} (${say_when(e, zone, now)}): ${e.text}"
 }
 
+/// For when nobody can say what time that was, and why.
+pub fn removed_without_time(e: Entry, why: str) -> str {
+    "Removed ${std.text.ascii_lower_str(kind_of(e.task))} ${e.id}: ${e.text}\nWhen it was for cannot be shown: $why"
+}
+
 priv fn by_time(book: Book, zone: Zone) -> Vec<Entry> {
     let entries = book.entries.clone()
     entries.sort_by { a, b => zone.instant(a.at).cmp(zone.instant(b.at)) }

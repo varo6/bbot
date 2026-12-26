@@ -86,6 +86,22 @@ test "without a setting the answer says whose zone it is" {
     }
 }
 
+test "a time zone that is wrong keeps nothing from being removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        at_now()?
+        let _ = call("add_reminder", r#"{"text":"tea","when":"10:00"}"#)
+        let _ = call("add_task", r#"{"text":"look at the mail","when":"11:00"}"#)
+        // In a test there is no time zone data. On a machine that has it, this says that Madrid is no time zone.
+        let wrong = r#"{"timezone":"Madrid"}"#
+        assert call("remove", r#"{"id":1}"#, wrong).starts_with("Removed reminder 1: tea\nWhen it was for cannot be shown: ")
+        assert call("remove", r#"{"id":1}"#, wrong).contains("there is no reminder or task 1")
+        let left = call("list", "{}")
+        assert !left.contains("tea") && left.contains("2. Task")
+        assert call("remove", r#"{"id":2}"#, "{").starts_with("Removed task 2: look at the mail\n")
+        assert call("list", "{}").contains("Nothing is pending.")
+    }
+}
+
 test "a damaged file stays as it is" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         at_now()?
