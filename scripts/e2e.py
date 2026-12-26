@@ -899,6 +899,7 @@ def check_crew_team(built, version, crew):
         told = next(line for line in reversed((b.root / "seen").read_text().splitlines()) if json.loads(line)[1].split()[-1:] == ["hi"])
         assert all(words in told for words in ("- Weekly report: every Friday", "- Nora: Takes care of the invoices", "- Ada: Be short")), told
 
+        tool(nora, "routine", "Saved.", do="set", name="Due", text="Which are due?", when="every 5 minutes\ncommand date")
         tool(bbot, "template", "The owner has the file now", member="Nora")
         sent = b.world.documents[-1]
         assert sent["filename"] == "nora.crew.json" and b"Weekly report" in sent["bytes"], sent
@@ -909,6 +910,8 @@ def check_crew_team(built, version, crew):
         b.press(card, "Hire")
         lea = b.topic("Lea")
         until("Lea says hello", lambda: any("I am <b>Lea</b>" in t for t in b.world.texts(lea)), timeout=30)
+        b.item("<b>Lea</b> brought 1 routine, all paused")
+        assert sorted(json.loads(p.read_text())["standing"] for p in (b.home / "plugins/crew/data/routines").glob("*.json")) == ["On", "Paused"]
 
 
 def check_routines(built, version, crew):
