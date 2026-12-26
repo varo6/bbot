@@ -391,7 +391,7 @@ priv fn offer(ctx: sdk.Context, make: |mut Desk| -> Offer fails E) -> sdk.Reply 
         let card = Card { offer: make(mut desk)?, since: desk.now }
         // The owner may never have seen it: what a tool says is lost when they stop the turn. Two
         // messages with one card are still one question.
-        for c in desk.cards { if c.state is .Waiting && !c.is_over(desk.now) && c.offer.channel == card.offer.channel && c.offer.deed == card.offer.deed { return c.clone() } }
+        for c in desk.cards { if c.state is .Waiting && !c.is_over(desk.now) && c.offer.channel == card.offer.channel && c.offer.owner == card.offer.owner && c.offer.deed == card.offer.deed { return c.clone() } }
         let waiting: u64 = 0
         for c in desk.cards { if c.state is .Waiting { waiting += 1 } }
         if waiting >= MAX_WAITING { fail wrong("$waiting questions wait for the owner already. Nothing was done. Tell them that `/crew` shows them") }

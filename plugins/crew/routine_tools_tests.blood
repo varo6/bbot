@@ -344,3 +344,53 @@ test "a routine run that does not fit in the remaining tick bytes stays waiting 
         }
     }
 }
+
+test "a suggested routine does not run command or page triggers before the owner approves it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, nora, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            hire_nora(bbot, home)?
+            // Activate a check-in idea so BBOT is allowed to suggest a routine in a non-owner turn.
+            change_plan(bbot) { mut plan =>
+                plan.initiative.ideas.push(Idea { id: "i1", text: "Watch disk", made: plan.now, wish: .Yes, asked: plan.now })
+            }?
+            put("$home/turn/no-rest", "")?
+            let marker = "$home/ran-before-yes"
+            let made = call(bbot, "routine", "{\"do\":\"set\",\"member\":\"Nora\",\"name\":\"Disk\",\"text\":\"Check disk\",\"when\":\"command touch '$marker'\"}")
+            assert made.error == "" && only_routine(nora)?.standing is .Suggested
+            assert !((try std.sys.Fs.exists(marker)).ok() ?? true)
+        }
+    }
+}
+
+test "a team channel cannot touch routines of members outside the team, and can signal its own" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (bbot, nora, vars) = prepare_places(home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            hire_nora(bbot, home)?
+            change_desk(bbot) { mut desk =>
+                desk.members.push(Member { id: "ada", name: "Ada", job: "Posts", channel: 5 })
+                desk.members.push(Member { id: "bob", name: "Bob", job: "Trips", channel: 7 })
+                desk.office.teams.push(Team { id: "t1", name: "Shop", goal: "Sell", channel: 9, members: [desk.members[0].id.clone(), "ada"] })
+            }?
+            let bob = sdk.Context { channel: .Some(sdk.Channel { id: 7, name: "Bob" }), ..bbot.clone() }
+            let shop = sdk.Context { channel: .Some(sdk.Channel { id: 9, name: "Shop" }), ..bbot.clone() }
+            assert call(nora, "routine", r#"{"do":"set","name":"NoraSig","text":"Check","when":"signal"}"#).error == ""
+            assert call(bob, "routine", r#"{"do":"set","name":"BobSecret","text":"Check trips","when":"signal"}"#).error == ""
+            // In Shop (Nora + Ada), member:"all" must not see or touch Bob's routines.
+            assert !call(shop, "routine", r#"{"do":"list","member":"all"}"#).text.contains("BobSecret")
+            assert call(shop, "routine", r#"{"do":"pause","name":"BobSecret","member":"all"}"#).error.contains("no routine BobSecret")
+            assert call(shop, "routine", r#"{"do":"delete","name":"BobSecret","member":"all"}"#).error.contains("no routine BobSecret")
+            assert call(shop, "routine", r#"{"do":"set","name":"BobSecret","text":"Hijacked","member":"all"}"#).error.contains("say in `member`")
+            // Signaling Nora's routine from Shop works; signaling Bob's does not.
+            assert call(shop, "signal", r#"{"routine":"NoraSig"}"#).error == ""
+            assert call(shop, "signal", r#"{"routine":"BobSecret"}"#).error.contains("no routine BobSecret")
+        }
+    }
+}
