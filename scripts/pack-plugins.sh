@@ -13,7 +13,7 @@ pack() {
   blood test --release
   blood build --release --opt z -o "$files/$name"
   cp plugin.json README.md "$files"
-  [ -f channel.webp ] && cp channel.webp "$files"
+  if [ -f channel.webp ]; then cp channel.webp "$files"; fi
 }
 
 if [ "${1-}" = --one ]; then
