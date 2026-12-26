@@ -9,7 +9,7 @@ priv const MAX_LOST_TOPICS: u64 = 2
 priv enum Waiting {
     Say { note: Note }
     /// A turn there.
-    Ask { prompt: str }
+    Ask { prompt: str, ask: u64 = 0 }
     /// The owner asked for the channel here, and hears when it is ready.
     Ready { at: Place }
 }
@@ -62,7 +62,7 @@ pub fn Daemon.channel_at(d: Daemon, at: Place) -> Option<core.Channel> {
     .None
 }
 
-priv fn Daemon.channel_of(d: Daemon, chat: u64) -> Option<core.Channel> {
+pub fn Daemon.channel_of(d: Daemon, chat: u64) -> Option<core.Channel> {
     let c = d.state.chats[chat]
     if c.chat == d.config.owner { d.desk.by_key(c.thread) } else { .None }
 }
@@ -94,7 +94,7 @@ pub fn Daemon.arrive(mut d: Daemon, at: Place) -> Place {
 
 /// Says something in a channel, which first gets its topic if it has none. What cannot be said there is
 /// said in the general one, and what cannot be said in that one, outside of any topic.
-priv fn Daemon.tell(mut d: Daemon, id: u64, move note: Note) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn Daemon.tell(mut d: Daemon, id: u64, move note: Note) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if d.wants_topic(id) {
         d.waiting.push((id, .Say { note }))
         return
@@ -134,13 +134,15 @@ pub fn Daemon.pointer_to_updates(d: Daemon, at: Place) -> str {
     if !d.has_channels() || d.channel_at(at) is .Some(c) && c.kind == "updates" { "" } else { " Then you hear from me in **${core.UPDATES_NAME}**." }
 }
 
-/// Starts a turn in a channel.
-pub fn Daemon.ask(mut d: Daemon, q: Queues, id: u64, prompt: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    if d.wants_topic(id) { return d.waiting.push((id, .Ask { prompt: prompt.clone() })) }
+/// Starts a turn in a channel, for the ask of a plugin if there is one.
+pub fn Daemon.ask(mut d: Daemon, q: Queues, id: u64, prompt: str, ask: u64 = 0) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if d.wants_topic(id) { return d.waiting.push((id, .Ask { prompt: prompt.clone(), ask })) }
     let c = d.desk.find(id)
     // One that never had a topic has no conversation either.
     let key = if c is .Some(found) { found.key } else { 0 }
-    d.feed(q, d.chat_of(d.config.owner, key), .Message { text: prompt.clone() })
+    let chat = d.chat_of(d.config.owner, key)
+    if ask != 0 { return d.begin_ask(q, chat, ask, prompt) }
+    d.feed(q, chat, .Message { text: prompt.clone() })
 }
 
 pub fn Daemon.on_plugin_said(mut d: Daemon, plugin: str, at: Option<Place>, text: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -267,7 +269,10 @@ priv fn Daemon.take_up_waiting(mut d: Daemon, q: Queues, id: u64) needs { std.sy
     for w in move mine {
         match move w {
             .Say { note } => d.tell(to, move note)
-            .Ask { prompt } => d.ask(q, to, prompt)
+            .Ask { prompt, ask } => {
+                // What a plugin wanted from one channel is of no use from another.
+                if ask != 0 && to != id { d.close_ask(ask, core.ASK_NO_CHANNEL) } else { d.ask(q, to, prompt, ask) }
+            }
             .Ready { at } => if d.desk.find(id) is .Some(c) && c.thread != 0 { d.say(at, "✅ ${c.bold()} is ready.${plugins_line(c)}${c.purpose_line()}") }
         }
     }
@@ -357,7 +362,7 @@ priv fn Daemon.show_channels(mut d: Daemon, at: Place) {
     if !row.is_empty() { buttons.push(row) }
     if d.desk.channels.any({ c => c.thread == 0 }) { buttons.push([core.InlineButton { text: "Try again", callback_data: "ch:on" }]) }
     buttons.push([core.InlineButton { text: "Turn channels off", callback_data: "ch:off" }])
-    d.say(at, "${core.list_channels(d.desk)}\n\nTell me what you want in your own words: “make a channel for my trips”, “rename this one”, “tell me about mail in BBOT”.", buttons)
+    d.say(at, "${core.list_channels(d.desk)}${d.busy_channels()}\n\nTell me what you want in your own words: “make a channel for my trips”, “rename this one”, “tell me about mail in BBOT”.", buttons)
 }
 
 /// The wish counts at once, so that the next thing the owner or an agent asks for finds it done.

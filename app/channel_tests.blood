@@ -58,7 +58,7 @@ test "commands that agents run side by side are all kept, in a row" {
         let folder = dir.path()
         scope {
             let agents: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-            for i in 0..8u64 { agents.push(fork { assert (try leave_ask(folder, 0, core.ChannelAsk { what: "send", name: "Mail", text: "$i" })).is_ok() }) }
+            for i in 0..8u64 { agents.push(fork { assert (try leave_file(folder, core.CHANNEL_FILE, 0, std.json.encode(core.ChannelAsk { what: "send", name: "Mail", text: "$i" }))).is_ok() }) }
             for a in move agents { a.join_ok() }
         }
         assert channel_asks(folder).len() == 8

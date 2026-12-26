@@ -10,14 +10,15 @@ priv const ICONS: str = r#"{"ok":true,"result":[{"emoji":"💬","custom_emoji_id
 priv fn sent_with(move list: Vec<Post>, replies: Vec<http.StubReply>) -> (str, Vec<Event>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client, http.ClientStubCtrl }
 {
-    let (posts, turns, events) = (std.sync.Channel.unbounded<Post>(), std.sync.Channel.unbounded<TurnJob>(), std.sync.Channel.unbounded<Event>())
+    let (posts, turns, asks, events) = (std.sync.Channel.unbounded<Post>(), std.sync.Channel.unbounded<TurnJob>(), std.sync.Channel.unbounded<TurnJob>(), std.sync.Channel.unbounded<Event>())
     for p in move list { let _ = posts.send(move p) }
     posts.close()
-    provide { ScriptedReplies(replies) } { send_posts(Bot.new("1:T").quick(), 42, posts, turns, events) }
+    provide { ScriptedReplies(replies) } { send_posts(Bot.new("1:T").quick(), 42, posts, turns, asks, events) }
     let heard: Vec<Event> = []
     while events.try_recv() is .Ok(e) { heard.push(move e) }
     std.sync.Channel.release(move posts)
     std.sync.Channel.release(move turns)
+    std.sync.Channel.release(move asks)
     std.sync.Channel.release(move events)
     (calls().0, heard)
 }

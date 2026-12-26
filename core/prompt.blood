@@ -33,10 +33,10 @@ You are talking to your owner through bbot, a Telegram bot running on their mach
 /// More would cost tokens on every turn. What is longer belongs in a tool.
 pub const MAX_PLUGIN_NOTE: u64 = 1_200
 
-/// What a plugin wants the agent to know in every conversation.
-pub fn plugin_note(plugin: str, text: str) -> str {
+/// What a plugin wants the agent to know in every conversation, or in those of one channel.
+pub fn plugin_note(plugin: str, text: str, here: bool = false) -> str {
     let shown = text[..text.floor_char_boundary(std.num.min<u64>(text.len(), MAX_PLUGIN_NOTE))].trim()
-    if shown.is_empty() { "" } else { "\n\nFrom the plugin $plugin:\n$shown" }
+    if shown.is_empty() { "" } else { "\n\nFrom the plugin $plugin${if here { ", for this channel" } else { "" }}:\n$shown" }
 }
 
 /// Takes the place of the notes of plugins while there is none. The agent did not see bbot's first

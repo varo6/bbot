@@ -20,8 +20,10 @@ priv enum Post {
     /// Deletes what the owner wrote, and says `text` and whether that worked.
     Erase { at: Place, message: i64, text: str }
     Menu { commands: Vec<core.BotCommand> }
-    /// Stops the spinner on a button.
-    Pressed { callback: str }
+    /// Stops the spinner on a button, and shows `text` for a moment.
+    Pressed { callback: str, text: str = "" }
+    /// Puts something in the place of a message of bbot, and its buttons in the place of those.
+    Replace { message: i64, note: Note }
     /// Not for Telegram: a turn that begins once everything before it is in the chat. Its answer would
     /// otherwise stand above the change it was waiting for.
     Start { job: TurnJob }
@@ -39,7 +41,7 @@ priv enum Post {
 }
 
 /// Sends what the loop says until the channel closes.
-priv fn send_posts(bot: Bot, owner: i64, posts: std.sync.Channel<Post>, turns: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>)
+priv fn send_posts(bot: Bot, owner: i64, posts: std.sync.Channel<Post>, turns: std.sync.Channel<TurnJob>, asks: std.sync.Channel<TurnJob>, events: std.sync.Channel<Event>)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     let icons: Vec<core.TopicIconSticker> = []
@@ -52,8 +54,9 @@ priv fn send_posts(bot: Bot, owner: i64, posts: std.sync.Channel<Post>, turns: s
                 if sent is .Err(e) { log("could not publish the commands: ${e.describe()}") }
             }
             // Nothing depends on it: the button only spins a little longer.
-            .Pressed { callback } => if (try bot.answer_callback(callback)) is .Err(e) { log("could not answer a button: ${e.describe()}") }
-            .Start { job } => { let _ = turns.send(job) }
+            .Pressed { callback, text } => if (try bot.answer_callback(callback, text)) is .Err(e) { log("could not answer a button: ${e.describe()}") }
+            .Replace { message, note } => if !replace(bot, message, note) { send_note(bot, note, events) }
+            .Start { job } => { let _ = if job.ask == 0 { turns.send(job) } else { asks.send(job) } }
             .Topics { on, at } => {
                 let set: Result<(), core.TelegramError> = try deliver() { try bot.set_topics(on) }
                 let _ = events.send(.Topics { on, at, error: match move set { .Ok(_) => .None, .Err(e) => .Some(e) } })
@@ -94,6 +97,16 @@ priv fn send_posts(bot: Bot, owner: i64, posts: std.sync.Channel<Post>, turns: s
             }
         }
     }
+}
+
+/// Edits a message. Returns false if that cannot be done, for example because the owner deleted it.
+priv fn replace(bot: Bot, message: i64, note: Note) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let parts = core.split_message(note.text)
+    if parts.len() != 1 { return false }
+    let edited: Result<(), core.TelegramError> = try deliver() { try bot.edit(note.at.chat, message, parts[0], .Some("HTML"), note.keyboard) }
+    let .Err(e) = move edited else { return true }
+    log("could not replace a message: ${e.describe()}")
+    false
 }
 
 priv fn send_note(bot: Bot, move note: Note, events: std.sync.Channel<Event>) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {

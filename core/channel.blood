@@ -415,6 +415,18 @@ priv fn ChannelDesk.free_name(d: ChannelDesk, raw: str, but: u64) -> Result<str,
 /// Takes a channel off the list. Its plugins speak in the general one again.
 pub fn ChannelDesk.remove(mut d: ChannelDesk, id: u64) { d.channels.retain { c => c.id != id || c.is_general() } }
 
+@derive(std.Json)
+priv struct ChannelView { id: u64, name: str, kind: str, purpose: str, plugins: Vec<str> }
+
+@derive(std.Json)
+priv struct ChannelsView { on: bool, channels: Vec<ChannelView> }
+
+/// The list, for programs.
+pub fn list_channels_json(d: ChannelDesk) -> str {
+    let channels = d.channels.map { c => ChannelView { id: c.id, name: c.name.clone(), kind: c.kind.clone(), purpose: c.purpose.clone(), plugins: c.plugins.clone() } }
+    std.json.encode(ChannelsView { on: d.is_on(), channels })
+}
+
 /// The list, for the owner and for agents.
 pub fn list_channels(d: ChannelDesk) -> str {
     if d.channels.is_empty() { return "There are no channels." }

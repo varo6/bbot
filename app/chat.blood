@@ -89,6 +89,8 @@ pub struct Asked {
     pub secrets: Vec<core.SecretAsk> = []
     /// With the names of their files.
     pub channels: Vec<(str, core.ChannelAsk)> = []
+    /// What the tools said that its agent called.
+    pub says: Vec<(str, core.ToolSay)> = []
 }
 
 /// Closes the folder of a turn. What is in it stays until [[Asked.discard]], so that a daemon killed
@@ -110,7 +112,48 @@ pub fn close_turn(folder: str) -> Asked needs { std.sys.Fs } {
         let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(over, entry.name), core.MAX_ASK_BYTES)).ok() ?? continue
         if core.SecretAsk.decode(entry.name, bytes.view_of()) is .Some(ask) { secrets.push(ask) }
     }
-    Asked { folder: over, asks, secrets, channels: channel_asks(over) }
+    Asked { folder: over, asks, secrets, channels: channel_asks(over), says: tool_says(over) }
+}
+
+/// What tools said during a turn, in order, with the names of the files.
+priv fn tool_says(folder: str) -> Vec<(str, core.ToolSay)> needs { std.sys.Fs } {
+    let out: Vec<(str, core.ToolSay)> = []
+    for name in numbered_files(folder, core.SAY_FILE) {
+        if out.len() == core.MAX_SAY_FILES { break }
+        let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, name), core.MAX_SAY_FILE_BYTES)).ok() ?? continue
+        if core.ToolSay.decode(bytes.view_of()) is .Some(said) { out.push((name.clone(), said)) }
+    }
+    out
+}
+
+/// Leaves what a tool said for the daemon, which says it when the turn of this process ends: only the
+/// loop knows the channels as they are by then.
+pub fn leave_tool_say(folder: str, said: core.ToolSay) needs { std.sys.Fs } fails { Failure } {
+    if core.turn_folder_chat(std.path.file_name(folder) ?? "") is .None { fail Failure { message: "${said.plugin} has something to say in the chat, and can do that only for an agent that is answering there" } }
+    let count = numbered_files(folder, core.SAY_FILE).len()
+    if count >= core.MAX_SAY_FILES { fail Failure { message: "Nothing was said: in one turn, tools can do that ${core.MAX_SAY_FILES} times" } }
+    leave_file(folder, core.SAY_FILE, count, std.json.encode(said)) catch {
+        e => fail Failure { message: if e.kind is .NotFound { "Nothing was said: the turn of this agent is over" } else { "Nothing was said: $e" } }
+    }
+}
+
+pub fn numbered_files(folder: str, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in (try std.sys.Fs.list(folder)).ok() ?? [] {
+        if entry.name.starts_with(prefix) { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+/// Adds one file after the `count` there are. Agents run commands side by side, so only one at a time
+/// looks for a free number.
+pub fn leave_file(folder: str, prefix: str, count: u64, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.lock_path(std.path.join(folder, "lock"))?
+    defer std.sys.Fs.Lock.release(move lock)
+    let next = count + 1
+    while std.sys.Fs.exists(std.path.join(folder, "$prefix${1000 + next}"))? { next += 1 }
+    write_private(std.path.join(folder, "$prefix${1000 + next}"), text)?
 }
 
 pub fn Asked.discard(a: Asked) needs { std.sys.Fs } { discard_tree(a.folder) }

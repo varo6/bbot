@@ -24,16 +24,11 @@ pub fn forget_history(home: str, id: u64) needs { std.sys.Fs } { discard_tree(hi
 
 /// What the agent of a turn asked for so far, in order, with the names of the files.
 pub fn channel_asks(folder: str) -> Vec<(str, core.ChannelAsk)> needs { std.sys.Fs } {
-    let names: Vec<str> = []
-    for entry in (try std.sys.Fs.list(folder)).ok() ?? [] {
-        if entry.name.starts_with(core.CHANNEL_FILE) { names.push(entry.name.clone()) }
-    }
-    names.sort()
     let out: Vec<(str, core.ChannelAsk)> = []
-    for name in move names {
+    for name in numbered_files(folder, core.CHANNEL_FILE) {
         if out.len() == core.MAX_CHANNEL_ASKS { break }
         let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, name), 8 * core.MAX_ASK_BYTES)).ok() ?? continue
-        if core.ChannelAsk.decode(bytes.view_of()) is .Some(ask) { out.push((name, ask)) }
+        if core.ChannelAsk.decode(bytes.view_of()) is .Some(ask) { out.push((name.clone(), ask)) }
     }
     out
 }
@@ -58,6 +53,8 @@ pub fn channel_command(store: PluginStore, args: [str])
     let guide = core.channel_guide(store.bbot_bin)
     if args.len == 0 || args[0] == "help" || args[0] == "--help" { return print(guide) }
     let desk = load_channels(store.home) catch { e => fail Failure { message: e.describe() } }
+    // For a program, which needs the numbers, and the channels as they are and not as they will be.
+    if args.len == 2 && args[0] == "list" && args[1] == "--json" { return print(core.list_channels_json(desk)) }
     let folder = std.sys.Env.var(TURN_VAR) ?? ""
     let asked = channel_asks(folder)
     for pair in asked { let _ = desk.apply(pair.1) }
@@ -98,17 +95,8 @@ pub fn channel_command(store: PluginStore, args: [str])
         }
     }
     if desk.apply(ask) is .Err(why) { fail Failure { message: "Nothing was changed: $why" } }
-    leave_ask(folder, asked.len(), ask) catch {
+    leave_file(folder, core.CHANNEL_FILE, asked.len(), std.json.encode(ask)) catch {
         e => fail Failure { message: if e.kind is .NotFound { "Nothing was changed: the turn of this agent is over" } else { "Nothing was changed: $e" } }
     }
     print(if ask.what == "delete" { "Noted. When your turn ends, bbot asks the owner to confirm it with a button." } else { "Noted. bbot does it when your turn ends and tells the owner." })
-}
-
-/// Agents run commands side by side, so only one at a time looks for a free number.
-priv fn leave_ask(folder: str, count: u64, ask: core.ChannelAsk) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let lock = std.sys.Fs.lock_path(std.path.join(folder, "lock"))?
-    defer std.sys.Fs.Lock.release(move lock)
-    let next = count + 1
-    while std.sys.Fs.exists(std.path.join(folder, "${core.CHANNEL_FILE}${1000 + next}"))? { next += 1 }
-    write_private(std.path.join(folder, "${core.CHANNEL_FILE}${1000 + next}"), std.json.encode(ask))?
 }

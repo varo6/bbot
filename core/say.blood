@@ -52,6 +52,23 @@ pub fn parse_say(v: std.json.Value) -> Vec<Say> fails { ProtocolError } {
     check_say(move read)?
 }
 
+/// The files in the folder of a turn with what the tools said that its agent called: `say-1001`, in order.
+pub const SAY_FILE: str = "say-"
+pub const MAX_SAY_FILES: u64 = 16
+/// JSON can make six bytes of one.
+pub const MAX_SAY_FILE_BYTES: u64 = 8 * MAX_SAY_BYTES
+
+@derive(std.Json, Eq, Show)
+pub struct ToolSay { pub plugin: str, pub say: Vec<Say> }
+
+/// Agents can write anything in there.
+pub fn ToolSay.decode(bytes: [u8]) -> Option<ToolSay> {
+    let text = (try std.text.from_utf8_slice(bytes)).ok() ?? return .None
+    let read = (try std.json.decode<ToolSay>(text)).ok() ?? return .None
+    if read.say.len() > MAX_SAY || !is_valid_plugin_name(read.plugin) { return .None }
+    .Some(ToolSay { plugin: read.plugin.clone(), say: (try check_say(read.say.clone())).ok() ?? return .None })
+}
+
 /// Refuses what cannot be done as it is, and cleans the labels.
 priv fn check_say(move list: Vec<Say>) -> Vec<Say> fails { ProtocolError } {
     let size: u64 = 0
@@ -134,27 +151,44 @@ pub fn Say.keyboard(s: Say, plugin: str, channel: u64) -> Vec<Vec<InlineButton>>
 /// Messages whose presses are remembered. A second press comes within seconds.
 priv const MAX_PRESSED: u64 = 64
 
-/// `done` once the message has shown its outcome and has no buttons any more.
-@derive(Copy, Eq, Show)
-priv struct Pressed { chat: i64, message: i64, done: bool }
+/// Once the plugin replaced the message, only what it has now counts: a press on what was there before
+/// may still be on its way.
+@derive(Eq, Show)
+priv struct Pressed { chat: i64, message: i64, busy: bool = true, left: Vec<str> = [] }
 
 /// Keeps a second press from reaching a plugin that has not answered the first. It is not saved: a press
 /// that a killed bbot forgot can then be made again.
 @derive(Eq, Show)
 pub struct Presses { priv list: Vec<Pressed> = [] }
 
+pub fn Presses.new() -> Presses { Presses {} }
+
 /// Returns why a press does not count, or nothing.
-pub fn Presses.begin(mut p: Presses, chat: i64, message: i64) -> str {
-    for m in p.list { if m.chat == chat && m.message == message { return if m.done { "That was decided already." } else { "I am on it." } } }
+pub fn Presses.begin(mut p: Presses, chat: i64, message: i64, data: str) -> str {
+    for m in mut p.list {
+        if m.chat != chat || m.message != message { continue }
+        if m.busy { return "I am on it." }
+        if !m.left.contains(data) { return "That was decided already." }
+        m.busy = true
+        return ""
+    }
     if p.list.len() >= MAX_PRESSED { let _ = (try p.list.remove(0)).ok() }
-    p.list.push(Pressed { chat, message, done: false })
+    p.list.push(Pressed { chat, message })
     ""
 }
 
-/// The plugin has answered. Unless the message is `done`, it can be pressed again.
-pub fn Presses.end(mut p: Presses, chat: i64, message: i64, done: bool) {
-    p.list.retain { m => done || m.chat != chat || m.message != message }
-    for m in mut p.list { if m.chat == chat && m.message == message { m.done = true } }
+/// The plugin has answered. `left` is what its message can be pressed for now, if it was replaced, and
+/// if not it is as before.
+pub fn Presses.end(mut p: Presses, chat: i64, message: i64, left: Option<Vec<str>>) {
+    let now = left ?? {
+        p.list.retain { m => m.chat != chat || m.message != message }
+        return
+    }
+    for m in mut p.list {
+        if m.chat != chat || m.message != message { continue }
+        m.busy = false
+        m.left = now.clone()
+    }
 }
 
 // --- Too much ---
@@ -165,6 +199,8 @@ priv struct Talk { plugin: str, since: i64, said: u64 }
 
 @derive(Eq, Show)
 pub struct Talks { priv list: Vec<Talk> = [] }
+
+pub fn Talks.new() -> Talks { Talks {} }
 
 /// Counts one more message of a plugin, and returns how many it has this minute.
 pub fn Talks.count(mut t: Talks, plugin: str, now: i64) -> u64 {

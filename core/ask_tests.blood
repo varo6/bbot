@@ -1,0 +1,35 @@
+namespace core
+
+priv fn begin(mut d: AskDesk, ref: str) -> u64 { match d.take(PluginAsk { plugin: "p", ref: ref.clone() }) { .Begin { id } => id, _ => 0 } }
+
+test "a plugin that asks for too much hears it once there is room, and is not told of each" {
+    let d = AskDesk {}
+    for i in 0..MAX_PLUGIN_ASKS { assert begin(mut d, "r$i") != 0 }
+    assert d.take(PluginAsk { plugin: "p", ref: "more" }) is .Kept && d.take(PluginAsk { plugin: "p", ref: "r1" }) is .Kept
+    assert d.give("p") is .None && d.take(PluginAsk { plugin: "other", ref: "r1" }) is .Begin { .. }
+    d.close(1, Answer { text: "done" })
+    assert d.give("p") is .Some(a) && a.ref == "r0" && a.text == "done" && d.give("p") is .None
+    d.given(1)
+    assert d.give("p") is .Some(a) && a.ref == "more" && a.error == ASK_BUSY
+    for i in 0..99u64 { let _ = d.take(PluginAsk { plugin: "p", ref: "x$i" }) }
+    assert d.asks.count({ a => a.plugin == "p" }) == 2 * MAX_PLUGIN_ASKS && d.take(PluginAsk { plugin: "p", ref: "y" }) is .Refused
+    d.forget("p")
+    assert d.asks.len() == 1
+}
+
+test "the first end counts, and a long answer is cut between two letters" {
+    let d = AskDesk {}
+    let id = begin(mut d, "a")
+    d.close(id, Answer { text: "é".repeat(MAX_ANSWER_BYTES) })
+    d.close(id, Answer { error: ASK_STOPPED })
+    let a = d.find(id) ?? PluginAsk { plugin: "", ref: "" }
+    assert a.over && a.error.is_empty() && a.text.len() <= MAX_ANSWER_BYTES + 3 && a.text.ends_with("é…")
+}
+
+test "the desk is read back as it was" {
+    let d = AskDesk {}
+    let _ = begin(mut d, "a")
+    d.close(begin(mut d, "b"), Answer { text: "x\n\"y\"" })
+    let _ = d.give("p")
+    assert std.json.decode<AskDesk>(std.json.encode(d))? == d
+}

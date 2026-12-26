@@ -135,7 +135,7 @@ priv fn update_binary(store: PluginStore, only_check: bool)
 }
 
 priv fn call_tool(store: PluginStore, plugin: str, tool: str, input: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Failure }
 {
     let value = if input.is_empty() { core.empty_json_object() } else {
@@ -146,13 +146,26 @@ priv fn call_tool(store: PluginStore, plugin: str, tool: str, input: str)
         if !installed.manifest.tools.any({ t => t.name == tool }) {
             fail Failure { message: "plugin '$plugin' has no tool '$tool'" }
         }
-        store.invoke(installed, core.PluginRequest { kind: .Tool, name: tool.clone(), input: value })?
+        let request = core.PluginRequest { kind: .Tool, name: tool.clone(), input: value }
+        if installed.manifest.uses("channel") { request.channel = channel_here(store.home) }
+        store.invoke(installed, request)?
     } catch {
         Failure { message } => fail Failure { message }
         e => fail Failure { message: "$e" }
     }
+    if !reply.say.is_empty() { leave_tool_say(std.sys.Env.var(TURN_VAR) ?? "", core.ToolSay { plugin: plugin.clone(), say: reply.say })? }
     if !reply.error.is_empty() { fail Failure { message: reply.error } }
     print(reply.text)
+}
+
+/// The channel of the turn in which this process runs.
+priv fn channel_here(home: str) -> Option<core.ChannelRef> needs { std.sys.Env, std.sys.Fs } {
+    let (chat, key) = core.turn_folder_chat(std.path.file_name(std.sys.Env.var(TURN_VAR) ?? "") ?? "") ?? return .None
+    let config = (try load_config(home)).ok() ?? return .None
+    let desk = (try load_channels(home)).ok() ?? return .None
+    if chat != config.owner || !desk.is_on() { return .None }
+    let c = desk.by_key(key) ?? return .None
+    .Some(core.ChannelRef { id: c.id, name: c.name })
 }
 
 priv fn topic_of(config: Config, desk: core.ChannelDesk, c: Option<core.Channel>) -> Place {

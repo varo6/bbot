@@ -1,0 +1,320 @@
+/// What the daemon does for plugins: what they say, the buttons under it, and the work they give to
+/// agents. The loop alone keeps `asks.json`, so each step here is saved before anybody sees it.
+namespace app
+
+/// A program of a plugin to run, and what for.
+priv struct Call {
+    plugin: InstalledPlugin
+    request: core.PluginRequest
+    /// Where the owner asked for something, or nothing if the plugin speaks by itself.
+    at: Option<Place> = .None
+    /// The message whose button was pressed.
+    message: Option<i64> = .None
+    /// The ask of which it hears the end.
+    ask: u64 = 0
+}
+
+/// Where a plugin says something.
+priv enum Spot {
+    Here { at: Place }
+    Channel { id: u64 }
+    /// Wherever the plugin speaks by itself.
+    Home
+    /// A channel that is not there.
+    Nowhere
+}
+
+/// A damaged file is no reason not to answer.
+pub fn Daemon.load_asks(mut d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.asks = load_asks(d.home) catch { e => {
+        log("what plugins had asked for is lost: ${e.describe()}")
+        core.AskDesk {}
+    } }
+    d.asks.boot()
+}
+
+priv fn Daemon.save_asks(d: Daemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let saved = try save_asks(d.home, d.asks)
+    if saved is .Err(e) { log("could not save asks.json: $e") }
+}
+
+/// The channel of a place, as a plugin sees it.
+pub fn Daemon.channel_ref(d: Daemon, at: Place) -> Option<core.ChannelRef> {
+    if !d.has_channels() { return .None }
+    let c = d.channel_at(at) ?? return .None
+    .Some(core.ChannelRef { id: c.id, name: c.name })
+}
+
+pub fn Daemon.call(mut d: Daemon, q: Queues, move call: Call) {
+    if call.at is .Some(at) && call.request.channel.is_none() { call.request.channel = d.channel_ref(at) }
+    d.calls += 1
+    let _ = q.tasks.send(.Call { call })
+}
+
+/// A plugin has run, and this is its reply.
+pub fn Daemon.on_replied(mut d: Daemon, q: Queues, call: Call, reply: core.PluginReply) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.calls -= 1
+    let name = call.plugin.name
+    if call.ask != 0 {
+        // Saved with what it asks for next, so that a plugin that goes on from here loses nothing.
+        d.asks.given(call.ask)
+        if !reply.say.any({ s => !s.ask.is_empty() }) { d.save_asks() }
+    }
+    if !reply.text.trim().is_empty() { d.on_plugin_said(name, call.at, reply.text) }
+    if !reply.ask.trim().is_empty() { d.on_plugin_asked(q, name, call.at, reply.ask) }
+    d.say_all(q, name, call.at, call.message, reply.say)
+    if call.at is .Some(at) && call.message is .Some(message) {
+        let left: Option<Vec<str>> = .None
+        for s in reply.say {
+            if !s.replace { continue }
+            let now: Vec<str> = []
+            for row in s.buttons { for b in row { now.push(b.data.clone()) } }
+            left = .Some(now)
+        }
+        d.presses.end(at.chat, message, left)
+    }
+    if call.request.kind is .Tick { d.on_ticked(name, reply.error) } else if !reply.error.is_empty() {
+        let note = Note { at: call.at ?? d.general_place(), text: "⚠️ $name: ${reply.error}" }
+        if call.at is .Some(_) { d.outbox.push(.Say { note }) } else { d.tell_home(name, move note) }
+    }
+}
+
+/// Does what a plugin says in its `say`, in order. `pressed` is the message it can replace.
+pub fn Daemon.say_all(mut d: Daemon, q: Queues, plugin: str, at: Option<Place>, pressed: Option<i64>, list: Vec<core.Say>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if list.is_empty() { return }
+    let spots = list.map { s => d.spot_of(s, at) }
+    let begun = d.take_asks(plugin, list, spots)
+    for i in 0..list.len() {
+        let s = list[i]
+        if !s.text.trim().is_empty() { d.say_one(plugin, spots[i], if s.replace { pressed } else { .None }, s) }
+        if begun[i] == 0 { continue }
+        match spots[i] {
+            .Channel { id } => d.ask(q, id, s.ask, begun[i])
+            .Here { at: here } => d.begin_ask(q, d.chat_at(here), begun[i], s.ask)
+            _ => match d.desk.home_of(plugin) {
+                .Some(c) if d.has_channels() => d.ask(q, c.id, s.ask, begun[i])
+                _ => d.begin_ask(q, d.chat_of(d.config.owner, 0), begun[i], s.ask)
+            }
+        }
+    }
+}
+
+priv fn Daemon.spot_of(d: Daemon, s: core.Say, at: Option<Place>) -> Spot {
+    if s.channel is .Some(id) {
+        // Without channels there is one chat for everything.
+        if !d.has_channels() { return .Home }
+        return if d.desk.find(id).is_some() { .Channel { id } } else { .Nowhere }
+    }
+    if at is .Some(here) { .Here { at: here } } else { .Home }
+}
+
+/// Notes down all the asks of a reply at once. Returns the number of each that is to begin, or 0.
+priv fn Daemon.take_asks(mut d: Daemon, plugin: str, list: Vec<core.Say>, spots: Vec<Spot>) -> Vec<u64> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let begun: Vec<u64> = Vec.filled(list.len(), 0)
+    let is_refused = false
+    for i in 0..list.len() {
+        let s = list[i]
+        if s.ask.trim().is_empty() { continue }
+        let ask = core.PluginAsk { plugin: plugin.clone(), ref: s.ref.clone(), quiet: s.quiet }
+        match spots[i] {
+            .Channel { id } => ask.channel = id
+            .Here { at } => if d.channel_at(at) is .Some(c) { ask.channel = c.id } else {
+                ask.chat = at.chat
+                ask.thread = at.thread ?? 0
+            }
+            _ => if d.desk.home_of(plugin) is .Some(c) && d.has_channels() { ask.channel = c.id }
+        }
+        match d.asks.take(ask) {
+            .Begin { id } => if spots[i] is .Nowhere { d.asks.close(id, core.Answer { error: core.ASK_NO_CHANNEL }) } else { begun[i] = id }
+            .Kept => {}
+            .Refused => is_refused = true
+        }
+    }
+    if list.any({ s => !s.ask.is_empty() }) { d.save_asks() }
+    if is_refused { d.tell_home(plugin, Note { at: d.general_place(), text: "⚠️ **$plugin** gives the agents too much to do at once, so some of it is not done." }) }
+    begun
+}
+
+priv fn Daemon.say_one(mut d: Daemon, plugin: str, spot: Spot, pressed: Option<i64>, s: core.Say) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let count = d.talks.count(plugin, wall_seconds())
+    if count > core.MAX_SAID_IN_MINUTE {
+        if count == core.MAX_SAID_IN_MINUTE + 1 { d.tell_home(plugin, Note { at: d.general_place(), text: "⚠️ **$plugin** says too much, so I leave out the rest of this minute." }) }
+        return
+    }
+    let channel: u64 = match spot {
+        .Channel { id } => id
+        .Here { at } => if d.channel_at(at) is .Some(c) { c.id } else { 0 }
+        .Home if d.has_channels() => if d.desk.home_of(plugin) is .Some(c) { c.id } else { 0 }
+        _ => 0
+    }
+    let text = if s.buttons.is_empty() { s.text.clone() } else { core.plugin_card(plugin, s.text) }
+    let note = Note { at: d.general_place(), text, keyboard: s.keyboard(plugin, channel), by: plugin.clone() }
+    match spot {
+        .Here { at } => {
+            note.at = at
+            if pressed is .Some(message) { d.outbox.push(.Replace { message, note }) } else { d.outbox.push(.Say { note }) }
+        }
+        .Channel { id } => d.tell(id, move note)
+        .Home => d.tell_home(plugin, move note)
+        .Nowhere => if d.desk.general() is .Some(c) { d.tell(c.id, move note) } else { d.outbox.push(.Say { note }) }
+    }
+}
+
+// --- Turns that a plugin asked for ---
+
+/// Has an agent do what was noted down as `ask`.
+pub fn Daemon.begin_ask(mut d: Daemon, q: Queues, chat: u64, ask: u64, prompt: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // Its plugin may have gone while it waited for a topic. What waits for a restart is over with it,
+    // and the plugin hears that from the next bbot.
+    if d.restart || !d.asks.is_open(ask) { return }
+    d.feed(q, chat, .Ask { ask, prompt: prompt.clone() })
+}
+
+/// Steps the state machine of a chat, and keeps what that means for the asks. Every step of a chat goes
+/// through here.
+pub fn Daemon.step_chat(mut d: Daemon, chat: u64, input: core.TurnInput, answer: core.Answer = core.Answer {}) -> Vec<core.TurnEffect>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let running = d.turns[chat].ask
+    let effects = core.step(mut d.turns[chat], input)
+    let stopped: Vec<str> = []
+    for e in effects {
+        if e is .Over { ask, stopped: true } && d.asks.find(ask) is .Some(a) {
+            // What shows in the chat says by itself that it ended.
+            if (ask != running || a.quiet) && !stopped.contains(a.plugin) { stopped.push(a.plugin.clone()) }
+        }
+    }
+    if d.asks.settle(effects, answer) { d.save_asks() }
+    if !stopped.is_empty() { d.say(d.place(chat), "⏹ I stopped what the agent had to do here for **${std.text.join(stopped, "** and **")}**.") }
+    effects
+}
+
+/// Tells the plugins what became of what they asked for. One that is off hears it once it is back.
+pub fn Daemon.give_answers(mut d: Daemon, q: Queues) {
+    if d.restart || d.asks.asks.is_empty() { return }
+    for p in d.plugins {
+        if !p.manifest.uses("say") { continue }
+        let a = d.asks.give(p.name) ?? continue
+        let at = d.ask_place(a)
+        let request = core.PluginRequest { kind: .Answer, name: a.ref, text: a.text, error: a.error }
+        if d.has_channels() && d.desk.find(a.channel) is .Some(c) { request.channel = .Some(core.ChannelRef { id: c.id, name: c.name }) }
+        d.call(q, Call { plugin: p.clone(), request, at, ask: a.id })
+    }
+}
+
+/// Where an ask ran, if that is still there.
+priv fn Daemon.ask_place(d: Daemon, a: core.PluginAsk) -> Option<Place> {
+    if a.channel == 0 { return if a.chat == 0 { .None } else { .Some(Place { chat: a.chat, thread: if a.thread == 0 { .None } else { .Some(a.thread) } }) } }
+    let c = d.desk.find(a.channel) ?? return .None
+    if d.has_channels() && c.thread != 0 { .Some(Place { chat: d.config.owner, thread: .Some(c.thread) }) } else { .None }
+}
+
+/// Takes back the asks that no agent has begun, those of `plugin` or of all. They are over with `error`,
+/// or stay open if there is none.
+pub fn Daemon.unask(mut d: Daemon, plugin: Option<str>, error: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for a in d.asks.asks.clone() {
+        if a.over || (plugin is .Some(name) && name != a.plugin) || d.turns.any({ t => t.ask == a.id }) { continue }
+        for chat in 0..d.turns.len() { if d.turns[chat].asks.any({ w => w.id == a.id }) { let _ = d.step_chat(chat, .Unask { ask: a.id }) } }
+        if !error.is_empty() { d.asks.close(a.id, core.Answer { error: error.clone() }) }
+    }
+    if !error.is_empty() { d.save_asks() }
+}
+
+pub fn Daemon.close_ask(mut d: Daemon, ask: u64, error: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.asks.close(ask, core.Answer { error: error.clone() })
+    d.save_asks()
+}
+
+/// Forgets what plugins asked for that are not there any more.
+pub fn Daemon.forget_asks(mut d: Daemon, seen: PluginSurvey) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let gone: Vec<str> = []
+    for a in d.asks.asks {
+        let is_there = seen.plugins.any({ p => p.name == a.plugin }) || seen.damaged.any({ p => p.name == a.plugin }) || seen.off.contains(a.plugin)
+        if !is_there && !gone.contains(a.plugin) { gone.push(a.plugin.clone()) }
+    }
+    for name in gone {
+        d.unask(.Some(name.clone()), core.ASK_STOPPED)
+        d.asks.forget(name)
+        d.save_asks()
+    }
+}
+
+/// Who hears of the turn that runs in a chat, or nothing if that is the owner.
+pub fn Daemon.asker(d: Daemon, chat: u64) -> Option<core.PluginAsk> { if d.turns[chat].ask == 0 { .None } else { d.asks.find(d.turns[chat].ask) } }
+
+/// What the agent of a chat is at.
+pub fn Daemon.work_of(d: Daemon, chat: u64) -> str {
+    let turn = d.turns[chat]
+    if !turn.is_running() { return "idle" }
+    let out = "working"
+    if d.asker(chat) is .Some(a) { out.push(" for **${a.plugin}**${if a.quiet { " in the background" } else { "" }}") }
+    out.push(", ${turn.queue.len()} waiting")
+    if !turn.asks.is_empty() { out.push(" and ${turn.asks.len()} more for plugins") }
+    out
+}
+
+/// What is going on in the channels, for `/channels`.
+pub fn Daemon.busy_channels(d: Daemon) -> str {
+    let out = ""
+    for c in d.desk.channels {
+        for chat in 0..d.turns.len() {
+            if d.turns[chat].is_running() && d.state.chats[chat].chat == d.config.owner && d.desk.by_key(d.state.chats[chat].thread) is .Some(own) && own.id == c.id { out.push("\n- ${c.bold()}: ${d.work_of(chat)}") }
+        }
+    }
+    if out.is_empty() { "" } else { "\n\n**At work now**$out" }
+}
+
+// --- Buttons ---
+
+/// The owner pressed a button of a plugin. Every way out answers it, or the phone shows it as busy.
+pub fn Daemon.on_plugin_button(mut d: Daemon, q: Queues, update: core.Update, button: core.PluginButton) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let here = d.answer_place(Place { chat: update.chat_id, thread: update.thread_id })
+    d.refresh_plugins(here)
+    let why = match d.press(update, button, here) {
+        .Ok(call) => {
+            d.call(q, move call)
+            ""
+        }
+        .Err(why) => why
+    }
+    d.outbox.push(.Pressed { callback: update.callback_id.clone(), text: why })
+}
+
+/// What a press is for, or why it counts for nothing.
+priv fn Daemon.press(mut d: Daemon, update: core.Update, button: core.PluginButton, here: Place) -> Result<Call, str> {
+    let name = button.plugin
+    for p in d.plugins {
+        if p.name != name || !p.manifest.uses("say") { continue }
+        let at = here
+        if button.channel != 0 && d.has_channels() {
+            if d.desk.find(button.channel) is .None { return .Err("The channel of this button is deleted.") }
+            // Telegram does not say in which topic an old message is.
+            if update.thread_id is .None && d.ask_place(core.PluginAsk { plugin: "", ref: "", channel: button.channel }) is .Some(own) { at = own }
+        }
+        let message = update.message_id ?? return .Err("This button is too old.")
+        let why = d.presses.begin(at.chat, message, button.data)
+        if !why.is_empty() { return .Err(why) }
+        return .Ok(Call { plugin: p.clone(), request: core.PluginRequest { kind: .Button, name: button.data.clone(), chat: at.chat }, at: .Some(at), message: .Some(message) })
+    }
+    .Err("The plugin $name is off, or has no use for this button any more.")
+}
+
+// --- Tools ---
+
+/// Does what the tools said that the agent of a finished turn called.
+pub fn Daemon.do_tool_says(mut d: Daemon, q: Queues, chat: u64, asked: Asked) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for (file, s) in asked.says {
+        if d.plugins.any({ p => p.name == s.plugin && p.manifest.uses("say") }) { d.say_all(q, s.plugin, .Some(d.place(chat)), .None, s.say) }
+        withdraw(asked.folder, file)
+    }
+}
+
+/// The owner stopped the turn, and with it what its tools had to say. What they asked for is over.
+pub fn Daemon.drop_tool_says(mut d: Daemon, chat: u64, asked: Asked) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for (_, s) in asked.says {
+        let spots = s.say.map { one => d.spot_of(one, .Some(d.place(chat))) }
+        for id in d.take_asks(s.plugin, s.say, spots) { if id != 0 { d.asks.close(id, core.Answer { error: core.ASK_STOPPED }) } }
+        d.save_asks()
+        d.say(d.place(chat), "Not done, because you stopped the agent: what **${s.plugin}** had to say.")
+    }
+}

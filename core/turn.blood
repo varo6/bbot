@@ -10,14 +10,23 @@ pub enum TurnPhase {
     Running { id: u64 }
 }
 
+/// Work a plugin gave the agent, and of which it hears the end. `id` is that of its [[PluginAsk]].
+@derive(Eq, Show)
+pub struct WaitingAsk { pub id: u64, pub prompt: str }
+
 /// The full scheduling state for one chat.
 @derive(Eq, Show)
 pub struct ChatState {
     pub phase: TurnPhase = .Idle
+    /// The ask that the running turn is for, or 0.
+    pub ask: u64 = 0
     pub next_turn: u64 = 1
     pub session: str = ""
     pub queue: Vec<str> = []
     pub queue_limit: u64 = DEFAULT_QUEUE_LIMIT
+    /// Each gets a turn of its own, or its answer would be one to the owner as well. What the owner wrote
+    /// goes first. [[AskDesk]] bounds them.
+    pub asks: Vec<WaitingAsk> = []
 }
 
 /// Events fed into the turn state machine.
@@ -32,6 +41,9 @@ pub enum TurnInput {
     Ended { id: u64, anew: bool, rest: str }
     Stop
     New
+    Ask { ask: u64, prompt: str }
+    /// Forgets an ask that has not begun.
+    Unask { ask: u64 }
 }
 
 /// Stable user-facing message keys emitted via `TurnEffect.Tell`.
@@ -45,10 +57,12 @@ pub enum TellKey {
 /// Side effects requested by `step`. The caller executes them in order.
 @derive(Eq, Show)
 pub enum TurnEffect {
-    StartTurn { id: u64, prompt: str, session: str }
+    StartTurn { id: u64, prompt: str, session: str, ask: u64 = 0 }
     CancelTurn { id: u64 }
     SaveSession { session: str }
     Tell { key: TellKey }
+    /// Nothing more comes of an ask. `stopped` if it was not the agent that ended it.
+    Over { ask: u64, stopped: bool }
 }
 
 pub fn ChatState.new(queue_limit: u64 = DEFAULT_QUEUE_LIMIT) -> ChatState {
@@ -73,16 +87,29 @@ priv fn alloc_turn_id(mut state: ChatState) -> u64 {
     id
 }
 
-priv fn start_next_from_queue(mut state: ChatState, mut effects: Vec<TurnEffect>) {
-    if state.queue.is_empty() {
-        state.phase = .Idle
-        return
-    }
+/// Starts what waits: all that the owner wrote as one turn, or else the first ask.
+priv fn start_next(mut state: ChatState, mut effects: Vec<TurnEffect>) {
+    state.phase = .Idle
+    state.ask = 0
     let prompt = std.text.join(state.queue, "\n\n")
+    if state.queue.is_empty() {
+        let first = state.asks.remove(0) catch { NotFound {} => return }
+        state.ask = first.id
+        prompt = first.prompt
+    }
     state.queue.clear()
     let id = alloc_turn_id(mut state)
     state.phase = .Running { id }
-    effects.push(.StartTurn { id, prompt, session: state.session.clone() })
+    effects.push(.StartTurn { id, prompt, session: state.session.clone(), ask: state.ask })
+}
+
+/// Ends the running turn and every ask.
+priv fn drop_work(mut state: ChatState, mut effects: Vec<TurnEffect>) {
+    if state.phase is .Running { id } { effects.push(.CancelTurn { id }) }
+    state.phase = .Idle
+    if state.ask != 0 { effects.push(.Over { ask: state.ask, stopped: true }) }
+    state.ask = 0
+    for a in std.mem.take(mut state.asks) { effects.push(.Over { ask: a.id, stopped: true }) }
 }
 
 /// Advances one chat's state by one event and returns the ordered effects to execute.
@@ -121,31 +148,28 @@ pub fn step(mut state: ChatState, input: TurnInput) -> Vec<TurnEffect> {
                 let waiting = std.mem.replace(mut state.queue, [rest.clone()])
                 state.queue.append_move(move waiting)
             }
-            start_next_from_queue(mut state, mut effects)
+            if state.ask != 0 { effects.push(.Over { ask: state.ask, stopped: false }) }
+            start_next(mut state, mut effects)
         }
         .Stop => {
-            match state.phase {
-                .Running { id } => {
-                    state.phase = .Idle
-                    state.queue.clear()
-                    effects.push(.CancelTurn { id })
-                }
-                .Idle => {
-                    state.queue.clear()
-                    effects.push(.Tell { key: .NothingRunning })
-                }
-            }
+            if !state.is_running() { effects.push(.Tell { key: .NothingRunning }) }
+            // Whoever stops the work of a plugin does not mean what they wrote after it.
+            let keeps = state.ask != 0
+            drop_work(mut state, mut effects)
+            if keeps { start_next(mut state, mut effects) } else { state.queue.clear() }
         }
         .New => {
-            if state.phase is .Running { id } {
-                state.phase = .Idle
-                effects.push(.CancelTurn { id })
-            }
+            drop_work(mut state, mut effects)
             state.queue.clear()
             state.session = ""
             effects.push(.SaveSession { session: "" })
             effects.push(.Tell { key: .NewSession })
         }
+        .Ask { ask, prompt } => {
+            state.asks.push(WaitingAsk { id: ask, prompt: prompt.clone() })
+            if !state.is_running() { start_next(mut state, mut effects) }
+        }
+        .Unask { ask } => state.asks.retain { a => a.id != ask }
     }
     effects
 }

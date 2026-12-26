@@ -1,0 +1,131 @@
+/// The work that plugins gave to agents and of which they have not heard the end. The daemon keeps it in
+/// `asks.json`, so that each gets its answer also when bbot was killed on the way.
+namespace core
+
+/// Turns of one plugin that run or wait. What is over this is not begun.
+pub const MAX_PLUGIN_ASKS: u64 = 32
+/// More of the answer would only fill the disk and the memory of the plugin.
+pub const MAX_ANSWER_BYTES: u64 = 65_536
+
+/// Why there is no answer. Plugins compare with these words, so they never change. What went wrong with
+/// the agent itself comes after `failed: `.
+pub const ASK_STOPPED: str = "stopped"
+pub const ASK_RESTARTED: str = "restarted"
+pub const ASK_BUSY: str = "busy"
+pub const ASK_NO_CHANNEL: str = "no channel"
+
+/// How a turn ended: the last thing the agent said, or why there is nothing.
+@derive(Eq, Show)
+pub struct Answer { pub text: str = "", pub error: str = "" }
+
+@derive(std.Json, Eq, Show)
+pub struct PluginAsk {
+    /// Never used again for another one.
+    pub id: u64 = 0
+    pub plugin: str
+    /// The name the plugin gave it.
+    pub ref: str
+    /// The channel in which it runs, or 0 and the chat and the topic.
+    pub channel: u64 = 0
+    pub chat: i64 = 0
+    pub thread: i64 = 0
+    pub quiet: bool = false
+    pub over: bool = false
+    pub text: str = ""
+    pub error: str = ""
+    /// The plugin is being told right now.
+    pub giving: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AskDesk {
+    pub next: u64 = 1
+    pub asks: Vec<PluginAsk> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Taken {
+    Begin { id: u64 }
+    /// There is nothing to begin: it is there already, or it is over with an answer that says why.
+    Kept
+    /// Not even that. The owner has to hear it, because the plugin does not.
+    Refused
+}
+
+/// What was open when bbot ended is over. An answer that was being given is given again, because nobody
+/// knows whether it arrived.
+pub fn AskDesk.boot(mut d: AskDesk) {
+    for a in mut d.asks {
+        a.giving = false
+        if !a.over {
+            a.over = true
+            a.error = ASK_RESTARTED
+        }
+    }
+}
+
+pub fn AskDesk.is_open(d: AskDesk, id: u64) -> bool { d.asks.any { a => a.id == id && !a.over } }
+
+pub fn AskDesk.find(d: AskDesk, id: u64) -> Option<PluginAsk> {
+    for a in d.asks { if a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+/// Whether a plugin has all the turns it may have.
+priv fn AskDesk.is_full(d: AskDesk, plugin: str) -> bool {
+    d.asks.count({ a => a.plugin == plugin && !a.over }) >= MAX_PLUGIN_ASKS
+}
+
+/// Notes down an ask before anything is done about it. Its number is given here.
+pub fn AskDesk.take(mut d: AskDesk, ask: PluginAsk) -> Taken {
+    let plugin = ask.plugin
+    // A plugin that heard something twice asks twice.
+    if d.asks.any({ a => a.plugin == plugin && a.ref == ask.ref }) { return .Kept }
+    if d.asks.count({ a => a.plugin == plugin }) >= 2 * MAX_PLUGIN_ASKS { return .Refused }
+    let id = d.next
+    let is_busy = d.is_full(plugin)
+    d.next = std.u64.saturating_add(id, 1)
+    d.asks.push(PluginAsk { id, over: is_busy, error: if is_busy { ASK_BUSY } else { "" }, ..ask.clone() })
+    if is_busy { .Kept } else { .Begin { id } }
+}
+
+/// The first end of an ask counts.
+pub fn AskDesk.close(mut d: AskDesk, id: u64, answer: Answer) {
+    for a in mut d.asks {
+        if a.id != id || a.over { continue }
+        a.over = true
+        a.text = if answer.text.len() <= MAX_ANSWER_BYTES { answer.text.clone() } else { "${answer.text[0..answer.text.floor_char_boundary(MAX_ANSWER_BYTES)]}…" }
+        a.error = answer.error.clone()
+    }
+}
+
+/// Takes in what a chat did. `answer` is how its turn ended, if it did. Returns whether anything changed.
+pub fn AskDesk.settle(mut d: AskDesk, effects: [TurnEffect], answer: Answer) -> bool {
+    let is_changed = false
+    for effect in effects {
+        if effect is .Over { ask, stopped } {
+            d.close(ask, if stopped { Answer { error: ASK_STOPPED } } else { answer.clone() })
+            is_changed = true
+        }
+    }
+    is_changed
+}
+
+/// The next answer for a plugin, which gets them one at a time and in order.
+pub fn AskDesk.give(mut d: AskDesk, plugin: str) -> Option<PluginAsk> {
+    if d.asks.any({ a => a.plugin == plugin && a.giving }) { return .None }
+    // One that is told that it asks for too much asks again. It hears it once there is room.
+    let is_full = d.is_full(plugin)
+    for a in mut d.asks {
+        if a.plugin != plugin || !a.over || (is_full && a.error == ASK_BUSY) { continue }
+        a.giving = true
+        return .Some(a.clone())
+    }
+    .None
+}
+
+/// The program of the plugin has run with the answer.
+pub fn AskDesk.given(mut d: AskDesk, id: u64) { d.asks.retain { a => a.id != id } }
+
+/// The plugin is removed, with all that it knew.
+pub fn AskDesk.forget(mut d: AskDesk, plugin: str) { d.asks.retain { a => a.plugin != plugin } }

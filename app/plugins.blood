@@ -725,14 +725,16 @@ priv fn invoke_in_dir(
     }
 }
 
-/// Invokes an active installed plugin with `request`.
+/// Invokes an active installed plugin with `request`. It gets and may use only the pieces of bbot that
+/// its manifest names.
 pub fn PluginStore.invoke(
     store: PluginStore,
     plugin: InstalledPlugin,
     request: core.PluginRequest,
 ) -> core.PluginReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginError } {
     std.sys.Fs.make_dir_all(plugin.data_dir) catch { e => fail io_err(e) }
-    invoke_in_dir(
+    let m = plugin.manifest
+    let reply = invoke_in_dir(
         plugin.name,
         plugin.manifest.run.view_of(),
         plugin.active_dir,
@@ -740,10 +742,16 @@ pub fn PluginStore.invoke(
         plugin.config_path,
         plugin.data_dir,
         store.bbot_bin,
-        request,
+        core.PluginRequest {
+            channel: if m.uses("channel") { request.channel.clone() } else { .None }
+            silent: if m.uses("silent") { request.silent } else { .None }
+            ..request.clone()
+        },
         store.invoke_timeout_ns,
         store.max_reply_bytes,
     )?
+    if !reply.say.is_empty() && !m.uses("say") { fail .InvalidReply { plugin: plugin.name.clone(), detail: "it uses 'say', so its plugin.json needs \"needs_bbot\": [\"say\"]" } }
+    reply
 }
 
 /// Executes a sequence of pure `core.FsOp` activation/rollback/prune operations on `p_root`.

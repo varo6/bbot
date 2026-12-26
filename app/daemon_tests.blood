@@ -7,28 +7,32 @@ pub linear struct Rig {
     d: Daemon
     q: Queues
     turns: std.sync.Channel<TurnJob>
+    asks: std.sync.Channel<TurnJob>
     tasks: std.sync.Channel<TaskJob>
 }
 
 priv fn rig(home: str, channel: i64 = 0) -> Rig {
     let turns = std.sync.Channel.unbounded<TurnJob>()
+    let asks = std.sync.Channel.unbounded<TurnJob>()
     let tasks = std.sync.Channel.unbounded<TaskJob>()
-    let q = Queues { turns: turns.sink(), tasks: tasks.sink(), stopped: std.sync.Shared.new_mutex(no_turns()) }
+    let q = Queues { turns: turns.sink(), asks: asks.sink(), tasks: tasks.sink(), stopped: std.sync.Shared.new_mutex(no_turns()) }
     let d = Daemon {
         home: home.clone(), bbot: "/b/bbot", user_home: home.clone()
         config: Config { token: "1:T", owner: 42, channel }
         state: State {}, store: PluginStore { home: home.clone() }
     }
-    Rig { d, q, turns, tasks }
+    Rig { d, q, turns, asks, tasks }
 }
 
 pub fn Rig.close(move r: Rig) {
-    let Rig { q, turns, tasks, .. } = move r
-    let Queues { turns: a, tasks: b, stopped } = move q
+    let Rig { q, turns, asks, tasks, .. } = move r
+    let Queues { turns: a, asks: c, tasks: b, stopped } = move q
     std.sync.Sink.release(move a)
     std.sync.Sink.release(move b)
+    std.sync.Sink.release(move c)
     std.sync.Shared.release_mutex(move stopped)
     std.sync.Channel.release(move turns)
+    std.sync.Channel.release(move asks)
     std.sync.Channel.release(move tasks)
 }
 
@@ -83,7 +87,11 @@ pub fn Rig.sent(r: Rig) -> str {
             }
             .Erase { at, message, text } => out.push("erase $message in ${at.chat}: $text")
             .Menu { commands } => for c in commands { out.push("/${c.command} ") }
-            .Pressed { callback } => out.push("pressed $callback")
+            .Pressed { callback, text } => out.push("pressed $callback${if text.is_empty() { "" } else { ": $text" }}")
+            .Replace { message, note } => {
+                out.push("replace $message: ${note.text}")
+                for row in note.keyboard { for b in row { out.push(" [${b.callback_data}]") } }
+            }
             .Start { job } => out.push("start ${job.turn}")
             .Topics { on, .. } => out.push("topics $on")
             .Make { channel } => out.push("make ${channel.name}")
@@ -439,6 +447,10 @@ test "a new release is announced once, to the channel and the owner" {
     }
 }
 
+priv fn a_plugin(name: str) -> InstalledPlugin {
+    InstalledPlugin { name: name.clone(), active_version: 1, previous_version: .None, versions: [1], root_dir: "/", active_dir: "/", data_dir: "/", config_path: "/", manifest: core.Manifest { api: 1, name: name.clone(), version: "1", run: ["x"] } }
+}
+
 test "a failing periodic plugin complains once" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
@@ -446,7 +458,7 @@ test "a failing periodic plugin complains once" {
         let r = rig(dir.path())
         r.d.schedule = [Schedule { plugin: "mail", due: 0, busy: true, error: "" }]
         r.d.calls = 3
-        for _ in 0..3 { on_event(mut r.d, r.q, .Ticked { plugin: "mail", error: "no server" }) }
+        for _ in 0..3 { on_event(mut r.d, r.q, .Replied { call: Call { plugin: a_plugin("mail"), request: core.PluginRequest { kind: .Tick } }, reply: core.PluginReply { error: "no server" } }) }
         assert r.d.outbox.len() == 1
         assert !r.d.schedule[0].busy
         r.close()
@@ -465,7 +477,7 @@ test "a new plugin is reported with an undo that only works for that version" {
 
         r.message(1, "/echo hi")
         let job = r.tasks.try_recv()
-        assert job is .Ok(.Command { text, .. }) && text == "hi"
+        assert job is .Ok(.Call { call }) && call.request.text == "hi"
         assert r.sent().contains("[undo:echo:1]") && r.sent().contains("/help") && r.sent().contains("/echo ")
         r.press(2, "undo:echo:7")
         assert r.d.plugins.len() == 1
@@ -637,8 +649,7 @@ test "a restart waits for the plugins at work and starts no more" {
         r.d.restart = false
         run_due(mut r.d, r.q)
         assert r.d.calls == 2
-        on_event(mut r.d, r.q, .Answered)
-        on_event(mut r.d, r.q, .Ticked { plugin: "echo", error: "" })
+        while r.tasks.try_recv() is .Ok(job) { if job is .Call { call } { on_event(mut r.d, r.q, .Replied { call, reply: core.PluginReply {} }) } }
         assert r.d.calls == 0
         r.close()
     }
@@ -863,8 +874,8 @@ test "task workers report plugin replies through events without touching Telegra
         let (jobs, events) = (std.sync.Channel.unbounded<TaskJob>(), std.sync.Channel.unbounded<Event>())
         r.d.calls = 2
         let at = Place { chat: 42, thread: .None }
-        let _ = jobs.send(.Command { plugin: p.clone(), name: "echo", text: "", at })
-        let _ = jobs.send(.Tick { plugin: p })
+        let _ = jobs.send(.Call { call: Call { plugin: p.clone(), request: core.PluginRequest { kind: .Command, name: "echo" }, at: .Some(at) } })
+        let _ = jobs.send(.Call { call: Call { plugin: p, request: core.PluginRequest { kind: .Tick } } })
         jobs.close()
         work_tasks(r.d.store, "/b/bbot", jobs, events)
         // Must never touch Telegram directly; all replies go through events -> outbox -> sender.

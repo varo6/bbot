@@ -53,6 +53,16 @@ test "property: arbitrary entries never trap, and what gets through can be shown
     }
 }
 
+test "property: a text with buttons is one message, and what a tool left is read back" {
+    verify.property(seed: 507, trials: 300) { mut t =>
+        let text = "${t.utf8(300)}${["<", "**a** ", "`x", "\n- ", "🩸"][t.pick(5)].repeat(MAX_CARD_BYTES)}"
+        let shown = text[0..text.floor_char_boundary(MAX_CARD_BYTES)].clone()
+        let _ = ToolSay.decode(t.bytes(200).view_of())
+        let said = ToolSay { plugin: "a", say: [Say { text: "x${t.utf8(50)}", channel: .Some(t.pick(9)) }] }
+        split_message(plugin_card("a-plugin-with-the-longest-name-o", shown)).len() == 1 && ToolSay.decode(std.bytes.of_str(std.json.encode(said)).view_of()) == .Some(said)
+    }
+}
+
 test "property: a button comes back as it was sent" {
     verify.property(seed: 506, trials: 400) { mut t =>
         let data = t.utf8(MAX_BUTTON_DATA)
@@ -73,12 +83,14 @@ test "buttons of bbot are no buttons of a plugin" {
 
 test "a second press waits for the first, and one after the outcome says so" {
     let p = Presses {}
-    assert p.begin(1, 5) == "" && p.begin(1, 5) == "I am on it." && p.begin(2, 5) == ""
-    p.end(1, 5, false)
-    assert p.begin(1, 5) == ""
-    p.end(1, 5, true)
-    assert p.begin(1, 5) == "That was decided already."
-    for i in 0i64..200 { let _ = p.begin(3, i) }
+    assert p.begin(1, 5, "yes") == "" && p.begin(1, 5, "no") == "I am on it." && p.begin(2, 5, "yes") == ""
+    p.end(1, 5, .None)
+    assert p.begin(1, 5, "yes") == ""
+    p.end(1, 5, .Some(["sure"]))
+    assert p.begin(1, 5, "yes") == "That was decided already." && p.begin(1, 5, "sure") == ""
+    p.end(1, 5, .Some([]))
+    assert p.begin(1, 5, "sure") == "That was decided already."
+    for i in 0i64..200 { let _ = p.begin(3, i, "x") }
     assert p.list.len() == MAX_PRESSED
 }
 

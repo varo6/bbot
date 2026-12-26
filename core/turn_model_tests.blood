@@ -346,7 +346,7 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
         let started_prompt: str = ""
         for e in fx {
             match e {
-                .StartTurn { id, prompt, session } => {
+                .StartTurn { id, prompt, session, .. } => {
                     starts += 1
                     if chat.running_id() != .Some(id) || str_to_sess(session) != (if anew { SESS_EMPTY } else { prev_session }) { viol = viol | VIOL_BAD_START }
                     started_prompt = prompt.clone()
@@ -359,6 +359,8 @@ impl verify.Model<TurnModelState, TurnModelAct> for TurnModel {
                 .Tell { key } => {
                     if key is .QueueFull { saw_queue_full = true }
                 }
+                // No plugin asked for anything here. What it asks for has a model of its own.
+                .Over { .. } => { viol = viol | VIOL_BAD_CONTROL }
             }
         }
         if starts > 1 {

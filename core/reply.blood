@@ -69,6 +69,14 @@ pub fn Reply.text(r: Reply) -> str {
     std.text.join(all, "\n\n")
 }
 
+/// The last thing that was said, which is the answer to who asked: what agents say before it is about
+/// their work.
+pub fn Reply.answer(r: Reply) -> Answer {
+    if !r.failure.is_empty() { return Answer { error: "failed: ${clip(r.failure, 200)}" } }
+    let text = if r.partial.trim().is_empty() { r.finished.get_cloned(r.finished.len().saturating_sub(1)) ?? "" } else { r.partial.clone() }
+    Answer { text: text.trim() }
+}
+
 /// The first `max` characters of `text`, with an ellipsis if some were cut.
 pub fn clip(text: str, max: u64) -> str {
     let out = ""
