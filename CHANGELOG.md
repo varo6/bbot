@@ -2,7 +2,7 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
-## Next
+## 0.3.0
 
 - OpenCode is one more agent: "switch to OpenCode", or `/engine`. It brings the models of many providers, some of them free.
 - `/status` and `/channels` show what the agents do for plugins. When a message of yours has to wait for that, bbot says so, and `/stop` lets yours go first.
