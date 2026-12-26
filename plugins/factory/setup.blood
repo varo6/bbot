@@ -27,6 +27,8 @@ pub struct Setting {
     pub checks: Vec<str> = []
     /// Drafts are opened without asking.
     pub free: bool = false
+    /// Whether GitHub Issues are enabled on this repository (forks often disable them).
+    pub has_issues: bool = true
     /// The number of the clone that belongs to it.
     pub clone: u64 = 0
 }
@@ -171,6 +173,6 @@ pub fn read_checks(lines: [str]) -> Vec<str> fails { Wrong } {
         if out.len() == MAX_CHECKS { fail wrong("there can be $MAX_CHECKS checks at most") }
         out.push(line.clone())
     }
-    if std.text.join(out, "\n").len() > MAX_CHECKS_BYTES + MAX_CHECKS { fail wrong("the checks are too long together. Put them in a script of the repository") }
+    if !out.is_empty() && fenced(std.text.join(out, "\n")).len() > MAX_CHECKS_BYTES + MAX_CHECKS + 10 { fail wrong("the checks are too long together. Put them in a script of the repository") }
     out
 }

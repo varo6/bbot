@@ -25,7 +25,7 @@ test "the other answers" {
     assert read_review("REVIEW: good\nFINDINGS: I read all of it") == .Some(Review { good: true, findings: "I read all of it" })
     assert read_review("REVIEW: good") is .None && read_review("REVIEW: good, but\nFINDINGS: x") is .None && read_review("REVIEW: good\nREVIEW: bad\nFINDINGS: x") is .None
     assert read_found_checks("CHECK: npm ci\nCHECK: `npm test`") == .Some(["npm ci", "npm test"])
-    assert read_found_checks("CHECK: none") == .Some([]) && read_found_checks("CHECK: none\nCHECK: x") is .None && read_found_checks("nothing") is .None
+    assert read_found_checks("CHECK: none") == .Some([]) && read_found_checks("CHECK: None.") == .Some([]) && read_found_checks("CHECK: none\nCHECK: x") is .None && read_found_checks("nothing") is .None
 }
 
 test "arbitrary bytes are no answer, and nothing in this folder stops at them" {
@@ -91,12 +91,12 @@ test "issues are new once, and again when the label comes again" {
 }
 
 test "the longest prompt fits into what bbot takes from a plugin" {
-    let lines = "\n".repeat(60_000)
-    let run = Run { what: "x".repeat(300), end: PASSED, output: "\n".repeat(8_000) }
+    let lines = "a\n".repeat(30_000)
+    let run = Run { what: "x".repeat(300), end: PASSED, output: "b\n".repeat(4_000) }
     let r = Report { issue: 7, title: "x".repeat(300), text: lines.clone(), comments: lines.clone(), why: lines.clone(), script: lines.clone(), problem: lines.clone(), shown: [run.clone()], gone: [run.clone()], checks: [run.clone(), run.clone(), run.clone(), run.clone(), run.clone()] }
     let folder = "/f".repeat(200)
     let s = Setting { repo: "o/r", checks: ["x".repeat(1_500)] }
-    for prompt in [triage_prompt(s, r, folder), script_prompt(s, r, folder, folder), fix_prompt(s, r, folder), review_prompt(s, r, folder, lines, folder)] { assert prompt.len() < 61_000 }
+    for prompt in [triage_prompt(s, r, folder), script_prompt(s, r, folder, folder), fix_prompt(s, r, folder), review_prompt(s, r, folder, lines, folder)] { assert prompt.len() < 62_000 }
 }
 
 test "nobody is called by a pull request, and its script cannot end its block" {
@@ -111,10 +111,20 @@ test "variables that look like a password stay away from scripts" {
 }
 
 test "every message has buttons that bbot takes" {
-    let r = Report { id: 999_999, case: Case { stage: .Asking, head: "0123456789abcdef0123456789abcdef01234567" }, title: "x".repeat(400), why: "_".repeat(4_000), fix_why: "*".repeat(4_000), review: "`".repeat(8_000) }
+    let r = Report { id: 999_999, case: Case { stage: .Asking, head: "0123456789abcdef0123456789abcdef01234567" }, title: "x".repeat(400), why: "_".repeat(4_000), fix_why: "*".repeat(4_000), review: "`".repeat(8_000), reason: "_".repeat(1_000) }
+    let ended = Report { case: Case { stage: .Over, end: .NotGood, head: r.case.head.clone() }, ..r.clone() }
+    let opening = Report { case: Case { stage: .Opening, head: r.case.head.clone() }, ..r.clone() }
+    let big_draft = Draft {
+        step: 9_999_999
+        setting: Setting { repo: "${"_".repeat(100)}/${"_".repeat(100)}", label: "*".repeat(50), branch: "a".repeat(200), checks: ["x".repeat(300), "y".repeat(300), "z".repeat(300), "a".repeat(300), "b".repeat(280)] }
+        error: "${"`".repeat(100)}\u{202E}${"e".repeat(5_000)}"
+    }
     let state = State { plant: Plant { live: .Some(Setting { repo: "o/r" }), draft: .Some(Draft { phase: .Offered, step: 9_999_999 }) }, reports: [r.clone()] }
     let page = state.page()
-    for say in [r.card(), r.begin_say(), r.progress(0), Draft { step: 9_999_999, setting: Setting { checks: ["x".repeat(300), "y".repeat(300), "z".repeat(300), "a".repeat(300), "b".repeat(300)] }, error: "e".repeat(5_000) }.card(), sdk.Say { text: page.text, buttons: page.buttons }] {
+    let draft_card = big_draft.card()
+    assert draft_card.text.contains("x".repeat(300)) && !draft_card.text.contains("\u{202E}")
+    assert !opening.progress(0).buttons.any({ row => row.any({ b => b.data.starts_with("stop:") }) })
+    for say in [r.card(), r.begin_say(), r.progress(0), ended.end_say(), draft_card, sdk.Say { text: page.text, buttons: page.buttons }] {
         assert say.text.len() <= 2_900 && say.buttons.len() <= 8
         for row in say.buttons { for b in row { assert b.data.len() <= 24 && b.text.len() <= 40 } }
     }

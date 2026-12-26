@@ -86,6 +86,7 @@ pub fn settle_draft(ctx: sdk.Context, draft: Draft, what: Move) -> bool needs { 
         if new.step != draft.step { return false }
         // What the program found out itself.
         new.setting.branch = draft.setting.branch.clone()
+        new.setting.has_issues = draft.setting.has_issues
         state.plant.draft_at = now
         match new.take(draft.step, what) {
             .Goes => {
@@ -102,7 +103,8 @@ pub fn settle_draft(ctx: sdk.Context, draft: Draft, what: Move) -> bool needs { 
                 state.plant.paused = false
                 state.plant.trouble = ""
                 state.plant.misses = 0
-                state.plant.news = "✅ The factory is set up for ${plain(new.setting.repo)}. The checks passed. Give an issue the label **${plain(new.setting.label)}**, or tell me what is broken. `/factory` shows how it goes."
+                let how = if new.setting.has_issues { "Give an issue the label **${plain(new.setting.label)}**, or tell me what is broken." } else { "Issues are off on GitHub, so tell me what is broken." }
+                state.plant.news = "✅ The factory is set up for ${plain(new.setting.repo)}. The checks passed. $how `/factory` shows how it goes."
                 false
             }
             .Dropped => {
@@ -119,22 +121,29 @@ priv fn work_setup(ctx: sdk.Context, mut draft: Draft) -> Move needs { Host } fa
     let place = "${ctx.data_dir}/work/setup"
     make_place(place)?
     if draft.phase is .Cloning {
-        s.branch = make_clone(ctx, s)?
+        let (branch, has_issues) = make_clone(ctx, s)?
+        s.branch = branch
+        s.has_issues = has_issues
         draft.setting.branch = s.branch.clone()
+        draft.setting.has_issues = has_issues
         if s.checks.is_empty() { check_out(clone_path(ctx, s), fetch_base(ctx, s)?, "$place/tree")? }
         return .Cloned
     }
+    if s.checks.is_empty() { return .Refused { why: "no checks are configured" } }
     let base = fetch_base(ctx, s)?
     let step = draft.step
     let ran = run_checks(ctx, s, base) { =>
         if (try read_state(ctx)) is .Ok(state) && state.plant.draft is .Some(now) { now.step == step } else { false }
     }?
+    if ran.is_empty() { return .Refused { why: "no checks ran" } }
     let last = ran.len() - 1
     if ran.len() < s.checks.len() || ran[last].end != PASSED { return .Refused { why: "$$ ${ran[last].what}\n${ran[last].output}\n${ran[last].end}" } }
     // What has the label by now does not count. Saved atomically in `settle_draft`.
-    let listed = read_list(gh_api(ctx.data_dir, list_path(s.repo, s.label), LIST_FORM)?) ?? fail wrong("the issues of ${s.repo} could not be read")
     let seen: Vec<u64> = []
-    for issue in listed.issues { seen.push(issue.number) }
+    if s.has_issues {
+        let listed = read_list(gh_api(ctx.data_dir, list_path(s.repo, s.label), LIST_FORM)?) ?? fail wrong("the issues of ${s.repo} could not be read")
+        for issue in listed.issues { seen.push(issue.number) }
+    }
     .Passed { seen }
 }
 
@@ -336,9 +345,13 @@ priv fn prove(ctx: sdk.Context, live: Setting, old: Report) needs { Host } fails
     }
     if first is .Gone && second is .Gone {
         r.checks = run_checks(ctx, live, head, { => is_wanted(ctx, id, step) })?
-        let last = r.checks.len() - 1
-        passed = r.checks.len() == live.checks.len() && r.checks[last].end == PASSED
-        if passed { check_out(clone, head, "$place/review")? } else { r.problem = "with the change, a check of the repository does not pass any more: ${r.checks[last].what}, ${r.checks[last].end}\n${clip_end(r.checks[last].output, TOLD_OUTPUT)}" }
+        if live.checks.is_empty() || r.checks.is_empty() {
+            r.problem = "no checks of the repository are configured"
+        } else {
+            let last = r.checks.len() - 1
+            passed = r.checks.len() == live.checks.len() && r.checks[last].end == PASSED
+            if passed { check_out(clone, head, "$place/review")? } else { r.problem = "with the change, a check of the repository does not pass any more: ${r.checks[last].what}, ${r.checks[last].end}\n${clip_end(r.checks[last].output, TOLD_OUTPUT)}" }
+        }
     } else {
         r.problem = "with the change, the script did not say twice that the problem is gone: ${ends_of(r.gone)}\n${clip_end(r.gone[r.gone.len() - 1].output, TOLD_OUTPUT)}"
     }
@@ -371,6 +384,7 @@ priv fn sweep(ctx: sdk.Context) needs { Host } fails { Wrong } {
 /// Looks for new issues with the label, as `factory look`.
 pub fn look(ctx: sdk.Context) needs { Host } fails { Wrong } {
     let live = read_state(ctx)?.plant.live ?? return
+    if !live.has_issues { return }
     let sight: Result<Listed, Wrong> = try { read_list(gh_api(ctx.data_dir, list_path(live.repo, live.label), LIST_FORM)?) ?? fail wrong("GitHub answered with something else than issues") }
     change_state(ctx) { mut state =>
         // The owner may have changed it meanwhile.

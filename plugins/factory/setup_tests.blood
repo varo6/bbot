@@ -97,6 +97,7 @@ test "checks are lines that the owner can read whole" {
     assert read_checks(["", " npm ci ", "npm test", "npm test"])? == ["npm ci", "npm test"]
     assert (try read_checks(["a\u{200B}b"])) is .Err(_)
     assert (try read_checks(["1", "2", "3", "4", "5", "6", "7"])) is .Err(_)
+    assert (try read_checks(["`".repeat(300), "a".repeat(300), "b".repeat(300), "c".repeat(300), "d".repeat(300)])) is .Err(_)
 }
 
 test "clock steps backwards do not freeze retries or timeouts, and cleanup loss keeps the end reason" {

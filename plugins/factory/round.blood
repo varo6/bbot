@@ -7,7 +7,7 @@ priv const LOOK_EVERY: i64 = 300
 priv const WAIT_TENTHS: u64 = 50
 
 /// What an event leaves to do.
-priv struct Next { pub says: Vec<sdk.Say> = [], pub is_due: bool = false, pub is_look_due: bool = false, pub is_sweep_due: bool = false }
+priv struct Next { pub says: Vec<sdk.Say> = [], pub is_due: bool = false, pub due_id: u64 = 0, pub due_step: u64 = 0, pub is_look_due: bool = false, pub is_sweep_due: bool = false }
 
 priv fn ask(prompt: str, ref: str) -> sdk.Say { sdk.Say { ask: prompt.clone(), ref: ref.clone(), quiet: true, fresh: .Some(true) } }
 
@@ -92,9 +92,18 @@ priv fn see(ctx: sdk.Context) -> Next needs { Host } fails { Wrong } {
         if !state.plant.news.is_empty() { next.says.push(sdk.Say { text: std.mem.take(mut state.plant.news) }) }
         state.mind_draft(ctx, mut next)?
         state.mind_reports(root, mut next)
-        if state.plant.draft is .Some(d) { next.is_due = d.is_work() && !d.is_spent() } else if state.plant.live is .Some(_) {
-            if state.active() is .Some(at) { next.is_due = state.reports[at].is_due(now) }
-            if !state.plant.paused && (state.plant.looked > now || now.saturating_sub(state.plant.looked) >= LOOK_EVERY) {
+        if state.plant.draft is .Some(d) {
+            next.is_due = d.is_work() && !d.is_spent()
+            if next.is_due { next.due_step = d.step }
+        } else if state.plant.live is .Some(live) {
+            if state.active() is .Some(at) {
+                next.is_due = state.reports[at].is_due(now)
+                if next.is_due {
+                    next.due_id = state.reports[at].id
+                    next.due_step = state.reports[at].case.step
+                }
+            }
+            if live.has_issues && !state.plant.paused && (state.plant.looked > now || now.saturating_sub(state.plant.looked) >= LOOK_EVERY) {
                 state.plant.looked = now
                 next.is_look_due = true
             }
@@ -103,10 +112,19 @@ priv fn see(ctx: sdk.Context) -> Next needs { Host } fails { Wrong } {
     }?
 }
 
+/// Cheap read-only check so idle or switched-off ticks avoid acquiring the state lock.
+priv fn State.is_idle(s: State) -> bool {
+    if !s.plant.news.is_empty() || s.plant.draft.is_some() || s.active().is_some() { return false }
+    if s.reports.any({ r => r.case.stage is .Over && !r.told_end }) { return false }
+    let live = s.plant.live ?? return true
+    if !s.plant.paused && s.waiting() > 0 { return false }
+    !live.has_issues || s.plant.paused || (s.plant.looked <= s.now && s.now.saturating_sub(s.plant.looked) < LOOK_EVERY)
+}
+
 /// Everything that has to happen now. What it says goes to the channel of the event.
 pub fn pulse(ctx: sdk.Context) -> Vec<sdk.Say> needs { Host } fails { Wrong } {
     let says: Vec<sdk.Say> = []
-    let is_started = false
+    let started: Option<(u64, u64)> = .None
     for tenth in 0..WAIT_TENTHS {
         let next = see(ctx)?
         for s in next.says { says.push(s.clone()) }
@@ -115,10 +133,11 @@ pub fn pulse(ctx: sdk.Context) -> Vec<sdk.Say> needs { Host } fails { Wrong } {
             if next.is_sweep_due { start_program(ctx, "work")? }
             break
         }
-        if is_free(ctx)? {
+        let key = (next.due_id, next.due_step)
+        if started != .Some(key) && is_free(ctx)? {
             start_program(ctx, "work")?
-            is_started = true
-        } else if !is_started && tenth == 0 {
+            started = .Some(key)
+        } else if started is .None && tenth == 0 {
             // It is at something long, and the next tick looks again.
             break
         }
@@ -128,7 +147,7 @@ pub fn pulse(ctx: sdk.Context) -> Vec<sdk.Say> needs { Host } fails { Wrong } {
 }
 
 pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
-    if !is_used(ctx) { return sdk.Reply.ok() }
+    if !is_used(ctx) || read_state(ctx)?.is_idle() { return sdk.Reply.ok() }
     sdk.Reply.say(pulse(ctx)?)
 }
 

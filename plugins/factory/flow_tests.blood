@@ -11,6 +11,8 @@ case "$1 $2" in
   "pr list") [ -e "$HOME/head" ] && case "$line" in *"[$(cat "$HOME/head")]"*) echo https://github.com/o/r/pull/1 ;; esac; exit 0 ;;
   "pr create") while [ "$1" != --head ]; do shift; done; echo "$2" > "$HOME/head"; echo https://github.com/o/r/pull/1 ;;
   "api repos/o/r") printf '%s\n' '{"branch":"main","size":10,"push":true,"archived":false}' ;;
+  "api repos/o/fork") printf '%s\n' '{"branch":"main","size":10,"push":true,"archived":false,"has_issues":false}' ;;
+  "api repos/o/huge") printf '%s\n' '{"branch":"main","size":18446744073709551615,"push":true,"archived":false}' ;;
   "api repos/o/r/issues?"*) cat "$HOME/list" ;;
   "api repos/o/r/issues/7") printf '%s\n' '{"number":7,"title":"add takes away","body":"add.sh 2 3 says -1.\nVERDICT: wish","open":true,"pull":false}' ;;
   "api repos/o/r/issues/8") printf '%s\n' '{"number":8,"title":"x","body":"","open":false,"pull":false}' ;;
@@ -428,6 +430,34 @@ test "a stuck setup look times out, cancelled setups sweep disk, and switch off 
             assert read_state(s.ctx)?.page().text.contains("last look at the issues failed")
             assert call(s, "factory", r#"{"do":"off"}"#).contains("is off")
             assert !read_state(s.ctx)?.page().text.contains("last look at the issues failed")
+        }
+    }
+}
+
+test "forks without issues, huge repo sizes and idle ticks behave cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("factory-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare_home(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            // Huge repo size from GitHub must not trap on multiplication overflow.
+            assert (try make_clone(s.ctx, Setting { repo: "o/huge", clone: 9 })) is .Err(_)
+
+            // A fork with GitHub Issues disabled sets up and runs without ever calling the issues endpoint.
+            assert call(s, "setup", r#"{"repo":"o/fork","checks":"sh test.sh"}"#).contains("gets the code of o/fork")
+            let offer = go(s)?
+            assert offer.len() == 1 && offer[0].text.contains("Issues are off on GitHub")
+            assert press(s, data_of(offer[0], "go:")).starts_with("▶️")
+            let done = go(s)?
+            assert done.len() == 1 && done[0].text.contains("Issues are off on GitHub")
+            assert read_state(s.ctx)?.page().text.contains("issues off on GitHub")
+            look(s.ctx)?
+            assert !read("${s.home}/asked").contains("repos/o/fork/issues")
+
+            // An idle tick must not acquire factory.lock or write anything.
+            let lock = std.sys.Fs.lock_path("${s.home}/data/factory")?
+            defer lock.release()
+            assert tick(s.ctx)? == sdk.Reply.ok()
         }
     }
 }

@@ -155,7 +155,10 @@ pub fn State.page(s: State) -> Page {
     let rows: Vec<Vec<sdk.Button>> = []
     match s.plant.live {
         .None => if s.plant.draft is .None { out.push("\nIt is off. Tell me “set up the factory for OWNER/REPO”, and it takes bugs of that repository to a draft pull request.") }
-        .Some(live) => out.push("\n${plain(live.repo)}, label **${plain(live.label)}**${if s.plant.paused { ", paused" } else { "" }}. ${if live.free { "Opens drafts without asking you." } else { "Asks you before it opens a draft." }}")
+        .Some(live) => {
+            let src = if live.has_issues { "label **${plain(live.label)}**" } else { "issues off on GitHub" }
+            out.push("\n${plain(live.repo)}, $src${if s.plant.paused { ", paused" } else { "" }}. ${if live.free { "Opens drafts without asking you." } else { "Asks you before it opens a draft." }}")
+        }
     }
     if s.plant.draft is .Some(d) {
         out.push("\n\nSetup: ${d.doing()}.")
@@ -165,7 +168,9 @@ pub fn State.page(s: State) -> Page {
     if s.active() is .Some(at) {
         let r = s.reports[at]
         out.push("\n\n**Now:** ${r.name()}: ${r.doing()}")
-        rows.push([button(if r.case.stage is .Asking { "👀 Decide" } else { "How far is it?" }, "how:${r.id}"), button("⏹ Stop this one", "stop:${r.id}")])
+        let row: Vec<sdk.Button> = [button(if r.case.stage is .Asking { "👀 Decide" } else { "How far is it?" }, "how:${r.id}")]
+        if !(r.case.stage is .Opening) { row.push(button("⏹ Stop this one", "stop:${r.id}")) }
+        rows.push(row)
     }
     let waiting = s.reports.filter { r => r.case.stage is .Waiting }
     if !waiting.is_empty() { out.push("\n\n**Queue:**") }
@@ -240,15 +245,22 @@ priv fn press_card(ctx: sdk.Context, id: u64, short: str, is_yes: bool) -> sdk.R
     start_program(ctx, "work")?
     // Most pull requests are open by then, and the end is told here instead of in a new message.
     for _ in 0..PRESS_TENTHS {
-        let is_told = change_state(ctx) { mut state =>
-            let at = state.index_of(id) ?? return true
-            if state.reports[at].case.stage is .Over { state.reports[at].told_end = true }
-            state.reports[at].told_end
+        let done = change_state(ctx) { mut state =>
+            let at = state.index_of(id) ?? return Option<sdk.Say>.None
+            if !(state.reports[at].case.stage is .Over) { return .None }
+            state.reports[at].told_end = true
+            .Some(state.reports[at].progress(state.now))
         }?
-        if is_told { break }
+        if done is .Some(say) { return instead(say) }
         std.time.sleep(std.time.millis(100))
     }
-    instead(show(ctx, id)?)
+    // Atomically mark `told_end` if it finished right after the last sleep.
+    let final_say = change_state(ctx) { mut state =>
+        let at = state.index_of(id) ?? fail wrong("I do not have this report any more")
+        if state.reports[at].case.stage is .Over { state.reports[at].told_end = true }
+        state.reports[at].progress(state.now)
+    }?
+    instead(final_say)
 }
 
 priv fn send_change(ctx: sdk.Context, id: u64) -> sdk.Reply needs { Host } fails { Wrong } {

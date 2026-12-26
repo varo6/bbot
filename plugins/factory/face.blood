@@ -62,7 +62,7 @@ pub fn Report.begin_say(r: Report) -> sdk.Say {
 pub fn Report.end_say(r: Report) -> sdk.Say {
     let out = "${r.end_line()}.\n\n${r.name()}"
     if !r.why.is_empty() && !(r.case.end is .Opened | .Stopped | .Declined) { out.push("\n\n${plain(clip(r.why, MAX_WHY))}") }
-    let say = sdk.Say { text: out }
+    let say = sdk.Say { text: clip(out, MAX_CARD) }
     if !r.case.head.is_empty() && !(r.case.end is .Opened) { say.buttons = [[button("📄 Show the change", "diff:${r.id}")]] }
     say
 }
@@ -76,7 +76,9 @@ pub fn Report.progress(r: Report, now: i64) -> sdk.Say {
     if r.case.shown == 2 { out.push("\n\n✔️ The script showed the problem twice.") }
     if r.case.gone == 2 { out.push("\n✔️ With the fix it is gone, twice, and the checks pass.") }
     if !r.problem.is_empty() { out.push("\n\nThe last try did not do: ${plain(clip(one_line(r.problem), 400))}") }
-    sdk.Say { text: clip(out, MAX_CARD), buttons: [[button("🔄 Again", "how:${r.id}"), button("⏹ Stop", "stop:${r.id}")]] }
+    let row: Vec<sdk.Button> = [button("🔄 Again", "how:${r.id}")]
+    if !(r.case.stage is .Opening) { row.push(button("⏹ Stop", "stop:${r.id}")) }
+    sdk.Say { text: clip(out, MAX_CARD), buttons: [row] }
 }
 
 /// What the owner decides on.
@@ -90,11 +92,34 @@ pub fn Report.card(r: Report) -> sdk.Say {
     }
 }
 
+/// Multi-line program output without invisible or bidi control characters.
+priv fn clean_lines(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.replace("\r\n", "\n").replace("\r", "\n").chars() { if c == '\n' || c == '\t' || !is_unseen(c) { out.push_scalar(c) } }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 pub fn Draft.card(d: Draft) -> sdk.Say {
     let s = d.setting
+    let issues = if s.has_issues { "It works on issues with the label **${plain(s.label)}** that come from now on, and on what you tell it." } else { "Issues are off on GitHub for this repository, so it works on what you tell it." }
+    let body = "🏭 **Set up the factory for ${plain(s.repo)}?**\n\n$issues After each fix it runs this on this machine, as your user, and the first time now:\n${fenced(std.text.join(s.checks, "\n"))}\n\n${if s.free { "**It opens draft pull requests without asking you.**" } else { "It asks you before it opens a draft pull request." }} It never merges, and never pushes to `${s.branch}`.\n\nOther commands? Tell me which."
     let out = ""
-    if !d.error.is_empty() { out.push("⚠️ These do not pass on the repository as it is, so nothing is set up:\n${fenced(clip_end(d.error, 500))}\n\n") }
-    out.push("🏭 **Set up the factory for ${plain(s.repo)}?**\n\nIt works on issues with the label **${plain(s.label)}** that come from now on, and on what you tell it. After each fix it runs this on this machine, as your user, and the first time now:\n${fenced(std.text.join(s.checks, "\n"))}\n\n${if s.free { "**It opens draft pull requests without asking you.**" } else { "It asks you before it opens a draft pull request." }} It never merges, and never pushes to `${s.branch}`.\n\nOther commands? Tell me which.")
+    if !d.error.is_empty() {
+        let head = "⚠️ These do not pass on the repository as it is, so nothing is set up:\n"
+        let cleaned = clean_lines(d.error)
+        let cap = std.num.min<u64>(500, MAX_CARD.saturating_sub(body.len()).saturating_sub(head.len()).saturating_sub(24))
+        let block = ""
+        while cap >= 20 {
+            let candidate = fenced(clip_end(cleaned, cap))
+            if head.len() + candidate.len() + 2 + body.len() <= MAX_CARD {
+                block = candidate
+                break
+            }
+            cap = cap / 2
+        }
+        if !block.is_empty() { out.push("$head$block\n\n") } else if head.len() + 1 + body.len() <= MAX_CARD { out.push("$head\n") }
+    }
+    out.push(body)
     sdk.Say { text: out, buttons: [[button(if d.error.is_empty() { "✅ Confirm" } else { "🔁 Try again" }, "go:${d.step}"), button("Cancel", "off:${d.step}")]] }
 }
 
