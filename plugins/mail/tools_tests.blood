@@ -125,6 +125,8 @@ test "an account that cannot be is refused, and nothing repeats a password in th
         }
         for i in 0..9u64 { let _ = command(both(), "add n$i a@n$i.co i.co s.co") }
         assert command(both(), "add last a@last.co i.co s.co").contains("10 mail accounts already")
+        std.sys.write_text("/data/accounts.json", r#"{"accounts":[{"name":"work","draft":{}},{"name":"work","draft":{}}]}"#)?
+        assert call(both(), "accounts", "{}").starts_with("ERROR /data/accounts.json is damaged.")
         std.sys.write_text("/data/accounts.json", r#"{"accounts":[{"name":"SECRET"#)?
         assert call(both(), "accounts", "{}").starts_with("ERROR /data/accounts.json is damaged.")
         // It is left for the owner to repair.
@@ -265,7 +267,10 @@ test "an account is removed with its password, which goes first" {
         assert std.sys.Fs.read_text("/asked")? == "bbot plugin config mail unset password.work\n"
         // The one in the settings goes the same way, setting by setting.
         std.sys.Fs.remove("/asked")?
-        assert call(both(), "remove", r#"{"account":"main"}"#).contains("imap_host could not be deleted")
+        let renamed = context("$OLD_ACCOUNT,\"account\":\"personal\"")
+        let _ = call(renamed, "add", r#"{"account":"main","email":"ada@other.com","imap_host":"imap.other.com","smtp_host":"smtp.other.com"}"#)
+        assert call(renamed, "remove", r#"{"account":"personal"}"#).contains("imap_host could not be deleted")
+        // `account` was not unset before `imap_host`, so `personal` did not turn into a second `main`.
         assert std.sys.Fs.read_text("/asked")? == "bbot plugin config mail unset password\nbbot plugin config mail unset email\nbbot plugin config mail unset imap_host\n"
     }
 }

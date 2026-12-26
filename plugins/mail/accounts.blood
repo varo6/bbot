@@ -211,7 +211,11 @@ priv fn load_book(ctx: sdk.Context) -> Book needs { std.sys.Fs } fails { Fault }
     let .Some(text) = read_file(path)? else { return Book {} }
     let damaged = wrong("$path is damaged. Repair it, or delete it and add the accounts again. Their passwords are still set")
     let book = std.json.decode<Book>(text) catch { _ => fail damaged }
-    for saved in book.accounts { if !is_name(saved.name) { fail damaged } }
+    for i in 0..book.accounts.len() {
+        let name = book.accounts[i].name
+        if !is_name(name) { fail damaged }
+        for j in 0..i { if book.accounts[j].name == name { fail damaged } }
+    }
     book
 }
 
@@ -255,8 +259,9 @@ pub fn remove_account(ctx: sdk.Context, name: str) -> Account needs { std.sys.Fs
     // another one under its name that would send this password to other servers.
     forget_setting(ctx, gone.password_key())?
     if gone.first {
-        // The last three are what says that there is an account. Until they go this can be done again.
-        for key in ["username", "imap_port", "smtp_port", "name", "account", "email", "imap_host", "smtp_host"] { forget_setting(ctx, key)? }
+        // `account` stays until the end so a mid-way failure neither renames the account to `main`
+        // nor collides with a `main` account in `accounts.json`.
+        for key in ["username", "imap_port", "smtp_port", "name", "email", "imap_host", "smtp_host", "account"] { forget_setting(ctx, key)? }
     } else {
         change_book(ctx) { mut book => book.accounts.retain({ saved => saved.name != gone.name }) }?
     }
@@ -269,7 +274,11 @@ priv fn forget_setting(ctx: sdk.Context, key: str) needs { std.sys.Process } fai
     let command = std.sys.argv_command([ctx.bbot_bin.clone(), "plugin", "config", "mail", "unset", key.clone()])
     command.timeout_ns = FORGET_NS
     let why = match try std.sys.Process.run_status(command) {
-        .Ok(out) => if out.status is .Code { code: 0 } { return } else { one_line(out.stderr, 200) }
+        .Ok(out) => {
+            if out.status is .Code { code: 0 } { return }
+            let detail = one_line(out.stderr, 200)
+            if detail.is_empty() { "${out.status}" } else { detail }
+        }
         .Err(e) => "${e.kind}"
     }
     fail wrong("the setting $key could not be deleted, so the account is still here. Try again. What bbot said: $why")
