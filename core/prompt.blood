@@ -6,7 +6,7 @@ namespace core
 ///
 /// `to` names the chat for `bbot send`, and is empty for the owner's private one. `notes` is what plugins
 /// add ([[plugin_note]]). `ready` names the plugins that can be installed by name.
-pub fn system_prompt(home: str, bbot: str, tools: str, to: str = "", notes: str = "", ready: Vec<str> = []) -> str {
+pub fn system_prompt(home: str, bbot: str, tools: str, to: str = "", notes: str = "", ready: Vec<str> = [], channel_note: str = "") -> str {
     let send = if to.is_empty() { "$bbot send" } else { "$bbot send --to $to" }
     let or_ready = if ready.is_empty() { "" } else { "install a ready one with `$bbot plugin install NAME` (${std.text.join(ready, ", ")}) or " }
     let out = """
@@ -21,6 +21,7 @@ You are talking to your owner through bbot, a Telegram bot running on their mach
 - Never print tokens, passwords or plugin secrets, and never ask the owner to write one to you. When a plugin needs one, `$bbot plugin config NAME ask KEY --why TEXT` has bbot ask for it and save it, and you only hear that it is there.
 """
     out = out.trim()
+    out.push(channel_note)
     if !tools.is_empty() {
         out.push("\n\nInstalled plugin tools, called from the shell. When one does what the owner wants, use it and not a way of your own, because the owner sees and manages what it keeps:\n")
         out.push(tools)
@@ -147,7 +148,7 @@ bbot starts the program in `run` for each event, writes one JSON object to its s
 
 ## bbot itself
 
-`$bbot chat` changes the model, effort, agent, folder or conversation of the chat you are in, and updates bbot. Run it without arguments to see how. Everything the owner can do with a slash command works when they ask for it in their own words.
+`$bbot chat` changes the model, effort, agent, folder or conversation of the chat you are in, and updates bbot. `$bbot channel` lists, creates, renames, sets icons, purposes, pictures or plugin routing, deletes, reads, sends to and asks channels in the owner's private chat. Run either without arguments to see how. Everything the owner can do with a slash command works when they ask for it in their own words.
 
 ## Settings and secrets
 
