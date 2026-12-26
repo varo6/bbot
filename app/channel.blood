@@ -47,6 +47,9 @@ pub fn load_picture(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { F
     bytes
 }
 
+/// The picture a plugin may have for its channel.
+pub fn plugin_picture(home: str, plugin: str) -> str { std.path.join(home, "plugins/$plugin/current/channel.webp") }
+
 /// `bbot channel`, for the agent of a running turn. The owner can use the first two in a terminal.
 pub fn channel_command(store: PluginStore, args: [str])
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
@@ -87,6 +90,12 @@ pub fn channel_command(store: PluginStore, args: [str])
         // The daemon works in another folder.
         ask.picture = std.sys.Fs.resolve(ask.picture) catch { e => fail Failure { message: "Nothing was changed: there is no picture ${ask.picture}: ${e.kind}" } }
         let _ = load_picture(ask.picture) catch { e => fail Failure { message: "Nothing was changed: ${e.message}" } }
+    }
+    if ask.what == "new" && ask.picture.is_empty() {
+        for name in ask.plugins {
+            let own = plugin_picture(store.home, name)
+            if ask.picture.is_empty() && (try load_picture(own)).is_ok() { ask.picture = own }
+        }
     }
     if desk.apply(ask) is .Err(why) { fail Failure { message: "Nothing was changed: $why" } }
     leave_ask(folder, asked.len(), ask) catch {

@@ -527,6 +527,7 @@ When your turn ends, in this order, and then bbot tells the owner:
 "Tell me about mail in the general one again" is `plugins BBOT mail`.
 You can use a new channel in the commands after it.
 
+A new channel for a plugin opens with the picture of the plugin, if it has one.
 PICTURE is a file, such as an image the owner sent, or one of ${std.text.join(STOCK_PICTURES.to_vec(), ", ")}, only if it fits.
 Telegram has these icons: 📰 💡 ⚡️ 🎙 🗣 ❗️ 📝 📆 📁 🔎 📣 🔥 ❤️ ❓ 📈 📉 💎 💰 💸 🎮 💻 📱 🚗 🏠 🎉 🏆 🎬 🎵 📚 👑 ⚽️ 🏀 📺 👀 🍓 ✈️ 🏖 🛍 🛒 🚂 🏔 🤖 🎟 🎓 🔬 🎶 💼 🧪 👶 🏛 🩺 💊 🍽 🎨 🎭 ☕️ 🍕 💬 🎄 ✍️ ⭐️ ✅ 🧠 🦮 🐈
 

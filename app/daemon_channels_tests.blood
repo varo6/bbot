@@ -485,6 +485,28 @@ test "a plugin suggests its channel once, and gets it only from the owner" {
     }
 }
 
+test "a channel that an agent makes for a plugin opens with the picture of the plugin" {
+    provide { std.sys.Host } {
+        with_channels { mut r, home =>
+            for (name, has_picture) in [("mail", true), ("plain", false)] {
+                let src = std.path.join(home, "src-$name")
+                assert (try std.sys.Fs.make_dir_all(src)).is_ok()
+                put(std.path.join(src, "plugin.json"), "{\"api\":1,\"name\":\"$name\",\"version\":\"1.0\",\"run\":[\"sh\",\"-c\",\"cat >/dev/null; echo '{}'\"]}")
+                if has_picture { assert (try std.sys.Fs.write(std.path.join(src, "channel.webp"), core.GENERAL_PICTURE[..].to_vec())).is_ok() }
+                assert (try r.d.store.install(src)).is_ok()
+            }
+            r.write(1, 10, "make channels")
+            assert r.next_turn().is_some()
+            assert r.channel(0, 1, ["new", "Post", "--plugins", "plain,mail"]) == "" && r.channel(0, 1, ["new", "Plain", "--plugins", "plain"]) == ""
+            assert r.channel(0, 1, ["new", "Mine", "--plugins", "mail", "--picture", "work"]) == ""
+            r.ended(0, 1)
+            assert r.d.desk.by_name("Post") is .Some(c) && c.picture == plugin_picture(home, "mail")
+            assert r.d.desk.by_name("Plain") is .Some(c) && c.picture.is_empty()
+            assert r.d.desk.by_name("Mine") is .Some(c) && c.picture == "work"
+        }
+    }
+}
+
 test "a secret written in any topic reaches no agent and no record" {
     provide { std.sys.Host } {
         for thread in [0i64, 10, 20, 77] {

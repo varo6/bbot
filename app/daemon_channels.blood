@@ -400,8 +400,7 @@ pub fn Daemon.on_channel_button(mut d: Daemon, q: Queues, chat: u64, at: Place, 
             }
             let plugins: Vec<str> = [what.clone()]
             if d.desk.by_name(wish.name) is .Some(c) { return d.do_channel_ask(q, chat, core.ChannelAsk { what: "plugins", name: c.name, plugins }) }
-            let picture = std.path.join(d.home, "plugins/$what/current/channel.webp")
-            d.do_channel_ask(q, chat, core.ChannelAsk { what: "new", name: wish.name, text: wish.purpose, icon: wish.icon, picture, plugins })
+            d.do_channel_ask(q, chat, core.ChannelAsk { what: "new", name: wish.name, text: wish.purpose, icon: wish.icon, picture: plugin_picture(d.home, what), plugins })
         }
         "bbot" => d.do_channel_ask(q, chat, core.ChannelAsk { what: "plugins", name: "BBOT", plugins: [what] })
         _ => {}
