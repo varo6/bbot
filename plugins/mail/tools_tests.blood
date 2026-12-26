@@ -338,3 +338,18 @@ test "a server that is down is told about after a while, and the others go on" {
         assert ticked(context(OLD_ACCOUNT)).contains("\"error\":\"\"") && read_progress(both()) == before
     }
 }
+
+test "a mailbox set in both config and accounts with different case is announced once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let _ = call(context(""), "add", ADD_WORK)
+        let dup = context(r#""email":"ADA@work.com","password":"hunter2","imap_host":"IMAP.work.com","smtp_host":"smtp.work.com","password.work":"swordfish""#)
+        std.sys.write_text("/inbox/main", "5")?
+        std.sys.write_text("/inbox/work", "5")?
+        assert ticked(dup) == "{\"text\":\"\",\"ask\":\"\",\"error\":\"\"}\n"
+        std.sys.write_text("/inbox/main", "6")?
+        std.sys.write_text("/inbox/work", "6")?
+        let said = ticked(dup)
+        assert said.contains("For main 6") && !said.contains("For work 6")
+    }
+}

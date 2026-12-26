@@ -48,7 +48,7 @@ priv fn look_for_news(ctx: sdk.Context, known: Known) -> News needs { Host } fai
     let all: Vec<Account> = []
     for account in load_accounts(ctx)? {
         // The settings can be changed to a mailbox that was added too. Its mail is told about once.
-        if !all.any({ a => a.draft.mailbox() == account.draft.mailbox() }) { all.push(account.clone()) }
+        if !all.any({ a => std.text.eq_ignore_ascii_case(a.draft.mailbox(), account.draft.mailbox()) }) { all.push(account.clone()) }
     }
     let limit = Limit.start()
     // At once, so that a server that does not answer does not keep the others waiting.
