@@ -33,13 +33,13 @@ priv fn Rig.close(move r: Rig) {
 }
 
 priv fn Rig.message(mut r: Rig, id: i64, text: str)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Message, chat_id: 42, sender_id: .Some(42), message_id: .Some(id), text: text.clone() }, file: "" })
 }
 
 priv fn Rig.press(mut r: Rig, id: i64, data: str)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: id, kind: .Callback, chat_id: 42, sender_id: .Some(42), callback_id: "c", callback_data: data.clone() }, file: "" })
 }
