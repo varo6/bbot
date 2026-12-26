@@ -132,7 +132,10 @@ pub struct Slots {
 pub fn Slots.of(errands: [Errand], now: i64, taken: [u64]) -> Slots {
     let out = Slots { taken: taken.to_vec() }
     for e in errands {
-        for j in e.jobs { if j.is_running { out.channels.push(j.channel) } }
+        for j in e.jobs {
+            if j.is_running { out.channels.push(j.channel) }
+            else if j.step is .Waiting && !j.cards.is_empty() && !out.taken.contains(j.channel) { out.taken.push(j.channel) }
+        }
         for t in e.starts { if t > now.saturating_sub(HOUR) { out.hour += 1 } }
     }
     out
