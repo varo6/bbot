@@ -379,3 +379,64 @@ test "a non-owner turn or replaces cannot weaken rules, group chats are refused,
         }
     }
 }
+
+test "expired unseen cards expire on see, non-run cards leave no run lock, deleted channels cancel cards, and ticks stay within say limits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let nora = with_nora(s)?
+
+            // 1. Expired long card: pressing see: must expire it without sending a file or offering Allow.
+            let long = "echo ${"x".repeat(4_000)}"
+            let card = call(nora, "propose", SEND.replace("cat May.txt", long)).say[0]
+            let long_id = button(card, "see:")[4..].clone()
+            change_desk(nora) { mut desk =>
+                for c in mut desk.cards {
+                    if c.offer.id() == long_id {
+                        let expired = Card { offer: Offer { ends: 5, ..c.offer.clone() }, shown: false, ..c.clone() }
+                        desk.cards.push(expired)
+                        break
+                    }
+                }
+            }?
+            let exp_id = read_desk(nora)?.cards.filter({ c => c.offer.ends == 5 })[0].offer.id()
+            assert press(nora, "card:$exp_id").text.contains("**Your crew**")
+            let seen = press(nora, "see:$exp_id")
+            assert seen.text.starts_with("⌛️ The time for this is over.") && button(seen, "yes:") == ""
+            assert !std.sys.Fs.exists("${s.home}/sent")?
+
+            // 2. Confirming a non-run card (.Allow) must not leave a lock file in runs/.
+            let allow_card = call(s.ctx, "remember", r#"{"kind":"allow","text":"Send receipts","member":"Nora"}"#).say[0]
+            let allow_id = button(allow_card, "yes:")[4..].clone()
+            assert press(s.ctx, "yes:$allow_id").text.starts_with("✅ Done.")
+            std.time.sleep(std.time.millis(150))
+            assert !std.sys.Fs.exists("${s.home}/plugins/crew/data/runs/.$allow_id.lock")?
+
+            // 3. Deleting Nora's channel directly cancels her waiting cards (including one proposed from BBOT).
+            let bb_allow = call(s.ctx, "remember", r#"{"kind":"allow","text":"Send reports","member":"Nora"}"#).say[0]
+            let bb_id = button(bb_allow, "yes:")[4..].clone()
+            list(s.home, "")?
+            change_desk(s.ctx) { mut desk => desk.places.at = 0 }?
+            let _ = tick(s.ctx)?
+            assert (find_past(s.ctx, long_id) ?? Card { offer: Offer { deed: .Allow { rule: "" }, owner: "", who: "", channel: 0, made: 0 } }).state is .Over
+            assert (find_past(s.ctx, bb_id) ?? Card { offer: Offer { deed: .Allow { rule: "" }, owner: "", who: "", channel: 0, made: 0 } }).state is .Over
+
+            // 4. Many finished cards with large output: tick stays <= 16 entries and <= 65536 bytes, and leaves un-sent cards un-asked.
+            change_desk(s.ctx) { mut desk =>
+                for i in 0..8u64 {
+                    let cmd = Command { text: "echo $i", folder: "/tmp", what: "Job $i", reaches: "a@b", can_undo: false, kind: "send" }
+                    let offer = Offer { deed: .Run { command: cmd }, owner: EVERYBODY, who: "BBOT", channel: 0, made: 100 + i.to_i64() }
+                    desk.cards.push(Card { offer, state: .Done, ran: true, output: "z".repeat(20_000) })
+                }
+            }?
+            let ticked = tick(s.ctx)?.say
+            let total: u64 = 0
+            for one in ticked { total += one.text.len() + one.ask.len() }
+            assert ticked.len() <= 16 && total <= 65_536 && ticked.len() >= 2
+            let unasked = read_desk(s.ctx)?.cards.filter({ c => c.asked == 0 }).len()
+            assert unasked > 0 && unasked + ticked.len() == 8
+        }
+    }
+}

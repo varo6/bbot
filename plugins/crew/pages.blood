@@ -125,7 +125,7 @@ pub fn run_button(ctx: sdk.Context, data: str) -> sdk.Reply needs { Host } fails
         "who" => read_desk(ctx)?.page_of(id).say(true)
         "card" => {
             let desk = read_desk(ctx)?
-            for c in desk.cards { if c.offer.id() == id && c.state is .Waiting { return Page { text: c.face(), buttons: c.buttons() }.say(true) } }
+            for c in desk.cards { if c.offer.id() == id && c.state is .Waiting && !c.is_over(desk.now) { return Page { text: c.face(), buttons: c.buttons() }.say(true) } }
             front_page(desk).say(true)
         }
         "del" => change_desk(ctx) { mut desk =>
@@ -166,15 +166,22 @@ priv fn lost_card() -> Wrong { wrong("I do not have this question any more, or i
 priv fn show_command(ctx: sdk.Context, id: str) -> sdk.Reply needs { Host } fails { Wrong } {
     let card = find_card(ctx, id)? ?? fail lost_card()
     let .Run { command } = card.offer.deed.clone() else { fail lost_card() }
+    let sent_file = false
     if card.state is .Waiting && !card.is_over(unix_now()) {
-        let path = "${ctx.data_dir}/runs/command-${id[..8]}.txt"
+        let path = "${ctx.data_dir}/runs/command-${id[..8]}-${std.sys.Process.pid()}.txt"
         write_file(path, command.text)?
         let sent = try ask_bbot(ctx, ["send", "--file", path.clone(), "This is the whole command, as it would run."])
         let _ = (try std.sys.Fs.remove(path)).ok()
         let _ = sent?
+        sent_file = true
     }
     change_desk(ctx) { mut desk =>
-        for c in mut desk.cards { if c.offer.id() == id { c.shown = true } }
+        let now = desk.now
+        for c in mut desk.cards {
+            if c.offer.id() != id { continue }
+            let _ = c.look(now, false)
+            if sent_file && c.state is .Waiting { c.shown = true }
+        }
     }?
     let now = find_card(ctx, id)? ?? fail lost_card()
     if now.state is .Waiting { Page { text: now.face(), buttons: now.buttons() }.say(true) } else { Page { text: now.epitaph() }.say(true) }
@@ -204,6 +211,7 @@ priv fn Desk.allow(mut d: Desk, owner: str, rule: str) fails { Wrong } {
 priv fn press_card(ctx: sdk.Context, id: str, press: Press) -> sdk.Reply needs { Host } fails { Wrong } {
     let about_rule = ""
     let erased = ""
+    let is_run = false
     let pressed: Option<Pressed> = .None
     change_desk(ctx) { mut desk =>
         let at = desk.cards.find_index({ c => c.offer.id() == id }) ?? return
@@ -213,11 +221,14 @@ priv fn press_card(ctx: sdk.Context, id: str, press: Press) -> sdk.Reply needs {
         if result is .Go {
             let owner = card.offer.owner.clone()
             match card.offer.deed.clone() {
-                .Run { command } => if press is .Always && !command.rule.is_empty() {
-                    // The command does not depend on it.
-                    about_rule = match try desk.allow(owner, command.rule) {
-                        .Ok(_) => "🔁 From now on this needs no yes: “${plain_clip(command.rule, 200)}”. `/crew` shows the rules and deletes them.\n\n"
-                        .Err(why) => "⚠️ The rule was not saved: ${plain_clip(why.message, 200)}\n\n"
+                .Run { command } => {
+                    is_run = true
+                    if press is .Always && !command.rule.is_empty() {
+                        // The command does not depend on it.
+                        about_rule = match try desk.allow(owner, command.rule) {
+                            .Ok(_) => "🔁 From now on this needs no yes: “${plain_clip(command.rule, 200)}”. `/crew` shows the rules and deletes them.\n\n"
+                            .Err(why) => "⚠️ The rule was not saved: ${plain_clip(why.message, 200)}\n\n"
+                        }
                     }
                 }
                 deed => {
@@ -229,7 +240,7 @@ priv fn press_card(ctx: sdk.Context, id: str, press: Press) -> sdk.Reply needs {
         }
         desk.cards[at] = card
     }?
-    if pressed is .Some(.Go) {
+    if pressed is .Some(.Go) && is_run {
         // If this fails, the next tick starts it.
         let _ = (try start_work(ctx, id)).ok()
         for _ in 0..WAIT_TENTHS {

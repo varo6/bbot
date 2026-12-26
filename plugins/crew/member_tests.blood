@@ -59,6 +59,12 @@ test "a list without the general channel changes nothing" {
     std.test.assert_eq("still here", team[0].is_here(), true)
 }
 
+test "settle recovers when the clock jumps backwards during hiring" {
+    let team: Vec<Member> = [Member { id: "a", name: "Ada", job: "x", hiring: .Some(Hiring { turn: "/t", after: 1, over: 10_000 }) }]
+    std.test.assert_eq("clamped", settle(mut team, places([]), 100, { _t => true }), [])
+    std.test.assert_eq("missed after grace", settle(mut team, places([]), 160, { _t => true }), [News.Missed { name: "Ada" }])
+}
+
 test "the list of channels is read, and any other text is refused" {
     let read = read_places("{\"on\":true,\"channels\":[{\"id\":1,\"name\":\"B\",\"kind\":\"general\",\"purpose\":\"\",\"plugins\":[]},{\"id\":4,\"name\":\"Nora\",\"kind\":\"\",\"purpose\":\"p\",\"new\":1}]}")
     std.test.assert_eq("read", read, .Some(Places { on: true, channels: [Place { id: 1, name: "B", kind: "general" }, Place { id: 4, name: "Nora", purpose: "p" }] }))

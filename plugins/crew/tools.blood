@@ -165,9 +165,10 @@ priv fn let_go(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } f
 /// Ends the work of somebody, and what they wanted to do.
 pub fn Desk.release(mut d: Desk, at: u64) {
     let now = d.now
+    let id = d.members[at].id.clone()
     let channel = d.members[at].channel
     d.members[at].leave(now)
-    for c in mut d.cards { if channel != 0 && c.offer.channel == channel { c.cancel(now) } }
+    for c in mut d.cards { if c.offer.owner == id || (channel != 0 && c.offer.channel == channel) { c.cancel(now) } }
 }
 
 // --- Memory ---

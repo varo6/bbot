@@ -4,8 +4,17 @@ namespace crew
 /// How old the list of channels may get. The owner can rename and delete them at any time.
 priv const LOOK_EVERY: i64 = 60
 /// bbot takes 16 things to say at once, and 65,536 bytes.
+priv const MAX_SAY: u64 = 16
 priv const MAX_REPORTS: u64 = 8
-priv const MAX_REPORTED: u64 = 48_000
+priv const MAX_SAY_BYTES: u64 = 64_000
+
+priv fn push_say(mut says: Vec<sdk.Say>, mut bytes: u64, move item: sdk.Say) -> bool {
+    let size = item.text.len() + item.ask.len()
+    if says.len() >= MAX_SAY || bytes + size > MAX_SAY_BYTES { return false }
+    bytes += size
+    says.push(item)
+    true
+}
 
 priv fn say_news(news: News, members: [Member]) -> sdk.Say {
     match news {
@@ -27,13 +36,19 @@ pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
     let starts: Vec<str> = []
     let says: Vec<sdk.Say> = []
     change_desk(ctx) { mut desk =>
-        if seen is .Some(places) {
-            desk.places = places.clone()
-            let now = desk.now
-            for news in settle(mut desk.members, places, now, { turn => !((try std.sys.Fs.exists(turn)).ok() ?? true) }) { says.push(say_news(news, desk.members)) }
-        }
+        let say_bytes: u64 = 0
         let now = desk.now
-        let reported: u64 = 0
+        if seen is .Some(places) {
+            let active: Vec<(str, u64)> = []
+            for m in desk.members { if m.is_here() { active.push((m.id.clone(), m.channel)) } }
+            desk.places = places.clone()
+            for news in settle(mut desk.members, places, now, { turn => !((try std.sys.Fs.exists(turn)).ok() ?? true) }) { let _ = push_say(mut says, mut say_bytes, say_news(news, desk.members)) }
+            for (mid, old_ch) in active {
+                if !desk.members.any({ m => m.id == mid && m.is_here() }) {
+                    for c in mut desk.cards { if c.offer.owner == mid || (old_ch != 0 && c.offer.channel == old_ch) { c.cancel(now) } }
+                }
+            }
+        }
         let reports: u64 = 0
         for c in mut desk.cards {
             let id = c.offer.id()
@@ -42,19 +57,17 @@ pub fn tick(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
             let was_running = c.state is .Running
             if c.look(now, is_alive) { starts.push(id.clone()) }
             // The agent may not get to it, and this the owner has to know.
-            if was_running && c.state is .Unknown { says.push(sdk.Say { channel: turn_about(c).channel, text: c.epitaph() }) }
-            if c.is_open() || c.told || reports >= MAX_REPORTS || reported > MAX_REPORTED { continue }
+            if was_running && c.state is .Unknown { let _ = push_say(mut says, mut say_bytes, sdk.Say { channel: turn_about(c).channel, text: c.epitaph() }) }
+            if c.is_open() || c.told || reports >= MAX_REPORTS || says.len() >= MAX_SAY { continue }
+            let turn = turn_about(c)
+            if say_bytes + turn.ask.len() > MAX_SAY_BYTES { continue }
             if c.tell(now) {
                 reports += 1
-                let turn = turn_about(c)
-                reported += turn.ask.len()
-                says.push(turn)
+                let _ = push_say(mut says, mut say_bytes, turn)
             }
         }
     }?
-    for id in starts { start_work(ctx, id)? }
-    // Whatever is more than bbot takes is news of many members at once.
-    if says.len() > 16 { says = says.slice(0, 16) }
+    for id in starts { let _ = (try start_work(ctx, id)).ok() }
     sdk.Reply.say(says)
 }
 
