@@ -104,12 +104,17 @@ The installer checks the download against its SHA-256, puts the program in `~/.b
 | `/engine` | Choose Claude, Codex or Antigravity |
 | `/model`, `/effort` | Choose the model and the reasoning effort |
 | `/cd` | Choose the working folder |
+| `/channels` | List, delete, or turn channels on and off |
 | `/plugins` | Add, update and list plugins, or undo the last change to one |
 | `/secret` | Show the password or key that bbot is asking you for, if any |
 | `/update` | Update bbot |
 | `/status`, `/help` | What it is doing, and what it can do |
 
-You can also just ask, in your own words and language: "use Opus for this", "work in ~/code/web", "start over and look at my mail", "update yourself", or only "stop" while it works.
+You can also just ask, in your own words and language: "use Opus for this", "work in ~/code/web", "start over and look at my mail", "make a channel for my mail", "update yourself", or only "stop" while it works.
+
+### Channels
+
+Your private chat with bbot has a sidebar of channels: **🩸 BBOT** is the general channel, **UPDATES** appears when a new release is out (with Update, Later and Skip buttons), and you can create channels of your own — each with its own conversation, purpose, optional pinned picture, and plugins. Manage them with `/channels` or in plain words, or turn them off with `/channels off` to go back to a single chat without losing anything.
 
 Any other slash command goes to the agent, so Claude Code's own commands work.
 
