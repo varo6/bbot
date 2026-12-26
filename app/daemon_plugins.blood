@@ -15,6 +15,7 @@ priv struct Call {
 }
 
 /// Where a plugin says something.
+@derive(Copy)
 priv enum Spot {
     Here { at: Place }
     Channel { id: u64 }
@@ -90,10 +91,10 @@ pub fn Daemon.say_all(mut d: Daemon, q: Queues, plugin: str, at: Option<Place>, 
         if begun[i] == 0 { continue }
         match spots[i] {
             .Channel { id } => d.ask(q, id, s.ask, begun[i])
-            .Here { at: here } => d.begin_ask(q, d.chat_at(here), begun[i], s.ask)
+            .Here { at: here } => d.begin_ask(d.chat_at(here), begun[i], s.ask)
             _ => match d.desk.home_of(plugin) {
                 .Some(c) if d.has_channels() => d.ask(q, c.id, s.ask, begun[i])
-                _ => d.begin_ask(q, d.chat_of(d.config.owner, 0), begun[i], s.ask)
+                _ => d.begin_ask(d.chat_of(d.config.owner, 0), begun[i], s.ask)
             }
         }
     }
@@ -162,21 +163,24 @@ priv fn Daemon.say_one(mut d: Daemon, plugin: str, spot: Spot, pressed: Option<i
 
 // --- Turns that a plugin asked for ---
 
-/// Has an agent do what was noted down as `ask`.
-pub fn Daemon.begin_ask(mut d: Daemon, q: Queues, chat: u64, ask: u64, prompt: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+/// Puts what was noted down as `ask` in the line for an agent.
+pub fn Daemon.begin_ask(mut d: Daemon, chat: u64, ask: u64, prompt: str) {
     // Its plugin may have gone while it waited for a topic. What waits for a restart is over with it,
     // and the plugin hears that from the next bbot.
-    if d.restart || !d.asks.is_open(ask) { return }
-    d.feed(q, chat, .Ask { ask, prompt: prompt.clone() })
+    if !d.restart && d.asks.is_open(ask) { d.line.add(ask, chat, prompt) }
 }
 
-/// Steps the state machine of a chat, and keeps what that means for the asks. Every step of a chat goes
-/// through here.
+/// Begins the asks for which there is an agent.
+pub fn Daemon.start_asks(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    while d.line.next(d.turns, ASK_WORKERS) is .Some((chat, input)) { d.feed(q, chat, input) }
+}
+
+/// Every step of the state machine of a chat goes through here, so that no ask is left without its end.
 pub fn Daemon.step_chat(mut d: Daemon, chat: u64, input: core.TurnInput, answer: core.Answer = core.Answer {}) -> Vec<core.TurnEffect>
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     let running = d.turns[chat].ask
-    let effects = core.step(mut d.turns[chat], input)
+    let effects = d.asks.step_chat(mut d.line, mut d.turns[chat], chat, input, answer)
     let stopped: Vec<str> = []
     for e in effects {
         if e is .Over { ask, stopped: true } && d.asks.find(ask) is .Some(a) {
@@ -184,7 +188,7 @@ pub fn Daemon.step_chat(mut d: Daemon, chat: u64, input: core.TurnInput, answer:
             if (ask != running || a.quiet) && !stopped.contains(a.plugin) { stopped.push(a.plugin.clone()) }
         }
     }
-    if d.asks.settle(effects, answer) { d.save_asks() }
+    if effects.any({ e => e is .Over { .. } }) { d.save_asks() }
     if !stopped.is_empty() { d.say(d.place(chat), "⏹ I stopped what the agent had to do here for **${std.text.join(stopped, "** and **")}**.") }
     effects
 }
@@ -209,15 +213,14 @@ priv fn Daemon.ask_place(d: Daemon, a: core.PluginAsk) -> Option<Place> {
     if d.has_channels() && c.thread != 0 { .Some(Place { chat: d.config.owner, thread: .Some(c.thread) }) } else { .None }
 }
 
-/// Takes back the asks that no agent has begun, those of `plugin` or of all. They are over with `error`,
-/// or stay open if there is none.
-pub fn Daemon.unask(mut d: Daemon, plugin: Option<str>, error: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+/// Takes back the asks of a plugin that no agent has begun.
+pub fn Daemon.unask(mut d: Daemon, plugin: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     for a in d.asks.asks.clone() {
-        if a.over || (plugin is .Some(name) && name != a.plugin) || d.turns.any({ t => t.ask == a.id }) { continue }
-        for chat in 0..d.turns.len() { if d.turns[chat].asks.any({ w => w.id == a.id }) { let _ = d.step_chat(chat, .Unask { ask: a.id }) } }
-        if !error.is_empty() { d.asks.close(a.id, core.Answer { error: error.clone() }) }
+        if a.over || a.plugin != plugin || d.turns.any({ t => t.ask == a.id }) { continue }
+        d.line.remove(a.id)
+        d.asks.close(a.id, core.Answer { error: core.ASK_STOPPED })
     }
-    if !error.is_empty() { d.save_asks() }
+    d.save_asks()
 }
 
 pub fn Daemon.close_ask(mut d: Daemon, ask: u64, error: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -233,7 +236,7 @@ pub fn Daemon.forget_asks(mut d: Daemon, seen: PluginSurvey) needs { std.sys.Clo
         if !is_there && !gone.contains(a.plugin) { gone.push(a.plugin.clone()) }
     }
     for name in gone {
-        d.unask(.Some(name.clone()), core.ASK_STOPPED)
+        d.unask(name)
         d.asks.forget(name)
         d.save_asks()
     }
@@ -245,11 +248,11 @@ pub fn Daemon.asker(d: Daemon, chat: u64) -> Option<core.PluginAsk> { if d.turns
 /// What the agent of a chat is at.
 pub fn Daemon.work_of(d: Daemon, chat: u64) -> str {
     let turn = d.turns[chat]
-    if !turn.is_running() { return "idle" }
-    let out = "working"
+    let out = if turn.is_running() { "working" } else { "idle" }
     if d.asker(chat) is .Some(a) { out.push(" for **${a.plugin}**${if a.quiet { " in the background" } else { "" }}") }
-    out.push(", ${turn.queue.len()} waiting")
-    if !turn.asks.is_empty() { out.push(" and ${turn.asks.len()} more for plugins") }
+    if turn.is_running() { out.push(", ${turn.queue.len()} waiting") }
+    let more = d.line.count(chat)
+    if more > 0 { out.push(", $more in line for plugins") }
     out
 }
 
@@ -258,10 +261,10 @@ pub fn Daemon.busy_channels(d: Daemon) -> str {
     let out = ""
     for c in d.desk.channels {
         for chat in 0..d.turns.len() {
-            if d.turns[chat].is_running() && d.state.chats[chat].chat == d.config.owner && d.desk.by_key(d.state.chats[chat].thread) is .Some(own) && own.id == c.id { out.push("\n- ${c.bold()}: ${d.work_of(chat)}") }
+            if (d.turns[chat].is_running() || d.line.count(chat) > 0) && d.state.chats[chat].chat == d.config.owner && d.desk.by_key(d.state.chats[chat].thread) is .Some(own) && own.id == c.id { out.push("\n- ${c.bold()}: ${d.work_of(chat)}") }
         }
     }
-    if out.is_empty() { "" } else { "\n\n**At work now**$out" }
+    if out.is_empty() { "" } else { "\n\n**What the agents do now**$out" }
 }
 
 // --- Buttons ---

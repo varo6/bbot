@@ -143,6 +143,8 @@ pub struct Daemon {
     refused: bool = false
     /// What plugins asked the agents for, until they have heard the end of it.
     asks: core.AskDesk = core.AskDesk {}
+    /// Those that no agent has begun.
+    line: core.AskLine = core.AskLine.new()
     presses: core.Presses = core.Presses.new()
     talks: core.Talks = core.Talks.new()
     /// What waits for the topic of a channel, by the number of the channel.
@@ -565,6 +567,7 @@ priv fn run_due(mut d: Daemon, q: Queues) needs { std.sys.Clock, std.sys.Fs, std
     }
     if !d.restart { let _ = d.advance_secrets() }
     d.give_answers(q)
+    d.start_asks(q)
     for i in 0..d.schedule.len() {
         if d.restart || d.schedule[i].busy || now < d.schedule[i].due { continue }
         for p in d.plugins {
@@ -632,7 +635,7 @@ pub fn Daemon.refresh_plugins(mut d: Daemon, at: Place) needs { std.sys.Clock, s
         changed = true
         let reason: Option<str> = .None
         for p in seen.damaged { if p.name == o.name { reason = .Some(p.reason.clone()) } }
-        if reason.is_some() || seen.off.contains(o.name) { d.unask(.Some(o.name.clone()), core.ASK_STOPPED) }
+        if reason.is_some() || seen.off.contains(o.name) { d.unask(o.name) }
         if reason is .Some(why) {
             d.say(at, "⚠️ Plugin **${o.name}** is damaged and off: $why", [[repair_button(o.name)]])
         } else if seen.off.contains(o.name) {
@@ -699,7 +702,7 @@ priv fn on_event(mut d: Daemon, q: Queues, move event: Event)
                 d.say(at, "⬇️ ${done.tag} is installed. Restarting as soon as no agent or plugin is working.${d.pointer_to_updates(at)}")
                 d.restart = true
                 // They would hold it up, one after another.
-                d.unask(.None, "")
+                d.line.clear()
             }
             .Err(e) => d.say(at, "⚠️ The update failed and nothing changed: ${e.describe()}")
         }
@@ -869,7 +872,7 @@ priv fn read_note(p: InstalledPlugin, file: str) -> str needs { std.sys.Clock, s
 
 /// What the plugins keep in `prompt.md` of their data folders.
 /// What is in `notes/ID.md` is for the conversation of the channel with that number alone.
-priv fn Daemon.notes(d: Daemon, chat: u64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn Daemon.notes(d: Daemon, chat: u64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let out = ""
     let channel = if d.has_channels() { d.channel_of(chat) } else { Option<core.Channel>.None }
     for p in d.plugins {

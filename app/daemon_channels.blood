@@ -141,7 +141,7 @@ pub fn Daemon.ask(mut d: Daemon, q: Queues, id: u64, prompt: str, ask: u64 = 0) 
     // One that never had a topic has no conversation either.
     let key = if c is .Some(found) { found.key } else { 0 }
     let chat = d.chat_of(d.config.owner, key)
-    if ask != 0 { return d.begin_ask(q, chat, ask, prompt) }
+    if ask != 0 { return d.begin_ask(chat, ask, prompt) }
     d.feed(q, chat, .Message { text: prompt.clone() })
 }
 

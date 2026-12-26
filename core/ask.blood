@@ -99,16 +99,56 @@ pub fn AskDesk.close(mut d: AskDesk, id: u64, answer: Answer) {
     }
 }
 
-/// Takes in what a chat did. `answer` is how its turn ended, if it did. Returns whether anything changed.
-pub fn AskDesk.settle(mut d: AskDesk, effects: [TurnEffect], answer: Answer) -> bool {
-    let is_changed = false
+/// An ask that no agent has begun, and the chat for it.
+@derive(Eq, Show)
+priv struct Waiting { id: u64, chat: u64, prompt: str }
+
+/// The asks that wait, in one line for all chats. A chat has one only while an agent is at it, so what the
+/// owner writes there never waits for an ask that has not even begun. Nothing of it is saved: what waits
+/// when bbot ends is over.
+@derive(Eq, Show)
+pub struct AskLine { priv list: Vec<Waiting> = [] }
+
+pub fn AskLine.new() -> AskLine { AskLine {} }
+
+pub fn AskLine.add(mut l: AskLine, id: u64, chat: u64, prompt: str) { l.list.push(Waiting { id, chat, prompt: prompt.clone() }) }
+
+pub fn AskLine.remove(mut l: AskLine, id: u64) { l.list.retain { w => w.id != id } }
+
+pub fn AskLine.clear(mut l: AskLine) { l.list.clear() }
+
+/// How many wait for a chat.
+pub fn AskLine.count(l: AskLine, chat: u64) -> u64 { l.list.count { w => w.chat == chat } }
+
+/// Takes the first ask that can begin now: fewer than `limit` run, and nothing else is going on in its
+/// chat. Returns the chat and what to feed it.
+pub fn AskLine.next(mut l: AskLine, chats: Vec<ChatState>, limit: u64) -> Option<(u64, TurnInput)> {
+    if chats.count({ c => c.ask != 0 }) >= limit { return .None }
+    for i in 0..l.list.len() {
+        let w = l.list.get_cloned(i) ?? return .None
+        if w.chat < chats.len() && chats[w.chat].is_running() { continue }
+        l.remove(w.id)
+        return .Some((w.chat, .Ask { ask: w.id, prompt: w.prompt }))
+    }
+    .None
+}
+
+/// Steps a chat, and takes in what that means for the asks: whoever stops the agent or begins another
+/// conversation means those that wait for the chat too. `answer` is how its turn ended, if it did.
+pub fn AskDesk.step_chat(mut d: AskDesk, mut line: AskLine, mut state: ChatState, chat: u64, input: TurnInput, answer: Answer) -> Vec<TurnEffect> {
+    let effects: Vec<TurnEffect> = []
+    if input is .Stop | .New {
+        for w in line.list { if w.chat == chat { effects.push(.Over { ask: w.id, stopped: true }) } }
+        line.list.retain { w => w.chat != chat }
+    }
+    // Something was stopped, so it would be wrong to say that nothing is running.
+    if !(input is .Stop && !state.is_running() && !effects.is_empty()) { effects.append_move(step(mut state, input)) }
     for effect in effects {
         if effect is .Over { ask, stopped } {
-            d.close(ask, if stopped { Answer { error: ASK_STOPPED } } else { answer.clone() })
-            is_changed = true
+            if stopped { d.close(ask, Answer { error: ASK_STOPPED }) } else { d.close(ask, answer) }
         }
     }
-    is_changed
+    effects
 }
 
 /// The next answer for a plugin, which gets them one at a time and in order.

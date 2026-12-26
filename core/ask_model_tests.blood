@@ -1,7 +1,8 @@
 namespace core
 
-// Exhaustive verification of what a plugin is promised about the turns it asks for: `core.step` and
-// `AskDesk` together, with an owner who writes, stops and starts anew, and a bbot that dies at any moment.
+// Exhaustive verification of what a plugin is promised about the turns it asks for: `AskDesk`, `AskLine`
+// and `core.step` together, with two chats and room for one ask at a time, an owner who writes, stops and
+// starts anew in the first chat, and a bbot that dies at any moment.
 // The state is what is in memory after a transition. The daemon saves the desk within each of them, before
 // anything that others see, so it is also what is on disk.
 
@@ -20,8 +21,9 @@ pub struct AskSlot {
     /// What its record says and what became of it: nothing yet, answered, stopped, or restarted.
     pub says: u8
     pub truth: u8
-    /// It waits in the chat.
+    /// It is in the line.
     pub waits: bool
+    pub chat: u8
     pub starts: u8
     pub heard: u8
     /// Times that bbot died while the plugin was being told.
@@ -32,10 +34,12 @@ pub struct AskSlot {
 pub struct AskModelState {
     pub a: AskSlot
     pub b: AskSlot
-    pub running: bool
-    /// The id of the ask that runs.
-    pub ask: u8
-    /// One message of the owner: not written, waits, started, dropped.
+    /// The first chat works on what the owner wrote.
+    pub owned: bool
+    /// The ids of the asks that run in the two chats.
+    pub ask0: u8
+    pub ask1: u8
+    /// One message of the owner in the first chat: not written, waits, started, dropped.
     pub note: u8
     pub kills: u8
     pub violation: bool
@@ -43,9 +47,11 @@ pub struct AskModelState {
 
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum AskModelAct {
-    Ask { r: u8 }
-    /// The turn ended by itself.
-    End
+    Ask { r: u8, chat: u8 }
+    /// The first ask that can begin does.
+    Begin
+    /// A turn ended by itself.
+    End { chat: u8 }
     Write
     Stop
     New
@@ -69,12 +75,14 @@ pub enum AskMutant {
     GivesTwice
     /// A plugin that asks for the same thing again gets it again.
     TakesTwice
-    /// What the owner wrote waits behind the asks.
-    AsksGoFirst
+    /// An ask takes its chat although all agents for asks are busy, and what the owner writes there waits.
+    IgnoresLimit
+    /// An ask goes on in a chat where something is going on.
+    BeginsInBusyChat
     /// `/stop` takes what the owner wrote with it.
     StopDropsNotes
-    /// Nothing is said of the asks that `/new` drops.
-    NewIsSilent
+    /// `/stop` forgets the asks that wait, and nobody hears of them.
+    StopLeavesLine
     /// An ask that was stopped counts as answered.
     StoppedIsAnswered
 }
@@ -107,31 +115,44 @@ priv fn model_asks(s: AskModelState) -> AskDesk {
     d
 }
 
-priv fn model_chat(s: AskModelState) -> ChatState {
-    let chat = ChatState { ask: s.ask.to_u64(), phase: if s.running { .Running { id: 1 } } else { .Idle }, next_turn: if s.running { 2 } else { 1 } }
-    if s.note == 1 { chat.queue.push("note") }
-    for r in s.order() { if s.slot(r).waits { chat.asks.push(WaitingAsk { id: s.slot(r).id.to_u64(), prompt: ref_of(r) }) } }
-    chat
+priv fn model_chat(ask: u8, owned: bool) -> ChatState {
+    let is_running = ask != 0 || owned
+    ChatState { ask: ask.to_u64(), phase: if is_running { .Running { id: 1 } } else { .Idle }, next_turn: if is_running { 2 } else { 1 } }
 }
 
-/// What the daemon does with an event of the chat.
-priv fn run_chat(m: AskModel, mut s: AskModelState, mut d: AskDesk, mut chat: ChatState, input: TurnInput, answer: Answer) {
-    let noted = std.mem.take(mut chat.queue)
-    if !(m.mutant is .AsksGoFirst && input is .Ended { .. } && !chat.asks.is_empty()) { chat.queue = noted.clone() }
-    if m.mutant is .StopDropsNotes && input is .Stop { chat.queue.clear() }
-    let fx = step(mut chat, input)
-    if m.mutant is .AsksGoFirst && chat.queue.is_empty() && input is .Ended { .. } && chat.ask != 0 { chat.queue = noted }
-    if m.mutant is .NewIsSilent && input is .New { fx.retain { e => !(e is .Over { .. }) } }
-    if m.mutant is .StoppedIsAnswered { for e in mut fx { if e is .Over { ask, .. } { e = .Over { ask, stopped: false } } } }
-    let _ = d.settle(fx, answer)
+priv fn model_chats(s: AskModelState) -> Vec<ChatState> {
+    let chats = [model_chat(s.ask0, s.owned), model_chat(s.ask1, false)].to_vec()
+    if s.note == 1 { chats[0].queue.push("note") }
+    chats
+}
+
+priv fn model_line(s: AskModelState) -> AskLine {
+    let line = AskLine.new()
+    for r in s.order() { if s.slot(r).waits { line.add(s.slot(r).id.to_u64(), s.slot(r).chat.to_u64(), ref_of(r)) } }
+    line
+}
+
+/// Everything that the daemon has in memory.
+priv struct Desk { d: AskDesk, line: AskLine, chats: Vec<ChatState> }
+
+/// What the daemon does with an event of a chat.
+priv fn run_chat(m: AskModel, mut s: AskModelState, mut k: Desk, chat: u64, input: TurnInput, answer: Answer) {
+    if m.mutant is .StopDropsNotes && input is .Stop { k.chats[chat].queue.clear() }
+    if m.mutant is .StopLeavesLine && input is .Stop { k.line = AskLine.new() }
+    let fx = if m.mutant is .StoppedIsAnswered && input is .Stop {
+        let ask = k.chats[chat].ask
+        let id = k.chats[chat].running_id() ?? 0
+        if ask != 0 { k.d.step_chat(mut k.line, mut k.chats[chat], chat, .Ended { id, anew: false, rest: "" }, answer) } else { k.d.step_chat(mut k.line, mut k.chats[chat], chat, input, answer) }
+    } else { k.d.step_chat(mut k.line, mut k.chats[chat], chat, input, answer) }
     for e in fx {
         if e is .Over { ask, .. } {
             for r: u8 in 0u8..2u8 {
-                let k = s.slot(r)
-                if k.id.to_u64() != ask { continue }
-                if k.truth != 0 { s.violation = true }
-                k.truth = if input is .Ended { .. } { ANSWERED } else { STOPPED }
-                s.set(r, k)
+                let slot = s.slot(r)
+                if slot.id.to_u64() != ask { continue }
+                // An ask that begins cannot be over at once.
+                if slot.truth != 0 || input is .Ask { .. } { s.violation = true }
+                slot.truth = if input is .Ended { .. } { ANSWERED } else { STOPPED }
+                s.set(r, slot)
             }
         }
         if e is .StartTurn { prompt, ask, .. } {
@@ -141,39 +162,41 @@ priv fn run_chat(m: AskModel, mut s: AskModelState, mut d: AskDesk, mut chat: Ch
                 s.note = 2
                 continue
             }
-            if s.note == 1 { s.violation = true }
+            if chat == 0 && s.note == 1 { s.violation = true }
             for r: u8 in 0u8..2u8 {
-                let k = s.slot(r)
-                if k.id.to_u64() != ask { continue }
+                let slot = s.slot(r)
+                if slot.id.to_u64() != ask { continue }
                 if prompt != ref_of(r) { s.violation = true }
-                k.starts += 1
-                s.set(r, k)
+                slot.starts += 1
+                s.set(r, slot)
             }
         }
     }
 }
 
-priv fn read_back(mut s: AskModelState, d: AskDesk, chat: ChatState) {
-    s.running = chat.is_running()
-    s.ask = chat.ask.to_u8()
-    if s.note == 1 && chat.queue.is_empty() { s.note = 3 }
+priv fn read_back(mut s: AskModelState, k: Desk) {
+    let (d, line) = (k.d.clone(), k.line.list.clone())
+    s.ask0 = k.chats[0].ask.to_u8()
+    s.ask1 = k.chats[1].ask.to_u8()
+    s.owned = k.chats[0].is_running() && s.ask0 == 0
+    if s.note == 1 && k.chats[0].queue.is_empty() { s.note = 3 }
     for r: u8 in 0u8..2u8 {
-        let k = s.slot(r)
-        k.is_kept = false
-        k.over = false
-        k.giving = false
-        k.says = 0
+        let slot = s.slot(r)
+        slot.is_kept = false
+        slot.over = false
+        slot.giving = false
+        slot.says = 0
         for a in d.asks {
             if a.ref != ref_of(r) { continue }
-            if k.is_kept { s.violation = true }
-            k.id = a.id.to_u8()
-            k.is_kept = true
-            k.over = a.over
-            k.giving = a.giving
-            k.says = if a.text == "done" { ANSWERED } else if a.error == ASK_STOPPED { STOPPED } else if a.error == ASK_RESTARTED { RESTARTED } else { 0 }
+            if slot.is_kept { s.violation = true }
+            slot.id = a.id.to_u8()
+            slot.is_kept = true
+            slot.over = a.over
+            slot.giving = a.giving
+            slot.says = if a.text == "done" { ANSWERED } else if a.error == ASK_STOPPED { STOPPED } else if a.error == ASK_RESTARTED { RESTARTED } else { 0 }
         }
-        k.waits = chat.asks.any { w => w.id == k.id.to_u64() }
-        s.set(r, k)
+        slot.waits = line.any { w => w.id == slot.id.to_u64() }
+        s.set(r, slot)
     }
 }
 
@@ -183,16 +206,18 @@ impl verify.Named<AskModelAct> for AskModel {
 
 impl verify.Model<AskModelState, AskModelAct> for AskModel {
     fn init(_m: Self, mut out: Vec<AskModelState>) {
-        let none = AskSlot { id: 0, is_kept: false, over: false, giving: false, says: 0, truth: 0, waits: false, starts: 0, heard: 0, torn: 0 }
-        out.push(AskModelState { a: none, b: none, running: false, ask: 0, note: 0, kills: 0, violation: false })
+        let none = AskSlot { id: 0, is_kept: false, over: false, giving: false, says: 0, truth: 0, waits: false, chat: 0, starts: 0, heard: 0, torn: 0 }
+        out.push(AskModelState { a: none, b: none, owned: false, ask0: 0, ask1: 0, note: 0, kills: 0, violation: false })
     }
 
     fn actions(_m: Self, s: AskModelState, mut out: Vec<AskModelAct>) {
         out.push(.Rest)
         if s.violation { return }
         // Also again, as long as it is not over with it.
-        for r: u8 in 0u8..2u8 { if s.slot(r).id == 0 || s.slot(r).is_kept { out.push(.Ask { r }) } }
-        if s.running { out.push(.End) }
+        for r: u8 in 0u8..2u8 { if s.slot(r).id == 0 || s.slot(r).is_kept { for chat: u8 in 0u8..2u8 { out.push(.Ask { r, chat }) } } }
+        if s.a.waits || s.b.waits { out.push(.Begin) }
+        if s.ask0 != 0 || s.owned { out.push(.End { chat: 0 }) }
+        if s.ask1 != 0 { out.push(.End { chat: 1 }) }
         if s.note == 0 { out.push(.Write) }
         out.push(.Stop)
         out.push(.New)
@@ -206,86 +231,95 @@ impl verify.Model<AskModelState, AskModelAct> for AskModel {
 
     fn step(m: Self, s: AskModelState, act: AskModelAct) -> Option<AskModelState> {
         let next = s
-        let d = model_asks(s)
-        let chat = model_chat(s)
+        let k = Desk { d: model_asks(s), line: model_line(s), chats: model_chats(s) }
         match act {
             .Rest => return .Some(s)
-            .Ask { r } => {
-                if m.mutant is .TakesTwice { d.asks.retain { a => a.ref != ref_of(r) || !a.over } }
-                match d.take(PluginAsk { plugin: "p", ref: ref_of(r) }) {
+            .Ask { r, chat } => {
+                if m.mutant is .TakesTwice { k.d.asks.retain { a => a.ref != ref_of(r) || !a.over } }
+                match k.d.take(PluginAsk { plugin: "p", ref: ref_of(r) }) {
                     .Begin { id } => {
                         if s.slot(r).id != 0 { next.violation = true }
-                        let k = next.slot(r)
-                        k.id = id.to_u8()
-                        next.set(r, k)
-                        run_chat(m, mut next, mut d, mut chat, .Ask { ask: id, prompt: ref_of(r) }, Answer {})
+                        let slot = next.slot(r)
+                        slot.id = id.to_u8()
+                        slot.chat = chat
+                        next.set(r, slot)
+                        k.line.add(id, chat.to_u64(), ref_of(r))
                     }
                     .Kept => if s.slot(r).id == 0 { next.violation = true }
                     .Refused => next.violation = true
                 }
             }
-            .End => run_chat(m, mut next, mut d, mut chat, .Ended { id: 1, anew: false, rest: "" }, outcome(ANSWERED))
+            .Begin => {
+                let seen = k.chats.clone()
+                if m.mutant is .BeginsInBusyChat { for c in mut seen { c.phase = .Idle } }
+                let (chat, input) = k.line.next(seen, if m.mutant is .IgnoresLimit { 2 } else { 1 }) ?? return .None
+                run_chat(m, mut next, mut k, chat, input, Answer {})
+            }
+            .End { chat } => run_chat(m, mut next, mut k, chat.to_u64(), .Ended { id: 1, anew: false, rest: "" }, outcome(ANSWERED))
             .Write => {
                 next.note = 1
-                run_chat(m, mut next, mut d, mut chat, .Message { text: "note" }, Answer {})
+                run_chat(m, mut next, mut k, 0, .Message { text: "note" }, Answer {})
             }
             .Stop => {
-                run_chat(m, mut next, mut d, mut chat, .Stop, Answer {})
-                // Only the work of the owner is what they meant, if there is any.
-                if s.ask != 0 && s.note == 1 && chat.queue.is_empty() && next.note != 2 { next.violation = true }
+                run_chat(m, mut next, mut k, 0, .Stop, Answer {})
+                // Whoever stops the work of a plugin does not mean what they wrote after it.
+                if s.ask0 != 0 && s.note == 1 && next.note != 2 { next.violation = true }
             }
-            .New => run_chat(m, mut next, mut d, mut chat, .New, Answer {})
+            .New => run_chat(m, mut next, mut k, 0, .New, Answer {})
             .Unask => for r: u8 in 0u8..2u8 {
-                let k = next.slot(r)
-                if !k.waits { continue }
-                run_chat(m, mut next, mut d, mut chat, .Unask { ask: k.id.to_u64() }, Answer {})
-                d.close(k.id.to_u64(), Answer { error: ASK_STOPPED })
-                k.truth = STOPPED
-                next.set(r, k)
+                let slot = next.slot(r)
+                if !slot.waits { continue }
+                k.line.remove(slot.id.to_u64())
+                k.d.close(slot.id.to_u64(), Answer { error: ASK_STOPPED })
+                slot.truth = STOPPED
+                next.set(r, slot)
             }
             .Give => {
-                if d.give("p") is .None { next.violation = true }
-                if m.mutant is .GivesTwice { for a in mut d.asks { if a.over { a.giving = true } } }
-                if m.mutant is .ForgetsWhenGiving { d.asks.retain { a => !a.giving } }
+                if k.d.give("p") is .None { next.violation = true }
+                if m.mutant is .GivesTwice { for a in mut k.d.asks { if a.over { a.giving = true } } }
+                if m.mutant is .ForgetsWhenGiving { k.d.asks.retain { a => !a.giving } }
             }
             .Hear => for r: u8 in 0u8..2u8 {
-                let k = next.slot(r)
-                if !k.giving || k.heard > k.torn { continue }
-                k.heard += 1
-                if k.says != k.truth { next.violation = true }
-                next.set(r, k)
+                let slot = next.slot(r)
+                if !slot.giving || slot.heard > slot.torn { continue }
+                slot.heard += 1
+                if slot.says != slot.truth { next.violation = true }
+                next.set(r, slot)
             }
             .Given => for r: u8 in 0u8..2u8 {
-                let k = s.slot(r)
-                if !k.giving { continue }
+                let slot = s.slot(r)
+                if !slot.giving { continue }
                 // The program of the plugin has run, so it has heard it.
-                if k.heard <= k.torn { return .None }
-                d.given(k.id.to_u64())
+                if slot.heard <= slot.torn { return .None }
+                k.d.given(slot.id.to_u64())
             }
             .Die => {
                 next.kills += 1
-                chat = ChatState {}
+                k.chats = [ChatState {}, ChatState {}]
+                k.line = AskLine.new()
                 if s.note == 1 { next.note = 3 }
                 for r: u8 in 0u8..2u8 {
-                    let k = next.slot(r)
-                    if k.giving && k.heard > k.torn { k.torn += 1 }
-                    if k.is_kept && !k.over { k.truth = RESTARTED }
-                    next.set(r, k)
+                    let slot = next.slot(r)
+                    if slot.giving && slot.heard > slot.torn { slot.torn += 1 }
+                    if slot.is_kept && !slot.over { slot.truth = RESTARTED }
+                    next.set(r, slot)
                 }
-                if !(m.mutant is .ForgetsAtBoot) { d.boot() }
+                if !(m.mutant is .ForgetsAtBoot) { k.d.boot() }
             }
         }
-        read_back(mut next, d, chat)
+        read_back(mut next, k)
         .Some(next)
     }
 
     fn check(_m: Self, s: AskModelState, mut broken: Vec<verify.FailureId>) {
         if s.violation { broken.push(verify.FailureId.invariant("ask", .Custom("wrong-step"))) }
-        if s.note == 1 && !s.running { broken.push(verify.FailureId.invariant("owner", .Custom("waits-for-nothing"))) }
+        // What the owner wrote waits only for an agent that is at work.
+        if s.ask0 != 0 && s.ask1 != 0 { broken.push(verify.FailureId.invariant("ask", .Custom("over-the-limit"))) }
+        if s.note == 1 && !s.owned && s.ask0 == 0 { broken.push(verify.FailureId.invariant("owner", .Custom("waits-for-nothing"))) }
         if s.a.giving && s.b.giving { broken.push(verify.FailureId.invariant("answer", .Custom("two-at-a-time"))) }
         for r: u8 in 0u8..2u8 {
             let k = s.slot(r)
-            let is_live = k.waits || (k.id != 0 && s.ask == k.id)
+            let is_live = k.waits || (k.id != 0 && (s.ask0 == k.id || s.ask1 == k.id))
             if is_live != (k.is_kept && !k.over) { broken.push(verify.FailureId.invariant("ask", .Custom("open-without-a-turn"))) }
             if k.starts > 1 { broken.push(verify.FailureId.invariant("ask", .Custom("ran-twice"))) }
             // Twice only if bbot died while the plugin was being told.
@@ -299,12 +333,13 @@ impl verify.Model<AskModelState, AskModelAct> for AskModel {
 pub enum AskPred { Asked { r: u8 }, Heard { r: u8 } }
 
 @derive(Copy, Eq, Ord, Hash)
-pub enum AskLaw { Ends, Gives, Hears, Gave }
+pub enum AskLaw { Begins, EndsFirst, EndsSecond, Gives, Hears, Gave }
 
 impl verify.Temporal<AskModelState, AskModelAct, AskPred, AskLaw> for AskModel {
     fn law(_m: Self, a: AskModelAct) -> Option<AskLaw> {
         match a {
-            .End => .Some(.Ends)
+            .Begin => .Some(.Begins)
+            .End { chat } => .Some(if chat == 0 { .EndsFirst } else { .EndsSecond })
             .Give => .Some(.Gives)
             .Hear => .Some(.Hears)
             .Given => .Some(.Gave)
@@ -312,7 +347,7 @@ impl verify.Temporal<AskModelState, AskModelAct, AskPred, AskLaw> for AskModel {
         }
     }
 
-    fn law_bit(_m: Self, law: AskLaw) -> u8 { match law { .Ends => 0, .Gives => 1, .Hears => 2, .Gave => 3 } }
+    fn law_bit(_m: Self, law: AskLaw) -> u8 { match law { .Begins => 0, .EndsFirst => 1, .EndsSecond => 2, .Gives => 3, .Hears => 4, .Gave => 5 } }
 
     fn holds(_m: Self, p: AskPred, s: AskModelState) -> bool {
         match p { .Asked { r } => s.slot(r).id != 0, .Heard { r } => s.slot(r).heard > 0 }
@@ -320,7 +355,9 @@ impl verify.Temporal<AskModelState, AskModelAct, AskPred, AskLaw> for AskModel {
 
     fn properties(_m: Self, mut props: Vec<verify.Property<AskPred>>, mut fair: Vec<verify.Fairness<AskLaw>>) {
         for r: u8 in 0u8..2u8 { props.push(.LeadsTo { trigger: .Asked { r }, response: .Heard { r } }) }
-        for law in [AskLaw.Ends, .Gives, .Hears, .Gave] { fair.push(.Weak { law }) }
+        for law in [AskLaw.EndsFirst, .EndsSecond, .Gives, .Hears, .Gave] { fair.push(.Weak { law }) }
+        // It can begin now and then, between other turns.
+        fair.push(.Strong { law: .Begins })
     }
 }
 
@@ -332,7 +369,7 @@ test "every ask of a plugin gets its answer, once unless bbot dies while telling
     let sp = verify.spec<AskModel, AskModelState, AskModelAct>(AskModel { mutant: .None })
     let explored = sp.try_explore(.{ name: "asks", deadlock: true })
     explored.verdict.assert_proved()
-    if explored.verdict is .Proved { stats: .Graph { states, edges, .. } } { assert states == 7071 && edges == 51864 } else { assert false }
+    if explored.verdict is .Proved { stats: .Graph { states, edges, .. } } { assert states == 30081 && edges == 265618 } else { assert false }
     sp.try_liveness(explored.space, .{ name: "asks" }).assert_proved()
 }
 
@@ -342,9 +379,10 @@ test "the ask model catches every planted bug" {
         verify.breaks("forgets_when_giving", explore_asks(.ForgetsWhenGiving), op: .Some("answer"), kind: .Some(.Custom("lost"))),
         verify.breaks("gives_twice", explore_asks(.GivesTwice), op: .Some("answer"), kind: .Some(.Custom("two-at-a-time"))),
         verify.breaks("takes_twice", explore_asks(.TakesTwice), op: .Some("ask"), kind: .Some(.Custom("wrong-step"))),
-        verify.breaks("asks_go_first", explore_asks(.AsksGoFirst), op: .Some("ask"), kind: .Some(.Custom("wrong-step"))),
+        verify.breaks("ignores_limit", explore_asks(.IgnoresLimit), op: .Some("ask"), kind: .Some(.Custom("over-the-limit"))),
+        verify.breaks("begins_in_busy_chat", explore_asks(.BeginsInBusyChat), op: .Some("ask"), kind: .Some(.Custom("wrong-step"))),
         verify.breaks("stop_drops_notes", explore_asks(.StopDropsNotes), op: .Some("ask"), kind: .Some(.Custom("wrong-step"))),
-        verify.breaks("new_is_silent", explore_asks(.NewIsSilent), op: .Some("ask"), kind: .Some(.Custom("open-without-a-turn"))),
+        verify.breaks("stop_leaves_line", explore_asks(.StopLeavesLine), op: .Some("ask"), kind: .Some(.Custom("open-without-a-turn"))),
         verify.breaks("stopped_is_answered", explore_asks(.StoppedIsAnswered), op: .Some("ask"), kind: .Some(.Custom("wrong-step"))),
     ])
 }

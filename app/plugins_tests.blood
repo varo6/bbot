@@ -865,3 +865,22 @@ test "on Linux arm64 plugins are built for every processor, unless the owner cho
         }
     }
 }
+
+test "a plugin gets and uses only the pieces of bbot that it names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-pieces-")?
+        defer dir.close() ?? ()
+        let store = PluginStore { home: dir.path() }
+        let request = core.PluginRequest { kind: .Tick, channel: .Some(core.ChannelRef { id: 4, name: "Nora" }), silent: .Some(60) }
+        for (needs, told) in [("", r#""chat":0,"input":{}}"#), (r#""needs_bbot":["say","channel","silent"],"#, r#""input":{},"channel":{"id":4,"name":"Nora"},"silent":60}"#)] {
+            let src = std.path.join(dir.path(), "src${needs.len()}")
+            std.sys.Fs.make_dir_all(src)?
+            // It keeps what it is told, and says something in a channel when it is no check.
+            std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), "{\"api\":1,$needs\"name\":\"p${needs.len()}\",\"version\":\"1\",\"run\":[\"sh\",\"-c\",\"cat > \\\"$$BBOT_PLUGIN_DATA/got\\\"; grep -q check \\\"$$BBOT_PLUGIN_DATA/got\\\" && echo '{}' || echo '{\\\"say\\\":[{\\\"text\\\":\\\"a\\\"}]}'\"]}")?
+            let p = store.install(src)?
+            let got = try store.invoke(p, request)
+            assert std.sys.Fs.read_text(std.path.join(p.data_dir, "got"))?.trim().ends_with(told)
+            if needs.is_empty() { assert got is .Err(.InvalidReply { detail, .. }) && detail.contains("needs_bbot") } else { assert got is .Ok(r) && r.say.len() == 1 }
+        }
+    }
+}

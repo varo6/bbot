@@ -117,3 +117,13 @@ test "a topic that Telegram does not delete is told of, and one that is gone is 
         }
     }
 }
+
+test "a message that cannot be replaced is followed by a new one" {
+    for (reply, methods) in [(SENT, "editMessageText "), (r#"{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}"#, "editMessageText sendMessage ")] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+            let note = Note { at: Place { chat: 42, thread: .Some(7) }, text: "Done", keyboard: [[core.InlineButton { text: "Undo", callback_data: "p:a:1:u" }]] }
+            let (called, heard) = sent_with([.Replace { message: 9, note }], [stub_ok_json(if methods.contains("send") { 400 } else { 200 }, reply), stub_ok_json(200, SENT)])
+            assert called == methods && heard.is_empty()
+        }
+    }
+}

@@ -1,0 +1,393 @@
+namespace app
+
+priv const TALK: str = r#"{"api":1,"needs_bbot":["say","channel","silent"],"name":"talk","version":"1.0","every":15,"commands":[{"name":"talk"}],"run":["sh","-c","cat >/dev/null; echo '{}'"]}"#
+
+/// Runs `check` with a daemon that has the channels BBOT (1) and Mail (2), and the plugin `talk`, which
+/// speaks in Mail.
+priv fn with_talk(check: (mut Rig, str) -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    with_channels() { mut r, home =>
+        let src = std.path.join(home, "src")
+        assert (try std.sys.Fs.make_dir_all(src)).is_ok() && (try std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), TALK)).is_ok()
+        assert (try r.d.store.install(src)).is_ok()
+        r.with_mail()
+        r.d.refresh_plugins(r.d.general_place())
+        r.d.do_channel_ask(r.q, 0, core.ChannelAsk { what: "plugins", name: "Mail", plugins: ["talk"] })
+        r.d.outbox.clear()
+        check(mut r, home)
+    }
+}
+
+/// The plugin has run and says `say`, written as in its reply.
+priv fn Rig.replied(mut r: Rig, move call: Call, say: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let reply = core.decode_reply("{\"say\":$say}") catch { _ => {
+        assert false
+        return
+    } }
+    r.d.calls += 1
+    on_event(mut r.d, r.q, .Replied { call, reply })
+}
+
+priv fn talk(r: Rig) -> InstalledPlugin { r.d.plugins[0].clone() }
+
+/// The plugin says it by itself.
+priv fn Rig.ticked(mut r: Rig, say: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    r.replied(Call { plugin: talk(r), request: core.PluginRequest { kind: .Tick } }, say)
+}
+
+/// The next program to run, with what is over given out first.
+priv fn Rig.next_call(mut r: Rig) -> Option<Call> {
+    r.d.give_answers(r.q)
+    while r.tasks.try_recv() is .Ok(job) { if job is .Call { call } { return .Some(call) } }
+    .None
+}
+
+/// The turn for the workers of the plugins.
+priv fn Rig.next_ask(mut r: Rig) -> Option<TurnJob> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    r.d.start_asks(r.q)
+    for post in r.d.outbox { if post is .Start { job } && job.ask != 0 { let _ = r.asks.send(job.clone()) } }
+    r.d.outbox.retain { p => !(p is .Start { .. }) }
+    r.asks.try_recv().ok()
+}
+
+priv fn Rig.done(mut r: Rig, job: TurnJob, text: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    on_event(mut r.d, r.q, .Ended { chat: job.chat, turn: job.turn, at: job.at, reply: if job.quiet { "" } else { text.clone() }, lost: .None, answer: core.Answer { text: text.clone() } })
+}
+
+priv fn Rig.pressed(mut r: Rig, message: i64, data: str, thread: Option<i64> = .Some(20)) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    on_event(mut r.d, r.q, .Incoming { update: core.Update { update_id: 900, kind: .Callback, chat_id: 42, thread_id: thread, sender_id: .Some(42), message_id: .Some(message), callback_id: "c", callback_data: data.clone() }, file: "" })
+}
+
+/// The refs that the plugin has not heard the end of, and what is said of them on disk.
+priv fn asks_on_disk(home: str) -> str needs { std.sys.Fs } {
+    let d = load_asks(home) ?? return "damaged"
+    std.text.join(d.asks.map({ a => "${a.ref}:${if a.over { "over" } else { "open" }}:${a.text}${a.error}" }), " ")
+}
+
+test "a plugin says things in several channels, in order, and what has no channel goes to the general one" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, _ =>
+            r.ticked(r#"[{"channel":1,"text":"one"},{"text":"two"},{"channel":9,"text":"three"},{"channel":2,"text":"four","buttons":[[{"text":"Yes","data":"y:1"}],[{"text":"No","data":"n"}]]}]"#)
+            assert r.sent() == "to 42/10: one\nto 42/20: two\nto 42/10: three\nto 42/20: From the plugin **talk**:\n\nfour [p:talk:2:y:1] [p:talk:2:n]\n"
+            r.d.outbox.clear()
+            // Asked in one channel, it answers there.
+            r.replied(Call { plugin: talk(r), request: core.PluginRequest { kind: .Command }, at: .Some(Place { chat: 42, thread: .Some(10) }) }, r#"[{"text":"here"},{"channel":2,"text":"there"}]"#)
+            assert r.sent() == "to 42/10: here\nto 42/20: there\n"
+            r.d.outbox.clear()
+            r.d.on_channels(r.q, r.d.general_place(), "off")
+            r.d.outbox.clear()
+            r.ticked(r#"[{"channel":2,"text":"all in one"},{"channel":9,"text":"chat"}]"#)
+            assert r.sent() == "to 42: all in one\nto 42: chat\n"
+        }
+    }
+}
+
+test "a plugin that floods is cut off, and the owner hears so once" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, _ =>
+            for _ in 0..4 { r.ticked("[${std.text.join(Vec.filled(16, r#"{"text":"x"}"#), ",")}]") }
+            let said = r.sent()
+            // The minute can turn in the middle.
+            assert said.split(": x\n").len() <= 62 && r.d.outbox.len() < 64
+            assert said.split("says too much").len() == 2
+        }
+    }
+}
+
+test "a press reaches the plugin once at a time, with its channel, and can replace the message" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, _ =>
+            r.pressed(7, "p:talk:2:y:1")
+            let call = r.next_call() ?? return assert false
+            assert call.request.kind is .Button && call.request.name == "y:1" && call.request.channel == .Some(core.ChannelRef { id: 2, name: "Mail" }) && call.at == .Some(Place { chat: 42, thread: .Some(20) })
+            r.pressed(7, "p:talk:2:y:1")
+            r.pressed(7, "p:talk:2:n")
+            assert r.next_call() is .None && r.sent() == "pressed c\npressed c: I am on it.\npressed c: I am on it.\n"
+            r.d.outbox.clear()
+            r.replied(call, r#"[{"text":"Sure?","replace":true,"buttons":[[{"text":"Yes","data":"sure"}]]}]"#)
+            assert r.sent() == "replace 7: From the plugin **talk**:\n\nSure? [p:talk:2:sure]\n"
+            // One that was on its way when the message changed.
+            r.pressed(7, "p:talk:2:y:1")
+            assert r.next_call() is .None && r.sent().contains("That was decided already.")
+            r.pressed(7, "p:talk:2:sure")
+            let again = r.next_call() ?? return assert false
+            r.replied(again, r#"[{"text":"Done","replace":true}]"#)
+            r.d.outbox.clear()
+            r.pressed(7, "p:talk:2:sure")
+            assert r.next_call() is .None && r.sent() == "pressed c: That was decided already.\n"
+            // Telegram leaves the topic of an old message out.
+            r.pressed(8, "p:talk:2:y", .None)
+            assert r.next_call() is .Some(c) && c.at == .Some(Place { chat: 42, thread: .Some(20) })
+        }
+    }
+}
+
+test "a button of what is not there any more says so and does nothing" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, _ =>
+            r.pressed(7, "p:other:2:y")
+            r.pressed(7, "p:talk:9:y")
+            assert r.sent().contains("The plugin other is off") && r.sent().contains("The channel of this button is deleted.")
+            r.d.outbox.clear()
+            r.pressed(7, "p:talk:2:")
+            r.pressed(7, "p:")
+            assert r.sent() == "pressed c\npressed c\n"
+            assert (try r.d.store.switch_off("talk")).is_ok()
+            r.d.outbox.clear()
+            r.pressed(7, "p:talk:2:y")
+            assert r.sent().contains("pressed c: The plugin talk is off") && r.next_call() is .None && r.d.calls == 0
+        }
+    }
+}
+
+test "a turn with a ref runs alone, after what the owner wrote, and its plugin hears the end once" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            r.ticked(r#"[{"ask":"Look","ref":"a","quiet":true},{"ask":"Tell","ref":"b"},{"ask":"Look","ref":"a"}]"#)
+            assert r.sent() == "" && asks_on_disk(home) == "a:open: b:open:"
+            let first = r.next_ask() ?? return assert false
+            assert first.request.prompt == "Look" && first.quiet && first.at.thread == .Some(20) && !may_start_another(first.folder)
+            assert r.next_ask() is .None && r.next_turn() is .None && r.d.work_of(first.chat).contains("working for **talk** in the background, 0 waiting, 1 in line for plugins")
+            assert r.d.busy_channels().contains("**Mail**: working for **talk** in the background")
+
+            r.write(1, 20, "And me?")
+            r.write(2, 20, "Hello?")
+            assert r.sent().split("Your message is next. /stop ends that work first.").len() == 2
+            r.d.outbox.clear()
+            r.done(first, "nothing new")
+            assert asks_on_disk(home) == "a:over:nothing new b:open:" && r.d.outbox.len() <= 1
+            let mine = r.next_turn() ?? return assert false
+            assert mine.request.prompt == "And me?\n\nHello?" && mine.ask == 0 && r.next_ask() is .None
+
+            let told = r.next_call() ?? return assert false
+            assert told.request.kind is .Answer && told.request.name == "a" && told.request.text == "nothing new" && told.request.channel == .Some(core.ChannelRef { id: 2, name: "Mail" })
+            assert r.next_call() is .None
+            r.ended(mine.chat, mine.turn, "Here")
+            let second = r.next_ask() ?? return assert false
+            assert second.request.prompt == "Tell" && !second.quiet
+            // It goes on from the answer, under the same name.
+            r.replied(told, r#"[{"text":"Found nothing"},{"ask":"Look again","ref":"a"}]"#)
+            assert r.sent().contains("to 42/20: Found nothing") && asks_on_disk(home) == "b:open: a:open:"
+            r.done(second, "told")
+            let last = r.next_ask() ?? return assert false
+            assert r.next_call() is .Some(c) && c.request.name == "b"
+            r.done(last, "")
+            assert asks_on_disk(home) == "b:over:told a:over:"
+        }
+    }
+}
+
+test "whoever stops the work of a plugin keeps what they wrote, and the plugin hears of it" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            r.ticked(r#"[{"ask":"Look","ref":"a","quiet":true},{"ask":"Look","ref":"b"}]"#)
+            let job = r.next_ask() ?? return assert false
+            r.write(1, 20, "First this")
+            r.d.outbox.clear()
+            r.write(2, 20, "/stop")
+            assert r.sent().contains("⏹ I stopped what the agent had to do here for **talk**.") && asks_on_disk(home) == "a:over:stopped b:over:stopped"
+            assert r.next_turn() is .Some(j) && j.request.prompt == "First this"
+            // The worker finds out later.
+            r.done(job, "half")
+            assert asks_on_disk(home) == "a:over:stopped b:over:stopped"
+
+            r.ticked(r#"[{"channel":1,"ask":"Look","ref":"c"}]"#)
+            r.d.outbox.clear()
+            r.write(3, 10, "/new")
+            assert r.sent().contains("New conversation") && asks_on_disk(home).ends_with("c:over:stopped")
+        }
+    }
+}
+
+test "a deleted or unknown channel ends the asks for it" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            r.ticked(r#"[{"channel":9,"ask":"Look","ref":"a","text":"I look"},{"channel":2,"ask":"Look","ref":"b"},{"channel":2,"ask":"Look","ref":"c"}]"#)
+            assert r.sent().contains("to 42/10: I look") && asks_on_disk(home) == "a:over:no channel b:open: c:open:"
+            r.press_in(10, "ch:del:2")
+            assert asks_on_disk(home) == "a:over:no channel b:over:stopped c:over:stopped"
+            let told = r.next_call() ?? return assert false
+            assert told.request.error == "no channel"
+            r.replied(told, "[]")
+            // Its channel is gone, so it speaks where it speaks without one.
+            assert r.next_call() is .Some(c) && c.request.name == "b" && c.request.channel is .None && c.at is .None
+        }
+    }
+}
+
+test "a bbot that was killed tells the plugin what it lost, and tells again what it was telling" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            r.ticked(r#"[{"ask":"Look","ref":"a"},{"ask":"Look","ref":"b","quiet":true},{"ask":"Look","ref":"c"}]"#)
+            r.done(r.next_ask() ?? return assert false, "found")
+            assert r.next_call() is .Some(c) && c.request.text == "found"
+
+            let next = rig(home)
+            next.d.load_channels()
+            next.d.load_asks()
+            next.d.plugins = r.d.plugins.clone()
+            for (ref, text, error) in [("a", "found", ""), ("b", "", "restarted"), ("c", "", "restarted")] {
+                let call = next.next_call() ?? { assert false; return next.close() }
+                assert call.request.name == ref && call.request.text == text && call.request.error == error
+                next.replied(call, "[]")
+            }
+            assert next.next_call() is .None && next.next_ask() is .None && asks_on_disk(home) == ""
+            next.close()
+        }
+    }
+}
+
+test "a plugin that is off hears what it missed once it is back, and one that is removed never" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            r.ticked(r#"[{"ask":"Look","ref":"a"},{"ask":"Look","ref":"b"}]"#)
+            let job = r.next_ask() ?? return assert false
+            assert (try r.d.store.switch_off("talk")).is_ok()
+            r.d.refresh_plugins(r.d.general_place())
+            assert asks_on_disk(home) == "a:open: b:over:stopped"
+            r.done(job, "found")
+            assert r.next_ask() is .None && r.next_call() is .None && r.d.calls == 0
+            assert (try r.d.store.rollback("talk")).is_ok()
+            r.d.refresh_plugins(r.d.general_place())
+            assert r.next_call() is .Some(c) && c.request.text == "found"
+            assert (try r.d.store.remove("talk")).is_ok()
+            r.d.refresh_plugins(r.d.general_place())
+            assert asks_on_disk(home) == "" && r.next_call() is .None
+        }
+    }
+}
+
+test "an update does not wait for what plugins have in line, and the next bbot tells them" {
+    provide { std.sys.Host } {
+        let version = core.SemVer.parse("9.0.0")?
+        with_talk() { mut r, home =>
+            r.ticked(r#"[{"ask":"Look","ref":"a"},{"ask":"Look","ref":"b"}]"#)
+            let job = r.next_ask() ?? return assert false
+            on_event(mut r.d, r.q, .Updated { result: .Ok(app.update.UpdateResult { tag: "v9.0.0", installed_path: "/", previous_path: "/", version: version.clone(), notes: "" }), at: r.d.general_place() })
+            r.ticked(r#"[{"channel":1,"ask":"Look","ref":"c"}]"#)
+            r.done(job, "found")
+            assert r.d.active == 0 && r.next_ask() is .None && r.next_call() is .None
+            assert asks_on_disk(home) == "a:over:found b:open: c:open:"
+        }
+    }
+}
+
+test "a plugin that asks for too much makes nobody wait for ever" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            for k in 0..6u64 {
+                let list: Vec<str> = []
+                for i in 0..16u64 { list.push("{\"ask\":\"x\",\"ref\":\"r${k * 16 + i}\"}") }
+                r.ticked("[${std.text.join(list, ",")}]")
+            }
+            assert r.d.asks.asks.len() == 2 * core.MAX_PLUGIN_ASKS && asks_on_disk(home).contains("r32:over:busy")
+            assert r.sent().split("gives the agents too much to do at once").len() == 3
+        }
+    }
+}
+
+test "what is in notes/ID.md is for one channel, and only of a plugin that knows channels" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, _ =>
+            let notes = std.path.join(r.d.plugins[0].data_dir, "notes")
+            let written: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.make_dir_all(notes)?
+                std.sys.Fs.write_atomic(std.path.join(notes, "2.md"), "You are Nora. ${"é".repeat(2_000)}")?
+            }
+            assert written.is_ok()
+            r.write(1, 20, "hi")
+            r.write(2, 10, "hi")
+            let here = r.next_turn() ?? return assert false
+            let there = r.next_turn() ?? return assert false
+            assert here.request.system.contains("From the plugin talk, for this channel:\nYou are Nora.") && !there.request.system.contains("Nora")
+            assert here.request.system.len() < there.request.system.len() + core.MAX_PLUGIN_NOTE + 200
+            r.d.plugins[0].manifest.needs_bbot = ["say"]
+            assert !r.d.notes(here.chat).contains("Nora")
+        }
+    }
+}
+
+test "a tick knows how long the owner has been silent, also after a restart" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            r.write(1, 10, "hi")
+            assert wall_seconds() - saved(home).heard < 60
+            r.d.state.heard = wall_seconds() - 7_200
+            r.d.schedule[0].due = 0
+            run_due(mut r.d, r.q)
+            assert r.next_call() is .Some(c) && c.request.silent is .Some(s) && s >= 7_200 && s < 7_260
+        }
+    }
+}
+
+test "what a tool says waits for the end of its turn, and goes with a turn that is stopped" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            let said = core.ToolSay { plugin: "talk", say: [core.Say { text: "By a tool", channel: .Some(1) }, core.Say { ask: "Go", ref: "t" }] }
+            for (id, end) in [(1i64, "done"), (2i64, "stop")] {
+                r.write(id, 20, "hi")
+                let job = r.next_turn() ?? return assert false
+                assert (try leave_tool_say(job.folder, said)).is_ok()
+                r.d.outbox.clear()
+                if end == "stop" { r.write(9, 20, "/stop") } else { r.ended(job.chat, job.turn, "ok") }
+                if end == "stop" {
+                    assert r.sent().contains("Not done, because you stopped the agent: what **talk** had to say.") && !r.sent().contains("By a tool") && asks_on_disk(home) == "t:over:stopped"
+                    continue
+                }
+                assert r.sent().contains("to 42/10: By a tool") && asks_on_disk(home) == "t:open:"
+                let ask = r.next_ask() ?? return assert false
+                r.done(ask, "ok")
+                let call = r.next_call() ?? return assert false
+                r.replied(call, "[]")
+            }
+            assert (try leave_tool_say("/tmp", said)) is .Err(e) && e.message.contains("only for an agent")
+        }
+    }
+}
+
+test "a quiet turn sends nothing to Telegram, and its answer is the last thing it said" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        for (script, text, error) in [
+            (r#"echo '{"type":"item.completed","item":{"type":"agent_message","text":"I look first"}}'; echo '{"type":"item.completed","item":{"type":"agent_message","text":"Nothing new"}}'"#, "Nothing new", "")
+            ("echo broken >&2; exit 1", "", "failed: ")
+        ] {
+            let events = std.sync.Channel.unbounded<Event>()
+            let stopped = std.sync.Shared.new_mutex(no_turns())
+            let job = TurnJob { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, request: core.TurnRequest { engine: .Codex, prompt: "x", system: "", cwd: "/" }, folder: "", ask: 1, quiet: true }
+            take_turn(Bot.new("1:T").quick(), job, { _ => sh_inv(script, "", "") }, events, stopped)
+            assert http.ClientStubCtrl.request_count() == 0
+            let ended = events.try_recv()
+            while ended is .Ok(.Began { .. }) { ended = events.try_recv() }
+            assert ended is .Ok(.Ended { reply, answer, .. }) && reply.is_empty() && answer.text == text && answer.error.starts_with(error) && answer.error.is_empty() == error.is_empty()
+            std.sync.Shared.release_mutex(move stopped)
+            std.sync.Channel.release(move events)
+        }
+    }
+}
+
+test "an ask takes a channel only when an agent begins it, so the owner never waits for one in line" {
+    provide { std.sys.Host } {
+        with_talk() { mut r, home =>
+            for (name, topic) in [("A", 30i64), ("B", 40i64)] {
+                r.d.do_channel_ask(r.q, 0, core.ChannelAsk { what: "new", name: name.clone() })
+                r.made(.Ok(topic))
+            }
+            r.ticked(r#"[{"channel":2,"ask":"x","ref":"a"},{"channel":3,"ask":"x","ref":"b"},{"channel":4,"ask":"x","ref":"c"},{"channel":2,"ask":"x","ref":"d"}]"#)
+            let first = r.next_ask() ?? return assert false
+            assert r.next_ask() is .Some(_) && r.next_ask() is .None
+            // Channel B has one in line, and the owner goes first.
+            r.write(1, 40, "hi")
+            assert r.next_turn() is .Some(j) && j.request.prompt == "hi" && j.at.thread == .Some(40)
+            r.done(first, "ok")
+            // B is busy with the owner, so the next one is that of Mail.
+            assert r.next_ask() is .Some(j) && j.at.thread == .Some(20)
+            r.d.outbox.clear()
+            r.write(2, 40, "/stop")
+            assert asks_on_disk(home) == "a:over:ok b:open: c:over:stopped d:open:"
+            // Nothing runs in the channel, and there is still something to stop.
+            r.ticked(r#"[{"channel":4,"ask":"x","ref":"e"}]"#)
+            r.d.outbox.clear()
+            r.write(3, 40, "/stop")
+            assert r.sent().contains("I stopped what the agent had to do here for **talk**") && !r.sent().contains("Nothing is running") && asks_on_disk(home).ends_with("e:over:stopped")
+        }
+    }
+}
