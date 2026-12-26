@@ -75,6 +75,9 @@ elif "SECRET " in prompt:
     bbot = str(root / ".bbot/bin/bbot")
     done = subprocess.run([bbot, "plugin", "config", *shlex.split(prompt.split("SECRET ")[1])], capture_output=True, text=True)
     text(done.stdout + done.stderr)
+elif "RUN " in prompt:
+    done = subprocess.run([str(root / ".bbot/bin/bbot"), *shlex.split(prompt.split("RUN ")[1])], capture_output=True, text=True)
+    text(done.stdout + done.stderr)
 elif "CHAT " in prompt:
     bbot = str(root / ".bbot/bin/bbot")
     done = subprocess.run([bbot, "chat", *shlex.split(prompt.split("CHAT ")[1])], capture_output=True, text=True)
@@ -111,6 +114,31 @@ r = json.load(sys.stdin)
 print(json.dumps({"text": "" if r["kind"] == "check" else "LOUD " + (r["text"] or r["input"].get("text", "")).upper()}))
 """
 
+# Uses every piece that `needs_bbot` can name, and keeps what it is told.
+BELL_MANIFEST = {
+    "api": 1, "needs_bbot": ["say", "channel", "silent"], "name": "bell", "version": "1.0", "run": ["./run.py"], "every": 15,
+    "commands": [{"name": "bell", "description": "ring"}], "tools": [{"name": "ring", "description": "ring", "input": {}}],
+}
+BELL = """#!/usr/bin/env python3
+import json, os, sys
+r = json.load(sys.stdin)
+with open(os.path.join(os.environ["BBOT_PLUGIN_DATA"], "told"), "a") as f: f.write(json.dumps(r) + "\\n")
+kind, name, words = r["kind"], r["name"], r["text"].split()
+say = []
+if kind == "command" and words[0] == "card":
+    say = [{"channel": int(words[1]), "text": "Ring it?", "buttons": [[{"text": "Yes", "data": "yes"}, {"text": "No", "data": "no"}]]}]
+elif kind == "command":
+    # So many turns, in that channel and in the ones after it.
+    say = [{"channel": int(words[1]) + i % int(words[4]), "ask": words[2], "ref": f"{words[0]}-{i}", "quiet": True} for i in range(int(words[3]))]
+elif kind == "button":
+    say = [{"text": "It rang" if name == "yes" else "Silence", "replace": True}]
+elif kind == "answer":
+    say = [{"text": f"{name} ended: {r['text'] or r['error']}"}]
+elif kind == "tool":
+    say = [{"channel": r["channel"]["id"], "text": "Rung by an agent"}]
+print(json.dumps({"text": "rung" if kind == "tool" else "", "say": say}))
+"""
+
 
 class World:
     """What the fake servers know: Telegram's messages, topics, pictures, and one release."""
@@ -124,6 +152,7 @@ class World:
         self.msg_threads = {}  # message_id -> thread_id (or None)
         self.updates, self.said, self.said_items, self.deleted, self.files = [], [], [], [], {}
         self.photos = []
+        self.toasts = []  # What a pressed button showed
         self.calls = []
         # Is asked before every call to Telegram, with its method and how many of them there were. It can
         # return (code, description, seconds to wait) to refuse it, or do harm of its own.
@@ -269,6 +298,7 @@ def serve(world):
                             "thread_id": tid_int,
                             "text": data["text"],
                             "reply_markup": data.get("reply_markup"),
+                            "message_id": mid,
                         })
                         world.seen.notify_all()
                         result = {"message_id": mid}
@@ -283,9 +313,12 @@ def serve(world):
                             "thread_id": tid_int,
                             "text": data["text"],
                             "reply_markup": data.get("reply_markup"),
+                            "message_id": mid,
                         })
                         world.seen.notify_all()
                         result = {"message_id": mid}
+                    case "answerCallbackQuery":
+                        world.toasts.append(data.get("text", ""))
                     case "sendPhoto":
                         tid = data.get("message_thread_id")
                         tid_int = int(tid) if tid is not None else None
@@ -551,9 +584,103 @@ def check_off_and_delete(built, version):
         assert not (b.home / "channels/2.json").exists()
 
 
+def check_pieces(built, version):
+    """A plugin says things in a channel, has buttons pressed and gives work to agents, also over the death of bbot."""
+    with Small(built) as b:
+        def run(*args):
+            return subprocess.run([str(b.home / "bin/bbot"), *args], env=b.env, capture_output=True, text=True)
+
+        def told(kind):
+            path = b.home / "plugins/bell/data/told"
+            return [r for r in map(json.loads, path.read_text().splitlines()) if r["kind"] == kind] if path.exists() else []
+
+        def write(text):
+            """As the owner, who waits for no answer."""
+            with b.world.seen:
+                n = len(b.world.updates) + 1
+                b.world.updates.append({"update_id": n, "message": {"message_id": n, "message_thread_id": bbot, "is_topic_message": True, "chat": {"id": OWNER, "type": "private"}, "from": {"id": OWNER}, "text": text}})
+                b.world.seen.notify_all()
+
+        source = b.root / "bell"
+        source.mkdir()
+        (source / "run.py").write_text(BELL)
+        (source / "run.py").chmod(0o755)
+        (source / "plugin.json").write_text(json.dumps({**BELL_MANIFEST, "needs_bbot": ["say", "teleport"]}))
+        refused = run("plugin", "install", str(source))
+        assert refused.returncode and "needs 'teleport', which this bbot does not have. Update bbot first" in refused.stderr, refused
+        (source / "plugin.json").write_text(json.dumps(BELL_MANIFEST))
+        assert run("plugin", "install", str(source)).returncode == 0
+        b.start()
+        bbot = b.topic("BBOT")
+        ask(b.world, "CHANNELS_MULTI:\nnew Mail\nnew A\nnew B\nnew C\nnew D", "<b>D</b> is ready", thread_id=bbot)
+        mail, last = b.topic("Mail"), b.topic("D")
+        listed = json.loads(run("channel", "list", "--json").stdout)
+        assert listed["on"] and [(c["id"], c["name"], c["kind"]) for c in listed["channels"][:2]] == [(1, "🩸 BBOT", "general"), (2, "Mail", "")], listed
+
+        # A card in another channel, whose button is pressed twice at once and then once more.
+        ask(b.world, "/bell card 2", "From the plugin <b>bell</b>:", thread_id=bbot, expect_thread=mail)
+        card = next(i for i in b.world.said_items if "Ring it?" in i["text"])
+
+        def press():
+            n = len(b.world.updates) + 1
+            message = {"message_id": card["message_id"], "message_thread_id": mail, "is_topic_message": True, "chat": {"id": OWNER, "type": "private"}, "from": {"id": 9}}
+            b.world.updates.append({"update_id": n, "callback_query": {"id": str(n), "from": {"id": OWNER}, "data": card["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "message": message}})
+            b.world.seen.notify_all()
+
+        with b.world.seen:
+            press()
+            press()
+        until("the card is replaced", lambda: [i for i in b.world.said_items if i["text"] == "It rang" and i["message_id"] == card["message_id"]])
+        with b.world.seen:
+            press()
+        until("each press is answered", lambda: len(b.world.toasts) == 3)
+        assert b.world.toasts[0] == "" and b.world.toasts[1] and b.world.toasts[2] == "That was decided already.", b.world.toasts
+        assert [(r["name"], r["channel"]) for r in told("button")] == [("yes", {"id": 2, "name": "Mail"})], told("button")
+
+        # Work in the background shows nothing but what the plugin makes of it.
+        before = len(b.world.texts(mail))
+        ask(b.world, "/bell look 2 quietly 1 1", "look-0 ended: you said quietly", thread_id=bbot, expect_thread=mail)
+        assert len(b.world.texts(mail)) == before + 1, b.world.texts(mail)[before:]
+        ask(b.world, "RUN call bell ring", "rung", thread_id=mail, expect_thread=mail)
+        until("a tool says something when the turn is over", lambda: "Rung by an agent" in b.world.texts(mail))
+
+        notes = b.home / "plugins/bell/data/notes"
+        notes.mkdir()
+        (notes / "2.md").write_text("You are Nora.")
+        ask(b.world, "who", "you said who", thread_id=mail)
+        ask(b.world, "whom", "you said whom", thread_id=bbot)
+        seen = {json.loads(line)[1].split()[-1]: line for line in (b.root / "seen").read_text().splitlines()}
+        assert "for this channel:" in seen["who"] and "You are Nora." in seen["who"] and "Nora" not in seen["whom"]
+
+        # bbot dies in the middle of a turn that a plugin waits for, with another one in line.
+        write("/bell lost 2 SLOW 2 1")
+        until("the agent works in the background", lambda: '"SLOW"' in (b.root / "seen").read_text())
+        b.stop()
+        b.start()
+        until("the plugin hears of both turns", lambda: "lost-1 ended: restarted" in b.world.texts(mail))
+        assert [(r["name"], r["error"]) for r in told("answer")] == [("look-0", ""), ("lost-0", "restarted"), ("lost-1", "restarted")], told("answer")
+
+        # However much a plugin has in line, the owner is answered at once elsewhere, and next in the same place.
+        write("/bell many 2 SLOW 10 5")
+        until("ten turns are in line", lambda: (b.root / "seen").read_text().count('"SLOW"') > 1)
+        waited = []
+        for where, topic in (("in BBOT", bbot), ("in a channel with work in line", last), ("in one at work", mail)):
+            begun = time.monotonic()
+            ask(b.world, f"hello{topic}", f"you said hello{topic}", thread_id=topic, expect_thread=topic)
+            waited.append(time.monotonic() - begun)
+            print(f"with 10 turns of 2 s in line for 5 channels, the owner waited {waited[-1]:.1f} s {where}")
+        assert waited[0] < 1.5 and waited[1] < 1.5 and waited[2] < 6, waited
+        ask(b.world, "/stop", "I stopped what the agent had to do here for <b>bell</b>", thread_id=last)
+        until("the plugin hears the end of all of them", lambda: len({r["name"] for r in told("answer")}) == 13, timeout=30)
+        until("bbot forgets them", lambda: json.loads((b.home / "asks.json").read_text())["asks"] == [])
+        assert len(told("answer")) == 13, told("answer")
+        until("a tick knows how long the owner is silent", lambda: told("tick"), timeout=20)
+        assert 0 <= told("tick")[0]["silent"] <= 30 and "channel" not in told("tick")[0], told("tick")
+
+
 def check_small(built, version):
     """All at once: each has a Telegram of its own, and most of the time is spent waiting."""
-    checks = [check_old_state, check_refused, check_interrupted, check_gone, check_slow_telegram, check_off_and_delete]
+    checks = [check_old_state, check_refused, check_interrupted, check_gone, check_slow_telegram, check_off_and_delete, check_pieces]
     failed = []
 
     def run(check):
