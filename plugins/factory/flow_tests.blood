@@ -324,9 +324,9 @@ test "what waits for one repository is not worked on in another" {
             assert call(s, "report", r#"{"text":"add.sh takes away"}"#).contains("begins with it")
             let draft = Draft { phase: .Trying, step: 5_000, setting: Setting { repo: "o/other", clone: 2, checks: ["true"] } }
             change_state(s.ctx) { mut state => state.plant.draft = .Some(draft.clone()) }?
-            settle_draft(s.ctx, draft, .Passed)?
+            let _ = settle_draft(s.ctx, draft, .Passed { seen: [42] })?
             let state = read_state(s.ctx)?
-            assert state.waiting() == 0 && state.plant.live is .Some(live) && live.repo == "o/other"
+            assert state.waiting() == 0 && state.plant.live is .Some(live) && live.repo == "o/other" && state.plant.seen == [42]
             assert asked(go(s)?).0 == "" && last(s)?.repo == "o/r"
         }
     }
@@ -391,6 +391,43 @@ test "git filters, stale index locks, mentions in titles and stale diffs are kep
             }?
             let _ = go(s)?
             assert read("${s.home}/asked").contains("[--title=fix: ask @\u{200B}team about add]") && !is_there("${s.home}/filter-ran")
+        }
+    }
+}
+
+test "a stuck setup look times out, cancelled setups sweep disk, and switch off clears trouble" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("factory-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare_home(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            assert call(s, "setup", r#"{"repo":"o/r"}"#).contains("gets the code of o/r")
+            let first = go(s)?
+            assert asked(first).0.starts_with("s-")
+            // Asking again after ASK_AGAIN must not reset draft_at; after LOOK_SECONDS it expires and requests a sweep.
+            change_state(s.ctx) { mut state =>
+                state.plant.draft_at = state.now - LOOK_SECONDS - 1
+            }?
+            let next = see(s.ctx)?
+            assert next.is_sweep_due && next.says.len() == 1 && next.says[0].text.contains("took too long") && read_state(s.ctx)?.plant.draft is .None
+            work(s.ctx)?
+            assert !is_there("${s.home}/data/clones/1") && !is_there("${s.home}/data/work/setup")
+
+            // Cancelling an offered setup leaves no clone behind on disk once work sweeps.
+            assert call(s, "setup", r#"{"repo":"o/r","checks":"sh test.sh"}"#).contains("gets the code of o/r")
+            let offer = go(s)?
+            assert is_there("${s.home}/data/clones/2")
+            assert press(s, data_of(offer[0], "off:")).contains("not set up")
+            work(s.ctx)?
+            assert !is_there("${s.home}/data/clones/2")
+
+            // Switching off clears stale issue-polling trouble from /factory.
+            ready(s)?
+            put("${s.home}/fail", "")?
+            look(s.ctx)?
+            assert read_state(s.ctx)?.page().text.contains("last look at the issues failed")
+            assert call(s, "factory", r#"{"do":"off"}"#).contains("is off")
+            assert !read_state(s.ctx)?.page().text.contains("last look at the issues failed")
         }
     }
 }

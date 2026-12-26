@@ -13,6 +13,8 @@ pub const MAX_CHECK: u64 = 300
 priv const MAX_CHECKS_BYTES: u64 = 1_500
 /// An offer that nobody looks at would keep the reports waiting.
 pub const OFFER_SECONDS: i64 = 86_400
+/// How long an agent may look for checks before setup gives up.
+pub const LOOK_SECONDS: i64 = 3_600
 
 @derive(std.Json, Eq, Hash, Show)
 pub struct Setting {
@@ -40,6 +42,8 @@ pub struct Draft {
     pub step: u64 = 1
     pub tries: u64 = 0
     pub busy: bool = false
+    /// When the `Looking` turn was last asked for.
+    pub asked: i64 = 0
     /// Why the checks did not pass, or could not be found.
     pub error: str = ""
     /// The owner was shown the offer of now.
@@ -62,7 +66,7 @@ pub enum Move {
     /// The commands that an agent found, or none.
     Found { checks: Vec<str> }
     Agreed
-    Passed
+    Passed { seen: Vec<u64> = [] }
     /// The checks do not pass as the repository is.
     Refused { why: str }
     Lost { why: str }
@@ -75,6 +79,7 @@ priv fn Draft.go(mut d: Draft, phase: Phase) {
     d.step += 1
     d.tries = 0
     d.busy = false
+    d.asked = 0
     d.told = false
 }
 
@@ -95,7 +100,7 @@ pub fn Draft.take(mut d: Draft, step: u64, what: Move) -> Turnout {
             d.error = ""
             d.go(.Trying)
         }
-        (.Trying, .Passed) => return .Set
+        (.Trying, .Passed { .. }) => return .Set
         (.Trying, .Refused { why }) => {
             d.error = why.clone()
             d.go(.Offered)

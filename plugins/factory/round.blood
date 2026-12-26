@@ -7,33 +7,42 @@ priv const LOOK_EVERY: i64 = 300
 priv const WAIT_TENTHS: u64 = 50
 
 /// What an event leaves to do.
-priv struct Next { pub says: Vec<sdk.Say> = [], pub is_due: bool = false, pub is_look_due: bool = false }
+priv struct Next { pub says: Vec<sdk.Say> = [], pub is_due: bool = false, pub is_look_due: bool = false, pub is_sweep_due: bool = false }
 
 priv fn ask(prompt: str, ref: str) -> sdk.Say { sdk.Say { ask: prompt.clone(), ref: ref.clone(), quiet: true, fresh: .Some(true) } }
 
 /// Looks after the setup that is being made.
 priv fn State.mind_draft(mut s: State, ctx: sdk.Context, mut next: Next) needs { std.sys.Fs } fails { Wrong } {
     let draft = s.plant.draft.clone() ?? return
+    if s.plant.draft_at > s.now { s.plant.draft_at = s.now }
     let name = plain(draft.setting.repo)
     if draft.is_spent() && is_free(ctx)? {
         s.plant.draft = .None
+        next.is_sweep_due = true
         next.says.push(sdk.Say { text: "⚠️ The factory is not set up for $name: it broke off each time.${if draft.error.is_empty() { "" } else { " ${plain(clip(one_line(draft.error), 500))}" }}" })
         return
     }
     if draft.phase is .Offered {
         if s.now.saturating_sub(s.plant.draft_at) >= OFFER_SECONDS {
             s.plant.draft = .None
+            next.is_sweep_due = true
             next.says.push(sdk.Say { text: "⌛️ You did not decide for a day, so the factory is not set up for $name." })
         } else if !draft.told {
             draft.told = true
             next.says.push(draft.card())
             s.plant.draft = .Some(draft)
         }
-    } else if draft.phase is .Looking && (!draft.busy || s.now.saturating_sub(s.plant.draft_at) >= ASK_AGAIN) {
-        draft.busy = true
-        s.plant.draft_at = s.now
-        next.says.push(ask(look_prompt(draft.setting, "${ctx.data_dir}/work/setup/tree"), "s-${draft.step}"))
-        s.plant.draft = .Some(draft)
+    } else if draft.phase is .Looking {
+        if s.now.saturating_sub(s.plant.draft_at) >= LOOK_SECONDS {
+            s.plant.draft = .None
+            next.is_sweep_due = true
+            next.says.push(sdk.Say { text: "⌛️ Looking at how $name is tested took too long, so nothing is set up. Tell me the checks yourself." })
+        } else if !draft.busy || draft.asked > s.now || s.now.saturating_sub(draft.asked) >= ASK_AGAIN {
+            draft.busy = true
+            draft.asked = s.now
+            next.says.push(ask(look_prompt(draft.setting, "${ctx.data_dir}/work/setup/tree"), "s-${draft.step}"))
+            s.plant.draft = .Some(draft)
+        }
     }
 }
 
@@ -85,7 +94,7 @@ priv fn see(ctx: sdk.Context) -> Next needs { Host } fails { Wrong } {
         state.mind_reports(root, mut next)
         if state.plant.draft is .Some(d) { next.is_due = d.is_work() && !d.is_spent() } else if state.plant.live is .Some(_) {
             if state.active() is .Some(at) { next.is_due = state.reports[at].is_due(now) }
-            if !state.plant.paused && (state.plant.looked > now || now - state.plant.looked >= LOOK_EVERY) {
+            if !state.plant.paused && (state.plant.looked > now || now.saturating_sub(state.plant.looked) >= LOOK_EVERY) {
                 state.plant.looked = now
                 next.is_look_due = true
             }
@@ -102,7 +111,10 @@ pub fn pulse(ctx: sdk.Context) -> Vec<sdk.Say> needs { Host } fails { Wrong } {
         let next = see(ctx)?
         for s in next.says { says.push(s.clone()) }
         if next.is_look_due { start_program(ctx, "look")? }
-        if !next.is_due { break }
+        if !next.is_due {
+            if next.is_sweep_due { start_program(ctx, "work")? }
+            break
+        }
         if is_free(ctx)? {
             start_program(ctx, "work")?
             is_started = true
@@ -139,7 +151,7 @@ priv fn note_answer(ctx: sdk.Context, ref: str, text: str, error: str) needs { H
             .None => .Lost { why: "the agent that looked at the repository did not name its checks clearly. Tell me the commands yourself" }
         }
     }
-    settle_draft(ctx, draft, what)?
+    if settle_draft(ctx, draft, what)? { start_program(ctx, "work")? }
 }
 
 pub fn hear(ctx: sdk.Context, ref: str, text: str, error: str) -> sdk.Reply needs { Host } fails { Wrong } {

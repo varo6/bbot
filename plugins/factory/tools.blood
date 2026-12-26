@@ -79,6 +79,7 @@ priv fn set_up(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } fails {
         state.plant.clones += 1
         s.clone = state.plant.clones
         let step = state.plant.steps
+        if state.plant.draft is .Some(d) { step = std.num.max<u64>(step, std.u64.saturating_add(d.step, 1)) }
         // More than one draft can take.
         state.plant.steps = std.u64.saturating_add(step, 1_000)
         let name = s.repo.clone()
@@ -137,6 +138,10 @@ priv fn switch_off(ctx: sdk.Context) -> str needs { Host } fails { Wrong } {
         for r in mut state.reports { if r.case.stage is .Waiting { let _ = r.end(.Stopped, "", now) } }
         state.plant.live = .None
         state.plant.draft = .None
+        state.plant.paused = false
+        state.plant.trouble = ""
+        state.plant.misses = 0
+        state.plant.seen.clear()
     }?
     // Its end removes the clone.
     start_program(ctx, "work")?
@@ -264,19 +269,19 @@ priv fn send_change(ctx: sdk.Context, id: u64) -> sdk.Reply needs { Host } fails
 }
 
 priv fn press_setup(ctx: sdk.Context, step: u64, is_yes: bool) -> sdk.Reply needs { Host } fails { Wrong } {
-    let text = change_state(ctx) { mut state =>
-        let draft = state.plant.draft.clone() ?? return "This is not the setup of now any more."
-        if draft.step != step || !(draft.phase is .Offered) { return "This is not the setup of now any more." }
+    let (text, run_work) = change_state(ctx) { mut state =>
+        let draft = state.plant.draft.clone() ?? return ("This is not the setup of now any more.", false)
+        if draft.step != step || !(draft.phase is .Offered) { return ("This is not the setup of now any more.", false) }
         let name = plain(draft.setting.repo)
         if !is_yes {
             state.plant.draft = .None
-            return "The factory is not set up for $name."
+            return ("The factory is not set up for $name.", true)
         }
         let _ = draft.take(step, .Agreed)
         state.plant.draft = .Some(draft)
         state.plant.draft_at = state.now
-        "▶️ I run the checks of $name for the first time, and tell you when they pass."
+        ("▶️ I run the checks of $name for the first time, and tell you when they pass.", true)
     }?
-    if is_yes { start_program(ctx, "work")? }
+    if run_work { start_program(ctx, "work")? }
     instead(sdk.Say { text })
 }

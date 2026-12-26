@@ -71,10 +71,10 @@ pub fn Report.take(mut r: Report, step: u64, event: Event, now: i64) -> bool {
 
 /// The turn or the program of that step gave nothing. `why` is told if it was the last try.
 pub fn Report.lose(mut r: Report, step: u64, why: str, now: i64) {
-    if r.case.step != step { return }
+    if !r.take(step, .Lost, now) { return }
     r.problem = why.clone()
     r.reason = why.clone()
-    if r.take(step, .Lost, now) && !(r.case.stage is .Over) { r.rest = now + REST }
+    if !(r.case.stage is .Over) { r.rest = now.saturating_add(REST) }
 }
 
 pub fn Report.end(mut r: Report, end: End, why: str, now: i64) -> bool {
@@ -84,8 +84,14 @@ pub fn Report.end(mut r: Report, end: End, why: str, now: i64) -> bool {
     true
 }
 
-/// Ends what took too long.
+/// Whether the report is waiting out a backoff. A clock step backwards cannot freeze it past `REST`.
+priv fn Report.is_resting(r: Report, now: i64) -> bool { now < r.rest && r.rest.saturating_sub(now) <= REST }
+
+/// Ends what took too long. Clamps future timestamps so a clock step backwards cannot stall timeouts.
 pub fn Report.expire(mut r: Report, now: i64) {
+    if r.since > now { r.since = now }
+    if r.begun > now { r.begun = now }
+    if r.rest > now.saturating_add(REST) { r.rest = 0 }
     let stage = r.case.stage
     if stage is .Over {
         if r.case.busy != 0 && now.saturating_sub(r.since) >= LAST_TURN { r.case.heard(r.case.busy) }
@@ -101,14 +107,14 @@ pub fn Report.expire(mut r: Report, now: i64) {
 
 /// Whether bbot has to be asked for the turn of now. It is noted down as asked.
 pub fn Report.ask(mut r: Report, now: i64) -> bool {
-    if !r.case.is_turn() || now < r.rest || (r.case.busy == r.case.step && r.asked <= now && now.saturating_sub(r.asked) < ASK_AGAIN) { return false }
+    if !r.case.is_turn() || r.is_resting(now) || (r.case.busy == r.case.step && r.asked <= now && now.saturating_sub(r.asked) < ASK_AGAIN) { return false }
     r.asked = now
     r.case.asked()
     true
 }
 
 /// Whether a program of the factory has something to do for it now.
-pub fn Report.is_due(r: Report, now: i64) -> bool { r.case.is_work() && now >= r.rest }
+pub fn Report.is_due(r: Report, now: i64) -> bool { r.case.is_work() && !r.is_resting(now) }
 
 pub fn Report.ref(r: Report) -> str { "t-${r.id}-${r.case.step}" }
 

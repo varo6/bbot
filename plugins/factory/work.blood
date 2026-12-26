@@ -69,7 +69,7 @@ pub fn work(ctx: sdk.Context) needs { Host } fails { Wrong } {
             .None => break
             .Setup { draft } => {
                 let what = work_setup(ctx, mut draft) catch { Wrong { message } => .Lost { why: message } }
-                settle_draft(ctx, draft, what)?
+                let _ = settle_draft(ctx, draft, what)?
             }
             .Case { live, report } => work_case(ctx, live, report)?
         }
@@ -77,31 +77,38 @@ pub fn work(ctx: sdk.Context) needs { Host } fails { Wrong } {
     sweep(ctx)?
 }
 
-/// Saves what came of a step of the setup.
-pub fn settle_draft(ctx: sdk.Context, draft: Draft, what: Move) needs { Host } fails { Wrong } {
+/// Saves what came of a step of the setup. Returns whether the draft was dropped and needs sweeping.
+pub fn settle_draft(ctx: sdk.Context, draft: Draft, what: Move) -> bool needs { Host } fails { Wrong } {
+    let seen: Vec<u64> = if what is .Passed { seen } { seen.clone() } else { [] }
     change_state(ctx) { mut state =>
         let now = state.now
-        let new = state.plant.draft.clone() ?? return
-        if new.step != draft.step { return }
+        let new = state.plant.draft.clone() ?? return false
+        if new.step != draft.step { return false }
         // What the program found out itself.
         new.setting.branch = draft.setting.branch.clone()
         state.plant.draft_at = now
         match new.take(draft.step, what) {
-            .Goes => state.plant.draft = .Some(new)
+            .Goes => {
+                state.plant.draft = .Some(new)
+                false
+            }
             .Set => {
                 // What waits is about another repository.
                 for r in mut state.reports { if r.case.stage is .Waiting && r.repo != new.setting.repo { let _ = r.end(.Stopped, "", now) } }
                 state.plant.live = .Some(new.setting.clone())
                 state.plant.draft = .None
+                state.plant.seen = seen.clone()
                 state.plant.looked = now
                 state.plant.paused = false
                 state.plant.trouble = ""
                 state.plant.misses = 0
                 state.plant.news = "✅ The factory is set up for ${plain(new.setting.repo)}. The checks passed. Give an issue the label **${plain(new.setting.label)}**, or tell me what is broken. `/factory` shows how it goes."
+                false
             }
             .Dropped => {
                 state.plant.draft = .None
                 state.plant.news = "⚠️ The factory is not set up for ${plain(new.setting.repo)}: ${plain(clip(one_line(new.error), 700))}"
+                true
             }
         }
     }?
@@ -124,15 +131,11 @@ priv fn work_setup(ctx: sdk.Context, mut draft: Draft) -> Move needs { Host } fa
     }?
     let last = ran.len() - 1
     if ran.len() < s.checks.len() || ran[last].end != PASSED { return .Refused { why: "$$ ${ran[last].what}\n${ran[last].output}\n${ran[last].end}" } }
-    // What has the label by now does not count.
+    // What has the label by now does not count. Saved atomically in `settle_draft`.
     let listed = read_list(gh_api(ctx.data_dir, list_path(s.repo, s.label), LIST_FORM)?) ?? fail wrong("the issues of ${s.repo} could not be read")
-    change_state(ctx) { mut state =>
-        if state.plant.draft is .Some(now) && now.step == step {
-            state.plant.seen.clear()
-            for issue in listed.issues { state.plant.seen.push(issue.number) }
-        }
-    }?
-    .Passed
+    let seen: Vec<u64> = []
+    for issue in listed.issues { seen.push(issue.number) }
+    .Passed { seen }
 }
 
 /// An empty folder with one for temporary files in it.

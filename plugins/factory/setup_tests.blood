@@ -50,7 +50,7 @@ impl verify.Model<Making, Do> for SetupModel {
                 .Agreed
             }
             .OldYes => .Agreed
-            .Passed => .Passed
+            .Passed => .Passed { seen: [] }
             .Refused => .Refused { why: "x" }
             .Lost => .Lost { why: "y" }
             .Rest => return .Some(next)
@@ -97,4 +97,18 @@ test "checks are lines that the owner can read whole" {
     assert read_checks(["", " npm ci ", "npm test", "npm test"])? == ["npm ci", "npm test"]
     assert (try read_checks(["a\u{200B}b"])) is .Err(_)
     assert (try read_checks(["1", "2", "3", "4", "5", "6", "7"])) is .Err(_)
+}
+
+test "clock steps backwards do not freeze retries or timeouts, and cleanup loss keeps the end reason" {
+    let r = Report { case: Case { stage: .Triage, step: 2 }, begun: 10_000, since: 10_000 }
+    r.lose(2, "transient", 10_000)
+    assert r.rest == 10_120 && !r.ask(10_050)
+    // Clock stepped backwards by an hour: retry must not wait an hour.
+    assert r.ask(6_400)
+    r.expire(6_400)
+    assert r.begun == 6_400 && r.since == 6_400 && r.rest == 0
+    // A report that is already over keeps its end reason if cleanup fails.
+    let over = Report { case: Case { stage: .Over, step: 5, end: .NotFixed }, reason: "tests failed" }
+    over.lose(5, "disk busy", 10_000)
+    assert over.reason == "tests failed"
 }
