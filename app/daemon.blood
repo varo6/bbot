@@ -201,7 +201,6 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
             posted.notify_all()
         }]
         for _ in 0..TURN_WORKERS { workers.push(fork { work_turns(quick, store.base_env, turns, events, stopped) }) }
-        for _ in 0..ASK_WORKERS { workers.push(fork { work_turns(quick, store.base_env, asks, events, stopped) }) }
         for _ in 0..TASK_WORKERS { workers.push(fork { work_tasks(store, bbot, tasks, events) }) }
         // systemd ends everything a service started. launchd ends only the group of bbot, and agents
         // have groups of their own.
@@ -214,13 +213,17 @@ pub fn run_daemon(home: str, bbot: str, move store: PluginStore, telegram_api: s
             let polling = fork { poll(bot, owner, offset, inbox, events) }
             // A message already read from Telegram would not come again after the restart, and a plugin
             // cut short would lose its answer. It has a minute at most.
+            let askers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
             while !d.stop && !(d.restart && d.active == 0 && d.calls == 0 && events.len() == 0) {
                 let got = events.recv_timeout(sleep_for(d))
                 if move got is .Ok(event) { on_event(mut d, q, move event) }
                 run_due(mut d, q)
                 d.post(posts)
+                // A worker takes memory while it waits, and most plugins never ask for a turn.
+                while askers.len() < ASK_WORKERS && !d.asks.asks.is_empty() { askers.push(fork { work_turns(quick, store.base_env, asks, events, stopped) }) }
             }
             std.tasks.Task.cancel(move polling)
+            for w in move askers { std.tasks.Task.cancel(move w) }
         }
         posts.close()
         let _ = posted.wait_timeout(FAREWELL_NS)
