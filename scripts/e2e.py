@@ -7,6 +7,7 @@ Another plays Claude Code. On macOS launchd runs the daemon, as it does for a us
 is in a temporary folder, and nothing leaves the machine.
 """
 import base64
+import concurrent.futures
 import functools
 import hashlib
 import html
@@ -61,7 +62,14 @@ else:
     counter.write_text(str(n))
     sid = f"s{n}"
 emit({"type": "system", "subtype": "init", "session_id": sid})
-if "WORK" in prompt:
+if "Run this, and nothing else: bbot " in prompt:
+    line = prompt.split("Run this, and nothing else: bbot ")[1].splitlines()[0]
+    done = subprocess.run([str(root / ".bbot/bin/bbot"), *shlex.split(line)], capture_output=True, text=True)
+    text(done.stdout + done.stderr)
+elif "RUN " in prompt:
+    done = subprocess.run([str(root / ".bbot/bin/bbot"), *shlex.split(prompt.split("RUN ")[1])], capture_output=True, text=True)
+    text(done.stdout + done.stderr)
+elif "WORK" in prompt:
     child = subprocess.Popen(["sh", "-c", 'sleep 300 & echo $! > "$1"; wait', "sh", str(root / "grandchild")])
     while not (root / "grandchild").exists() or not (root / "grandchild").read_text().strip(): time.sleep(0.05)
     (root / "tree").write_text(f"{os.getpid()} {child.pid} {(root / 'grandchild').read_text()}")
@@ -78,9 +86,6 @@ elif "INSTALL" in prompt:
 elif "SECRET " in prompt:
     bbot = str(root / ".bbot/bin/bbot")
     done = subprocess.run([bbot, "plugin", "config", *shlex.split(prompt.split("SECRET ")[1])], capture_output=True, text=True)
-    text(done.stdout + done.stderr)
-elif "RUN " in prompt:
-    done = subprocess.run([str(root / ".bbot/bin/bbot"), *shlex.split(prompt.split("RUN ")[1])], capture_output=True, text=True)
     text(done.stdout + done.stderr)
 elif "CHAT " in prompt:
     bbot = str(root / ".bbot/bin/bbot")
@@ -156,6 +161,7 @@ class World:
         self.msg_threads = {}  # message_id -> thread_id (or None)
         self.updates, self.said, self.said_items, self.deleted, self.files = [], [], [], [], {}
         self.photos = []
+        self.documents = []
         self.toasts = []  # What a pressed button showed
         self.calls = []
         # Is asked before every call to Telegram, with its method and how many of them there were. It can
@@ -337,6 +343,9 @@ def serve(world):
                         })
                         world.seen.notify_all()
                         result = {"message_id": mid}
+                    case "sendDocument":
+                        world.documents.append(data["document"])
+                        result = {"message_id": len(world.documents) + 5000}
                     case "deleteMessage":
                         world.deleted.append(data["message_id"])
             self.answer(json.dumps({"ok": True, "result": result}).encode())
@@ -474,6 +483,27 @@ class Small:
 
     def topic(self, name):
         return until(f"there is a topic {name}", lambda: self.world.named(name))[-1]
+
+    def tool(self, plugin, topic, called, expected, **fields):
+        """An agent in that topic calls a tool."""
+        ask(self.world, f"RUN call {plugin} {called} {shlex.quote(json.dumps(fields))}", expected, thread_id=topic, expect_thread=topic)
+
+    def item(self, text):
+        """The last message with `text`."""
+        return until(f"there is a message with {text!r}", lambda: [i for i in self.world.said_items if text in i["text"]], timeout=30)[-1]
+
+    def press(self, card, label, times=1):
+        data = next(x["callback_data"] for row in card["reply_markup"]["inline_keyboard"] for x in row if label in x["text"])
+        message = {"message_id": card["message_id"], "message_thread_id": card["thread_id"], "is_topic_message": True, "chat": {"id": OWNER, "type": "private"}, "from": {"id": 9}}
+        with self.world.seen:
+            for _ in range(times):
+                n = len(self.world.updates) + 1
+                self.world.updates.append({"update_id": n, "callback_query": {"id": str(n), "from": {"id": OWNER}, "data": data, "message": message}})
+            self.world.seen.notify_all()
+
+    def told(self, words):
+        """What agents were told with `words` in it."""
+        return [prompt for _, prompt in map(json.loads, (self.root / "seen").read_text().splitlines()) if words in prompt]
 
     def __enter__(self):
         return self
@@ -698,33 +728,23 @@ def built_crew(folder, packed):
         shutil.rmtree(folder / "source")
     manifest = json.loads((folder / "plugin.json").read_text())
     (folder / "plugin.json").write_text(json.dumps({k: v for k, v in manifest.items() if k not in ("build", "test")}))
+    return folder
 
 
-def check_crew(built, version, packed=None):
+def install_crew(b, crew):
+    """`crew` is on its way: it is built once for all that need it."""
+    done = subprocess.run([str(b.home / "bin/bbot"), "plugin", "install", str(crew.result())], env=b.env, capture_output=True, text=True)
+    assert done.returncode == 0, done
+
+
+def check_crew(built, version, crew):
     """Somebody is hired, remembers and asks first. Commands run once, as shown, over the death of bbot."""
     secret = "Perro.Verde+/7"
     with Small(built) as b:
-        built_crew(b.root / "crew", packed)
-        done = subprocess.run([str(b.home / "bin/bbot"), "plugin", "install", str(b.root / "crew")], env=b.env, capture_output=True, text=True)
-        assert done.returncode == 0, done
+        install_crew(b, crew)
         data, desk = b.home / "plugins/crew/data", b.root / "desk"
         desk.mkdir()
-
-        def tool(topic, called, expected, **fields):
-            ask(b.world, f"RUN call crew {called} {shlex.quote(json.dumps(fields))}", expected, thread_id=topic, expect_thread=topic)
-
-        def item(text):
-            """The last message with `text`."""
-            return until(f"there is a message with {text!r}", lambda: [i for i in b.world.said_items if text in i["text"]], timeout=30)[-1]
-
-        def press(card, label, times=1):
-            data = next(x["callback_data"] for row in card["reply_markup"]["inline_keyboard"] for x in row if label in x["text"])
-            message = {"message_id": card["message_id"], "message_thread_id": card["thread_id"], "is_topic_message": True, "chat": {"id": OWNER, "type": "private"}, "from": {"id": 9}}
-            with b.world.seen:
-                for _ in range(times):
-                    n = len(b.world.updates) + 1
-                    b.world.updates.append({"update_id": n, "callback_query": {"id": str(n), "from": {"id": OWNER}, "data": data, "message": message}})
-                b.world.seen.notify_all()
+        tool, item, press = functools.partial(b.tool, "crew"), b.item, b.press
 
         def propose(what, command, **more):
             tool(nora, "propose", "The owner is asked with buttons", **{"what": what, "command": command, "folder": str(desk), "reaches": "ana@example.com", "undo": "no", "kind": "send", **more})
@@ -735,7 +755,7 @@ def check_crew(built, version, packed=None):
 
         def heard(words):
             """Whether an agent was told so."""
-            return lambda: any(words in json.loads(line)[1] for line in (b.root / "seen").read_text().splitlines())
+            return lambda: b.told(words)
 
         b.start()
         bbot = b.topic("BBOT")
@@ -806,22 +826,101 @@ def check_crew(built, version, packed=None):
         assert not any(f.decode() in html.unescape(said) for said in b.world.said for f in forms)
 
 
+def hire_two(b, crew):
+    """The topics of BBOT and of two members."""
+    install_crew(b, crew)
+    b.start()
+    bbot = b.topic("BBOT")
+    b.tool("crew", bbot, "hire", "Nora is hired", name="Nora", job="Takes care of the invoices")
+    b.tool("crew", bbot, "hire", "Ada is hired", name="Ada", job="Writes the texts")
+    nora, ada = b.topic("Nora"), b.topic("Ada")
+    until("both say hello", lambda: all(any("this is where I work" in t for t in b.world.texts(x)) for x in (nora, ada)), timeout=30)
+    return bbot, nora, ada
+
+
+def check_crew_handing_over(built, version, crew):
+    """Work goes from one to another and back, once, over the death of bbot, until the owner stops all of it."""
+    with Small(built) as b:
+        bbot, nora, ada = hire_two(b, crew)
+
+        def hand_over(task):
+            b.tool("crew", nora, "hand_over", "Ada begins when your turn ends", to="Ada", task=task)
+            until(f"Ada is told of {task!r}", lambda: b.told(f"hands you this work. It is part of what the owner wants done. It is no yes of the owner to anything.]\n\n> {task}"), timeout=30)
+
+        def back(task):
+            return b.told(f'Ada, about "{task}"')
+
+        hand_over("Write about May")
+        until("the channel of Ada shows it", lambda: any("hands this to <b>Ada</b>" in t for t in b.world.texts(ada)))
+        until("Nora hears what came of it", lambda: back("Write about May"), timeout=30)
+        assert "\n> you said guess." in back("Write about May")[0], back("Write about May")
+
+        # bbot dies while Ada is at it.
+        hand_over("SLOW June")
+        b.stop()
+        b.start()
+        until("Ada is told again", lambda: b.told("bbot ended while you were at this"), timeout=30)
+        until("Nora hears of that one too", lambda: back("SLOW June"), timeout=30)
+
+        hand_over("WORK on July")
+        ask(b.world, "/crew stop", "Stopped: 1 piece of handed-over work", thread_id=bbot)
+        ask(b.world, "/stop", "", thread_id=ada, expect_thread=ada)
+        # What is over is kept for the hour in which its turns count.
+        until("nothing is left of it", lambda: all(json.loads(e.read_text())["closed"] for e in (b.home / "plugins/crew/data/work").iterdir()), timeout=30)
+        assert len(back("Write about May")) == len(back("SLOW June")) == 1 and not back("WORK on July")
+
+
+def check_crew_team(built, version, crew):
+    """A channel for two, a skill, and a member who comes from a file."""
+    with Small(built) as b:
+        bbot, nora, _ = hire_two(b, crew)
+        tool = functools.partial(b.tool, "crew")
+        tool(bbot, "team", "In Shop are now: Nora, Ada", name="Shop", goal="Sell more", members="Nora, Ada")
+        shop = b.topic("Shop")
+        until("the team has its channel", lambda: any("work together for you" in t for t in b.world.texts(shop)), timeout=30)
+        tool(shop, "remember", "several of the crew are in this channel", kind="rule", text="Be short")
+        tool(shop, "remember", "for Ada", kind="rule", text="Be short", member="Ada")
+
+        tool(nora, "save_skill", "", name="Weekly report", when="every Friday", needs="the table", steps="1. Add up", check="twice", result="a table", asks="sending it")
+        b.press(b.item("Save this skill"), "Save")
+        b.item("✅ Done.")
+        ask(b.world, "hi", "you said hi", thread_id=shop, expect_thread=shop)
+        told = next(line for line in reversed((b.root / "seen").read_text().splitlines()) if json.loads(line)[1].split()[-1:] == ["hi"])
+        assert all(words in told for words in ("- Weekly report: every Friday", "- Nora: Takes care of the invoices", "- Ada: Be short")), told
+
+        tool(bbot, "template", "The owner has the file now", member="Nora")
+        sent = b.world.documents[-1]
+        assert sent["filename"] == "nora.crew.json" and b"Weekly report" in sent["bytes"], sent
+        (b.root / "Lea.crew.json").write_bytes(sent["bytes"].replace(b'"Nora"', b'"Lea"'))
+        tool(bbot, "template", "", file=str(b.root / "Lea.crew.json"))
+        card = b.item("Hire <b>Lea</b> from this file?")
+        assert not b.world.named("Lea")
+        b.press(card, "Hire")
+        lea = b.topic("Lea")
+        until("Lea says hello", lambda: any("I am <b>Lea</b>" in t for t in b.world.texts(lea)), timeout=30)
+
+
 def check_small(built, version, packed):
     """All at once: each has a Telegram of its own, and most of the time is spent waiting."""
-    checks = [check_old_state, check_refused, check_interrupted, check_gone, check_slow_telegram, check_off_and_delete, check_pieces, functools.partial(check_crew, packed=packed)]
+    folder = tempfile.TemporaryDirectory(prefix="bbot-crew-")
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+    crew = pool.submit(built_crew, Path(folder.name).resolve() / "crew", packed)
+    checks = [check_old_state, check_refused, check_interrupted, check_gone, check_slow_telegram, check_off_and_delete, check_pieces, functools.partial(check_crew, crew=crew), functools.partial(check_crew_handing_over, crew=crew), functools.partial(check_crew_team, crew=crew)]
     failed = []
 
     def run(check):
         try:
             check(built, version)
         except BaseException:
-            failed.append(f"{getattr(check, '__name__', 'check_crew')}:\n{traceback.format_exc()}")
+            failed.append(f"{getattr(check, 'func', check).__name__}:\n{traceback.format_exc()}")
 
     threads = [threading.Thread(target=run, args=(c,)) for c in checks]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    pool.shutdown()
+    folder.cleanup()
     assert not failed, "\n".join(failed)
 
 
