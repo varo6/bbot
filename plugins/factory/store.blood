@@ -1,0 +1,158 @@
+/// The plugin's folder on disk. Every tool call, press and tick is a process of its own, and so is the
+/// program that does the long work:
+///
+///     factory.json       the setting of the owner, the one that is being made, and what was seen
+///     reports/ID.json    one report each, also when it is over, for the last ones
+///     reports/ID.diff    the change of a report
+///     clones/N           a clone for each setting, which nobody but the factory works in
+///     work/ID            the folders of the agents of a report, only while it goes on
+///     run/               checkouts in which scripts run, only while they do
+///     work.lock          held by the program that does the long work
+///
+/// One lock is held for every change, and never while something else is waited for. A file is
+/// replaced by a rename, so a kill leaves the old one or the new one. A report that cannot be read is
+/// left as it is, and the others go on.
+namespace factory
+
+pub bundle Host = { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+
+priv const MAX_FILE: u64 = 4_194_304
+/// Shorter than the time bbot gives a plugin.
+priv const LOCK_SECONDS: i64 = 20
+
+@derive(std.Json, Eq, Show)
+pub struct Plant {
+    pub live: Option<Setting> = .None
+    pub draft: Option<Draft> = .None
+    /// When the draft was last asked for or changed.
+    pub draft_at: i64 = 0
+    /// What the owner has to be told at the next tick.
+    pub news: str = ""
+    /// No new report begins.
+    pub paused: bool = false
+    /// Issues that do not count any more.
+    pub seen: Vec<u64> = []
+    pub looked: i64 = 0
+    /// Why the last looks at the issues failed, and how many.
+    pub trouble: str = ""
+    pub misses: u64 = 0
+    pub next: u64 = 1
+    pub clones: u64 = 0
+    /// Where the steps of the next draft begin, so that no old button or answer fits a new one.
+    pub steps: u64 = 1
+}
+
+pub struct State {
+    pub plant: Plant = Plant {}
+    pub reports: Vec<Report> = []
+    /// Reports that could not be read.
+    pub damaged: Vec<str> = []
+    pub now: i64 = 0
+}
+
+priv fn trouble(path: str, e: std.sys.IoError) -> Wrong { wrong("$path could not be used: ${e.kind}") }
+
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Wrong } {
+    // The name on the way is fixed, so a write that was killed leaves nothing the next one does not reuse.
+    let tmp = "$path.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        // Before the rename, or a power cut could leave an empty file.
+        std.sys.Fs.sync(fd, .Ordered)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        e => {
+            let _ = (try std.sys.Fs.remove(tmp)).ok()
+            fail trouble(path, e)
+        }
+    }
+}
+
+/// Without a value if the file is not there.
+priv fn read_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fails { Wrong } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE) catch { e => if e.kind is .NotFound { return .None } else { fail trouble(path, e) } }
+    let text = bytes.to_str() catch { _ => fail wrong("$path cannot be read. Repair it, or move it out of the way") }
+    .Some(std.json.decode<T>(text) catch { _ => fail wrong("$path cannot be read. Repair it, or move it out of the way") })
+}
+
+priv fn load(root: str) -> State needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let state = State { now: unix_now(), plant: read_json<Plant>("$root/factory.json")? ?? Plant {} }
+    for entry in (try std.sys.Fs.list("$root/reports")).ok() ?? [] {
+        if !entry.name.ends_with(".json") { continue }
+        let name = entry.name[..entry.name.len() - 5].clone()
+        let path = "$root/reports/${entry.name}"
+        let found = (try read_json<Report>(path)).ok() ?? .None
+        // One with the content of another was changed by somebody else than the factory.
+        if found is .Some(r) && "${r.id}" == name { state.reports.push(r) } else { state.damaged.push(path) }
+        if (try std.num.parse_u64(name)).ok() is .Some(id) { state.plant.next = std.num.max<u64>(state.plant.next, std.u64.saturating_add(id, 1)) }
+    }
+    state.reports.sort_by { a, b => a.id.cmp(b.id) }
+    state
+}
+
+priv fn save(root: str, before: State, after: State) needs { std.sys.Fs } fails { Wrong } {
+    // The reports first: an issue counts as seen only when its report is there.
+    for r in after.reports { if !before.reports.any({ old => old == r }) { write_file("$root/reports/${r.id}.json", std.json.encode(r))? } }
+    if after.plant != before.plant { write_file("$root/factory.json", std.json.encode(after.plant))? }
+    for old in before.reports {
+        if after.reports.any({ r => r.id == old.id }) { continue }
+        for end in ["json", "diff"] { let _ = (try std.sys.Fs.remove("$root/reports/${old.id}.$end")).ok() }
+    }
+}
+
+/// Forgets the reports that were over first.
+priv fn State.prune(mut s: State) {
+    let old = s.reports.count { r => !r.case.is_active() && !(r.case.stage is .Waiting) }
+    let extra = old.saturating_sub(MAX_OLD)
+    s.reports.retain { r =>
+        let goes = extra > 0 && r.told_end && !r.case.is_active() && !(r.case.stage is .Waiting)
+        if goes { extra -= 1 }
+        !goes
+    }
+}
+
+/// Changes what is there with nobody else in between. Nothing is saved when `change` fails.
+pub fn change_state<R>(ctx: sdk.Context, change: |mut State| -> R fails E) -> R needs { std.sys.Fs, std.sys.Clock } fails { Wrong, E } {
+    let root = ctx.data_dir.clone()
+    if root.is_empty() { fail wrong("BBOT_PLUGIN_DATA is not set: run this through bbot") }
+    std.sys.Fs.create_dir_mode("$root/reports", 0o700u32) catch { e => if !(e.kind is .Exists) { fail trouble("$root/reports", e) } }
+    let lock = std.sys.Fs.lock_path_within("$root/factory", std.time.seconds(LOCK_SECONDS)) catch {
+        e => fail if e.kind is .TimedOut { wrong("nothing was changed: another change is still being made. Try again in a minute") } else { trouble(root, e) }
+    }
+    defer lock.release()
+    let state = load(root)?
+    let before = State { plant: state.plant.clone(), reports: state.reports.clone() }
+    let result = change(mut state)?
+    state.prune()
+    save(root, before, state)?
+    result
+}
+
+/// What is there, without changing it.
+pub fn read_state(ctx: sdk.Context) -> State needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    if ctx.data_dir.is_empty() { fail wrong("BBOT_PLUGIN_DATA is not set: run this through bbot") }
+    load(ctx.data_dir)?
+}
+
+/// Whether the factory was ever used. Without that a tick ends here.
+pub fn is_used(ctx: sdk.Context) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists("${ctx.data_dir}/factory.json")).ok() ?? false }
+
+/// The report that goes on, of which there is one at most.
+pub fn State.active(s: State) -> Option<u64> { s.reports.find_index({ r => r.case.is_active() }) }
+
+pub fn State.index_of(s: State, id: u64) -> Option<u64> { s.reports.find_index({ r => r.id == id }) }
+
+pub fn State.waiting(s: State) -> u64 { s.reports.count { r => r.case.stage is .Waiting } }
+
+/// Puts a report into the queue.
+pub fn State.add(mut s: State, issue: u64, title: str, text: str) -> u64 {
+    let id = s.plant.next
+    let repo = match s.plant.live { .Some(live) => live.repo.clone(), .None => "" }
+    s.plant.next = std.u64.saturating_add(id, 1)
+    s.reports.push(Report { id, repo, issue, title: title.clone(), text: text.clone(), made: s.now })
+    id
+}

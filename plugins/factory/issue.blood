@@ -1,0 +1,100 @@
+/// Issues and comments as `gh` prints them, one JSON value on each line. All of it was written by
+/// somebody, so it is data. Pure.
+namespace factory
+
+pub const PAGE: u64 = 100
+priv const MAX_TITLE_IN: u64 = 300
+pub const MAX_BODY: u64 = 16_000
+priv const MAX_COMMENT: u64 = 3_000
+pub const MAX_COMMENTS: u64 = 12_000
+/// Numbers of issues that are kept so that they do not count again. With more than that, no new ones come.
+pub const MAX_SEEN: u64 = 5_000
+
+@derive(std.Json, Eq, Show)
+pub struct Issue {
+    pub number: u64 = 0
+    pub title: str = ""
+    pub body: str = ""
+    pub open: bool = false
+    pub pull: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Comment { pub user: str = "", pub body: str = "" }
+
+@derive(std.Json, Eq, Show)
+pub struct Facts {
+    pub branch: str = ""
+    /// In KB.
+    pub size: u64 = 0
+    pub push: bool = false
+    pub archived: bool = false
+}
+
+pub const FACTS_FORM: str = "{branch:.default_branch,size:.size,push:(.permissions.push//false),archived:.archived}|@json"
+/// One issue. GitHub calls a pull request an issue too.
+pub const ISSUE_FORM: str = "{number:.number,title:.title,body:((.body//\"\")[0:16000]),open:(.state==\"open\"),pull:(.pull_request!=null)}|@json"
+pub const LIST_FORM: str = ".[]|{number:.number,title:.title,open:true,pull:(.pull_request!=null)}|@json"
+pub const COMMENTS_FORM: str = ".[]|{user:(.user.login//\"\"),body:((.body//\"\")[0:3000])}|@json"
+
+/// A label in the address of a request.
+pub fn percent(text: str) -> str {
+    let out = ""
+    let bytes: [u8] = text
+    for c in bytes { if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' { std.text.push_char(mut out, std.text.Char(c.to_u32())) } else { out.push("%${std.enc.hex_str([c])}") } }
+    out
+}
+
+pub fn list_path(repo: str, label: str) -> str { "repos/$repo/issues?state=open&sort=created&direction=desc&per_page=$PAGE&labels=${percent(label)}" }
+
+pub fn read_facts(out: str) -> Option<Facts> { (try std.json.decode<Facts>(out.trim())).ok() }
+
+pub fn read_issue(out: str) -> Option<Issue> {
+    let issue = (try std.json.decode<Issue>(out.trim())).ok() ?? return .None
+    if issue.number == 0 { return .None }
+    issue.title = clip(one_line(issue.title), MAX_TITLE_IN)
+    issue.body = clip(issue.body, MAX_BODY)
+    .Some(issue)
+}
+
+/// The issues of a list, the oldest first. Pull requests count for the page, but are left out.
+pub struct Listed { pub issues: Vec<Issue> = [], pub is_full: bool = false }
+
+pub fn read_list(out: str) -> Option<Listed> {
+    let listed = Listed {}
+    let count: u64 = 0
+    for line in out.split("\n") {
+        if line.trim().is_empty() { continue }
+        let issue = read_issue(line) ?? return .None
+        count += 1
+        if !issue.pull { listed.issues.push(issue) }
+    }
+    listed.issues.sort_by { a, b => a.number.cmp(b.number) }
+    listed.is_full = count >= PAGE
+    .Some(listed)
+}
+
+/// The comments as text, the first ones if they are many.
+pub fn read_comments(out: str) -> str {
+    let text = ""
+    for line in out.split("\n") {
+        let c = (try std.json.decode<Comment>(line)).ok() ?? continue
+        text.push("${if text.is_empty() { "" } else { "\n\n" }}${one_line(c.user)} wrote:\n${clip(c.body, MAX_COMMENT)}")
+        if text.len() >= MAX_COMMENTS { break }
+    }
+    clip(text, MAX_COMMENTS)
+}
+
+/// Which of these issues are new. `seen` becomes what counts as known from now on: an issue that lost
+/// its label and gets it again is new, unless there are more of them than were listed.
+pub fn find_new(mut seen: Vec<u64>, listed: Listed, room: u64) -> Vec<Issue> {
+    if !listed.is_full { seen.retain { n => listed.issues.any({ i => i.number == n }) } }
+    let out: Vec<Issue> = []
+    for issue in listed.issues {
+        // Without room it is still new at the next look.
+        if seen.contains(issue.number) || out.len() >= room || seen.len() >= MAX_SEEN { continue }
+        seen.push(issue.number)
+        out.push(issue.clone())
+    }
+    out
+}

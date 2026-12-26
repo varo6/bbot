@@ -1,0 +1,135 @@
+/// What the agents answer. The last lines of an answer are of the form `NAME: value`, and each stage
+/// has its own. An answer that does not say one clear thing counts as none, whatever else is in it.
+/// Pure.
+namespace factory
+
+pub const MAX_WHY: u64 = 1_200
+pub const MAX_FINDINGS: u64 = 6_000
+pub const MAX_TITLE: u64 = 100
+
+/// The names that begin such a line.
+priv const NAMES: [str; 8] = ["VERDICT", "WHY", "SCRIPT", "FIX", "TITLE", "REVIEW", "FINDINGS", "CHECK"]
+
+@derive(Eq, Show)
+priv struct Field { pub name: str, pub value: str }
+
+priv fn field_of(line: str) -> Option<Field> {
+    let bare = line.trim().trim_matches("*`#").trim().clone()
+    let parts = std.text.split_once(bare, ":") catch { NotFound => return .None }
+    let name = parts.before.trim().trim_matches("*`").clone()
+    if !NAMES.any({ n => n == name }) { return .None }
+    .Some(Field { name, value: parts.after.trim().trim_matches("*`").trim().clone() })
+}
+
+/// The fields of an answer. What follows a line belongs to it until the next one.
+priv fn read_fields(text: str) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for line in text.replace("\r\n", "\n").split("\n") {
+        if field_of(line) is .Some(field) {
+            out.push(field)
+        } else if !out.is_empty() {
+            let last = out.len() - 1
+            out[last].value.push("\n")
+            out[last].value.push(line)
+        }
+    }
+    out
+}
+
+/// The value of the only field with that name.
+priv fn only(fields: [Field], name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for f in fields {
+        if f.name != name { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(f.value.trim().clone())
+    }
+    found
+}
+
+/// The one word of a line. What an agent adds below it does not count.
+priv fn word_of(fields: [Field], name: str) -> str { std.text.lower(((only(fields, name) ?? "").split("\n").get_cloned(0) ?? "").trim().trim_matches(".*`").trim()) }
+
+/// Of the text of an agent, what is shown to people.
+priv fn words_of(fields: [Field], name: str, max: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let value = clip(only(fields, name) ?? "", max)
+    for c in value.chars() { if c == '\n' || !is_unseen(c) { out.push_scalar(c) } }
+    std.bytes.Bytes.into_str_lossy(move out).trim().clone()
+}
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Kind { None, Bug, Performance, Wish, Question, Duplicate, Fixed, Unclear }
+
+priv const KINDS: [(str, Kind); 7] = [("bug", .Bug), ("performance", .Performance), ("wish", .Wish), ("question", .Question), ("duplicate", .Duplicate), ("fixed", .Fixed), ("unclear", .Unclear)]
+
+@derive(Eq, Show)
+pub struct Triage { pub kind: Kind, pub why: str }
+
+pub fn read_triage(text: str) -> Option<Triage> {
+    let fields = read_fields(text)
+    let word = word_of(fields, "VERDICT")
+    let why = words_of(fields, "WHY", MAX_WHY)
+    if why.is_empty() { return .None }
+    for (name, kind) in KINDS { if name == word { return .Some(Triage { kind, why }) } }
+    .None
+}
+
+/// Whether the agent did what it was to do, or says that it cannot be done.
+@derive(Eq, Show)
+pub enum Done { Yes, No { why: str } }
+
+/// Whether the script is written that shows the problem.
+pub fn read_script(text: str) -> Option<Done> {
+    let fields = read_fields(text)
+    match word_of(fields, "SCRIPT") {
+        "ready" => .Some(.Yes)
+        "impossible" => .Some(.No { why: words_of(fields, "WHY", MAX_WHY) })
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum Fix { Done { title: str, why: str }, Impossible { why: str } }
+
+pub fn read_fix(text: str) -> Option<Fix> {
+    let fields = read_fields(text)
+    let why = words_of(fields, "WHY", MAX_WHY)
+    match word_of(fields, "FIX") {
+        "done" => {
+            let title = clip(one_line(only(fields, "TITLE") ?? ""), MAX_TITLE)
+            if title.is_empty() || why.is_empty() { .None } else { .Some(.Done { title, why }) }
+        }
+        "impossible" => .Some(.Impossible { why })
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct Review { pub good: bool, pub findings: str }
+
+/// A review that finds nothing to say of what it read has not read it.
+pub fn read_review(text: str) -> Option<Review> {
+    let fields = read_fields(text)
+    let findings = words_of(fields, "FINDINGS", MAX_FINDINGS)
+    if findings.is_empty() { return .None }
+    match word_of(fields, "REVIEW") {
+        "good" => .Some(Review { good: true, findings })
+        "bad" => .Some(Review { good: false, findings })
+        _ => .None
+    }
+}
+
+/// The commands that check a repository. `CHECK: none` says that there are none.
+pub fn read_found_checks(text: str) -> Option<Vec<str>> {
+    let lines: Vec<str> = []
+    let is_none = false
+    for f in read_fields(text) {
+        if f.name != "CHECK" { continue }
+        let line = (f.value.split("\n").get_cloned(0) ?? "").trim().clone()
+        if line == "none" { is_none = true } else { lines.push(line) }
+    }
+    if is_none { return if lines.is_empty() { .Some([]) } else { .None } }
+    let checks = (try read_checks(lines)).ok() ?? return .None
+    if checks.is_empty() { .None } else { .Some(checks) }
+}

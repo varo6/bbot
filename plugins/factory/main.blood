@@ -1,0 +1,47 @@
+namespace factory
+
+/// bbot shows what this says to who installs the plugin.
+priv fn check(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
+    for name in ["git", "gh", "sh"] { if std.sys.which(name, .AllowScripts) is .None { fail wrong("the program $name is missing on this machine, and the factory needs it") } }
+    if ctx.data_dir.is_empty() || !is_used(ctx) { return sdk.Reply.ok() }
+    let damaged = read_state(ctx)?.damaged
+    sdk.Reply.text(if damaged.is_empty() { "" } else { "These files cannot be read, and are left alone: ${std.text.join(damaged, ", ")}" })
+}
+
+priv fn answer(ctx: sdk.Context, request: sdk.Request) -> sdk.Reply needs { Host } {
+    try {
+        match request.kind {
+            .Check => check(ctx)?
+            .Command => run_command(ctx)?
+            .Tool => run_tool(ctx, request.name, request.input)?
+            .Tick => tick(ctx)?
+            .Button => run_button(ctx, request.name)?
+            .Answer => hear(ctx, request.name, request.text, request.error)?
+        }
+    } catch { Wrong { message } => sdk.Reply.err(message) }
+}
+
+priv fn reply_once(ctx: sdk.Context) needs { Host, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.sys.Stdio.read_all_bytes(sdk.MAX_REQUEST_BYTES)?
+    let reply = match try sdk.decode_request_bytes(raw) {
+        .Ok(request) => answer(ctx, request)
+        .Err(e) => sdk.Reply.err(e.message)
+    }
+    std.sys.Stdio.write_out("${sdk.encode_reply(reply)}\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ctx = sdk.Context {
+            data_dir: std.sys.Env.var("BBOT_PLUGIN_DATA") ?? "",
+            bbot_bin: std.sys.Env.var("BBOT_BIN") ?? "bbot",
+        }
+        // The factory starts itself like this: see `work.blood`.
+        let done = match std.os.args().get_cloned(0) ?? "" {
+            "work" => (try work(ctx)).is_ok()
+            "look" => (try look(ctx)).is_ok()
+            _ => (try reply_once(ctx)).is_ok()
+        }
+        if done { 0 } else { 1 }
+    }
+}

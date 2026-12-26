@@ -1,0 +1,243 @@
+/// How far a report is, and what is proven about it. Pure.
+///
+///     Waiting -> Preparing -> Triage -> Writing <-> Showing -> Fixing <-> Proving -> Review -> Asking -> Opening -> Over
+///
+/// A failed proof and the findings of a review go back to Fixing, and every stage can end the report.
+/// The agents do Triage, Writing, Fixing and Review, one turn for each. Programs of the factory do the
+/// rest. Only what those programs saw is evidence, and it is about one script and one commit: a new
+/// script or a new commit begins without any.
+///
+/// Each step is saved before what follows from it is done.
+namespace factory
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Stage { Waiting, Preparing, Triage, Writing, Showing, Fixing, Proving, Review, Asking, Opening, Over }
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum End {
+    None
+    Opened
+    /// The triage found something else than a clear bug.
+    NoBug
+    NotShown
+    NotFixed
+    /// The review kept finding something.
+    NotGood
+    Declined
+    NoAnswer
+    Stopped
+    Late
+    TooMany
+    /// bbot, the agent, the network or the machine failed too often.
+    Failed
+}
+
+/// What a run of the script says with its exit code.
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Sight { Shown, Gone, Unclear }
+
+pub const SHOWN_CODE: u8 = 42
+pub const GONE_CODE: u8 = 43
+
+/// Every other code, 0 too, says nothing: a script that breaks, or one that falls off its end, must
+/// count neither as a bug nor as a fix.
+pub fn sight_of(code: u8) -> Sight { if code == SHOWN_CODE { .Shown } else if code == GONE_CODE { .Gone } else { .Unclear } }
+
+pub const MAX_SCRIPTS: u64 = 2
+pub const MAX_ROUNDS: u64 = 3
+/// Of one step, before the report ends.
+pub const MAX_TRIES: u64 = 3
+pub const MAX_TURNS: u64 = 14
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Case {
+    pub stage: Stage = .Waiting
+    /// Goes up with every step. What comes back from another one is ignored.
+    pub step: u64 = 0
+    pub tries: u64 = 0
+    pub turns: u64 = 0
+    pub scripts: u64 = 0
+    pub rounds: u64 = 0
+    /// How often the script of now showed the bug on the base.
+    pub shown: u64 = 0
+    /// The commit with the fix.
+    pub head: str = ""
+    /// How often the script saw on `head` that the bug is gone.
+    pub gone: u64 = 0
+    /// The checks of the repository passed on `head`.
+    pub checked: bool = false
+    /// The commits that the review found good, and that may be opened.
+    pub reviewed: str = ""
+    pub agreed: str = ""
+    pub end: End = .None
+    /// The step whose turn bbot was asked for and has not told the end of, or 0.
+    pub busy: u64 = 0
+    /// Nothing of it is left on the disk but its record.
+    pub clean: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    Begin
+    Prepared
+    Judged { is_bug: bool }
+    Wrote
+    Ran { first: Sight, second: Sight }
+    Fixed
+    /// A commit of the fix was made and tried.
+    Proved { head: str, first: Sight, second: Sight, checks: bool }
+    /// The change is not one that may be tried.
+    Unfit
+    /// `free` if the owner wants drafts opened without a card.
+    Reviewed { good: bool, free: bool }
+    /// The owner said yes to a commit.
+    Agreed { head: str }
+    Opened
+    /// What was to be done in this step ended without a result.
+    Lost
+    Finish { end: End }
+    Cleaned
+}
+
+pub fn Case.is_turn(c: Case) -> bool { c.stage is .Triage | .Writing | .Fixing | .Review }
+
+/// Whether a program of the factory has something to do. What is over is only cleaned up once its last
+/// agent is gone.
+pub fn Case.is_work(c: Case) -> bool { c.stage is .Preparing | .Showing | .Proving | .Opening || (c.stage is .Over && !c.clean && c.busy == 0) }
+
+pub fn Case.is_active(c: Case) -> bool { !(c.stage is .Waiting) && !(c.stage is .Over && c.clean) }
+
+/// All that a pull request needs, about one and the same commit.
+pub fn Case.may_open(c: Case) -> bool {
+    c.shown == 2 && !c.head.is_empty() && c.gone == 2 && c.checked && c.reviewed == c.head && c.agreed == c.head
+}
+
+priv fn Case.finish(mut c: Case, end: End) {
+    c.stage = .Over
+    c.end = end
+    c.step += 1
+    c.tries = 0
+}
+
+priv fn Case.go(mut c: Case, stage: Stage) {
+    c.stage = stage
+    c.step += 1
+    c.tries = 0
+    if !c.is_turn() { return }
+    c.turns += 1
+    if c.turns > MAX_TURNS { c.finish(.TooMany) }
+}
+
+priv fn Case.drop_commit(mut c: Case) {
+    c.head = ""
+    c.gone = 0
+    c.checked = false
+    c.reviewed = ""
+    c.agreed = ""
+}
+
+/// Another script, if there may be one.
+priv fn Case.rewrite(mut c: Case) {
+    if c.scripts >= MAX_SCRIPTS { return c.finish(.NotShown) }
+    c.scripts += 1
+    c.shown = 0
+    c.go(.Writing)
+}
+
+/// Another fix, if there may be one.
+priv fn Case.refix(mut c: Case, end: End) {
+    if c.rounds >= MAX_ROUNDS { return c.finish(end) }
+    c.rounds += 1
+    c.drop_commit()
+    c.go(.Fixing)
+}
+
+/// Takes in what happened in the step with that number. Returns whether it counts.
+pub fn Case.take(mut c: Case, step: u64, event: Event) -> bool {
+    if c.step != step { return false }
+    match (c.stage, event) {
+        (.Waiting, .Begin) => c.go(.Preparing)
+        (.Preparing, .Prepared) => c.go(.Triage)
+        (.Triage, .Judged { is_bug }) => if is_bug { c.rewrite() } else { c.finish(.NoBug) }
+        (.Writing, .Wrote) => c.go(.Showing)
+        (.Showing, .Ran { first, second }) => if first is .Shown && second is .Shown {
+            c.shown = 2
+            c.refix(.NotFixed)
+        } else { c.rewrite() }
+        (.Fixing, .Fixed) => c.go(.Proving)
+        (.Proving, .Unfit) => c.refix(.NotFixed)
+        (.Proving, .Proved { head, first, second, checks }) => {
+            if head.is_empty() || !(first is .Gone && second is .Gone) || !checks {
+                c.refix(.NotFixed)
+                return true
+            }
+            c.head = head.clone()
+            c.gone = 2
+            c.checked = true
+            c.go(.Review)
+        }
+        (.Review, .Reviewed { good, free }) => {
+            if !good {
+                c.refix(.NotGood)
+                return true
+            }
+            c.reviewed = c.head.clone()
+            if !free {
+                c.go(.Asking)
+                return true
+            }
+            c.agreed = c.head.clone()
+            c.open()
+        }
+        (.Asking, .Agreed { head }) => {
+            if head != c.head { return false }
+            c.agreed = head.clone()
+            c.open()
+        }
+        (.Opening, .Opened) => c.finish(.Opened)
+        (.Over, .Cleaned) => c.clean = true
+        // What is over stays as it ended.
+        (.Over, _) => return false
+        (.Waiting, .Lost) | (.Asking, .Lost) => return false
+        // Nobody could say then whether there is a pull request. Its tries end it.
+        (.Opening, .Finish { .. }) => return false
+        (_, .Lost) => c.retry()
+        (.Waiting, .Finish { end }) => {
+            c.finish(end)
+            c.clean = true
+        }
+        (_, .Finish { end }) => c.finish(end)
+        _ => return false
+    }
+    true
+}
+
+priv fn Case.open(mut c: Case) { if c.may_open() { c.go(.Opening) } else { c.finish(.Failed) } }
+
+/// The step has to be made again, under another number. A program has counted the try when it began.
+priv fn Case.retry(mut c: Case) {
+    let tries = c.tries + if c.is_turn() { 1 } else { 0 }
+    if tries >= MAX_TRIES { return c.finish(.Failed) }
+    let stage = c.stage
+    c.go(stage)
+    if c.stage == stage { c.tries = tries }
+}
+
+/// A program begins with this step. One that dies on the way has used up a try, so nothing goes on
+/// killing it for ever. Returns whether it may go on.
+pub fn Case.start(mut c: Case, step: u64) -> bool {
+    if c.step != step || !c.is_work() { return false }
+    if c.tries >= MAX_TRIES {
+        // What is left of it goes away with the next report, which must not wait for that.
+        if c.stage is .Over { c.clean = true } else { c.finish(.Failed) }
+        return false
+    }
+    c.tries += 1
+    true
+}
+
+/// bbot was asked for the turn of this step.
+pub fn Case.asked(mut c: Case) { c.busy = c.step }
+
+/// bbot told the end of the turn of that step, whatever came of it.
+pub fn Case.heard(mut c: Case, step: u64) { if c.busy == step { c.busy = 0 } }

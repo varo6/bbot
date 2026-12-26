@@ -1,0 +1,181 @@
+/// One report, from the queue to its end, with what the factory saw of it. Pure.
+namespace factory
+
+/// What the agents of a report work in all, and how long it waits for the owner.
+priv const MAX_AGE: i64 = 14_400
+priv const CARD_SECONDS: i64 = 259_200
+/// When asking for a turn again: the ask is lost if bbot died before it read it. While bbot has it, to
+/// ask again does nothing.
+pub const ASK_AGAIN: i64 = 60
+/// How long an agent of a report that is over may still be at work.
+priv const LAST_TURN: i64 = 3_600
+/// Between two tries, for what fails because a service is down or a limit is reached.
+priv const REST: i64 = 120
+pub const MAX_QUEUE: u64 = 20
+pub const MAX_OLD: u64 = 20
+pub const MAX_TEXT: u64 = 8_000
+
+/// What a program of the factory ran, and what came of it.
+@derive(std.Json, Eq, Show)
+pub struct Run { pub what: str = "", pub end: str = "", pub output: str = "" }
+
+@derive(std.Json, Eq, Show)
+pub struct Report {
+    pub id: u64 = 0
+    pub repo: str = ""
+    /// The number of the issue, or 0 for what the owner said.
+    pub issue: u64 = 0
+    pub title: str = ""
+    pub text: str = ""
+    pub comments: str = ""
+    pub made: i64 = 0
+    pub begun: i64 = 0
+    /// When the step of now began.
+    pub since: i64 = 0
+    /// Nothing is begun before.
+    pub rest: i64 = 0
+    pub asked: i64 = 0
+    pub case: Case = Case {}
+    pub kind: Kind = .None
+    pub why: str = ""
+    pub base: str = ""
+    pub script: str = ""
+    pub shown: Vec<Run> = []
+    pub gone: Vec<Run> = []
+    pub checks: Vec<Run> = []
+    pub fix_title: str = ""
+    pub fix_why: str = ""
+    pub size: Size = Size {}
+    pub review: str = ""
+    /// What the next agent has to know of the last try.
+    pub problem: str = ""
+    pub url: str = ""
+    /// Why it ended, in more words than its end.
+    pub reason: str = ""
+    pub told_begin: bool = false
+    pub told_end: bool = false
+    /// The step whose card the owner got.
+    pub told_card: u64 = 0
+}
+
+pub fn Report.take(mut r: Report, step: u64, event: Event, now: i64) -> bool {
+    let before = r.case.step
+    let counts = r.case.take(step, event)
+    if r.case.step != before {
+        if r.case.stage is .Preparing { r.begun = now }
+        r.since = now
+        r.rest = 0
+    }
+    counts
+}
+
+/// The turn or the program of that step gave nothing. `why` is told if it was the last try.
+pub fn Report.lose(mut r: Report, step: u64, why: str, now: i64) {
+    if r.case.step != step { return }
+    r.problem = why.clone()
+    r.reason = why.clone()
+    if r.take(step, .Lost, now) && !(r.case.stage is .Over) { r.rest = now + REST }
+}
+
+pub fn Report.end(mut r: Report, end: End, why: str, now: i64) -> bool {
+    let step = r.case.step
+    if !r.take(step, .Finish { end }, now) { return false }
+    r.reason = why.clone()
+    true
+}
+
+/// Ends what took too long.
+pub fn Report.expire(mut r: Report, now: i64) {
+    let stage = r.case.stage
+    if stage is .Over {
+        if r.case.busy != 0 && now.saturating_sub(r.since) >= LAST_TURN { r.case.heard(r.case.busy) }
+        return
+    }
+    if stage is .Waiting { return }
+    if stage is .Asking {
+        if now.saturating_sub(r.since) >= CARD_SECONDS { let _ = r.end(.NoAnswer, "", now) }
+    } else if now.saturating_sub(r.begun) >= MAX_AGE {
+        let _ = r.end(.Late, "", now)
+    }
+}
+
+/// Whether bbot has to be asked for the turn of now. It is noted down as asked.
+pub fn Report.ask(mut r: Report, now: i64) -> bool {
+    if !r.case.is_turn() || now < r.rest || (r.case.busy == r.case.step && r.asked <= now && now.saturating_sub(r.asked) < ASK_AGAIN) { return false }
+    r.asked = now
+    r.case.asked()
+    true
+}
+
+/// Whether a program of the factory has something to do for it now.
+pub fn Report.is_due(r: Report, now: i64) -> bool { r.case.is_work() && now >= r.rest }
+
+pub fn Report.ref(r: Report) -> str { "t-${r.id}-${r.case.step}" }
+
+/// The report and the step of a turn.
+pub fn read_ref(ref: str) -> Option<(u64, u64)> {
+    let parts = ref.split("-")
+    if parts.len() != 3 || parts[0] != "t" { return .None }
+    let id = (try std.num.parse_u64(parts[1])).ok() ?? return .None
+    .Some((id, (try std.num.parse_u64(parts[2])).ok() ?? return .None))
+}
+
+/// How many signs of a commit are shown, and named in buttons and branches.
+pub fn short_sha(sha: str) -> str { sha[..sha.floor_char_boundary(8)].clone() }
+
+/// Made of nothing that anybody else wrote. The commit in it keeps a second try apart from the first.
+pub fn Report.branch(r: Report) -> str { "factory/${if r.issue != 0 { "issue-${r.issue}" } else { "report" }}-${r.id}-${short_sha(r.case.head)}" }
+
+/// What the agent of the last turn said. An answer that cannot be read is no answer.
+pub fn Report.hear(mut r: Report, step: u64, text: str, error: str, free: bool, now: i64) {
+    r.case.heard(step)
+    if r.case.step != step { return }
+    if error == "stopped" {
+        let _ = r.end(.Stopped, "", now)
+        return
+    }
+    if !error.is_empty() {
+        return r.lose(step, "the agent did not finish: ${clip(one_line(error), 300)}", now)
+    }
+    let unclear = "the answer did not end in the lines that were asked for, each of them once"
+    match r.case.stage {
+        .Triage => {
+            let t = read_triage(text) ?? return r.lose(step, unclear, now)
+            r.kind = t.kind
+            r.why = t.why.clone()
+            r.problem = ""
+            let _ = r.take(step, .Judged { is_bug: t.kind is .Bug | .Performance }, now)
+        }
+        .Writing => match read_script(text) {
+            .Some(.Yes) => { let _ = r.take(step, .Wrote, now) }
+            .Some(.No { why }) => { let _ = r.end(.NotShown, why, now) }
+            .None => r.lose(step, unclear, now)
+        }
+        .Fixing => match read_fix(text) {
+            .Some(.Done { title, why }) => {
+                r.fix_title = title.clone()
+                r.fix_why = why.clone()
+                let _ = r.take(step, .Fixed, now)
+            }
+            .Some(.Impossible { why }) => { let _ = r.end(.NotFixed, why, now) }
+            .None => r.lose(step, unclear, now)
+        }
+        .Review => {
+            let v = read_review(text) ?? return r.lose(step, unclear, now)
+            r.review = v.findings.clone()
+            r.problem = if v.good { "" } else { "A reviewer who saw the change found this:\n${v.findings}" }
+            r.reason = if v.good { "" } else { v.findings.clone() }
+            let _ = r.take(step, .Reviewed { good: v.good, free }, now)
+        }
+        _ => {}
+    }
+}
+
+/// The owner pressed on the card of a commit. Returns whether it was the one of now.
+pub fn Report.press(mut r: Report, short: str, is_yes: bool, now: i64) -> bool {
+    if !(r.case.stage is .Asking) || short.len() < 8 || short_sha(r.case.head) != short { return false }
+    if !is_yes { return r.end(.Declined, "", now) }
+    let head = r.case.head.clone()
+    let step = r.case.step
+    r.take(step, .Agreed { head }, now)
+}
