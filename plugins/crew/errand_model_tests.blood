@@ -1,0 +1,327 @@
+/// Every order in which the turns of an errand can begin, hand work on and end, with the owner stopping
+/// what they like and bbot dying at any moment. The steps are the ones of errand.blood; the world adds
+/// what bbot does with them, as docs/plugins.md promises it.
+namespace crew
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Slip {
+    None
+    /// An answer counts whichever turn it is of.
+    AnyAnswer
+    /// Work that a turn hands on begins again by itself while that turn goes on.
+    AsksTooSoon
+    /// What bbot has not noted down is waited for.
+    NeverAsksAgain
+    /// Two can hand the same work back and forth.
+    NoCircle
+    /// A job is over with its turn, whoever is still at work for it.
+    ForgetsTheOthers
+    /// What was in a turn that ended with bbot counts as heard.
+    TrustsLostTurn
+}
+
+/// Channel 1 is where the owner asked, 2 and 3 are of members.
+priv const FEW: Limits = Limits { depth: 2, jobs: 2, at_once: 2, hourly: 5, tries: 1 }
+
+/// How far bbot is with a turn that it was asked for.
+@derive(Copy, Eq, Hash, Show)
+priv enum Life { Line, Running, Ended, Stopped, Lost }
+
+@derive(Eq, Hash, Show)
+priv struct Ask {
+    pub job: u64
+    pub turn: u64
+    pub life: Life = .Line
+    /// What its tools asked for, which bbot does when it ends.
+    pub says: Vec<(u64, u64)> = []
+}
+
+priv fn Ask.folder(a: Ask) -> str { "${a.job}.${a.turn}" }
+
+priv fn Ask.place(a: Ask) -> u64 { a.job * 100 + a.turn }
+
+@derive(Eq, Hash, Show)
+priv struct Yard {
+    pub errands: Vec<Errand>
+    pub asks: Vec<Ask> = []
+    /// The turn of the owner, and what its tools asked for.
+    pub is_open: bool = true
+    pub says: Vec<(u64, u64)> = []
+    pub clock: u8 = 0
+    pub deaths: u8
+    pub stops: u8
+    pub cards: u8
+    pub gone: bool = false
+    /// Turns that began, and those that came to a good end.
+    pub begun: Vec<(u64, u64)> = []
+    pub well: Vec<(u64, u64)> = []
+    pub is_double: bool = false
+    pub is_wrong: bool = false
+    pub closed: u8 = 0
+}
+
+priv fn Yard.now(b: Yard) -> i64 { [1i64, 400, 1_000][b.clock.to_u64()] }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Deal { Hand { to: u64 }, OwnerEnds, OwnerStopped, Begin { at: u64 }, HandOn { at: u64, to: u64 }, End { at: u64, life: Life, card: bool }, Hear { at: u64, dies: bool }, Decide, Tick { dies: bool }, Die, Wait, LetGo, StopAll }
+
+@derive(Copy)
+priv struct ErrandModel { priv slip: Slip = .None, priv deaths: u8 = 0, priv stops: u8 = 0, priv cards: u8 = 0 }
+
+/// Notes down what a plugin asks for. One that is there already is not asked for again.
+priv fn Yard.take(mut b: Yard, says: Vec<(u64, u64)>, life: Life) {
+    for (job, turn) in says { if !b.asks.any({ a => a.job == job && a.turn == turn }) { b.asks.push(Ask { job, turn, life }) } }
+}
+
+priv fn Yard.die(mut b: Yard) {
+    b.deaths -= 1
+    // What tools have left in the folder of a turn is done by the next bbot.
+    let says = std.mem.take(mut b.says)
+    b.is_open = false
+    for a in mut b.asks {
+        if !(a.life is .Line | .Running) { continue }
+        a.life = .Lost
+        for s in std.mem.take(mut a.says) { says.push(s) }
+    }
+    b.take(says, .Line)
+}
+
+/// The plugin goes on, and bbot reads what it says or dies before it does.
+priv fn Yard.pump(mut b: Yard, m: ErrandModel, dies: bool) {
+    // The folders of the turns that go on.
+    let open = b.asks.filter({ a => a.life is .Running }).map { a => a.folder() }
+    if b.is_open { open.push("owner") }
+    let gone = b.gone
+    let trusts = m.slip is .AsksTooSoon
+    let moves = advance(mut b.errands, b.now(), FEW, 3, { f => trusts || !open.contains(f) }, { j => !gone || j.channel != 3 })
+    let says: Vec<(u64, u64)> = []
+    for move_ in moves {
+        match move_ {
+            .Turn { job, again, .. } => if !again || !(m.slip is .NeverAsksAgain) { says.push((job, b.errands[0].jobs[job].turn)) }
+            .Held { .. } => {}
+            .Closed { .. } => b.closed += 1
+        }
+    }
+    if dies { b.die() } else { b.take(says, .Line) }
+}
+
+/// The same whatever order it came in.
+priv fn Yard.tidy(mut b: Yard) {
+    b.begun.sort_by { x, y => (x.0 * 100 + x.1).cmp(y.0 * 100 + y.1) }
+    b.well.sort_by { x, y => (x.0 * 100 + x.1).cmp(y.0 * 100 + y.1) }
+    b.asks.sort_by { x, y => x.place().cmp(y.place()) }
+}
+
+/// A tool hands work on. Returns what bbot is asked for, or nothing if it is refused.
+priv fn Yard.hand(mut b: Yard, m: ErrandModel, from: u64, to: u64, folder: str) -> Option<Vec<(u64, u64)>> {
+    let refusal = b.errands[0].refuses(from, to, FEW)
+    if refusal is .Some(why) && !(m.slip is .NoCircle && why is .Circle { .. }) { return .None }
+    let at = b.errands[0].give(from, Job { from, member: "m", name: "m", channel: to, folder: folder.clone() })
+    let slots = Slots.of(b.errands, b.now())
+    if slots.has(to, FEW) {
+        let now = b.now()
+        b.errands[0].begin(at, now, mut slots)
+        return .Some([(at, 1)])
+    }
+    .Some([])
+}
+
+impl verify.Model<Yard, Deal> for ErrandModel {
+    fn init(m: Self, mut out: Vec<Yard>) {
+        let e = Errand { id: "e", by_owner: true, made: 0, jobs: [Job { from: 0, member: "", name: "o", channel: 1, step: .Waiting, folder: "owner" }] }
+        for to: u64 in [2u64, 3] {
+            let b = Yard { errands: [e.clone()], deaths: m.deaths, stops: m.stops, cards: m.cards }
+            b.says = b.hand(m, 0, to, "owner") ?? []
+            out.push(b)
+        }
+    }
+
+    fn actions(_m: Self, b: Yard, mut out: Vec<Deal>) {
+        // It is forgotten an hour after its end.
+        if b.errands.is_empty() { return }
+        if b.is_open && !b.errands[0].is_over() {
+            for to: u64 in [2u64, 3] { out.push(.Hand { to }) }
+        }
+        if b.is_open {
+            out.push(.OwnerEnds)
+            if b.stops > 0 { out.push(.OwnerStopped) }
+        }
+        for at in 0..b.asks.len() {
+            match b.asks[at].life {
+                .Line => {
+                    out.push(.Begin { at })
+                    if b.stops > 0 { out.push(.End { at, life: .Stopped, card: false }) }
+                }
+                .Running => {
+                    for to: u64 in [1u64, 2, 3] { out.push(.HandOn { at, to }) }
+                    out.push(.End { at, life: .Ended, card: false })
+                    if b.cards > 0 { out.push(.End { at, life: .Ended, card: true }) }
+                    if b.stops > 0 { out.push(.End { at, life: .Stopped, card: false }) }
+                }
+                _ => {
+                    out.push(.Hear { at, dies: false })
+                    if b.deaths > 0 { out.push(.Hear { at, dies: true }) }
+                }
+            }
+        }
+        if b.errands[0].jobs.any({ j => !j.cards.is_empty() }) { out.push(.Decide) }
+        out.push(.Tick { dies: false })
+        if b.deaths > 0 {
+            out.push(.Tick { dies: true })
+            out.push(.Die)
+        }
+        if b.clock < 1 { out.push(.Wait) }
+        if b.stops > 0 {
+            if !b.gone { out.push(.LetGo) }
+            out.push(.StopAll)
+        }
+    }
+
+    fn step(m: Self, b: Yard, deal: Deal) -> Option<Yard> {
+        let next = b.clone()
+        match deal {
+            .Hand { to } => {
+                for one in next.hand(m, 0, to, "owner") ?? return .None { next.says.push(one) }
+            }
+            .OwnerEnds | .OwnerStopped => {
+                next.is_open = false
+                let is_stopped = deal is .OwnerStopped
+                if is_stopped { next.stops -= 1 }
+                next.take(std.mem.take(mut next.says), if is_stopped { .Stopped } else { .Line })
+            }
+            .Begin { at } => {
+                next.asks[at].life = .Running
+                let one = (b.asks[at].job, b.asks[at].turn)
+                if next.begun.contains(one) { next.is_double = true }
+                next.begun.push(one)
+            }
+            .HandOn { at, to } => {
+                let j = b.errands[0].jobs[b.asks[at].job]
+                let found = find_job(b.errands, j.channel) ?? return .None
+                if found.1 != b.asks[at].job { next.is_wrong = true }
+                if j.step is .Over { return .None }
+                for one in next.hand(m, found.1, to, b.asks[at].folder()) ?? return .None { next.asks[at].says.push(one) }
+            }
+            .End { at, life, card } => {
+                next.asks[at].life = life
+                if life is .Stopped { next.stops -= 1 }
+                if card {
+                    next.cards -= 1
+                    if b.errands[0].jobs[b.asks[at].job].step is .Over { return .None }
+                    next.errands[0].jobs[b.asks[at].job].cards = ["c"]
+                }
+                next.take(std.mem.take(mut next.asks[at].says), if life is .Stopped { .Stopped } else { .Line })
+            }
+            .Hear { at, dies } => {
+                let a = b.asks[at].clone()
+                let error = match a.life { .Stopped => "stopped", .Lost => "restarted", _ => "" }
+                let turn = if m.slip is .AnyAnswer { b.errands[0].jobs[a.job].turn } else { a.turn }
+                let is_heard = b.errands[0].jobs[a.job].step is .Asked && b.errands[0].jobs[a.job].turn == turn
+                next.errands[0].hear(a.job, turn, "a", error, b.errands[0].jobs[a.job].cards, FEW)
+                if m.slip is .TrustsLostTurn && a.life is .Lost { for j in mut next.errands[0].jobs { if j.step is .Over && j.told == 0 { j.told = 1 } } }
+                if is_heard && error.is_empty() { next.well.push((a.job, a.turn)) }
+                if m.slip is .ForgetsTheOthers && next.errands[0].jobs[a.job].step is .Waiting { next.errands[0].finish(a.job, .Done, "a") }
+                next.pump(m, dies)
+                // One that was being told when bbot died is told again.
+                if !dies { next.asks.retain { x => x.job != a.job || x.turn != a.turn } }
+            }
+            .Decide => {
+                next.errands[0].hear_card("c", "b", [])
+                next.pump(m, false)
+            }
+            .Tick { dies } => next.pump(m, dies)
+            .Die => next.die()
+            .Wait => next.clock += 1
+            .LetGo => {
+                next.stops -= 1
+                next.gone = true
+            }
+            .StopAll => {
+                next.stops -= 1
+                next.errands[0].finish(0, .Stopped, "")
+            }
+        }
+        next.tidy()
+        if next == b { .None } else { .Some(next) }
+    }
+
+    fn check(m: Self, b: Yard, mut broken: Vec<verify.FailureId>) {
+        let e = b.errands.get_cloned(0) ?? return
+        let fault = if b.is_double {
+            "twice"
+        } else if b.is_wrong {
+            "of_another_job"
+        } else if b.closed > 1 || (b.closed > 0 && !e.is_over()) {
+            "closed_wrongly"
+        } else if [1u64, 2, 3].any({ c => b.asks.count({ a => a.life is .Line | .Running && e.jobs[a.job].channel == c }) > 1 }) {
+            "two_in_a_channel"
+        } else if e.starts.len() > FEW.hourly {
+            "too_many"
+        } else if goes_round(e) {
+            "circle"
+        } else if !b.is_open && !b.goes_on(m) {
+            "stuck"
+        } else if hides_answer(b, e) {
+            "lost"
+        } else {
+            return
+        }
+        broken.push(verify.FailureId.invariant("errand", .Custom(fault)))
+    }
+}
+
+/// Whether, some time later, bbot has a turn for it, the owner a card, or all is over.
+priv fn Yard.goes_on(b: Yard, m: ErrandModel) -> bool {
+    let next = b.clone()
+    next.clock = 2
+    next.pump(m, false)
+    let e = next.errands.get_cloned(0) ?? return true
+    e.is_over() || !next.asks.is_empty() || e.jobs.any({ j => !j.cards.is_empty() }) || Slots.of(next.errands, next.now()).is_hour_full(FEW)
+}
+
+/// Whether somebody at work waits, over others, for the same channel.
+priv fn goes_round(e: Errand) -> bool {
+    for i in 1..e.jobs.len() {
+        let at = e.jobs[i].from
+        loop {
+            if e.jobs[at].channel == e.jobs[i].channel { return true }
+            if at == 0 { break }
+            at = e.jobs[at].from
+        }
+    }
+    false
+}
+
+/// Whether somebody is through without having heard of one they asked.
+priv fn hides_answer(b: Yard, e: Errand) -> bool {
+    for i in 1..e.jobs.len() {
+        let j = e.jobs[i]
+        let asker = e.jobs[j.from]
+        if !(asker.step is .Over && asker.end is .Done) { continue }
+        if !(j.step is .Over) || !b.well.contains((j.from, j.told)) { return true }
+    }
+    false
+}
+
+impl verify.Named<Deal> for ErrandModel {
+    fn action_name(_m: Self, d: Deal) -> str { "$d" }
+}
+
+priv fn explore(m: ErrandModel) -> verify.Proof<Deal> { verify.spec<ErrandModel, Yard, Deal>(m).try_explore(.{ name: "crew_errand", max_states: .Some(400_000) }).verdict }
+
+test "exhaustive model: work that is handed over is done once and heard of, over the death of bbot" { explore(ErrandModel { deaths: 2 }).assert_proved() }
+
+test "exhaustive model: whatever the owner stops, nothing else is lost or done twice" { explore(ErrandModel { deaths: 1, stops: 1 }).assert_proved() }
+
+test "exhaustive model: work waits for the card that it led to" { explore(ErrandModel { deaths: 1, cards: 1 }).assert_proved() }
+
+test "the model of errands sees what goes wrong in other ways" {
+    verify.assert_all_break([
+        verify.breaks("any_answer", explore(ErrandModel { slip: .AnyAnswer, deaths: 1 }), .{}),
+        verify.breaks("asks_too_soon", explore(ErrandModel { slip: .AsksTooSoon }), .{}),
+        verify.breaks("never_asks_again", explore(ErrandModel { slip: .NeverAsksAgain, deaths: 1 }), .{ kind: .Some(.Custom("stuck")) }),
+        verify.breaks("no_circle", explore(ErrandModel { slip: .NoCircle }), .{ kind: .Some(.Custom("circle")) }),
+        verify.breaks("forgets_the_others", explore(ErrandModel { slip: .ForgetsTheOthers }), .{ kind: .Some(.Custom("lost")) }),
+        verify.breaks("trusts_lost_turn", explore(ErrandModel { slip: .TrustsLostTurn, deaths: 1 }), .{ kind: .Some(.Custom("lost")) }),
+    ])
+}
