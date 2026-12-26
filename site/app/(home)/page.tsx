@@ -128,6 +128,8 @@ export default function HomePage() {
                 in your <b className="strip">Telegram chat</b>.
                 <br />
                 It writes its <b className="strip">own plugins</b>.
+                <br />
+                Written in <b className="strip">Blood</b>.
               </span>
             </h1>
             <div className="mt-8">
