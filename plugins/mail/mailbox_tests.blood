@@ -1,0 +1,35 @@
+namespace mail
+
+/// What `take_part` is given of `whole` from a place on.
+priv fn piece_of(whole: [u8], at: u64) -> Vec<u8> {
+    let from = std.num.min<u64>(at, whole.len())
+    whole[from..std.num.min<u64>(from + PIECE, whole.len())].to_vec()
+}
+
+test "an attachment arrives whole, piece by piece" {
+    let file = std.bytes.of_str("0123456789abcdef".repeat(100_000))
+    // Longer than a piece as it comes, and with line ends that fall anywhere in one.
+    let coded = std.bytes.of_str(std.enc.base64_str(std.text.from_utf8_lossy(file), .Standard).replace("A", "A\r\n"))
+    assert coded.len() > PIECE
+    let kept = std.bytes.Bytes.new()
+    let size = take_part(.Base64, { at => piece_of(coded, at) }, { bytes => kept.push_bytes(bytes) })?
+    assert size == file.len() && kept.view_of() == file.view_of()
+    assert take_part(.Plain, { at => piece_of(file, at) }, { _ => {} })? == file.len()
+    assert take_part(.Base64, { _ => [] }, { _ => {} })? == 0
+}
+
+test "an attachment that does not end is given up, also when nothing of it is worth keeping" {
+    // Blanks mean nothing in base64, so a server can send them for ever and nothing gets to the disk.
+    let blank = std.bytes.of_str(" ".repeat(PIECE))
+    let full = std.bytes.of_str("a".repeat(PIECE))
+    for (transfer, piece) in [(Transfer.Base64, blank), (Transfer.Plain, full)] {
+        let asked: u64 = 0
+        let taken = try take_part(transfer, { _ =>
+            asked += 1
+            if asked > 200 { fail Fault { message: "it was asked for more than it may take" } }
+            piece.clone()
+        }, { _ => {} })
+        let .Err(e) = taken else { fail Fault { message: "it has no end" } }
+        assert e.message == "the attachment is larger than 50.0 MB, which is the limit" && asked <= 101
+    }
+}

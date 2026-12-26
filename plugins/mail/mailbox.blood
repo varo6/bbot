@@ -25,6 +25,10 @@ priv const MAX_ANSWER: u64 = 16_777_216
 /// Attachments come in pieces of this size, so that is all the memory they take.
 priv const PIECE: u64 = 1_048_576
 pub const MAX_ATTACHMENT: u64 = 52_428_800
+/// How much of an attachment is taken as it comes, before it is decoded. Base64 writes three bytes as
+/// four and adds line ends, so the largest one that is kept fits. A part that decodes to little or
+/// nothing has no other end.
+priv const MAX_ATTACHMENT_FETCH: u64 = 104_857_600
 /// Text past this is left out. HTML is mostly markup, so more of it is fetched.
 priv const MAX_TEXT: u64 = 60_000
 priv const MAX_TEXT_FETCH: u64 = 524_288
@@ -291,20 +295,26 @@ priv fn no_file(path: str, e: std.sys.IoError) -> Fault { Fault { message: "coul
 priv fn Mailbox.save_into(mut m: Mailbox, uid: u64, part: Part, file: std.sys.AtomicFile, path: str) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Fault }
 {
-    let decoder = Decoder.new(part.transfer)
+    take_part(part.transfer, { at => m.piece(uid, part, at, PIECE)? }, { bytes => file.write_all(bytes) catch { e => fail no_file(path, e) } })?
+}
+
+/// Decodes a part and hands it to `keep`, and returns how much that was. `piece` gives the part from
+/// a place on, [[PIECE]] bytes at a time and fewer where it ends.
+pub fn take_part(transfer: Transfer, piece: (u64) -> Vec<u8> fails E, keep: ([u8]) -> () fails E) -> u64 fails { Fault, E } {
+    let decoder = Decoder.new(transfer)
     let out = std.bytes.Bytes.new()
     let at: u64 = 0
     let size: u64 = 0
     while true {
-        let raw = m.piece(uid, part, at, PIECE)?
+        let raw = piece(at)?
         decoder.push(raw, mut out)
         if raw.len() < PIECE { decoder.finish(mut out) }
-        file.write_all(out) catch { e => fail no_file(path, e) }
+        keep(out)?
         size += out.len()
-        if size > MAX_ATTACHMENT { fail Fault { message: "the attachment is larger than ${show_size(MAX_ATTACHMENT)}, which is the limit" } }
+        at += raw.len()
+        if size > MAX_ATTACHMENT || at > MAX_ATTACHMENT_FETCH { fail Fault { message: "the attachment is larger than ${show_size(MAX_ATTACHMENT)}, which is the limit" } }
         out.clear()
         if raw.len() < PIECE { return size }
-        at += PIECE
     }
     size
 }
