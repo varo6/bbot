@@ -172,7 +172,7 @@ priv fn Plan.begin_runs(mut p: Plan, root: str, desk: Desk, zone: Zone, mut room
         begun += 1
         let _ = room.push(say)
     }
-    if is_full && (p.initiative.full > p.now || p.now - p.initiative.full > DAY) && room.has(MAX_CARD_TEXT) {
+    if is_full && (p.initiative.full > p.now || p.now.saturating_sub(p.initiative.full) > DAY) && room.has(MAX_CARD_TEXT) {
         p.initiative.full = p.now
         let _ = room.push(sdk.Say { text: "🐢 The routines want to run more often than I let them: $RUNS_IN_HOUR times an hour in all, and $RUNS_OF_ONE_IN_HOUR for each. What is more waits. `/crew` shows them, in case one starts too easily." })
     }

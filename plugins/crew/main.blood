@@ -7,7 +7,12 @@ priv fn check(ctx: sdk.Context) -> sdk.Reply needs { Host } fails { Wrong } {
     if ctx.data_dir.is_empty() || !((try std.sys.Fs.exists(ctx.data_dir)).ok() ?? false) { return sdk.Reply.ok() }
     // Shows here, and not only when the first routine does not come.
     if !(ctx.config_str("timezone") ?? "").is_empty() { let _ = find_zone(ctx)? }
-    let damaged = change_desk(ctx) { mut desk => desk.damaged.clone() }?
+    let damaged = change_desk(ctx) { mut desk =>
+        let all = desk.damaged.clone()
+        for p in desk.office.damaged { if !all.contains(p) { all.push(p.clone()) } }
+        all
+    }?
+    for p in read_plan(ctx)?.damaged { if !damaged.contains(p) { damaged.push(p.clone()) } }
     sdk.Reply.text(if damaged.is_empty() { "" } else { "These files cannot be read, and are left alone: ${std.text.join(damaged, ", ")}" })
 }
 

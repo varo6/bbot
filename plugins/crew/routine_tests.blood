@@ -148,6 +148,12 @@ test "no number in a file stops the program" {
         r.want(Cause { more: 5, planned: b })
         let _ = r.begin(1_800_000_000)
         let _ = r.began_since(1_799_996_400)
+        let _ = r.prompt(Run { ref: "r-ab12-1", began: a, asked: b, cause: Cause { planned: b } }, madrid)
         assert !say_moment(madrid, a).is_empty() && r.is_sound()
     } } }
+    // Edited files with delimiter characters in id, bogus run.ref, or oversized name are rejected.
+    let bad_id = Routine { id: "a-b", owner: "m", name: "R", text: "Do", triggers: [Trigger { start: .Signal }] }
+    let bad_ref = Routine { id: "ab12", owner: "m", name: "R", text: "Do", triggers: [Trigger { start: .Signal }], run: .Some(Run { ref: "../members/m", began: 1, asked: 1, cause: Cause {} }) }
+    let huge_name = Routine { id: "ab12", owner: "m", name: "x".repeat(500), text: "Do", triggers: [Trigger { start: .Signal }] }
+    assert !bad_id.is_sound() && !bad_ref.is_sound() && !huge_name.is_sound()
 }

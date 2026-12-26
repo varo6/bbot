@@ -42,8 +42,16 @@ priv fn load_plan(root: str) -> Plan needs { std.sys.Fs, std.sys.Clock } {
 
 priv fn save_plan(root: str, before: Plan, after: Plan) needs { std.sys.Fs } fails { Wrong } {
     let path = "$root/initiative.json"
-    if after.initiative != before.initiative && !after.damaged.contains(path) { write_file(path, std.json.encode(after.initiative))? }
-    for r in after.routines { if !before.routines.any({ old => old == r }) { write_file("$root/routines/${r.id}.json", std.json.encode(r))? } }
+    if after.initiative != before.initiative {
+        if after.damaged.contains(path) { fail wrong("nothing was changed: $path cannot be read. Repair it, or move it out of the way") }
+        write_file(path, std.json.encode(after.initiative))?
+    }
+    for r in after.routines {
+        if before.routines.any({ old => old == r }) { continue }
+        let rpath = "$root/routines/${r.id}.json"
+        if after.damaged.contains(rpath) { fail wrong("nothing was changed: $rpath cannot be read. Repair it, or move it out of the way") }
+        write_file(rpath, std.json.encode(r))?
+    }
     for old in before.routines {
         if after.routines.any({ r => r.id == old.id }) { continue }
         std.sys.Fs.remove("$root/routines/${old.id}.json") catch { e => if !(e.kind is .NotFound) { fail trouble("$root/routines", e) } }

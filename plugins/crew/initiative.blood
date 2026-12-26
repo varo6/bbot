@@ -61,7 +61,10 @@ pub fn read_checks(text: str) -> Vec<i64> fails { Wrong } {
     out
 }
 
-pub fn Initiative.is_sound(i: Initiative) -> bool { i.checks.len() <= MAX_CHECKS && !i.checks.any({ m => m < 0 || m >= 1_440 }) && i.ideas.len() <= MAX_IDEAS }
+pub fn Initiative.is_sound(i: Initiative) -> bool {
+    let check_ok = i.check.is_empty() || (i.check.starts_with("c-") && !i.check.contains("/") && !i.check.contains(".."))
+    check_ok && i.checks.len() <= MAX_CHECKS && !i.checks.any({ m => m < 0 || m >= 1_440 }) && i.ideas.len() <= MAX_IDEAS && !i.ideas.any({ x => !is_safe_id(x.id) })
+}
 
 pub fn Initiative.say_checks(i: Initiative) -> str { std.text.join(i.checks.map({ m => show_clock(m) }), " and ") }
 
