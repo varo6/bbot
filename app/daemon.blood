@@ -242,7 +242,8 @@ priv fn send_posts(bot: Bot, posts: std.sync.Channel<Post>, turns: std.sync.Chan
                 let sent: Result<(), core.TelegramError> = try deliver() { try bot.set_commands(commands) }
                 if sent is .Err(e) { log("could not publish the commands: ${e.describe()}") }
             }
-            .Pressed { callback } => { let _ = try bot.answer_callback(callback) }
+            // Nothing depends on it: the button only spins a little longer.
+            .Pressed { callback } => if (try bot.answer_callback(callback)) is .Err(e) { log("could not answer a button: ${e.describe()}") }
             .Start { job } => { let _ = turns.send(job) }
         }
     }
