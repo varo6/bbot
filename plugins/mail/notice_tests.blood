@@ -28,7 +28,7 @@ test "the saved progress reads back, and damage counts as a first run" {
 test "the progress of the only account of older versions is kept" {
     let old = Progress { account: "a b", validity: 5, last: 9, failures: 1 }
     let known = read_known(std.json.encode(old))
-    assert known.of("a b") == .Some(old) && known.of("c d") is .None && known.accounts.len() == 1
+    assert known.of("a b") == .Some(old.clone()) && known.of("A B") == .Some(old) && known.of("c d") is .None && known.accounts.len() == 1
     assert read_known(std.json.encode(known)) == known && read_known(std.json.encode(Progress {})) == Known {}
     verify.property(seed: 81, trials: 200) { mut t =>
         let _ = read_known(std.text.from_utf8_lossy(t.bytes(60)))

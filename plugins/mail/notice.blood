@@ -39,8 +39,10 @@ pub fn read_known(text: str) -> Known {
     if only.account.is_empty() { Known {} } else { Known { accounts: [only] } }
 }
 
+/// Without case, as everything else tells one mailbox from another. An address that is written again
+/// with other capitals is the same inbox, and starting over would keep quiet about what came since.
 pub fn Known.of(k: Known, mailbox: str) -> Option<Progress> {
-    for p in k.accounts { if p.account == mailbox { return .Some(p.clone()) } }
+    for p in k.accounts { if std.text.eq_ignore_ascii_case(p.account, mailbox) { return .Some(p.clone()) } }
     .None
 }
 

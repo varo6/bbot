@@ -377,6 +377,10 @@ test "after an update the only account goes on where it was" {
         // With one account the notice is the one it always was.
         assert ticked(context(OLD_ACCOUNT)).contains("\"📬 New mail\\n• **friend@main.org**")
         assert read_progress(context("")) == Known { accounts: [Progress { account: "ada@example.com imap.example.com", validity: 7, last: 6 }] }
+        // So does one whose address or server is written again with other capitals.
+        std.sys.write_text("/inbox/main", "7")?
+        assert ticked(context(OLD_ACCOUNT.replace("ada@example.com", "Ada@Example.com").replace("imap.example.com", "IMAP.example.com"))).contains("**friend@main.org**: For main 7")
+        assert read_progress(context("")).accounts.len() == 1
     }
 }
 
