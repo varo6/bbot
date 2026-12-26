@@ -107,6 +107,12 @@ test "a routine that cannot be is refused with what to write instead" {
             change_plan(nora) { mut plan => for i in 0..48 { plan.routines.push(Routine { id: "x$i", owner: plan.routines[0].owner.clone(), name: "x$i", text: "b" }) } }?
             assert call(nora, "routine", INVOICES).error.contains("50 routines already")
 
+            // In the channel of somebody else there is nothing of hers.
+            change_desk(bbot) { mut desk => desk.members.push(Member { id: "bob", name: "Bob", job: "Trips", channel: 7 }) }?
+            let bob = sdk.Context { channel: .Some(sdk.Channel { id: 7, name: "Bob" }), ..bbot.clone() }
+            assert call(bob, "routine", r#"{"do":"list"}"#).text.contains("No routines yet") && call(bob, "routine", r#"{"do":"delete","name":"P0"}"#).error.contains("There are none yet")
+            assert call(bob, "routine", r#"{"do":"pause","name":"P0","member":"Nora"}"#).error.contains("only what is theirs") && call(bob, "signal", r#"{"routine":"P0"}"#).error.contains("no routine P0")
+
             // A mail could ask for any of this.
             put("$home/turn/no-rest", "")?
             for json in [INVOICES, r#"{"do":"test","name":"P0"}"#, r#"{"do":"delete","name":"P0"}"#, r#"{"do":"checkins","when":"09:00"}"#] { assert call(nora, "routine", json).error.contains("did not start this turn") }
@@ -273,6 +279,7 @@ test "check-ins offer one thing once, and do it after a yes" {
             assert done.len() == 2 && done[0].replace && done[0].buttons.is_empty() && done[1].ref == "o-$id" && done[1].ask.contains("remind Ana every Friday") && !done[1].quiet
             assert run_button(bbot, "cn:$id")?.say.len() == 1 && read_plan(bbot)?.initiative.ideas[0].wish is .Yes
             assert call(nora, "routine", wanted).error.contains("did not start this turn")
+            assert call(bbot, "routine", wanted.replace("which invoices", "x".repeat(2_000))).error.contains("too long to show the owner all of it")
             let suggested = call(bbot, "routine", wanted)
             assert suggested.text.contains("It is not on yet") && only_routine(bbot)?.standing is .Suggested && asks(bbot).is_empty()
             assert press(bbot, button(suggested.say[0], "ron:")).text.contains("next: ")

@@ -20,6 +20,7 @@ priv fn read_draft(input: sdk.Input, zone: Zone, secrets: [Secret], now: i64) ->
     if words(draft.name).is_empty() || draft.name.len() > MAX_ROUTINE_NAME { fail wrong("nothing was saved: a routine needs a short `name`, of up to $MAX_ROUTINE_NAME bytes") }
     if draft.text.len() > MAX_TASK { fail wrong("nothing was saved: `text` has ${draft.text.len()} bytes, and $MAX_TASK are the most") }
     if draft.only_if.len() > MAX_ONLY_IF { fail wrong("nothing was saved: `if` has ${draft.only_if.len()} bytes, and $MAX_ONLY_IF are the most") }
+    for c in "${draft.name}${draft.text}${draft.only_if}".chars() { if is_unseen(c) && c != '\n' && c != '\r' && c != '\t' { fail wrong("nothing was saved: there is a sign in it that the owner could not see. Write it without") } }
     refuse_secret("${draft.name} ${draft.text} ${draft.only_if}", secrets)?
     let when = get(input, "when")
     if when.is_empty() { return draft }
@@ -39,25 +40,27 @@ priv fn Plan.named(p: Plan, name: str, owner: str) -> Vec<u64> {
     out
 }
 
-priv fn Plan.names(p: Plan, desk: Desk) -> str {
-    if p.routines.is_empty() { return "There are none yet" }
-    "There are: ${clip(std.text.join(p.routines.map({ r => "${one_line(r.name)} (${desk.who(r.owner)})" }), ", "), 1_000)}"
+priv fn Plan.names(p: Plan, desk: Desk, owner: str) -> str {
+    let shown = p.routines.filter { r => owner.is_empty() || r.owner == owner }
+    if shown.is_empty() { return "There are none yet" }
+    "There are: ${clip(std.text.join(shown.map({ r => "${one_line(r.name)} (${desk.who(r.owner)})" }), ", "), 1_000)}"
 }
 
 /// The one that a call means.
 priv fn Plan.only(p: Plan, desk: Desk, name: str, owner: str) -> u64 fails { Wrong } {
-    if name.is_empty() { fail wrong("say in `name` which routine. ${p.names(desk)}") }
+    if name.is_empty() { fail wrong("say in `name` which routine. ${p.names(desk, owner)}") }
     let found = p.named(name, owner)
     if found.len() > 1 { fail wrong("nothing was done: more than one is called that. Use the id as `name`: ${std.text.join(found.map({ i => "${p.routines[i].id} is the one of ${desk.who(p.routines[i].owner)}" }), ", ")}") }
-    found.get_cloned(0) ?? fail wrong("nothing was done: there is no routine ${clip(one_line(name), 60)}. ${p.names(desk)}")
+    found.get_cloned(0) ?? fail wrong("nothing was done: there is no routine ${clip(one_line(name), 60)}. ${p.names(desk, owner)}")
 }
 
-/// Whose routines a call is about, by the id of the member, or empty for all. The agent of a channel
-/// may ask about another one by its name.
-priv fn Desk.owner_named(d: Desk, ctx: sdk.Context, input: sdk.Input) -> str fails { Wrong } {
-    let name = get(input, "member")
-    if name.is_empty() || name_key(name) == EVERYBODY { return "" }
-    d.id_of(d.target(ctx, name)?)
+/// Whose routines a call is about, by the id of the member, or empty for all. In the channel of a
+/// member these are only their own.
+priv fn Desk.owner_named(d: Desk, ctx: sdk.Context, name: str) -> str fails { Wrong } {
+    match d.target(ctx, name)? {
+        .Some(at) => d.members[at].id.clone()
+        .None => if d.index_at(here(ctx)) is .Some(me) { d.members[me].id.clone() } else { "" }
+    }
 }
 
 priv fn Routine.told(r: Routine, desk: Desk, zone: Zone, now: i64) -> str { "${r.name}, of ${desk.who(r.owner)}: ${r.state(zone, now)}" }
@@ -77,12 +80,12 @@ pub fn run_routine_tool(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs {
     if word == "checkins" { return set_checks(ctx, input)? }
     let desk = read_desk(ctx)?
     let zone = find_zone(ctx)?
-    let owner = desk.owner_named(ctx, input)?
+    let owner = desk.owner_named(ctx, get(input, "member"))?
     let name = get(input, "name")
     let said = ""
     change_plan(ctx) { mut plan =>
         let now = plan.now
-        let at = plan.only(desk, name, if owner.is_empty() && plan.named(name, "").len() > 1 { desk.id_of(desk.index_at(here(ctx))) } else { owner })?
+        let at = plan.only(desk, name, owner)?
         match word {
             "test" => {
                 plan.routines[at].want(Cause { is_test: true })
@@ -110,12 +113,12 @@ priv fn list_routines(ctx: sdk.Context, input: sdk.Input) -> str needs { Host } 
     let desk = read_desk(ctx)?
     let plan = read_plan(ctx)?
     let zone = find_zone(ctx)?
-    let owner = desk.owner_named(ctx, input)?
+    let owner = desk.owner_named(ctx, get(input, "member"))?
     let name = get(input, "name")
     let shown = plan.routines.filter { r => (owner.is_empty() || r.owner == owner) && (name.is_empty() || r.id == name || name_key(r.name) == name_key(name)) }
     let out = "Now it is ${say_moment(zone, plan.now)}.${zone.warning()}\n"
     out.push(if plan.initiative.checks.is_empty() { "Check-ins are off." } else { "Check-ins: every day at ${plan.initiative.say_checks()}." })
-    if shown.is_empty() { out.push("\n${if name.is_empty() { "No routines yet." } else { "There is no routine ${clip(one_line(name), 60)}. ${plan.names(desk)}." }}") }
+    if shown.is_empty() { out.push("\n${if name.is_empty() { "No routines yet." } else { "There is no routine ${clip(one_line(name), 60)}. ${plan.names(desk, owner)}." }}") }
     for i in 0..shown.len() {
         let r = shown[i]
         // The rest of a long list is in short.
@@ -160,23 +163,20 @@ priv fn set_routine(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Hos
     if !is_wanted(ctx, turn, plan, desk) { let _ = owner_turn()? }
     let zone = find_zone(ctx)?
     let draft = read_draft(input, zone, read_secrets(settings_of(ctx)?), plan.now)?
-    let owner = desk.owner_named(ctx, input)?
+    let owner = desk.owner_named(ctx, get(input, "member"))?
     if owner.is_empty() {
-        // In BBOT a name that only one has is enough to change it.
+        // A name that only one has is enough to change it.
         let same = plan.named(draft.name, "")
-        owner = match desk.index_at(here(ctx)) {
-            .Some(at) => desk.members[at].id.clone()
-            .None => if same.len() == 1 { plan.routines[same[0]].owner.clone() } else {
-                let crew = desk.members.filter({ m => m.is_here() }).map { m => m.name.clone() }
-                fail wrong(if crew.is_empty() { "nothing was saved: a routine is the work of somebody of the crew, and nobody is in it yet. Offer the owner to hire someone for it first" } else { "nothing was saved: say in `member` who does it: ${std.text.join(crew, ", ")}. If it is the job of none of them, offer the owner to hire someone" })
-            }
+        if same.len() == 1 { owner = plan.routines[same[0]].owner.clone() } else {
+            let crew = desk.members.filter({ m => m.is_here() }).map { m => m.name.clone() }
+            fail wrong(if crew.is_empty() { "nothing was saved: a routine is the work of somebody of the crew, and nobody is in it yet. Offer the owner to hire someone for it first" } else { "nothing was saved: say in `member` who does it: ${std.text.join(crew, ", ")}. If it is the job of none of them, offer the owner to hire someone" })
         }
     }
     if !desk.members.any({ m => m.id == owner && m.is_here() }) { fail wrong("nothing was saved: ${desk.who(owner)} does not work for the owner any more") }
     let known = plan.named(draft.name, owner)
     let id = match known.get_cloned(0) { .Some(at) => plan.routines[at].id.clone(), .None => mark_of("routine ${draft.name} $owner ${std.sys.Clock.wall().ns}", 8) }
     let old: Vec<Trigger> = match known.get_cloned(0) { .Some(at) => plan.routines[at].triggers.clone(), .None => [] }
-    if known.is_empty() && (draft.text.is_empty() || draft.starts.is_empty()) { fail wrong("nothing was saved: a new routine needs `text` and `when`. ${plan.names(desk)}") }
+    if known.is_empty() && (draft.text.is_empty() || draft.starts.is_empty()) { fail wrong("nothing was saved: a new routine needs `text` and `when`. ${plan.names(desk, owner)}") }
     let triggers = if draft.starts.is_empty() { old } else { merge_starts(old, draft.starts, plan.now) }
     check_pages(plan, id, triggers)?
     first_looks(ctx, id, mut triggers)?
@@ -204,6 +204,7 @@ priv fn set_routine(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Hos
             r.waiting = .None
         }
         if turn.is_of_owner && (r.standing is .Suggested || (r.standing is .Over && !draft.starts.is_empty())) { r.resume(now) }
+        if r.standing is .Suggested && !r.fits_card(desk.who(owner)) { fail wrong("nothing was saved: that is too long to show the owner all of it before they say yes. Say it shorter") }
         now_plan.routines[i] = r.clone()
         r
     }?
@@ -235,11 +236,12 @@ pub fn signal(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Host } fa
     // so.
     if std.sys.Env.var_non_empty("BBOT_TURN") is .Some(_) { let _ = owner_turn()? }
     let desk = read_desk(ctx)?
+    let owner = desk.owner_named(ctx, "")?
     let name = get(input, "routine")
     let text = clip(get(input, "text"), MAX_SIGNAL)
     let said = ""
     change_plan(ctx) { mut plan =>
-        let at = plan.only(desk, name, "")?
+        let at = plan.only(desk, name, owner)?
         let r = plan.routines[at].clone()
         if !r.triggers.any({ t => t.start is .Signal }) { fail wrong("nothing was done: ${one_line(r.name)} does not start on a signal. The owner can have a line with signal added to its `when`") }
         if !(r.standing is .On) { fail wrong("nothing was done: ${one_line(r.name)} is not on") }

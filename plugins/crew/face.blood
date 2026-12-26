@@ -1,8 +1,13 @@
 /// How a card looks to the owner, and how its end is told to the member. Pure.
 namespace crew
 
-/// bbot takes 3,000 bytes in a text with buttons, and puts a line of its own before it.
-priv const MAX_FACE: u64 = 2_850
+/// bbot takes 3,000 bytes in a text with buttons or a replacement, leaving room for verdict and rule notices.
+priv const MAX_FACE: u64 = 2_400
+/// The most bytes of each part on a card, with what Markdown needs to show its signs.
+priv const MAX_SHOWN_LINE: u64 = 240
+priv const MAX_SHOWN_FOLDER: u64 = 340
+priv const MAX_SHOWN_SECRETS: u64 = 260
+pub const MAX_SHOWN_RULE: u64 = 200
 /// Files that are named on a card. All of them are checked.
 priv const NAMED_FILES: u64 = 4
 
@@ -17,17 +22,27 @@ priv fn files_line(files: [FileMark]) -> str {
     let named: Vec<str> = []
     for i in 0..std.num.min<u64>(files.len(), NAMED_FILES) {
         let f = files[i]
-        named.push("${plain(clip(one_line(f.name), 80))} (${show_size(f.size)}${if f.mark.is_empty() { ", too big to check more than its size" } else { ", ${f.mark[..f.mark.floor_char_boundary(8)]}" }})")
+        named.push("${plain_clip(clip(one_line(f.name), 80), 90)} (${show_size(f.size)}${if f.mark.is_empty() { ", too big to check more than its size" } else { ", ${f.mark[..f.mark.floor_char_boundary(8)]}" }})")
     }
     if files.len() > NAMED_FILES { named.push("and ${files.len() - NAMED_FILES} more") }
     std.text.join(named, ", ")
 }
 
+/// What a card could not show whole. The owner must not say yes to something that is cut off.
+pub fn Command.find_cut(c: Command) -> Option<str> {
+    let parts: [(str, str, u64); 5] = [
+        ("what", c.what.clone(), MAX_SHOWN_LINE), ("reaches", c.reaches.clone(), MAX_SHOWN_LINE), ("folder", c.folder.clone(), MAX_SHOWN_FOLDER)
+        ("secrets", std.text.join(c.secrets, ", "), MAX_SHOWN_SECRETS), ("rule", c.rule.clone(), MAX_SHOWN_RULE)
+    ]
+    for (name, text, most) in parts { if plain(text).len() > most { return .Some(name.clone()) } }
+    .None
+}
+
 /// All but the command itself.
 priv fn describe(o: Offer, c: Command) -> str {
-    let out = "${icon_of(c.kind)} **${plain(o.who)}** wants to: ${plain(c.what)}\n\n**Reaches:** ${plain(c.reaches)}\n**Can be undone:** ${if c.can_undo { "yes" } else { "no" }}\n**Folder:** ${plain(c.folder)}"
+    let out = "${icon_of(c.kind)} **${plain_clip(one_line(o.who), 80)}** wants to: ${plain_clip(c.what, MAX_SHOWN_LINE)}\n\n**Reaches:** ${plain_clip(c.reaches, MAX_SHOWN_LINE)}\n**Can be undone:** ${if c.can_undo { "yes" } else { "no" }}\n**Folder:** ${plain_clip(c.folder, MAX_SHOWN_FOLDER)}"
     if !c.files.is_empty() { out.push("\n**Files:** ${files_line(c.files)}") }
-    if !c.secrets.is_empty() { out.push("\n**Gets the secrets:** ${plain(std.text.join(c.secrets, ", "))}") }
+    if !c.secrets.is_empty() { out.push("\n**Gets the secrets:** ${plain_clip(std.text.join(c.secrets, ", "), MAX_SHOWN_SECRETS)}") }
     out
 }
 
@@ -45,16 +60,16 @@ pub fn Card.face(card: Card) -> str {
             let size = "$lines line${if lines == 1 { "" } else { "s" }}, ${show_size(c.text.len())}"
             let whole = "\n${fenced(c.text)}"
             let after = if lines > 1 { "\n$size" } else { "" }
-            if find_disguise("${c.text} ${c.reaches}") is .Some(why) { after.push("\n⚠️ **Look twice:** $why.") }
-            if !c.rule.is_empty() { after.push("\n**Always allow** also saves this rule${if everybody { " for the whole crew" } else { "" }}: “${plain(c.rule)}”") }
+            if find_disguise("${c.text} ${c.reaches} ${c.folder}") is .Some(why) { after.push("\n⚠️ **Look twice:** $why.") }
+            if !c.rule.is_empty() { after.push("\n**Always allow** also saves this rule${if everybody { " for the whole crew" } else { "" }}: “${plain_clip(c.rule, MAX_SHOWN_RULE)}”") }
             if o.ends != 0 { after.push("\nYou did not ask for this just now, so it ends after 30 minutes.") }
             if out.len() + whole.len() + after.len() <= MAX_FACE { return "$out$whole$after" }
             let where = if card.shown { "It is the file above" } else { "**Show the command** sends it as a file, and then you can decide" }
             "$out\n**Command:** too long to show here ($size). $where.${after[if lines > 1 { size.len() + 1 } else { 0 }..]}"
         }
-        .Allow { rule } => "🔁 A new rule for **${plain(o.whose())}**? From now on this would need no yes from you:\n\n“${plain(rule)}”"
-        .Drop { rule, .. } => "🔁 Delete this rule for **${plain(o.whose())}**? It is one that asks you first:\n\n“${plain(rule)}”"
-        .Erase { name, .. } => "🗑 Delete for good all that **${plain(name)}** knows? It cannot be undone."
+        .Allow { rule } => "🔁 A new rule for **${plain_clip(one_line(o.whose()), 80)}**? From now on this would need no yes from you:\n\n“${plain(rule)}”"
+        .Drop { rule, .. } => "🔁 Delete this rule for **${plain_clip(one_line(o.whose()), 80)}**? It is one that asks you first:\n\n“${plain(rule)}”"
+        .Erase { name, .. } => "🗑 Delete for good all that **${plain_clip(one_line(name), 80)}** knows? It cannot be undone."
     }
 }
 
@@ -93,7 +108,7 @@ pub fn Card.verdict(card: Card) -> str {
         .Waiting => "⏳ This waits for you."
         .Allowed | .Running => "▶️ You allowed this, and it is running. What comes of it is told here."
         .Done => if !is_run { "✅ Done." } else { "✅ You allowed this, and it is done." }
-        .Failed => if card.ran { "❌ You allowed this, and it failed: ${plain(card.end)}." } else { "⚠️ Nothing was run: ${plain(card.end)}." }
+        .Failed => if card.ran { "❌ You allowed this, and it failed: ${plain_clip(card.end, 180)}." } else { "⚠️ Nothing was run: ${plain_clip(card.end, 180)}." }
         .Denied => if is_run { "🚫 You said no. Nothing was done." } else { "🚫 Nothing was changed." }
         .Over => "⌛️ The time for this is over. Nothing was done."
         .Unknown => "❓ I do not know whether this was done: bbot or the machine stopped while it ran. I will not run it again by myself."

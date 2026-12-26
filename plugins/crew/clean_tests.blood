@@ -48,6 +48,12 @@ test "a secret is hidden as it is, in base64, percent-encoded, in hex and broken
     }
     std.test.assert_eq("all of the code goes", without_secrets("a%2Fb%2Fc!", [secret("/b/c")]), "a[KEY]!")
     std.test.assert_eq("others stay", without_secrets("s3cret key", all), "s3cret key")
+    // A 4-byte secret shifted by 1 byte in base64 must still be redacted.
+    let short = [secret("1234")]
+    std.test.assert_eq("4-byte base64", without_secrets(std.enc.base64_str("a1234", .Standard), short).contains("[KEY]"), true)
+    // Percent-encoded base64 (+ as %2B, / as %2F) must also be redacted.
+    let b64_pct = percent(std.enc.base64_str("Perro.Verde???", .Standard))
+    std.test.assert_eq("percent base64", without_secrets("url?k=$b64_pct", [secret("Perro.Verde???")]).contains("[KEY]"), true)
 }
 
 test "whatever is printed, in whatever pieces, no secret comes out and nothing else is lost" {

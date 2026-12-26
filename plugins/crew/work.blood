@@ -28,7 +28,7 @@ priv fn environment(secrets: [Secret]) -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-pub fn run_command(text: str, folder: str, move secrets: Vec<Secret>, seconds: u64) -> Outcome needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn run_command(text: str, folder: str, move secrets: Vec<Secret>, seconds: u64, move redact: Vec<Secret> = []) -> Outcome needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let cmd = std.sys.command("sh")
     for a in ["-c", text.clone()] { std.sys.arg(mut cmd, a) }
     std.sys.in_dir(mut cmd, folder)
@@ -37,7 +37,7 @@ pub fn run_command(text: str, folder: str, move secrets: Vec<Secret>, seconds: u
     options.stdin = .Null
     options.stderr = .MergeStdout
     let end = std.sys.Clock.now() + seconds * SECOND
-    let capture = Capture.new(move secrets)
+    let capture = Capture.new(if redact.is_empty() { move secrets } else { move redact })
     let .Ok(child) = move try std.sys.spawn_io(cmd, options) else { return Outcome { is_well: false, end: "it could not be started" } }
     let bytes = std.bytes.Bytes.new()
     let is_open = true
@@ -125,8 +125,9 @@ pub fn work(ctx: sdk.Context, id: str) needs { Host } fails { Wrong } {
     let desk = read_desk(ctx)?
     let at = desk.cards.find_index({ c => c.offer.id() == id }) ?? return
     let .Run { command } = desk.cards[at].offer.deed.clone() else { return }
-    let secrets = read_secrets(settings_of(ctx)?)
-    secrets.retain { s => command.secrets.contains(s.name) }
+    let all = read_secrets(settings_of(ctx)?)
+    let secrets: Vec<Secret> = []
+    for s in all { if command.secrets.contains(s.name) { secrets.push(Secret { name: s.name.clone(), value: s.value.clone() }) } }
     if find_obstacle(command, secrets) is .Some(why) {
         let _ = change_card(ctx, id) { mut card, now =>
             card.refuse(why, now)
@@ -136,7 +137,7 @@ pub fn work(ctx: sdk.Context, id: str) needs { Host } fails { Wrong } {
     }
     let is_mine = change_card(ctx, id) { mut card, now => card.begin(now) }?
     if !is_mine { return }
-    let outcome = run_command(command.text, command.folder, move secrets, MOST_SECONDS)
+    let outcome = run_command(command.text, command.folder, move secrets, MOST_SECONDS, move all)
     for _ in 0..SAVE_TRIES {
         let saved = try change_card(ctx, id) { mut card, now =>
             card.finish(outcome.is_well, outcome.end, outcome.output, now)

@@ -1,5 +1,5 @@
 name: Install Blood
-description: Puts Blood and, on Ubuntu 22.04, a clang that is new enough on this runner.
+description: Puts Blood and, on Ubuntu 22.04, a clang that is new enough with lld on this runner.
 
 inputs:
   host:
@@ -13,18 +13,19 @@ runs:
   using: composite
   steps:
     # Xcode brings clang on macOS.
-    - name: Install clang 18
+    - name: Install clang 18 and lld
       if: runner.os == 'Linux'
       shell: bash
       run: |
         set -euo pipefail
         # Blood requires Clang 16+; ubuntu-22.04 default apt ships Clang 14.
+        # With lld, the program keeps only the tables of the code that is in it: 160 KB less.
         curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
           sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
         echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" |
           sudo tee /etc/apt/sources.list.d/apt-llvm-18.list >/dev/null
         sudo apt-get update -qq
-        sudo apt-get install -y -qq --no-install-recommends clang-18
+        sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18
         echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
         clang-18 --version | head -n 1
 

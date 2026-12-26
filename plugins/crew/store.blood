@@ -64,7 +64,12 @@ pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Wrong } {
         // Before the rename, or a power cut could leave an empty file.
         std.sys.Fs.sync(fd, .Ordered)?
         std.sys.Fs.rename(tmp, path)?
-    } catch { e => fail trouble(path, e) }
+    } catch {
+        e => {
+            let _ = (try std.sys.Fs.remove(tmp)).ok()
+            fail trouble(path, e)
+        }
+    }
 }
 
 /// Without a value if the file is not there.
@@ -97,7 +102,7 @@ priv fn read_card(path: str, id: str, mut damaged: Vec<str>) -> Option<Card> nee
 
 priv fn load(root: str) -> Desk needs { std.sys.Fs, std.sys.Clock } {
     let desk = Desk { now: unix_now(), today: today() }
-    for id in list_ids("$root/members") { if read_json<Member>("$root/members/$id.json", mut desk.damaged) is .Some(m) { if m.id == id { desk.members.push(m.clone()) } else { desk.damaged.push("$root/members/$id.json") } } }
+    for id in list_ids("$root/members") { if read_json<Member>("$root/members/$id.json", mut desk.damaged) is .Some(m) { if m.id == id && m.id != EVERYBODY { desk.members.push(m.clone()) } else { desk.damaged.push("$root/members/$id.json") } } }
     desk.shared = read_json<Book>("$root/all.json", mut desk.damaged) ?? Book {}
     for id in list_ids("$root/cards") { if read_card("$root/cards/$id.json", id, mut desk.damaged) is .Some(c) { desk.cards.push(c.clone()) } }
     desk.cards.sort_by { a, b => a.offer.made.cmp(b.offer.made) }
@@ -149,7 +154,7 @@ priv fn prune(root: str, now: i64) needs { std.sys.Fs } {
         if (try std.sys.Fs.lstat(path)).ok() is .Some(stat) { found.push((stat.modified.ns / 1_000_000_000, path)) }
     }
     found.sort_by { a, b => b.0.cmp(a.0) }
-    for i in 0..found.len() { if i >= MAX_PAST || now - found[i].0 > KEEP_PAST { let _ = (try std.sys.Fs.remove(found[i].1)).ok() } }
+    for i in 0..found.len() { if i >= MAX_PAST || now.saturating_sub(found[i].0) > KEEP_PAST { let _ = (try std.sys.Fs.remove(found[i].1)).ok() } }
 }
 
 /// Writes the notes that are not as they should be. With a damaged file they all stay: one of them

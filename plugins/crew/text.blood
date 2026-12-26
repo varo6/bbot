@@ -65,6 +65,23 @@ pub fn plain(text: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+/// Like [[plain]], bounded to `max` bytes without splitting a character or an escape.
+pub fn plain_clip(text: str, max: u64) -> str {
+    let full = plain(text)
+    if full.len() <= max { return full }
+    let limit = max.saturating_sub(3)
+    let out = std.bytes.Bytes.with_capacity(max)
+    for c in text.chars() {
+        let escaped = c == '\\' || c == '`' || c == '*' || c == '_' || c == '~' || c == '[' || c == ']' || c == '|' || c == '#' || c == '>' || c == '<'
+        let need: u64 = (if escaped { 1 } else { 0 }) + std.text.from_scalar(c).len()
+        if out.len() + need > limit { break }
+        if escaped { out.push_byte('\\') }
+        out.push_scalar(c)
+    }
+    out.push_str("…")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 /// A block of code that nothing in `text` can end.
 pub fn fenced(text: str) -> str {
     let longest: u64 = 0

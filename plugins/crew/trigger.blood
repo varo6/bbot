@@ -155,7 +155,7 @@ pub fn Start.say(s: Start) -> str {
             .Github { repo, topic } => "on new ${match topic { .Issues => "issues", .Pulls => "pull requests", .Comments => "comments", .Releases => "releases" }} in $repo"
             .Mail { from } => if from.is_empty() { "on new mail" } else { "on new mail from $from" }
             .Page { url } => "when $url changes"
-            .Output { command } => "when what this prints changes: ${clip(command, 200)}"
+            .Output { command } => "when what this prints changes: $command"
         }
     }
 }

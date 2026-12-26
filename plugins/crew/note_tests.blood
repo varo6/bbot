@@ -36,3 +36,29 @@ test "a note is never longer than bbot takes, and says when rules are missing" {
         note.len() <= MAX_NOTE && (shown >= orders || note.contains("did not fit"))
     }
 }
+
+test "a note never shows Allow rules when an Ask rule did not fit, and stays in bounds with multi-byte names and max rules" {
+    let member = nora()
+    let all = Book {}
+    for i in 0..4 {
+        let _ = member.book.add("a", .Ask, "Siempre preguntar antes de pagar factura $i ${"ñ".repeat(48)}", 1)?
+    }
+    let _ = member.book.add("a", .Ask, "Siempre preguntar antes de pagar a Ana nada de más de cincuenta euros ${"ñ".repeat(42)}", 1)?
+    let _ = member.book.add("a", .Allow, "Pay Ana", 1)?
+    let note = make_note(.Some(member.clone()), all, 2)
+    assert note.len() <= MAX_NOTE
+    assert !note.contains("Pay Ana") && !note.contains("Needs no yes")
+    assert note.contains("did not fit")
+
+    // Long multi-byte channel name + max 20+20 rules of each kind.
+    member.name = "ñ".repeat(450)
+    for i in 6..20 { let _ = member.book.add("a", .Ask, "Ask $i ${"é".repeat(50)}", 1)? }
+    for i in 0..20 {
+        let _ = all.add(EVERYBODY, .Ask, "All ask $i ${"é".repeat(50)}", 1)?
+        let _ = member.book.add("a", .Rule, "Rule $i ${"é".repeat(50)}", 1)?
+        let _ = all.add(EVERYBODY, .Rule, "All rule $i ${"é".repeat(50)}", 1)?
+        let _ = all.add(EVERYBODY, .Allow, "All allow $i ${"é".repeat(50)}", 1)?
+    }
+    let big = make_note(.Some(member), all, 2)
+    assert big.len() <= MAX_NOTE && big.contains("did not fit") && !big.contains("Needs no yes")
+}

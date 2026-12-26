@@ -87,8 +87,9 @@ pub fn Initiative.hear_check(mut i: Initiative, ref: str, text: str, now: i64) -
     let id = mark_of(ref, 8)
     if i.check != ref { return i.idea(id) }
     i.check = ""
-    let told = clip(one_line(told_in(text)), MAX_IDEA)
-    if words(told).is_empty() { return .None }
+    // The owner can only say yes to what they see whole.
+    let told = one_line(told_in(text))
+    if words(told).is_empty() || told.len() > MAX_IDEA { return .None }
     let topics = topics_of(told)
     for old in i.ideas {
         let is_live = !(old.wish is .Open) || now.saturating_sub(old.made) < IDEA_LIFE

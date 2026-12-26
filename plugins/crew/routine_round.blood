@@ -12,9 +12,6 @@ pub const RUNS_OF_ONE_IN_HOUR: u64 = 12
 priv const KEEP_DONE: i64 = 604_800
 /// Programs that look at places at the same time, for one tick.
 priv const MAX_LOOKS: u64 = 4
-/// What bbot takes in one reply, with room for what JSON adds.
-priv const MOST_SAYS: u64 = 16
-priv const MOST_BYTES: u64 = 62_000
 
 pub const SILENT_WHY: str = "you had not written for more than two weeks"
 
@@ -22,26 +19,19 @@ pub const SILENT_WHY: str = "you had not written for more than two weeks"
 pub fn tick_all(ctx: sdk.Context) -> sdk.Reply needs { Host } {
     let reply = tick(ctx) catch { Wrong { message } => sdk.Reply.err(message) }
     match try tick_routines(ctx, reply.say) {
-        .Ok(says) => for s in says { reply.say.push(s.clone()) }
+        .Ok(says) => reply.say = says
         .Err(why) => if reply.error.is_empty() { reply.error = why.message.clone() }
     }
     reply
 }
 
-/// What still fits into the reply.
-priv struct Reach { pub says: Vec<sdk.Say> = [], left: u64, bytes: u64 }
+/// All that this tick says, and its bytes.
+priv struct Reach { pub says: Vec<sdk.Say>, bytes: u64 = 0 }
 
-priv fn Reach.has(room: Reach, bytes: u64) -> bool { room.left > 0 && room.bytes >= bytes }
+/// Asked before anything is noted down as said.
+priv fn Reach.has(room: Reach, bytes: u64) -> bool { room.says.len() < MAX_SAY && room.bytes + bytes <= MAX_SAY_BYTES }
 
-/// Says whether it fits.
-priv fn Reach.push(mut room: Reach, say: sdk.Say) -> bool {
-    let size = say.text.len() + say.ask.len()
-    if !room.has(size) { return false }
-    room.left -= 1
-    room.bytes -= size
-    room.says.push(say.clone())
-    true
-}
+priv fn Reach.push(mut room: Reach, move say: sdk.Say) -> bool { push_say(mut room.says, mut room.bytes, move say) }
 
 /// The most that a run is told: the task, the news with its marks, and the rest.
 priv const MOST_OF_RUN: u64 = 16_000
@@ -82,7 +72,13 @@ priv fn Plan.mind_silence(mut p: Plan, silent: u64, mut room: Reach) {
         .Nothing => {}
         .Ask => {
             let names: Vec<str> = []
-            for r in p.routines { if r.standing is .On && names.len() < 20 { names.push(r.bold()) } }
+            let count: u64 = 0
+            for r in p.routines {
+                if !(r.standing is .On) { continue }
+                count += 1
+                if names.len() < 20 { names.push(r.bold()) }
+            }
+            if count > names.len() { names.push("and ${count - names.len()} more") }
             let what = if names.is_empty() { "my check-ins" } else { "these routines: ${std.text.join(names, ", ")}" }
             let _ = room.push(sdk.Say { text: "🕯 You have not written for two weeks. Shall I go on with $what? They cost turns of your agent. Without an answer I pause them in three days.", buttons: [[sdk.Button { text: "▶️ Go on", data: "hgo" }, sdk.Button { text: "⏸ Pause them", data: "hno" }]] })
         }
@@ -185,15 +181,14 @@ priv fn Plan.mind_checks(mut p: Plan, root: str, desk: Desk, zone: Zone, mut roo
     }
 }
 
-/// Returns what there is to say. `before` is what the other half of the tick says.
+/// Adds what there is to say to `before`, which is what the other half of the tick says.
 pub fn tick_routines(ctx: sdk.Context, before: [sdk.Say]) -> Vec<sdk.Say> needs { Host } fails { Wrong } {
     let root = ctx.data_dir
-    if list_ids("$root/routines").is_empty() && !((try std.sys.Fs.exists("$root/initiative.json")).ok() ?? false) { return [] }
+    if list_ids("$root/routines").is_empty() && !((try std.sys.Fs.exists("$root/initiative.json")).ok() ?? false) { return before.to_vec() }
     let desk = read_desk(ctx)?
     let zone = find_zone(ctx)?
-    let used: u64 = 0
-    for s in before { used += s.text.len() + s.ask.len() }
-    let room = Reach { left: MOST_SAYS.saturating_sub(before.len()), bytes: MOST_BYTES.saturating_sub(used) }
+    let room = Reach { says: before.to_vec() }
+    for s in before { room.bytes += s.text.len() + s.ask.len() }
     let looks: Vec<str> = []
     change_plan(ctx) { mut plan =>
         let now = plan.now

@@ -75,12 +75,23 @@ pub fn Routine.describe(r: Routine, who: str, zone: Zone, now: i64, has_runs: bo
     out
 }
 
+/// The most of a card that says what the routine is.
+priv const MAX_WHOLE: u64 = 2_000
+
+/// What the routine is, with nothing left out.
+priv fn Routine.face(r: Routine, who: str) -> str {
+    let out = "🔁 ${r.bold()}, of **${plain(who)}**\n\n“${plain(one_line(r.text))}”"
+    if !r.only_if.is_empty() { out.push("\n**Only if:** ${plain(r.only_if)}") }
+    out.push("\n**Starts:** ${plain(std.text.join(r.triggers.map({ t => t.start.say() }), "; "))}")
+    out
+}
+
+/// Whether the card shows all of it. The owner can say yes to nothing else.
+pub fn Routine.fits_card(r: Routine, who: str) -> bool { r.face(who).len() <= MAX_WHOLE }
+
 /// A routine with its buttons.
 pub fn Routine.card(r: Routine, who: str, zone: Zone, now: i64) -> sdk.Say {
-    let out = "🔁 ${r.bold()}, of **${plain(who)}**\n\n“${plain(clip(one_line(r.text), 700))}”"
-    if !r.only_if.is_empty() { out.push("\n**Only if:** ${plain(clip(one_line(r.only_if), 200))}") }
-    out.push("\n**Starts:** ${plain(std.text.join(r.triggers.map({ t => t.start.say() }), "; "))}")
-    if out.len() > 2_000 { out = clip(out, 2_000) }
+    let out = clip(r.face(who), MAX_WHOLE)
     out.push("\n**Now:** ${plain(r.state(zone, now))}")
     for t in r.triggers { if t.faults > 0 && out.len() < 2_200 { out.push("\n⚠️ I cannot look at ${plain(clip(t.start.write(), 80))}: ${plain(clip(t.fault, 120))}") } }
     let past = r.past.clone()
@@ -116,7 +127,7 @@ pub fn check_prompt(ideas: [Idea], routines: str) -> str {
         if known.len() < 30 { known.push("- ${clip(idea.text, 200)} (${match idea.wish { .Yes => "they said yes", .No => "they said no", .Open => "no answer" }})") }
     }
     if !known.is_empty() { out.push("\n\nYou offered this before. Never offer any of it again, in other words either:\n${std.text.join(known, "\n")}") }
-    out.push("\n\nIf something is really worth it, your last message is the offer and nothing else, in the owner's language: in one or two sentences what you would do, complete, because after a yes just that is done. The owner gets it with the buttons Do it and No. It can be a routine: then say what and when. It cannot be hiring somebody or a rule, which take the owner's own words.\nIf not, which is so most of the time, your last message is just $NOTHING")
+    out.push("\n\nIf something is really worth it, your last message is the offer and nothing else, in the owner's language: in one or two sentences, 500 characters at most, what you would do, complete, because after a yes just that is done. The owner gets it with the buttons Do it and No. It can be a routine: then say what and when. It cannot be hiring somebody or a rule, which take the owner's own words.\nIf not, which is so most of the time, your last message is just $NOTHING")
     out
 }
 
