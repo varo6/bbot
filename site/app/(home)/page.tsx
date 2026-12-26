@@ -14,6 +14,7 @@ const PLUGINS = [
   { name: 'remind', text: 'Reminders and scheduled work', color: '#f2b020' },
   { name: 'memory', text: 'Facts about you, and your documents', color: '#a0c9b1' },
   { name: 'crew', text: 'Assistants who ask before they act', color: '#95b2c3' },
+  { name: 'factory', text: 'From a bug to a draft pull request', color: '#d4ad86' },
   { name: 'calendar', text: 'Google, iCloud, Outlook, Nextcloud', color: '#b0d1e9' },
   { name: 'watch', text: 'Disks, services and websites', color: '#161f41', dark: true },
   { name: 'voice', text: 'Voice notes into text, on your machine', color: '#cab8ee' },
