@@ -3,11 +3,12 @@ namespace core
 test "a machine without Claude starts with the agent it has" {
     assert choose_engine("claude", [.Codex, .Antigravity]) == "codex"
     assert choose_engine("claude", [.Claude, .Codex]) == "claude"
+    assert engine_names() == "claude, codex, opencode or antigravity"
     assert choose_engine("agy", [.Claude, .Antigravity]) == "agy"
     assert choose_engine("claude", []) == "claude"
 }
 
 test "engine names round-trip" {
-    for e in [Engine.Claude, Engine.Codex, Engine.Antigravity] { assert Engine.parse(e.name()) == .Some(e) }
+    for e in ENGINES { assert Engine.parse(e.name()) == .Some(e) }
     assert Engine.parse("nope") == .None
 }

@@ -5,12 +5,16 @@ pub const VERSION: str = "0.2.0"
 
 /// The agent programs bbot can drive. Each is the vendor's own binary, using the login it already has.
 @derive(Copy, Eq, Show)
-pub enum Engine { Claude, Codex, Antigravity }
+pub enum Engine { Claude, Codex, Opencode, Antigravity }
+
+/// All of them, in the order in which they are offered.
+pub const ENGINES: [Engine; 4] = [.Claude, .Codex, .Opencode, .Antigravity]
 
 pub fn Engine.name(e: Engine) -> str {
     match e {
         .Claude => "claude"
         .Codex => "codex"
+        .Opencode => "opencode"
         .Antigravity => "antigravity"
     }
 }
@@ -20,8 +24,17 @@ pub fn Engine.program(e: Engine) -> str {
     match e {
         .Claude => "claude"
         .Codex => "codex"
+        .Opencode => "opencode"
         .Antigravity => "agy"
     }
+}
+
+/// The names to choose from, for a sentence.
+pub fn engine_names() -> str {
+    let names: Vec<str> = []
+    for e in ENGINES { names.push(e.name()) }
+    let last = names.pop() ?? ""
+    "${std.text.join(names, ", ")} or $last"
 }
 
 /// The agent a new chat gets: the one in the config if it is there, else the first that is.
@@ -35,6 +48,7 @@ pub fn Engine.parse(name: str) -> Option<Engine> {
     match name {
         "claude" => .Some(.Claude)
         "codex" => .Some(.Codex)
+        "opencode" => .Some(.Opencode)
         "antigravity" | "agy" => .Some(.Antigravity)
         _ => .None
     }

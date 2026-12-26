@@ -429,6 +429,23 @@ test "changing the agent or the folder starts a new conversation" {
     }
 }
 
+test "an effort of opencode needs its model, and goes with it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
+        defer dir.close() ?? ()
+        let r = rig(dir.path())
+        r.d.config.engine = "opencode"
+        r.message(1, "/effort high")
+        assert r.sent().contains("Choose the model first") && r.d.state.chats[0].effort == ""
+        r.message(2, "/model openai/gpt")
+        r.message(3, "/effort high")
+        assert r.d.state.chats[0].effort == "high"
+        r.message(4, "/model default")
+        assert r.d.state.chats[0].effort == "" && r.d.state.chats[0].model == ""
+        r.close()
+    }
+}
+
 test "a new release is announced once, to the channel and the owner" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?

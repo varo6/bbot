@@ -119,7 +119,7 @@ pub fn core_menu() -> Vec<BotCommand> {
     [
         BotCommand { command: "new", description: "Start a new conversation" }
         BotCommand { command: "stop", description: "Stop the agent" }
-        BotCommand { command: "engine", description: "Choose Claude, Codex or Antigravity" }
+        BotCommand { command: "engine", description: "Choose Claude, Codex, OpenCode or Antigravity" }
         BotCommand { command: "model", description: "Choose the model" }
         BotCommand { command: "effort", description: "Choose the reasoning effort" }
         BotCommand { command: "cd", description: "Choose the working folder" }

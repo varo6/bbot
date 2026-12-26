@@ -218,7 +218,7 @@ ExecStart=${unit_home}/bin/bbot run
 Restart=always
 RestartSec=3
 Environment=BBOT_HOME=${unit_home}
-Environment="PATH=%h/.local/bin:%h/.bun/bin:%h/.blood/bin:/usr/local/bin:/usr/bin:/bin:${unit_path}"
+Environment="PATH=%h/.local/bin:%h/.bun/bin:%h/.opencode/bin:%h/.blood/bin:/usr/local/bin:/usr/bin:/bin:${unit_path}"
 
 [Install]
 WantedBy=default.target
@@ -229,7 +229,7 @@ xml_text() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
 
 write_launch_agent() {
   agent_home=$(xml_text "$BBOT_HOME")
-  agent_path=$(xml_text "$HOME/.local/bin:$HOME/.bun/bin:$HOME/.blood/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}")
+  agent_path=$(xml_text "$HOME/.local/bin:$HOME/.bun/bin:$HOME/.opencode/bin:$HOME/.blood/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}")
   # launchd only appends to the log, and bbot keeps it short. It is made here to be private.
   (umask 077 && : >> "$BBOT_HOME/bbot.log")
 

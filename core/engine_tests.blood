@@ -186,6 +186,44 @@ test "antigravity invocation prepends system text on first turn only" {
     assert second.stdin == "follow up"
 }
 
+test "opencode invocation keeps the message on stdin, and an effort is a variant of the model" {
+    let first = invocation(TurnRequest { engine: .Opencode, prompt: "--help", system: "system rules", cwd: "/work", model: "openai/gpt", effort: "high" })
+    assert first.program == "opencode" && first.cwd == "/work"
+    assert first.args == ["run", "--standalone", "--format", "json", "--auto", "--model", "openai/gpt#high"]
+    assert first.stdin == "system rules\n\n--help"
+    let second = invocation(TurnRequest { engine: .Opencode, prompt: "follow up", system: "system rules", cwd: "/work", session: "ses_1", effort: "high" })
+    assert second.args == ["run", "--standalone", "--format", "json", "--auto", "--session", "ses_1"]
+    assert second.stdin == "follow up"
+}
+
+test "only opencode gets a setting in its environment, and one of the owner stays" {
+    let base: Vec<str> = ["PATH=/bin"]
+    for e in ENGINES { assert engine_env(e, base).len() == (if e is .Opencode { 2 } else { 1 }) }
+    let own: Vec<str> = ["OPENCODE_CONFIG_CONTENT={}"]
+    assert engine_env(.Opencode, own) == own
+}
+
+test "opencode decoder never ends a turn, and keeps the error for the exit" {
+    let dec = Decoder.new(.Opencode)
+    let lines = r#"""
+{"type":"step_start","sessionID":"ses_1","part":{"type":"step-start"}}
+{"type":"reasoning","sessionID":"ses_1","part":{"type":"reasoning","text":"thinking"}}
+{"type":"tool_use","sessionID":"ses_1","part":{"id":"call_1","tool":"shell","state":{"status":"completed","input":{"command":"echo hi"},"output":"hi"}}}
+{"type":"tool_use","sessionID":"ses_1","part":{"id":"call_2","tool":"execute"}}
+{"type":"step_finish","sessionID":"ses_1","part":{"type":"step-finish","reason":"stop"}}
+{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"Done"}}
+{"type":"text","sessionID":"ses_1","part":7}
+{"type":"error","sessionID":"","error":{"type":"unknown"}}
+"""#
+    assert dec.decode_bytes(std.bytes.of_str(lines)) == [
+        .Session { id: "ses_1" },
+        .Tool { name: "shell", detail: "echo hi" },
+        .Tool { name: "execute", detail: "" },
+        .Message { text: "Done" },
+    ]
+    assert dec.last_error() == "opencode turn failed"
+}
+
 test "claude decoder handles normal stream, tools, deltas, message, and done" {
     let lines: [str; 8] = [
         "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-1\",\"model\":\"claude-haiku-5-5\"}",
@@ -380,7 +418,7 @@ test "property: arbitrary bytes never trap any engine decoder" {
             bytes.push_byte(t.pick(256).to_u8())
         }
         let view = bytes.view_of()
-        for eng in [Engine.Claude, Engine.Codex, Engine.Antigravity] {
+        for eng in ENGINES {
             let events = decode_all_bytes(eng, view)
             if !check_decoder_invariants(events.view_of()) {
                 return false
@@ -411,6 +449,12 @@ test "property: chunk boundaries never change decoded events" {
         "{\"event\":\"step_update\",\"step_update\":{\"step_index\":2,\"step_type\":\"AGENT_RESPONSE\",\"text_delta\":\"ok\"}}",
         "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\"}}",
     ], "\n"))
+    let opencode_stream = std.bytes.of_str(std.text.join([
+        "{\"type\":\"step_start\",\"sessionID\":\"o1\"}",
+        "{\"type\":\"tool_use\",\"sessionID\":\"o1\",\"part\":{\"id\":\"k1\",\"tool\":\"read\",\"state\":{\"input\":{\"path\":\"/a/café.txt\"}}}}",
+        "{\"type\":\"text\",\"sessionID\":\"o1\",\"part\":{\"text\":\"¡Listo!\"}}",
+    ], "\n"))
+    let opencode_want = decode_all_bytes(.Opencode, opencode_stream.view_of())
     let claude_want = decode_all_bytes(.Claude, claude_stream.view_of())
     let codex_want = decode_all_bytes(.Codex, codex_stream.view_of())
     let agy_want = decode_all_bytes(.Antigravity, agy_stream.view_of())
@@ -423,13 +467,14 @@ test "property: chunk boundaries never change decoded events" {
         }
         let sview = sizes.view_of()
         decode_chunked(.Claude, claude_stream.view_of(), sview) == claude_want
+            && decode_chunked(.Opencode, opencode_stream.view_of(), sview) == opencode_want
             && decode_chunked(.Codex, codex_stream.view_of(), sview) == codex_want
             && decode_chunked(.Antigravity, agy_stream.view_of(), sview) == agy_want
     }
 }
 
 test "a conversation the agent no longer has is told apart from other failures" {
-    // What Claude Code 2.1.358, Codex 0.177.3 and Antigravity 1.6.4 say.
+    // What Claude Code 2.1.358, Codex 0.177.3, OpenCode 2.0.11 and Antigravity 1.6.4 say.
     let claude = Decoder.new(.Claude)
     let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s-1","errors":["No conversation found with session ID: s-1"]}"#
     let events = claude.decode_bytes(std.bytes.of_str("$line\n"))
@@ -441,4 +486,5 @@ test "a conversation the agent no longer has is told apart from other failures" 
     assert is_lost_session("codex exited with status 1: Error: thread/resume: thread/resume failed: no rollout found for thread id s-1 (code -32600)", "s-1")
     assert !is_lost_session("No conversation found with session ID: s-2", "s-1")
     assert !is_lost_session("model not found", "s-1")
+    assert is_lost_session("Session not found", "ses_1") && !is_lost_session("Error: Session not found in the notes", "ses_1")
 }

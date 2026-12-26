@@ -5,12 +5,10 @@ namespace app
 priv const PAIR_POLLS: u64 = 20
 priv const PAIR_POLL_SECONDS: u64 = 30
 
-priv const ENGINES: [core.Engine; 3] = [.Claude, .Codex, .Antigravity]
-
 /// The agents on PATH.
 priv fn installed_engines() -> Vec<core.Engine> needs { std.sys.Env, std.sys.Fs } {
     let found: Vec<core.Engine> = []
-    for e in ENGINES { if std.sys.which(e.program(), .AllowScripts).is_some() { found.push(e) } }
+    for e in core.ENGINES { if std.sys.which(e.program(), .AllowScripts).is_some() { found.push(e) } }
     found
 }
 
@@ -108,7 +106,7 @@ pub fn doctor(store: PluginStore, telegram_api: str)
             bad += 1
         }
     }
-    for e in ENGINES {
+    for e in core.ENGINES {
         if std.sys.which(e.program(), .AllowScripts) is .Some(path) { print("✓ ${e.program()}: $path") } else { print("- ${e.program()} is not installed") }
     }
     let agents = installed_engines()

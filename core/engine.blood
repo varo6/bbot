@@ -1,5 +1,5 @@
 /// Translates `TurnRequest` into a vendor CLI `Invocation` and decodes newline-delimited JSON
-/// output streams from Claude Code, Codex, and Antigravity into uniform `EngineEvent`s.
+/// output streams from Claude Code, Codex, OpenCode, and Antigravity into uniform `EngineEvent`s.
 namespace core
 
 pub const MAX_TOOL_DETAIL_CHARS: u64 = 120
@@ -17,6 +17,7 @@ pub fn invocation(req: TurnRequest) -> Invocation {
     match req.engine {
         .Claude => claude_invocation(req)
         .Codex => codex_invocation(req)
+        .Opencode => opencode_invocation(req)
         .Antigravity => agy_invocation(req)
     }
 }
@@ -88,6 +89,43 @@ priv fn codex_invocation(req: TurnRequest) -> Invocation {
     }
 }
 
+priv fn opencode_invocation(req: TurnRequest) -> Invocation {
+    // `--standalone`: the commands of a turn need the environment of the turn, and have to end with it.
+    // The background service that OpenCode shares between its windows gives neither.
+    let args: Vec<str> = ["run", "--standalone", "--format", "json", "--auto"]
+    if !req.session.is_empty() {
+        args.push("--session")
+        args.push(req.session.clone())
+    }
+    if !req.model.is_empty() {
+        // Effort levels are variants of a model, so without a model there is no way to name one.
+        args.push("--model")
+        args.push(if req.effort.is_empty() { req.model.clone() } else { "${req.model}#${req.effort}" })
+    }
+    Invocation {
+        program: "opencode",
+        args,
+        stdin: first_turn_prompt(req),
+        cwd: req.cwd.clone(),
+    }
+}
+
+/// `base` with what the program of `engine` has to find in its environment. What the owner has set stays.
+pub fn engine_env(engine: Engine, base: Vec<str>) -> Vec<str> {
+    let out = base.clone()
+    // OpenCode ends the whole turn when its agent asks a question that nobody can answer.
+    if engine is .Opencode && !base.any({ e => e.starts_with("OPENCODE_CONFIG_CONTENT=") }) {
+        out.push(r#"OPENCODE_CONFIG_CONTENT={"permission":{"question":"deny"}}"#)
+    }
+    out
+}
+
+/// For the programs without a flag for the system prompt: it goes in front of the first message.
+priv fn first_turn_prompt(req: TurnRequest) -> str {
+    if !req.session.is_empty() || req.system.is_empty() { return req.prompt.clone() }
+    if req.prompt.is_empty() { req.system.clone() } else { "${req.system}\n\n${req.prompt}" }
+}
+
 priv fn agy_invocation(req: TurnRequest) -> Invocation {
     // No `--print`: it takes the prompt as its value. Without it, a prompt on stdin has the same effect.
     let args: Vec<str> = [
@@ -107,20 +145,10 @@ priv fn agy_invocation(req: TurnRequest) -> Invocation {
         args.push("--effort")
         args.push(req.effort.clone())
     }
-    // Antigravity has no system-prompt flag; prepend system text on the first turn only.
-    let stdin = if req.session.is_empty() && !req.system.is_empty() {
-        if req.prompt.is_empty() {
-            req.system.clone()
-        } else {
-            "${req.system}\n\n${req.prompt}"
-        }
-    } else {
-        req.prompt.clone()
-    }
     Invocation {
         program: "agy",
         args,
-        stdin,
+        stdin: first_turn_prompt(req),
         cwd: req.cwd.clone(),
     }
 }
@@ -130,6 +158,8 @@ pub fn is_lost_session(failure: str, session: str) -> bool {
     failure.contains("No conversation found with session ID: $session")
         || failure.contains("no rollout found for thread id $session")
         || failure.contains("conversation \"$session\" not found")
+        // OpenCode does not say which.
+        || failure == "Session not found"
 }
 
 /// Encodes `s` as a TOML 1.0 basic string. RFC 8259 JSON strings with DEL (0x7f) escaped are
@@ -327,6 +357,7 @@ priv fn decode_line_bytes(mut d: Decoder, raw: [u8], mut out: Vec<EngineEvent>) 
     match d.engine {
         .Claude => decode_claude(mut d, root, mut out)
         .Codex => decode_codex(mut d, root, mut out)
+        .Opencode => decode_opencode(mut d, root, mut out)
         .Antigravity => decode_agy(mut d, root, mut out)
     }
 }
@@ -616,6 +647,35 @@ priv fn summarize_codex_file_change(item: std.json.Value) -> str {
         }
     }
     summarize_detail(field_str(item, "path"))
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode decoder
+// ---------------------------------------------------------------------------
+
+/// Never ends the turn: OpenCode often leaves out the last `step_finish`, and only its exit is certain.
+priv fn decode_opencode(mut d: Decoder, root: std.json.Value, mut out: Vec<EngineEvent>) {
+    record_session(mut d, field_str(root, "sessionID"), mut out)
+    let kind = field_str(root, "type")
+    if kind == "error" {
+        d.last_error = first_non_empty([extract_error_field(root), "opencode turn failed"])
+        return
+    }
+    let .Some(part) = root.get_view("part") else { return }
+    if kind == "text" {
+        let text = field_str(part, "text")
+        if !text.is_empty() {
+            d.saw_text = true
+            out.push(.Message { text })
+        }
+    } else if kind == "tool_use" {
+        let detail = if part.get_view("state") is .Some(state) && state.get_view("input") is .Some(input) {
+            summarize_tool_value(input)
+        } else {
+            ""
+        }
+        record_tool_once(mut d, field_str(part, "id"), field_str(part, "tool"), detail, mut out)
+    }
 }
 
 // ---------------------------------------------------------------------------

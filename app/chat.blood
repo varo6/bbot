@@ -29,7 +29,7 @@ pub fn check_setting(name: str, value: str, base: str, user_home: str) -> str ne
     match name {
         "engine" => {
             let .Some(engine) = core.Engine.parse(value) else {
-                fail Refused { why: "There is no agent `$value`, only claude, codex and antigravity." }
+                fail Refused { why: "There is no agent `$value`, only ${core.engine_names()}." }
             }
             if std.sys.which(engine.program(), .AllowScripts) is .None {
                 fail Refused { why: "${engine.name()} is not installed: there is no program `${engine.program()}`." }

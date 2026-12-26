@@ -75,8 +75,8 @@ What the owner can ask about this chat in their own words. It takes effect when 
 bbot confirms it in the chat, so tell the owner in one short sentence.
 
   model NAME|default      another model of the same agent
-  effort LEVEL|default    how much it thinks: low, medium, high or xhigh
-  engine NAME             another agent, in a new conversation: claude, codex or antigravity
+  effort LEVEL|default    how much it thinks: low, medium, high or xhigh. OpenCode needs a model first
+  engine NAME             another agent, in a new conversation: ${engine_names()}
   cd FOLDER|default       work in another folder, in a new conversation
   new                     a new conversation
   update                  install the latest bbot when no agent is working; bbot restarts by itself
