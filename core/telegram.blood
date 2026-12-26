@@ -899,3 +899,28 @@ pub fn build_unpin_chat_message(chat_id: i64, message_id: i64) -> str {
     }
     w.finish()
 }
+
+/// Builds the JSON request body for `sendPhoto` with a remote URL (Telegram fetches it itself).
+pub fn build_send_photo_url(
+    chat_id: i64,
+    photo_url: str,
+    caption: str = "",
+    parse_mode: Option<str> = .Some("HTML"),
+    thread_id: Option<i64> = .None,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("chat_id", chat_id)
+        w.field_str("photo", photo_url)
+        if thread_id is .Some(tid) {
+            w.field_i64("message_thread_id", tid)
+        }
+        if !caption.is_empty() {
+            w.field_str("caption", caption)
+            if parse_mode is .Some(mode) && !mode.is_empty() {
+                w.field_str("parse_mode", mode)
+            }
+        }
+    }
+    w.finish()
+}

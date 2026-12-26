@@ -180,6 +180,11 @@ test "manifest channel hint parses and rejects invalid or reserved hints" {
 test "embedded general and updates channel pictures are valid WebP" {
     assert detect_photo(general_picture().view_of()) == .Some(.Webp)
     assert detect_photo(updates_picture().view_of()) == .Some(.Webp)
+    assert channel_picture_url("work") == .Some("https://bbot.ptylabs.dev/channels/work.webp")
+    assert channel_picture_url("IDEAS") == .Some("https://bbot.ptylabs.dev/channels/ideas.webp")
+    assert channel_picture_url("crew") == .None
+    assert parse_channel_cmd(["new", "Work", "--picture", "work"], "BBOT")
+        == .Ok(.Queue { op: ChannelOp { op: "new", name: "Work", file: "work" } })
 }
 
 test "property: arbitrary bytes never trap channel decoders, parsers or formatters" {

@@ -835,3 +835,35 @@ pub fn Bot.send_photo_bytes(
         err => fail redact_error(move err, b.token)
     }
 }
+
+/// Sends a photo by URL via `sendPhoto` (Telegram fetches it itself) and returns `message_id`.
+pub fn Bot.send_photo_url(
+    b: Bot,
+    chat_id: i64,
+    photo_url: str,
+    caption: str = "",
+    parse_mode: Option<str> = .Some("HTML"),
+    thread_id: Option<i64> = .None,
+) -> i64
+    needs { http.Client, std.sys.Clock }
+    fails { core.TelegramError }
+{
+    let body: str = core.build_send_photo_url(chat_id, photo_url, caption, parse_mode, thread_id)
+    let attempt: Result<Vec<u8>, core.TelegramError> = try post_json(b, "sendPhoto", body, default_api_timeout(), false)
+    let raw: Vec<u8> = match move attempt {
+        .Ok(bytes) => move bytes
+        .Err(err) => {
+            if err.is_bad_html() && !caption.is_empty() && parse_mode.is_some() {
+                let plain = core.build_send_photo_url(chat_id, photo_url, core.telegram_html_to_plain(caption), .None, thread_id)
+                post_json(b, "sendPhoto", plain, default_api_timeout(), false)?
+            } else {
+                fail move err
+            }
+        }
+    }
+    try {
+        core.decode_message_id(raw.view_of())?
+    } catch {
+        err => fail redact_error(move err, b.token)
+    }
+}
