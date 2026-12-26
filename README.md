@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/banner.png" alt="bbot: a tiny 2.6 MB agent bot. Runs in your Telegram chat, writes its own plugins, written in Blood" width="100%">
+<img src="docs/assets/banner.svg" alt="bbot: a tiny 2.6 MB agent bot. Runs in your Telegram chat, writes its own plugins, written in Blood" width="100%">
 
 <br>
 
