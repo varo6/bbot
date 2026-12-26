@@ -702,8 +702,10 @@ def built_crew(folder, packed):
     else:
         folder.mkdir()
         shutil.copytree("plugins/crew", folder / "source", ignore=shutil.ignore_patterns(".blood"))
+        # CI names the store of this repository in it, and bbot leaves it out too when it builds a plugin.
+        env = {k: v for k, v in os.environ.items() if k != "BLOOD_DB"}
         for args in (["blood", "pkg", "fetch"], ["blood", "build", "--release", "-o", str(folder / "crew")]):
-            done = subprocess.run(args, cwd=folder / "source", capture_output=True, text=True)
+            done = subprocess.run(args, cwd=folder / "source", env=env, capture_output=True, text=True)
             assert done.returncode == 0, done.stdout + done.stderr
         shutil.move(folder / "source/channel.webp", folder)
         shutil.move(folder / "source/plugin.json", folder)
