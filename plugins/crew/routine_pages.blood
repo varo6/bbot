@@ -1,0 +1,156 @@
+/// Routines and check-ins on the pages of `/crew`, and all their buttons.
+namespace crew
+
+/// Two in a row and five rows, so that there is room for the way back.
+priv const IN_LIST: u64 = 10
+priv const LINES_ON_PAGE: u64 = 5
+
+/// What the other pages say of them.
+pub fn routine_lines(routines: [Routine]) -> Vec<str> {
+    let out: Vec<str> = []
+    let live = routines.to_vec().filter { r => !(r.standing is .Over) }
+    for r in live {
+        if out.len() == LINES_ON_PAGE { break }
+        out.push("${if out.is_empty() { "\n" } else { "" }}${r.icon()} ${plain(clip(one_line(r.name), 60))}: ${plain(clip(std.text.join(r.triggers.map({ t => t.start.say() }), "; "), 90))}")
+    }
+    if live.len() > LINES_ON_PAGE { out.push("and ${plural(live.len() - LINES_ON_PAGE, "more routine")}") }
+    out
+}
+
+priv fn Routine.icon(r: Routine) -> str {
+    if r.is_failing || r.triggers.any({ t => t.is_fault_told }) { return "⚠️" }
+    match r.standing { .On => "🔁", .Paused => "⏸", .Suggested => "❔", .Over => "🏁" }
+}
+
+priv fn list_page(plan: Plan, desk: Desk, zone: Zone, owner: str, from: u64) -> Page {
+    let is_all = owner == EVERYBODY || !desk.members.any({ m => m.id == owner })
+    let shown = plan.routines.filter { r => is_all || r.owner == owner }
+    let page = Page { text: if is_all { "**Routines**\n" } else { "**Routines of ${plain(desk.who(owner))}**\n" } }
+    let start = if from < shown.len() { from } else { 0 }
+    let row: Vec<sdk.Button> = []
+    for i in start..std.num.min<u64>(shown.len(), start + IN_LIST) {
+        let r = shown[i]
+        page.line("${r.icon()} **${plain(clip(one_line(r.name), 60))}**${if is_all { ", ${plain(desk.who(r.owner))}" } else { "" }}: ${plain(clip(r.state(zone, plan.now), 120))}")
+        row.push(sdk.Button { text: clip(one_line(r.name), 36), data: "rt:${r.id}" })
+        if row.len() == 2 { page.buttons.push(std.mem.take(mut row)) }
+    }
+    if !row.is_empty() { page.buttons.push(row) }
+    if shown.is_empty() { page.line("None yet. Tell somebody of your crew what to do and when, such as “every weekday at 9 tell me which invoices are due” or “tell me when there is a new release of anomalyco/blood”.") }
+    for path in plan.damaged { page.line("\n⚠️ This file cannot be read, and I leave it alone: ${plain(path)}") }
+    let who = if is_all { EVERYBODY } else { owner.clone() }
+    if shown.len() > IN_LIST { page.buttons.push([sdk.Button { text: "${start / IN_LIST + 1} of ${(shown.len() - 1) / IN_LIST + 1} »", data: "rl:$who:${start + IN_LIST}" }]) }
+    page.buttons.push([if is_all { sdk.Button { text: "« Crew", data: "crew" } } else { sdk.Button { text: "« ${clip(desk.who(owner), 30)}", data: "who:$owner" } }, sdk.Button { text: "👀 Check-ins", data: "cp" }])
+    page
+}
+
+priv fn checks_page(plan: Plan) -> Page {
+    let i = plan.initiative
+    let page = Page { text: "👀 **Check-ins**\n\n${if i.checks.is_empty() { "They are off." } else { "Every day at ${i.say_checks()}." }}\n\nAt these times I look at our chats, at what the crew does, and at your calendar and mail if I can read them. If there is something that I could take off your hands, I offer it with a button. If not, you hear nothing. Each costs a turn of your agent. Tell me if you want other times." }
+    page.buttons.push([sdk.Button { text: "At 09:00", data: "con:0900" }, sdk.Button { text: "At 09:00 and 18:00", data: "con:0900:1800" }])
+    if !i.checks.is_empty() { page.buttons.push([sdk.Button { text: "Turn off", data: "coff" }]) }
+    page.buttons.push([sdk.Button { text: "« Routines", data: "rl:$EVERYBODY" }])
+    page
+}
+
+/// `0900`, as it is on a button.
+priv fn read_short_clock(text: str) -> Option<i64> {
+    let number = small_number(text, 4)?
+    if text.len() != 4 || number % 100 > 59 || number / 100 > 23 { return .None }
+    .Some(number / 100 * 60 + number % 100)
+}
+
+/// Does something to one routine and shows it.
+priv fn with_routine(ctx: sdk.Context, id: str, change: |mut Routine, i64| -> ()) -> sdk.Reply needs { Host } fails { Wrong } {
+    let desk = read_desk(ctx)?
+    let zone = find_zone(ctx)?
+    change_plan(ctx) { mut plan =>
+        let now = plan.now
+        let at = plan.routines.find_index({ r => r.id == id }) ?? return Page { text: "That routine is gone.", buttons: [[sdk.Button { text: "« Routines", data: "rl:$EVERYBODY" }]] }.say(true)
+        let r = plan.routines[at].clone()
+        change(mut r, now)
+        plan.routines[at] = r.clone()
+        sdk.Reply.say([sdk.Say { replace: true, ..r.card(desk.who(r.owner), zone, now) }])
+    }?
+}
+
+/// A button of a routine or a check-in. `more` is what comes after the id.
+pub fn press_routine(ctx: sdk.Context, word: str, id: str, more: str) -> sdk.Reply needs { Host } fails { Wrong } {
+    match word {
+        "rl" => {
+            let from = (small_number(more, 4) ?? 0).to_u64()
+            list_page(read_plan(ctx)?, read_desk(ctx)?, find_zone(ctx)?, id, from).say(true)
+        }
+        "rt" => with_routine(ctx, id) { mut _r, _now => {} }?
+        // Pressed twice before it begins, it is still one.
+        "rtest" => with_routine(ctx, id) { mut r, _now => if !(r.waiting is .Some(w) && w.is_test) { r.want(Cause { is_test: true }) } }?
+        "ragain" => with_routine(ctx, id) { mut r, _now => if !(r.waiting is .Some(w) && w.is_test) { r.redo() } }?
+        "rpause" => with_routine(ctx, id) { mut r, now => if r.standing is .On { r.set_standing(.Paused, "", now) } }?
+        "ron" => with_routine(ctx, id) { mut r, now => if r.standing is .Paused | .Suggested { r.resume(now) } }?
+        "rdel" => {
+            let plan = read_plan(ctx)?
+            let at = plan.routines.find_index({ r => r.id == id }) ?? return with_routine(ctx, id) { mut _r, _now => {} }?
+            Page { text: "Delete the routine ${plan.routines[at].bold()}, with its last runs?", buttons: [[sdk.Button { text: "Delete", data: "rgone:$id" }, sdk.Button { text: "Keep", data: "rt:$id" }]] }.say(true)
+        }
+        "rgone" | "rno" => {
+            let owner = ""
+            let name = ""
+            change_plan(ctx) { mut plan =>
+                for r in plan.routines {
+                    // An old message may still have the button No of one that is on by now.
+                    if r.id != id || (word == "rno" && !(r.standing is .Suggested)) { continue }
+                    owner = r.owner.clone()
+                    name = r.bold()
+                }
+                if !name.is_empty() { plan.routines.retain { r => r.id != id } }
+            }?
+            if word == "rno" { return if name.is_empty() { with_routine(ctx, id) { mut _r, _now => {} }? } else { Page { text: "🚫 $name is not added." }.say(true) } }
+            list_page(read_plan(ctx)?, read_desk(ctx)?, find_zone(ctx)?, owner, 0).say(true)
+        }
+        "cp" => checks_page(read_plan(ctx)?).say(true)
+        "con" | "coff" => {
+            let checks: Vec<i64> = []
+            for part in [id.clone(), more.clone()] { if read_short_clock(part) is .Some(minute) { checks.push(minute) } }
+            change_plan(ctx) { mut plan =>
+                plan.initiative.checks = if word == "con" { checks.clone() } else { [] }
+                plan.initiative.checked = plan.now
+                checks_page(plan).say(true)
+            }?
+        }
+        "cy" | "cn" => press_idea(ctx, id, word == "cy")?
+        // The press itself says that the owner is there.
+        "hgo" => change_plan(ctx) { mut plan =>
+            plan.initiative.silence = .None
+            Page { text: "▶️ All goes on." }.say(true)
+        }?
+        "hno" => change_plan(ctx) { mut plan =>
+            plan.initiative.checks = []
+            sdk.Reply.say([sdk.Say { replace: true, ..plan.pause_all() }])
+        }?
+        "hback" => change_plan(ctx) { mut plan =>
+            let now = plan.now
+            let count: u64 = 0
+            for r in mut plan.routines {
+                if !(r.standing is .Paused) || r.why != SILENT_WHY { continue }
+                r.resume(now)
+                count += 1
+            }
+            Page { text: "▶️ ${plural(count, "routine")} ${if count == 1 { "goes" } else { "go" }} on. What came meanwhile does not count.", buttons: [[sdk.Button { text: "🔁 Routines", data: "rl:$EVERYBODY" }]] }.say(true)
+        }?
+        _ => fail wrong("This button is from another version of Crew. `/crew` shows what waits for you")
+    }
+}
+
+priv fn press_idea(ctx: sdk.Context, id: str, is_yes: bool) -> sdk.Reply needs { Host } fails { Wrong } {
+    let general = read_desk(ctx)?.places.general()
+    change_plan(ctx) { mut plan =>
+        let is_first = plan.initiative.decide(id, is_yes, plan.now)
+        let idea = plan.initiative.idea(id) ?? return Page { text: "I do not have this offer any more. Tell me if you want it." }.say(true)
+        let text = if idea.wish is .Yes { "✅ I do it: ${plain(idea.text)}" } else { "🚫 Not this: ${plain(idea.text)}\n\nI do not offer it again." }
+        let reply = Page { text }.say(true)
+        if is_first && is_yes {
+            open_turn(ctx.data_dir, "o-$id")?
+            reply.say.push(sdk.Say { channel: to_channel(general), ask: idea.task(), ref: "o-$id" })
+        }
+        reply
+    }?
+}

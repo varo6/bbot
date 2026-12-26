@@ -77,10 +77,13 @@ pub fn run_command(text: str, folder: str, move secrets: Vec<Secret>, seconds: u
 }
 
 /// Starts the program that runs an allowed command.
-pub fn start_work(ctx: sdk.Context, id: str) needs { Host } fails { Wrong } {
+pub fn start_work(ctx: sdk.Context, id: str) needs { Host } fails { Wrong } { start_program(ctx, ["work", id.clone()])? }
+
+/// Starts this program once more, for something that can take longer than bbot waits.
+pub fn start_program(ctx: sdk.Context, args: [str]) needs { Host } fails { Wrong } {
     let me = std.sys.Process.self_path() catch { e => fail trouble("the plugin", e) }
     let cmd = std.sys.command(me)
-    for a in ["work", id.clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
     std.sys.in_dir(mut cmd, ctx.data_dir)
     let options = std.sys.SpawnOptions.piped()
     options.stdin = .Null

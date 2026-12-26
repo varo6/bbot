@@ -12,12 +12,12 @@ priv const WAIT_TENTHS: u64 = 50
 /// Words that `/crew` takes for something else than a name.
 pub fn is_word_of_command(name: str) -> bool { name_key(name) == "allow" || name_key(name) == "ask" }
 
-priv struct Page { pub text: str, pub buttons: Vec<Vec<sdk.Button>> = [] }
+pub struct Page { pub text: str, pub buttons: Vec<Vec<sdk.Button>> = [] }
 
-priv fn Page.say(p: Page, replace: bool) -> sdk.Reply { sdk.Reply.say([sdk.Say { text: p.text.clone(), buttons: p.buttons.clone(), replace }]) }
+pub fn Page.say(p: Page, replace: bool) -> sdk.Reply { sdk.Reply.say([sdk.Say { text: p.text.clone(), buttons: p.buttons.clone(), replace }]) }
 
 /// Adds a line unless the page is full.
-priv fn Page.line(mut p: Page, line: str) { if p.text.len() + line.len() < MAX_PAGE { p.text.push("\n$line") } }
+pub fn Page.line(mut p: Page, line: str) { if p.text.len() + line.len() < MAX_PAGE { p.text.push("\n$line") } }
 
 priv fn front_page(desk: Desk) -> Page {
     let page = Page { text: "**Your crew**\n" }
@@ -51,7 +51,8 @@ priv fn front_page(desk: Desk) -> Page {
         if row.len() == 3 { page.buttons.push(std.mem.take(mut row)) }
     }
     if !row.is_empty() { page.buttons.push(row) }
-    page.buttons.push([sdk.Button { text: "Rules for everybody", data: "who:$EVERYBODY" }])
+    for line in routine_lines(desk.routines) { page.line(line) }
+    page.buttons.push([sdk.Button { text: "Rules for everybody", data: "who:$EVERYBODY" }, sdk.Button { text: "🔁 Routines", data: "rl:$EVERYBODY" }])
     page
 }
 
@@ -81,7 +82,11 @@ priv fn member_page(desk: Desk, at: Option<u64>) -> Page {
     let days = book.of(.Log).len()
     if facts + days > 0 { page.line("\nKnows ${plural(facts, "fact")} and keeps a log of ${plural(days, "line")}. Ask me what they are.") }
     let last: Vec<sdk.Button> = [sdk.Button { text: "« Crew", data: "crew" }]
-    if at is .Some(_) { last.push(sdk.Button { text: "Let go", data: "bye:$id" }) }
+    if at is .Some(_) {
+        for line in routine_lines(desk.routines.filter { r => r.owner == id }) { page.line(line) }
+        last.push(sdk.Button { text: "🔁 Routines", data: "rl:$id" })
+        last.push(sdk.Button { text: "Let go", data: "bye:$id" })
+    }
     page.buttons.push(last)
     page
 }
@@ -149,7 +154,7 @@ pub fn run_button(ctx: sdk.Context, data: str) -> sdk.Reply needs { Host } fails
         "yes" => press_card(ctx, id, .Yes)?
         "always" => press_card(ctx, id, .Always)?
         "no" => press_card(ctx, id, .No)?
-        _ => fail wrong("This button is from another version of Crew. `/crew` shows what waits for you")
+        _ => press_routine(ctx, word, id, parts.get_cloned(2) ?? "")?
     }
 }
 

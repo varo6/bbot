@@ -44,6 +44,8 @@ pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> sdk.Reply need
         "forget" => forget(ctx, input)?
         "propose" => propose(ctx, input)?
         "run" => run_with_secrets(ctx, input)?
+        "routine" => run_routine_tool(ctx, input)?
+        "signal" => signal(ctx, input)?
         _ => fail wrong("there is no tool $name")
     }
 }
@@ -168,7 +170,7 @@ pub fn Desk.release(mut d: Desk, at: u64) {
 // --- Memory ---
 
 /// Who a call is about: a position among the members, or everybody.
-priv fn Desk.target(d: Desk, ctx: sdk.Context, name: str) -> Option<u64> fails { Wrong } {
+pub fn Desk.target(d: Desk, ctx: sdk.Context, name: str) -> Option<u64> fails { Wrong } {
     if name.is_empty() { return d.index_at(here(ctx)) }
     if name_key(name) == EVERYBODY { return .None }
     .Some(d.index_of(name, true) ?? d.index_of(name, false) ?? fail wrong("there is no ${clip(one_line(name), 60)} in the crew. `recall` without input shows who is"))
