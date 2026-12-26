@@ -353,3 +353,23 @@ test "a mailbox set in both config and accounts with different case is announced
         assert said.contains("For main 6") && !said.contains("For work 6")
     }
 }
+
+test "check succeeds even when config.json cannot be read" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        std.sys.Fs.write("/config.json", [0xFFu8, 0xFEu8])?
+        std.sys.Env.Test.set("BBOT_PLUGIN_CONFIG", "/config.json")
+        std.sys.Env.Test.set("BBOT_PLUGIN_DATA", "/data")
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(r#"{"api":1,"kind":"check"}"#)
+            run()?
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"text\":\"\",\"ask\":\"\",\"error\":\"\"}\n"
+        }
+        // A real tool still reports the damaged config file.
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(r#"{"api":1,"kind":"tool","name":"accounts","input":{}}"#)
+            run()?
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("is damaged: it is not UTF-8")
+        }
+    }
+}

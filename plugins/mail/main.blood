@@ -11,20 +11,23 @@ priv fn answer(ctx: sdk.Context, request: sdk.Request) -> sdk.Reply needs { Host
 }
 
 priv fn run() needs { Host, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, sdk.Error } {
-    let config_path = std.sys.Env.var("BBOT_PLUGIN_CONFIG") ?? ""
     let raw = std.sys.Stdio.read_all_bytes(sdk.MAX_REQUEST_BYTES)?
-    let (ctx, request) = try {
-        let ctx = sdk.Context {
-            // There is no file until something is set.
-            config_json: read_file(config_path)? ?? "{}",
-            config_path,
-            data_dir: std.sys.Env.var("BBOT_PLUGIN_DATA") ?? "",
-            bbot_bin: std.sys.Env.var("BBOT_BIN") ?? "bbot",
-        }
-        (ctx, sdk.decode_request_bytes(raw)?)
-    } catch {
-        Fault { message, .. } => return say(sdk.Reply.err(message))?
+    let request = sdk.decode_request_bytes(raw) catch {
         sdk.Error { message } => return say(sdk.Reply.err(message))?
+    }
+    if request.kind is .Check { return say(sdk.Reply.ok())? }
+    let config_path = std.sys.Env.var("BBOT_PLUGIN_CONFIG") ?? ""
+    // There is no file until something is set.
+    let config_json = if config_path.is_empty() {
+        "{}"
+    } else {
+        read_file(config_path) catch { Fault { message, .. } => return say(sdk.Reply.err(message))? } ?? "{}"
+    }
+    let ctx = sdk.Context {
+        config_json,
+        config_path,
+        data_dir: std.sys.Env.var("BBOT_PLUGIN_DATA") ?? "",
+        bbot_bin: std.sys.Env.var("BBOT_BIN") ?? "bbot",
     }
     if request.kind is .Tick { tick(ctx)? } else { say(answer(ctx, request))? }
 }
