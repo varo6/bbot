@@ -18,9 +18,11 @@ pub fn facts(info: Info, wish: Wish, plan: Plan) -> str {
 
 priv fn reduced_words(plan: Plan) -> str { if plan.reduced { " (more does not fit in Telegram)" } else { "" } }
 
-/// Goes below the video.
+/// Goes below the video. It is an argument of `bbot send`, which would take a title such as `--file`
+/// for an option and send nothing, so a dash at the start is written as the character it is.
 pub fn caption(info: Info, plan: Plan) -> str {
     let title = plain(one_line(info.title, 300))
+    if title.starts_with("-") { title = "\\${title}" }
     if plan.reduced { "$title\n${plan.lines}p, because more does not fit in Telegram" } else { title }
 }
 

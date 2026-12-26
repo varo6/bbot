@@ -15,3 +15,12 @@ test "a title cannot format the message or fill the screen" {
     assert !text.contains("**a**") && text.len() < 700
     assert text.ends_with("\n480p, because more does not fit in Telegram")
 }
+
+test "a title is never taken for an option of bbot send" {
+    assert caption(Info { title: " --file" }, Plan { format: "f" }) == "\\--file"
+    assert caption(Info { title: "a-b" }, Plan { format: "f" }) == "a-b"
+    verify.property(seed: 3, trials: 300) { mut t =>
+        let title = if t.bool() { "-${t.ascii(20)}" } else { std.text.from_utf8_lossy(t.bytes(40).view_of()) }
+        !caption(Info { title }, Plan { format: "f", reduced: t.bool() }).starts_with("-")
+    }
+}
