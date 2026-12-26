@@ -176,6 +176,15 @@ test "a team has a channel in which each keeps their own rules" {
             let desk = read_desk(s.ctx)?
             assert desk.shared.entries.is_empty() && desk.members.map({ m => m.book.of(.Allow).len() }) == [1, 1]
 
+            // What is of others is out of reach here, and in the channel of a member.
+            assert act(s, "t20", s.ctx, "hire", r#"{"name":"Bob","job":"Pictures"}"#)?.error == "" && call(s.ctx, "remember", r#"{"kind":"rule","member":"Bob","text":"Only in blue"}"#).error == ""
+            let bob = read_desk(s.ctx)?.members.filter({ m => m.name == "Bob" })[0].book.entries[0].id.clone()
+            for ctx in [shop.clone(), nora.clone()] {
+                assert call(ctx, "forget", "{\"id\":\"$bob\"}").error.contains("that belongs to Bob") && call(ctx, "recall", r#"{"member":"Bob"}"#).error != "" && !call(ctx, "recall", "{}").text.contains("Only in blue")
+                assert call(ctx, "remember", r#"{"kind":"fact","member":"Bob","text":"x"}"#).error != "" && call(ctx, "template", r#"{"member":"Bob"}"#).error.contains("this channel is not the one of Bob")
+            }
+            assert call(shop, "recall", "{}").text.contains("Send invoices to Ana") && call(s.ctx, "recall", "{}").text.contains("Only in blue")
+
             assert call(s.ctx, "team", r#"{"name":"shop","members":"-Ada"}"#).text.starts_with("In shop are now: Nora.")
             assert !read("${s.home}/plugins/crew/data/notes/6.md").contains("Ada")
             assert call(s.ctx, "team", r#"{"name":"Shop","members":"-Nora"}"#).text.contains("an ordinary channel") && !std.sys.Fs.exists("${s.home}/plugins/crew/data/notes/6.md")?
@@ -267,6 +276,22 @@ test "an empty crew offers roles, and a button hires one" {
             let ref = taken[1].ref
             for _ in 0..2 { ref = answered(s.ctx, ref, "", "restarted")?[0].ref }
             assert answered(s.ctx, ref, "", "restarted")?[0].text.contains("**Iris** was not hired") && read_desk(s.ctx)?.office.openings.is_empty()
+        }
+    }
+}
+
+test "what does not fit in one reply is said in the next" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (s, vars) = prepare(tmp.path())?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let _ = with_two(s)?
+            // Twenty that failed in the same moment, each of which the owner has to hear of.
+            change_desk(s.ctx) { mut desk =>
+                for i in 0..20 { desk.office.errands.push(Errand { id: "000000$i", by_owner: true, made: desk.now, starts: [desk.now], jobs: [Job { from: 0, member: "", name: "BBOT", channel: 1, step: .Over, end: .Failed, text: "no network" }] }) }
+            }?
+            assert tick(s.ctx)?.say.len() == 16 && tick(s.ctx)?.say.len() == 4 && tick(s.ctx)?.say.is_empty()
         }
     }
 }

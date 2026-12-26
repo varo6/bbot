@@ -32,11 +32,13 @@ priv fn texts(own: Book, shared: Book, kind: Kind) -> Vec<str> {
 pub fn make_note(member: Option<Member>, shared: Book, today: i64) -> str {
     let own = match member { .Some(m) => m.book.clone(), .None => Book {} }
     // bbot itself tells the agent of a channel its name and what it is for.
-    let out = match member { .Some(m) => "You are ${m.name}, of the owner's crew. This channel is yours. Keep with `remember`, unasked, what will matter later.\n$ASKING", .None => "The owner has a crew of assistants, each in a channel of its own: `recall` tells who they are.\n$ASKING" }
+    let out = match member { .Some(m) => "You are ${clip(one_line(m.name), MAX_NAME)}, of the owner's crew. This channel is yours. Keep with `remember`, unasked, what will matter later.\n$ASKING", .None => "The owner has a crew of assistants, each in a channel of its own: `recall` tells who they are.\n$ASKING" }
     // Room to say that there is more.
     let room = MAX_NOTE - 90
     let hidden = add_lines(mut out, "Always ask first:", texts(own, shared, .Ask), room)
-    hidden += add_lines(mut out, "Needs no yes, unless a line above says so:", texts(own, shared, .Allow), room)
+    // Never show what needs no yes when a rule that always asks did not fit above it.
+    let allows = texts(own, shared, .Allow)
+    hidden += if hidden > 0 { allows.len() } else { add_lines(mut out, "Needs no yes, unless a line above says so:", allows, room) }
     hidden += add_lines(mut out, "Rules:", texts(own, shared, .Rule), room)
     if hidden > 0 { out.push("\n${plural(hidden, "more rule")} did not fit: read them with `recall` before you act.") }
     let facts: Vec<str> = []

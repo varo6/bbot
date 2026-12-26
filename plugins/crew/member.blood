@@ -220,7 +220,7 @@ priv fn Member.join(mut m: Member, h: Hiring, places: Places, taken: Vec<u64>, n
         m.hiring = .None
         return .Some(.Ready { id: m.id.clone() })
     }
-    if is_over && h.over == 0 { m.hiring = .Some(Hiring { over: now, ..h.clone() }) }
+    if is_over && (h.over == 0 || h.over > now) { m.hiring = .Some(Hiring { over: now, ..h.clone() }) }
     if !is_over || h.over == 0 || now.saturating_sub(h.over) < GRACE { return .None }
     m.leave(now)
     .Some(.Missed { name: m.name.clone() })
@@ -237,6 +237,7 @@ pub fn settle(mut members: Vec<Member>, places: Places, now: i64, is_over: |str|
         let m = members[i].clone()
         if m.gone != 0 { continue }
         let news_of: Option<News> = if members[i].hiring is .Some(h) { m.join(h, places, taken, now, is_over(h.turn)) } else { .None }
+        if m.channel != 0 && !taken.contains(m.channel) { taken.push(m.channel) }
         if m.hiring is .None && m.gone == 0 {
             match places.find(m.channel) {
                 .Some(place) => {

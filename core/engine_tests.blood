@@ -194,6 +194,8 @@ test "opencode invocation keeps the message on stdin, and an effort is a variant
     let second = invocation(TurnRequest { engine: .Opencode, prompt: "follow up", system: "system rules", cwd: "/work", session: "ses_1", effort: "high" })
     assert second.args == ["run", "--standalone", "--format", "json", "--auto", "--session", "ses_1"]
     assert second.stdin == "follow up"
+    let variant = invocation(TurnRequest { engine: .Opencode, prompt: "hi", system: "", cwd: "/work", model: "openai/gpt#low", effort: "high" })
+    assert variant.args == ["run", "--standalone", "--format", "json", "--auto", "--model", "openai/gpt#high"]
 }
 
 test "only opencode gets a setting in its environment, and one of the owner stays" {
@@ -222,6 +224,11 @@ test "opencode decoder never ends a turn, and keeps the error for the exit" {
         .Message { text: "Done" },
     ]
     assert dec.last_error() == "opencode turn failed"
+
+    let named = Decoder.new(.Opencode)
+    let _ = decode_line(mut named, r#"{"type":"error","sessionID":"ses_1","error":{"name":"ProviderAuthError","data":{"message":"Invalid API key"}}}"#)
+    let _ = decode_line(mut named, r#"{"type":"error","sessionID":"ses_1","error":{"type":"unknown"}}"#)
+    assert named.last_error() == "Invalid API key"
 }
 
 test "claude decoder handles normal stream, tools, deltas, message, and done" {

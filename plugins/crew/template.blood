@@ -78,6 +78,7 @@ pub fn read_template(text: str) -> Template fails { Wrong } {
         let s = read_skill({ key => word_of(v, key) })?
         if !out.skills.any({ other => other.id() == s.id() }) { out.skills.push(s) }
     }
+    if out.face().len() > MAX_FACE { fail wrong("the job in the file and the names of its skills are too long to show the owner all of them") }
     out
 }
 

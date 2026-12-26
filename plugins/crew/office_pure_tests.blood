@@ -19,7 +19,7 @@ test "a template survives its file, and any other bytes are refused or read with
         let at = good.floor_char_boundary(t.pick(good.len()))
         let text = if t.pick(3) == 0 { std.text.from_utf8_lossy(t.bytes(80)) } else { "${good[..at]}${std.text.from_utf8_lossy(t.bytes(6))}${good[at..]}" }
         match try read_template(text) {
-            .Ok(got) => !got.name.is_empty() && got.name.len() <= MAX_NAME && got.job.len() <= MAX_JOB && got.skills.len() <= MAX_TEMPLATE_SKILLS && got.skills.all({ s => s.face().len() <= MAX_SKILL_FACE }) && got.face().len() < 2_900
+            .Ok(got) => !got.name.is_empty() && got.name.len() <= MAX_NAME && got.job.len() <= MAX_JOB && got.skills.len() <= MAX_TEMPLATE_SKILLS && got.skills.all({ s => s.face().len() <= MAX_SKILL_FACE }) && got.face().len() <= MAX_FACE
             .Err(_) => true
         }
     }
@@ -65,14 +65,27 @@ test "the note of a team fits, names whose each order is, and shows no yes while
 
 test "what a turn is told stays under what bbot takes at once" {
     verify.property(seed: 35, trials: 100) { mut t =>
-        let task = "t${"\n".repeat(t.pick(MAX_TASK - 1))}"
+        let task = "t${["\n", "*", "\n*"][t.pick(3)].repeat(t.pick(MAX_TASK / 2))}"
         let e = Errand { id: "00000000", by_owner: true, made: 0, jobs: [Job { from: 0, member: "", name: "BBOT", channel: 1, step: .Asked, turn: 1, tries: 1 }] }
         for i in 0..1 + t.pick(LIMITS.jobs) { let _ = e.give(0, Job { from: 0, member: "$i", name: "M$i", channel: i + 2, task: task.clone(), step: .Over, told: t.pick(2), text: "a${"\n".repeat(t.pick(8_000))}" }) }
-        let sizes = [e.brief(0).len(), e.brief(1).len()]
-        sizes[0] <= MAX_BRIEF && sizes[1] <= MAX_BRIEF
+        [0u64, 1].all({ at => e.say(at, false).text.len() + e.say(at, false).ask.len() <= MAX_TURN_BYTES })
     }
 }
 
 test "names come in and go out of a team" {
     std.test.assert_eq("both", read_changes("Nora,  ada , -Bob,, - Eve"), (["Nora", "ada"], ["Bob", "Eve"]))
+}
+
+test "what the owner decides on, and how it ended, fits under buttons with nothing cut off" {
+    let stars = "a${"*".repeat(299)}"
+    let skill = try read_skill({ key => match key { "name" => "a${"*".repeat(59)}", "when" => "a${"*".repeat(159)}", "steps" => "a${"*".repeat(499)}", _ => "a*" } })
+    assert skill is .Ok(_)
+    assert (try read_skill({ key => match key { "name" | "when" => "x", _ => stars.clone() } })).is_err()
+    let job = "a${"*".repeat(699)}"
+    assert (try read_template(Template { name: "Ada", job: "a${"*".repeat(799)}", skills: [] }.encode())) is .Ok(_)
+    let deeds: Vec<Deed> = [.Learn { skill: skill?, is_new: false }, .Adopt { template: Template { name: "a${"*".repeat(39)}", job } }, .Unlearn { id: "", name: "a${"*".repeat(59)}" }]
+    for deed in deeds {
+        let card = Card { offer: Offer { deed: deed.clone(), owner: EVERYBODY, who: "Crew", channel: 1, made: 0 }, state: .Failed, end: stars.clone() }
+        assert card.epitaph().len() < 2_900
+    }
 }

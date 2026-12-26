@@ -107,3 +107,16 @@ pub fn Desk.speaker(d: Desk, channel: u64, name: str) -> Option<u64> fails { Wro
     let at = d.index_of(name, true) ?? fail wrong(who)
     if people.any({ m => m.id == d.members[at].id }) { .Some(at) } else { fail wrong(who) }
 }
+
+/// Whether a call from the channel may touch what is of a member: in the channel of one only what is
+/// theirs, in the one of a team what is of its members, and elsewhere all.
+pub fn Desk.may_touch(d: Desk, channel: u64, at: u64) -> bool {
+    if d.index_at(channel) is .Some(own) { return own == at }
+    if d.office.team_at(channel) is .Some(team) { return d.people(team).any({ m => m.id == d.members[at].id }) }
+    true
+}
+
+/// The same by id, where BBOT and everybody are nobody's secret.
+pub fn Desk.may_see(d: Desk, channel: u64, member: str) -> bool {
+    match d.members.find_index({ m => m.id == member }) { .Some(at) => d.may_touch(channel, at), .None => true }
+}

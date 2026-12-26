@@ -68,3 +68,39 @@ test "a card is called after what it says" {
         !is_card_id(t.ascii(15))
     }
 }
+
+test "worst-case escaped cards and their replacements always fit in bbot's 3000-byte card limit" {
+    let c = command("echo hi", "_".repeat(160))
+    c.what = "*".repeat(200)
+    c.reaches = "_".repeat(200)
+    c.folder = "/${"~".repeat(299)}"
+    c.secrets = []
+    for i in 0..20 { c.secrets.push("S_${i}_${"_".repeat(50)}") }
+    c.files = []
+    for i in 0..50 { c.files.push(FileMark { name: "${"[".repeat(80)}$i", path: "/x/$i", size: 999_999_999, mark: "" }) }
+    let k = card(c, 5)
+    k.offer.who = "*".repeat(60)
+    k.state = .Failed
+    k.end = "the file ${"_".repeat(100)} is not as it was when you were asked"
+    let about_rule = "🔁 From now on this needs no yes: “${plain_clip(c.rule, 200)}”. `/crew` shows the rules and deletes them.\n\n"
+    assert k.face().len() <= 3_000
+    assert k.epitaph().len() <= 3_000
+    assert ("$about_rule${k.epitaph()}").len() <= 3_000
+
+    assert c.find_cut() is .Some(part) && part == "what"
+    assert command("echo hi", "a".repeat(160)).find_cut() is .None && command("echo hi", "_".repeat(160)).find_cut() is .Some(_)
+
+    // Even when a long command fits inline on the card, adding Always allow + verdict stays <= 3000 bytes.
+    let mid = command("echo ${"a".repeat(2_000)}", "Allow sending monthly invoices to Ana from the invoices folder")
+    let mk = card(mid, 5)
+    mk.state = .Failed
+    mk.ran = true
+    mk.end = "exit code 1"
+    let mk_rule = "🔁 From now on this needs no yes: “${plain(mid.rule)}”. `/crew` shows the rules and deletes them.\n\n"
+    assert ("$mk_rule${mk.epitaph()}").len() <= 3_000
+
+    // Homoglyphs in folder path are flagged too.
+    let homoglyph = command("echo hi")
+    homoglyph.folder = "/home/me/inv\u{43e}ices"
+    assert card(homoglyph).face().contains("Look twice")
+}

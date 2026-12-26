@@ -83,6 +83,7 @@ pub fn run_template(ctx: sdk.Context, input: sdk.Input) -> sdk.Reply needs { Hos
     if !member.is_empty() {
         let _ = owner_turn()?
         let at = desk.index_of(member, true) ?? fail wrong("there is no ${clip(member, 60)} in the crew. `recall` without input shows who is")
+        if !desk.may_touch(here(ctx), at) { fail wrong("this channel is not the one of ${desk.members[at].name}. Ask there, or in BBOT") }
         return sdk.Reply.text("The owner has the file now, with ${send_template(ctx, at, desk)?}")
     }
     let raw = get(input, "file")
@@ -119,11 +120,15 @@ pub fn Desk.adopt(mut d: Desk, t: Template) fails { Wrong } {
 pub const OPENING_REF: str = "h:"
 priv const MAX_HIRE_TURNS: u64 = 3
 
+/// Turns for this at once. The others are asked for in the next tick.
+pub const MAX_DOORS: u64 = 4
+
 /// Asks for the turns in which the owner's new ones are hired, unless bbot has them already.
-pub fn Desk.open_doors(mut d: Desk) -> Vec<sdk.Say> {
+pub fn Desk.open_doors(mut d: Desk, most: u64) -> Vec<sdk.Say> {
     let out: Vec<sdk.Say> = []
     let now = d.now
     for o in mut d.office.openings {
+        if out.len() >= most { break }
         if o.asked != 0 && o.asked <= now && now.saturating_sub(o.asked) < ASK_AGAIN { continue }
         o.asked = now
         out.push(sdk.Say {
@@ -162,7 +167,7 @@ priv fn hear_opening(ctx: sdk.Context, ref: str, error: str) -> sdk.Reply needs 
         let says: Vec<sdk.Say> = []
         for o in desk.office.openings { if given_up.contains(o.id) { says.push(sdk.Say { text: "⚠️ **${plain(o.name)}** was not hired: ${if error == "stopped" { "you stopped the agent that was to do it" } else { "the agent did not do it" }}. Tell me again if you want them." }) } }
         desk.office.openings.retain { o => !given_up.contains(o.id) }
-        for s in desk.open_doors() { says.push(s.clone()) }
+        for s in desk.open_doors(MAX_DOORS) { says.push(s.clone()) }
         sdk.Reply.say(says)
     }?
 }

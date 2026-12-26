@@ -60,8 +60,8 @@ pub fn read_skill(part: |str| -> str) -> Skill fails { Wrong } {
     s
 }
 
-/// Leaves room on a card for what is asked about it.
-pub const MAX_SKILL_FACE: u64 = 2_500
+/// Leaves room on a card for what is asked about it, and for how that ended.
+pub const MAX_SKILL_FACE: u64 = 2_300
 
 /// The whole of it for the owner.
 pub fn Skill.face(s: Skill) -> str {

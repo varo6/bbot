@@ -79,7 +79,7 @@ pub fn press_office(ctx: sdk.Context, word: str, id: str) -> Option<sdk.Reply> n
             .Some(change_desk(ctx) { mut desk =>
                 desk.adopt(role)?
                 let reply = Page { text: "👤 **${role.name}** gets a channel in a moment, and says hello there." }.say(true)
-                for s in desk.open_doors() { reply.say.push(s.clone()) }
+                for s in desk.open_doors(MAX_DOORS) { reply.say.push(s.clone()) }
                 reply
             }?)
         }
@@ -87,12 +87,12 @@ pub fn press_office(ctx: sdk.Context, word: str, id: str) -> Option<sdk.Reply> n
     }
 }
 
-/// What `recall` tells an agent of all this.
-pub fn Desk.describe_office(d: Desk) -> str {
+/// What `recall` tells the agent of a channel of all this.
+pub fn Desk.describe_office(d: Desk, channel: u64) -> str {
     let out = ""
     if !d.office.teams.is_empty() { out.push("\n\nChannels of several:") }
     for t in d.office.teams { out.push("\n- ${t.name}: ${names_of(d.people(t))}. ${clip(one_line(t.goal), 200)}") }
-    let board = d.office.board()
+    let board = d.board_of(channel)
     if !board.is_empty() { out.push("\n\nHanded over, and not back yet:") }
     for line in board { out.push("\n- $line") }
     if !d.office.damaged.is_empty() { out.push("\n\nThese files cannot be read, and the owner should know: ${std.text.join(d.office.damaged, ", ")}") }
