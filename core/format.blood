@@ -482,8 +482,20 @@ priv fn is_escapable_punct(b: u8) -> bool {
         || b == '#' || b == '+' || b == '-' || b == '.' || b == '!' || b == '|'
 }
 
+/// How many times its own length a line may be searched for the ends of what its markers open. Each
+/// marker that nothing closes costs a search to the end of the line, so a long line of them, such as
+/// minified code, would cost the square of its length. A line of prose never gets near this. One
+/// that uses it up keeps the rest of its markers as plain text.
+priv const INLINE_SCANS: u64 = 256u64
+
+/// Takes a search over the bytes `from..to` off what a line has left.
+priv fn spend(mut left: u64, from: u64, to: u64) {
+    left = std.u64.saturating_sub(left, std.u64.saturating_sub(to, from))
+}
+
 /// Finds a matching closing run of exactly `tick_len` backticks starting at `from`.
-priv fn find_closing_backticks(s: str, from: u64, tick_len: u64) -> Option<u64> {
+priv fn find_closing_backticks(s: str, from: u64, tick_len: u64, mut left: u64) -> Option<u64> {
+    if left == 0u64 { return .None }
     let b: [u8] = s
     let n: u64 = b.len()
     let i: u64 = from
@@ -494,6 +506,7 @@ priv fn find_closing_backticks(s: str, from: u64, tick_len: u64) -> Option<u64> 
                 run += 1u64
             }
             if run == tick_len {
+                spend(mut left, from, i)
                 return .Some(i)
             }
             i += run
@@ -501,89 +514,104 @@ priv fn find_closing_backticks(s: str, from: u64, tick_len: u64) -> Option<u64> 
             i += 1u64
         }
     }
+    spend(mut left, from, n)
     .None
 }
 
 /// Advances past a backtick code span if closed, else advances past the backtick run.
-priv fn skip_inline_code(s: str, at: u64) -> u64 {
+priv fn skip_inline_code(s: str, at: u64, mut left: u64) -> u64 {
     let b: [u8] = s
     let n: u64 = b.len()
     let run: u64 = 0u64
     while at + run < n && b[at + run] == '`' {
         run += 1u64
     }
-    match find_closing_backticks(s, at + run, run) {
+    match find_closing_backticks(s, at + run, run, mut left) {
         .Some(close) => close + run
         .None => at + run
     }
 }
 
 /// Finds a matching double delimiter (`**`, `__`, `~~`) starting search at `from`.
-priv fn find_closing_double(s: str, from: u64, ch: u8, check_word_boundary: bool) -> Option<u64> {
+priv fn find_closing_double(s: str, from: u64, ch: u8, check_word_boundary: bool, mut left: u64) -> Option<u64> {
     let b: [u8] = s
     let n: u64 = b.len()
-    if from >= n || is_ws_byte(b[from]) { return .None }
+    if left == 0u64 || from >= n || is_ws_byte(b[from]) { return .None }
     let i: u64 = from
+    // Where the search went on after a code span, which takes what it costs itself.
+    let paid: u64 = from
     while i + 1u64 < n {
         if b[i] == '\\' && i + 1u64 < n && is_escapable_punct(b[i + 1u64]) {
             i += 2u64
             continue
         }
         if b[i] == '`' {
-            i = skip_inline_code(s, i)
+            spend(mut left, paid, i)
+            i = skip_inline_code(s, i, mut left)
+            paid = i
             continue
         }
         if b[i] == ch && b[i + 1u64] == ch {
             if i > from && !is_ws_byte(b[i - 1u64]) {
                 let ok_after: bool = !check_word_boundary || i + 2u64 >= n || !is_ascii_alnum(b[i + 2u64])
                 if ok_after {
+                    spend(mut left, paid, i)
                     return .Some(i)
                 }
             }
         }
         i += 1u64
     }
+    spend(mut left, paid, n)
     .None
 }
 
 /// Finds a matching triple delimiter (`***`) starting search at `from`.
-priv fn find_closing_triple(s: str, from: u64, ch: u8) -> Option<u64> {
+priv fn find_closing_triple(s: str, from: u64, ch: u8, mut left: u64) -> Option<u64> {
     let b: [u8] = s
     let n: u64 = b.len()
-    if from >= n || is_ws_byte(b[from]) { return .None }
+    if left == 0u64 || from >= n || is_ws_byte(b[from]) { return .None }
     let i: u64 = from
+    let paid: u64 = from
     while i + 2u64 < n {
         if b[i] == '\\' && i + 1u64 < n && is_escapable_punct(b[i + 1u64]) {
             i += 2u64
             continue
         }
         if b[i] == '`' {
-            i = skip_inline_code(s, i)
+            spend(mut left, paid, i)
+            i = skip_inline_code(s, i, mut left)
+            paid = i
             continue
         }
         if b[i] == ch && b[i + 1u64] == ch && b[i + 2u64] == ch {
             if i > from && !is_ws_byte(b[i - 1u64]) {
+                spend(mut left, paid, i)
                 return .Some(i)
             }
         }
         i += 1u64
     }
+    spend(mut left, paid, n)
     .None
 }
 
 /// Finds a matching single delimiter (`*` or `_`) starting search at `from`, skipping `**`/`__`.
-priv fn find_closing_single(s: str, from: u64, ch: u8, check_word_boundary: bool) -> Option<u64> {
+priv fn find_closing_single(s: str, from: u64, ch: u8, check_word_boundary: bool, mut left: u64) -> Option<u64> {
     let b: [u8] = s
     let n: u64 = b.len()
-    if from >= n || is_ws_byte(b[from]) { return .None }
+    if left == 0u64 || from >= n || is_ws_byte(b[from]) { return .None }
     let i: u64 = from
+    let paid: u64 = from
     while i < n {
         if b[i] == '\\' && i + 1u64 < n && is_escapable_punct(b[i + 1u64]) {
             i += 2u64
             continue
         }
         if b[i] == '`' {
-            i = skip_inline_code(s, i)
+            spend(mut left, paid, i)
+            i = skip_inline_code(s, i, mut left)
+            paid = i
             continue
         }
         if b[i] == ch {
@@ -595,12 +623,14 @@ priv fn find_closing_single(s: str, from: u64, ch: u8, check_word_boundary: bool
             if i > from && !is_ws_byte(b[i - 1u64]) {
                 let ok_after: bool = !check_word_boundary || i + 1u64 >= n || !is_ascii_alnum(b[i + 1u64])
                 if ok_after {
+                    spend(mut left, paid, i)
                     return .Some(i)
                 }
             }
         }
         i += 1u64
     }
+    spend(mut left, paid, n)
     .None
 }
 
@@ -626,10 +656,12 @@ priv fn is_safe_url(url: str) -> bool {
 
 /// Parses `[label](url)` starting at `at` (where `s.byte(at) == '['`).
 /// Returns `(label_end, url_start, url_end, next_pos)`.
-priv fn parse_link(s: str, at: u64) -> Option<(u64, u64, u64, u64)> {
+priv fn parse_link(s: str, at: u64, mut left: u64) -> Option<(u64, u64, u64, u64)> {
+    if left == 0u64 { return .None }
     let b: [u8] = s
     let n: u64 = b.len()
     let i: u64 = at + 1u64
+    let paid: u64 = i
     let close_bracket: Option<u64> = .None
     while i < n {
         if b[i] == '\\' && i + 1u64 < n && is_escapable_punct(b[i + 1u64]) {
@@ -637,11 +669,14 @@ priv fn parse_link(s: str, at: u64) -> Option<(u64, u64, u64, u64)> {
             continue
         }
         if b[i] == '`' {
-            i = skip_inline_code(s, i)
+            spend(mut left, paid, i)
+            i = skip_inline_code(s, i, mut left)
+            paid = i
             continue
         }
         if b[i] == '[' {
             // Do not allow nested link openers inside label.
+            spend(mut left, paid, i)
             return .None
         }
         if b[i] == ']' {
@@ -650,6 +685,7 @@ priv fn parse_link(s: str, at: u64) -> Option<(u64, u64, u64, u64)> {
         }
         i += 1u64
     }
+    spend(mut left, paid, i)
     let .Some(rb) = close_bracket else { return .None }
     if rb == at + 1u64 { return .None }
     if rb + 1u64 >= n || b[rb + 1u64] != '(' { return .None }
@@ -668,10 +704,11 @@ priv fn parse_link(s: str, at: u64) -> Option<(u64, u64, u64, u64)> {
             }
             paren_depth -= 1u64
         } else if c <= ' ' {
-            return .None
+            break
         }
         j += 1u64
     }
+    spend(mut left, url_start, j)
     let .Some(rp) = close_paren else { return .None }
     let url_view: view str = s[url_start..rp]
     if !is_safe_url(url_view.to_owned()) { return .None }
@@ -679,6 +716,12 @@ priv fn parse_link(s: str, at: u64) -> Option<(u64, u64, u64, u64)> {
 }
 
 priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
+    let left: u64 = std.u64.saturating_mul(s.len(), INLINE_SCANS)
+    render_spans(mut out, s, ctx, mut left)
+}
+
+/// `left` is what the line may still spend on searches, see [INLINE_SCANS].
+priv fn render_spans(mut out: str, s: str, ctx: InlineCtx, mut left: u64) {
     let b: [u8] = s
     let n: u64 = b.len()
     let i: u64 = 0u64
@@ -699,7 +742,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
             while i + run < n && b[i + run] == '`' {
                 run += 1u64
             }
-            if find_closing_backticks(s, i + run, run) is .Some(close) {
+            if find_closing_backticks(s, i + run, run, mut left) is .Some(close) {
                 let raw_start: u64 = i + run
                 let raw_end: u64 = close
                 let stripped_start: u64 = raw_start
@@ -729,7 +772,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
 
         // 3. Link [label](url)
         if c == '[' && !ctx.link && ctx.depth < 8u8 {
-            if parse_link(s, i) is .Some((rb, ustart, uend, next_pos)) {
+            if parse_link(s, i, mut left) is .Some((rb, ustart, uend, next_pos)) {
                 let label: view str = s[(i + 1u64)..rb]
                 let url: view str = s[ustart..uend]
                 out.push("<a href=\"")
@@ -742,7 +785,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
                     link: true
                     depth: ctx.depth + 1u8
                 }
-                render_inline_into(mut out, label.to_owned(), inner_ctx)
+                render_spans(mut out, label.to_owned(), inner_ctx, mut left)
                 out.push("</a>")
                 i = next_pos
                 continue
@@ -753,7 +796,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
         if c == '*' && i + 2u64 < n && b[i + 1u64] == '*' && b[i + 2u64] == '*'
             && !ctx.bold && !ctx.italic && ctx.depth <= 6u8
         {
-            if find_closing_triple(s, i + 3u64, '*') is .Some(close) {
+            if find_closing_triple(s, i + 3u64, '*', mut left) is .Some(close) {
                 let inner: view str = s[(i + 3u64)..close]
                 out.push("<b><i>")
                 let inner_ctx: InlineCtx = InlineCtx {
@@ -763,7 +806,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
                     link: ctx.link
                     depth: ctx.depth + 2u8
                 }
-                render_inline_into(mut out, inner.to_owned(), inner_ctx)
+                render_spans(mut out, inner.to_owned(), inner_ctx, mut left)
                 out.push("</i></b>")
                 i = close + 3u64
                 continue
@@ -775,7 +818,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
             let check_word: bool = c == '_'
             let ok_before: bool = !check_word || i == 0u64 || !is_ascii_alnum(b[i - 1u64])
             if ok_before {
-                if find_closing_double(s, i + 2u64, c, check_word) is .Some(close) {
+                if find_closing_double(s, i + 2u64, c, check_word, mut left) is .Some(close) {
                     let inner: view str = s[(i + 2u64)..close]
                     out.push("<b>")
                     let inner_ctx: InlineCtx = InlineCtx {
@@ -785,7 +828,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
                         link: ctx.link
                         depth: ctx.depth + 1u8
                     }
-                    render_inline_into(mut out, inner.to_owned(), inner_ctx)
+                    render_spans(mut out, inner.to_owned(), inner_ctx, mut left)
                     out.push("</b>")
                     i = close + 2u64
                     continue
@@ -795,7 +838,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
 
         // 6. Strikethrough ~~
         if c == '~' && i + 1u64 < n && b[i + 1u64] == '~' && !ctx.strike && ctx.depth < 8u8 {
-            if find_closing_double(s, i + 2u64, '~', false) is .Some(close) {
+            if find_closing_double(s, i + 2u64, '~', false, mut left) is .Some(close) {
                 let inner: view str = s[(i + 2u64)..close]
                 out.push("<s>")
                 let inner_ctx: InlineCtx = InlineCtx {
@@ -805,7 +848,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
                     link: ctx.link
                     depth: ctx.depth + 1u8
                 }
-                render_inline_into(mut out, inner.to_owned(), inner_ctx)
+                render_spans(mut out, inner.to_owned(), inner_ctx, mut left)
                 out.push("</s>")
                 i = close + 2u64
                 continue
@@ -817,7 +860,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
             let check_word: bool = c == '_'
             let ok_before: bool = !check_word || i == 0u64 || !is_ascii_alnum(b[i - 1u64])
             if ok_before {
-                if find_closing_single(s, i + 1u64, c, check_word) is .Some(close) {
+                if find_closing_single(s, i + 1u64, c, check_word, mut left) is .Some(close) {
                     let inner: view str = s[(i + 1u64)..close]
                     out.push("<i>")
                     let inner_ctx: InlineCtx = InlineCtx {
@@ -827,7 +870,7 @@ priv fn render_inline_into(mut out: str, s: str, ctx: InlineCtx) {
                         link: ctx.link
                         depth: ctx.depth + 1u8
                     }
-                    render_inline_into(mut out, inner.to_owned(), inner_ctx)
+                    render_spans(mut out, inner.to_owned(), inner_ctx, mut left)
                     out.push("</i>")
                     i = close + 1u64
                     continue

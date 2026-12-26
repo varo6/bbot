@@ -129,6 +129,22 @@ test "streaming unfinished fences and markers stay balanced" {
     assert is_valid_telegram_html(s2)
 }
 
+test "a long line of markers that nothing closes stops being searched and keeps its text" {
+    let openers: str = ""
+    while openers.len() < 6_000u64 { openers.push("_a,") }
+    let line: str = openers.clone()
+    line.push(" **bold** [docs](https://example.com)")
+    let html: str = markdown_to_html(line)
+    // The openers used up what the line may spend, so what follows them is not searched either.
+    assert html == line
+
+    // A line that short of markers still gets all of them.
+    let prose: str = ""
+    while prose.len() < 6_000u64 { prose.push("word ") }
+    prose.push("**bold** [docs](https://example.com)")
+    assert markdown_to_html(prose).ends_with("<b>bold</b> <a href=\"https://example.com\">docs</a>")
+}
+
 test "telegram_html_len counts UTF-16 code units after entity parsing" {
     // Tags cost 0; `&amp;` costs 1; ASCII costs 1; emoji U+1F680 costs 2 UTF-16 units.
     assert telegram_html_len("<b>hi</b>") == 2u64

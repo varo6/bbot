@@ -116,3 +116,17 @@ test "showing a long answer again renders only its end" {
     r.apply(.Delta { text: "one more line\n" })
     assert show_again(mut r) == parts
 }
+
+/// One line of names that each open an emphasis nothing closes, as in minified code.
+priv fn line_of_openers(bytes: u64) -> str {
+    let out = ""
+    while out.len() < bytes { out.push("_a,") }
+    out
+}
+
+pub fn bench_split_a_line_of_openers(mut b: std.perf.Bencher) -> u64 {
+    let doc = line_of_openers(100_000)
+    let parts: u64 = 0
+    while b.step() { parts = parts.wrapping_add(split_message(doc, REPLY_PART_LEN).len()) }
+    parts
+}
