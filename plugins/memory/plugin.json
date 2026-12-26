@@ -1,7 +1,7 @@
 {
   "api": 1,
   "name": "memory",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Remembers facts about the owner and keeps their documents",
   "run": ["./memory"],
   "build": ["sh", "-c", "(test -f package.lock || blood pkg lock) && blood pkg fetch && blood build -o memory"],

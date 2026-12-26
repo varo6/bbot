@@ -19,12 +19,12 @@ pub struct ReadyPlugin { pub name: str, pub version: str, pub description: str }
 /// compares it with `plugins/`.
 pub fn ready_plugins() -> Vec<ReadyPlugin> {
     [
-        ReadyPlugin { name: "calendar", version: "0.2.0", description: "Reads your calendars and tells you before an event starts" }
+        ReadyPlugin { name: "calendar", version: "0.2.1", description: "Reads your calendars and tells you before an event starts" }
         ReadyPlugin { name: "mail", version: "0.2.0", description: "Read, search and send email over IMAP and SMTP" }
-        ReadyPlugin { name: "memory", version: "0.2.1", description: "Remembers facts about the owner and keeps their documents" }
+        ReadyPlugin { name: "memory", version: "0.2.2", description: "Remembers facts about the owner and keeps their documents" }
         ReadyPlugin { name: "remind", version: "0.2.0", description: "Reminders and scheduled work" }
         ReadyPlugin { name: "t3code", version: "0.1.0", description: "Handles your T3 Code threads, and tells you when one finishes, fails or waits for an answer" }
-        ReadyPlugin { name: "video", version: "0.2.0", description: "Downloads a video from a link and sends it to you" }
+        ReadyPlugin { name: "video", version: "0.2.1", description: "Downloads a video from a link and sends it to you" }
         ReadyPlugin { name: "voice", version: "0.2.0", description: "Understands voice notes, on this machine" }
         ReadyPlugin { name: "watch", version: "0.2.0", description: "Watches this machine, its services and web addresses, and tells you when something goes wrong" }
     ]
