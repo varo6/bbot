@@ -123,7 +123,7 @@ export default function HomePage() {
                 className="mt-2 block text-[0.92rem] leading-[1.9] sm:text-2xl sm:leading-[1.7]"
                 style={{ fontFamily: 'var(--font-typed)' }}
               >
-                Claude Code, Codex or Antigravity,
+                Claude Code, OpenCode and more,
                 <br />
                 in your <b className="strip">Telegram chat</b>.
                 <br />

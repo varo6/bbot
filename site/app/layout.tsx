@@ -11,7 +11,7 @@ export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
   title: { default: `${appName}: ${tagline.toLowerCase()}`, template: `%s | ${appName}` },
   description:
-    'A tiny Telegram bot that drives Claude Code, Codex and Antigravity on your own machine, and writes its own plugins.',
+    'A tiny Telegram bot that drives Claude Code, OpenCode and more on your own machine, and writes its own plugins.',
   icons: '/icon.svg',
   openGraph: { siteName: appName, images: '/social.png' },
   twitter: { card: 'summary_large_image' },
