@@ -1,0 +1,287 @@
+/// Work that somebody of the crew hands over to somebody else, until the one who asked has heard what came
+/// of it. Pure.
+///
+/// An errand is all the work that comes from one request. Its first job stands for the conversation in
+/// which that was made, and each other one is of somebody whom an earlier job has asked. A job is a
+/// line of turns in one channel:
+///
+///     Ready -> Asked -> Over
+///       ^        |       ^
+///       +---- Waiting ---+
+///
+/// `Asked` is saved before bbot hears of the turn, and each turn has a number, so an answer counts once.
+/// A job whose turn has ended is `Waiting` while somebody it asked is still at work, or a card of it is
+/// before the owner. What the others answered comes in one more turn, all together.
+namespace crew
+
+@derive(Copy)
+pub struct Limits {
+    /// How far from the first request work may be handed on.
+    pub depth: u64 = 3
+    /// Jobs that one request can lead to.
+    pub jobs: u64 = 6
+    /// Turns that bbot has at a time. It runs two, and what it has not got can still be stopped.
+    pub at_once: u64 = 3
+    /// Turns in an hour, of all requests together.
+    pub hourly: u64 = 30
+    /// How often a turn is tried again that ended with bbot.
+    pub tries: u64 = 2
+}
+
+pub const LIMITS: Limits = Limits {}
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum Step { Ready, Asked, Waiting, Over }
+
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum JobEnd { Done, Stopped, Failed }
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Job {
+    /// The job that asked for this one, which is before it. The first one has itself.
+    pub from: u64
+    /// Empty for a channel that is not of one member.
+    pub member: str
+    pub name: str
+    pub channel: u64
+    pub depth: u64 = 0
+    pub task: str = ""
+    /// The folder of the turn in which it was handed over. bbot hears of the first turn when that one ends.
+    pub folder: str = ""
+    pub step: Step = .Ready
+    /// How many turns it had, with the one that is asked for.
+    pub turn: u64 = 0
+    /// bbot has not said that this turn has ended. It can go on after the job was stopped.
+    pub is_running: bool = false
+    /// When the turn was first asked for, and when last.
+    pub since: i64 = 0
+    pub asked: i64 = 0
+    pub tries: u64 = 0
+    /// What waits for the owner, or runs, before this can be over.
+    pub cards: Vec<str> = []
+    /// The turn of the asker that has the answer in it, or 0.
+    pub told: u64 = 0
+    pub end: JobEnd = .Done
+    /// The last answer, or why there is none.
+    pub text: str = ""
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Errand {
+    pub id: str
+    pub by_owner: bool
+    pub made: i64
+    pub jobs: Vec<Job>
+    /// When its turns of the last hour were asked for.
+    pub starts: Vec<i64> = []
+    /// The owner has read that it waits for the next hour.
+    pub held: bool = false
+    /// It is over, and whoever has to know was told.
+    pub closed: bool = false
+}
+
+/// Whether what a file says can be worked with. Anybody can write into it.
+pub fn Errand.is_sound(e: Errand) -> bool {
+    if e.jobs.is_empty() { return false }
+    for i in 0..e.jobs.len() { if e.jobs[i].from > i || (i > 0 && e.jobs[i].from == i) || e.jobs[i].turn > 1_000_000 { return false } }
+    true
+}
+
+pub fn Errand.is_over(e: Errand) -> bool { e.jobs[0].step is .Over }
+
+pub fn Errand.has_open(e: Errand, at: u64) -> bool {
+    for i in at + 1..e.jobs.len() { if e.jobs[i].from == at && !(e.jobs[i].step is .Over) { return true } }
+    false
+}
+
+/// Those that `at` asked and whose answer it has in its turn `turn`. With 0 the ones it has yet to hear.
+pub fn Errand.answers(e: Errand, at: u64, turn: u64) -> Vec<Job> {
+    let out: Vec<Job> = []
+    for i in at + 1..e.jobs.len() { if e.jobs[i].from == at && e.jobs[i].step is .Over && e.jobs[i].told == turn { out.push(e.jobs[i].clone()) } }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { TooDeep, TooMany, Circle { waiting: u64 } }
+
+/// Why `from` cannot hand work to the channel, or nothing.
+pub fn Errand.refuses(e: Errand, from: u64, channel: u64, limits: Limits) -> Option<Refusal> {
+    let at = from
+    loop {
+        if e.jobs[at].channel == channel { return .Some(.Circle { waiting: at }) }
+        if at == 0 { break }
+        at = e.jobs[at].from
+    }
+    if e.jobs[from].depth >= limits.depth { return .Some(.TooDeep) }
+    if e.jobs.len() > limits.jobs { .Some(.TooMany) } else { .None }
+}
+
+pub fn Errand.give(mut e: Errand, from: u64, job: Job) -> u64 {
+    e.jobs.push(Job { from, depth: e.jobs[from].depth + 1, ..job.clone() })
+    e.jobs.len() - 1
+}
+
+/// What the turns that go on leave for another one.
+pub struct Slots {
+    pub channels: Vec<u64> = []
+    /// Where another turn goes on that the owner did not start, such as a routine.
+    pub taken: Vec<u64> = []
+    pub hour: u64 = 0
+}
+
+pub fn Slots.of(errands: [Errand], now: i64, taken: [u64]) -> Slots {
+    let out = Slots { taken: taken.to_vec() }
+    for e in errands {
+        for j in e.jobs { if j.is_running { out.channels.push(j.channel) } }
+        for t in e.starts { if t > now.saturating_sub(HOUR) { out.hour += 1 } }
+    }
+    out
+}
+
+pub fn Slots.is_hour_full(s: Slots, limits: Limits) -> bool { s.hour >= limits.hourly }
+
+/// One turn at a time in a channel: only so it is known which job a call of its agent belongs to.
+pub fn Slots.has(s: Slots, channel: u64, limits: Limits) -> bool { s.channels.len() < limits.at_once && !s.is_hour_full(limits) && !s.channels.contains(channel) && !s.taken.contains(channel) }
+
+/// Asks for the next turn of a job that is `Ready`.
+pub fn Errand.begin(mut e: Errand, at: u64, now: i64, mut slots: Slots) {
+    let turn = e.jobs[at].turn + 1
+    for i in at + 1..e.jobs.len() { if e.jobs[i].from == at && e.jobs[i].step is .Over && e.jobs[i].told == 0 { e.jobs[i].told = turn } }
+    e.jobs[at] = Job { step: .Asked, turn, is_running: true, since: now, asked: now, ..e.jobs[at].clone() }
+    e.starts.retain { t => t > now.saturating_sub(HOUR) }
+    e.starts.push(now)
+    e.held = false
+    slots.channels.push(e.jobs[at].channel)
+    slots.hour += 1
+}
+
+/// Whether bbot has to be asked once more for a turn: it forgets one that it had not noted down when it
+/// died. If it does know it, this changes nothing.
+pub fn Errand.ask_again(mut e: Errand, at: u64, now: i64) -> bool {
+    let j = e.jobs[at]
+    if !(j.step is .Asked) || (j.asked <= now && now.saturating_sub(j.asked) < ASK_AGAIN) { return false }
+    e.jobs[at].asked = now
+    true
+}
+
+/// Ends a job, and what it had others do: nobody waits for that any more.
+pub fn Errand.finish(mut e: Errand, at: u64, end: JobEnd, text: str) {
+    if e.jobs[at].step is .Over { return }
+    e.jobs[at] = Job { step: .Over, end, text: text.clone(), cards: [], ..e.jobs[at].clone() }
+    for i in at + 1..e.jobs.len() {
+        let from = e.jobs[i].from
+        if from >= at && e.jobs[from].step is .Over && !(e.jobs[i].step is .Over) && !(e.jobs[from].end is .Done) { e.jobs[i] = Job { step: .Over, end: .Stopped, text: "nobody waits for it any more", cards: [], ..e.jobs[i].clone() } }
+    }
+}
+
+/// A turn is over. `cards` are the questions of its agent that are open. `error` is the one of bbot.
+pub fn Errand.hear(mut e: Errand, at: u64, turn: u64, answer: str, error: str, cards: Vec<str>, limits: Limits) {
+    if at >= e.jobs.len() || e.jobs[at].turn != turn { return }
+    e.jobs[at].is_running = false
+    if !(e.jobs[at].step is .Asked) { return }
+    // Those of a turn that ended with bbot are still before the owner.
+    for c in cards { if !e.jobs[at].cards.contains(c) { e.jobs[at].cards.push(c.clone()) } }
+    if error.is_empty() {
+        e.jobs[at] = Job { step: .Waiting, text: answer.clone(), tries: 0, ..e.jobs[at].clone() }
+    } else if (error == "restarted" || error == "busy") && e.jobs[at].tries < limits.tries {
+        e.jobs[at].tries += 1
+        e.jobs[at].step = .Ready
+        // They are in the next one again.
+        for i in at + 1..e.jobs.len() { if e.jobs[i].from == at && e.jobs[i].told == turn { e.jobs[i].told = 0 } }
+    } else {
+        e.finish(at, if error == "stopped" { .Stopped } else { .Failed }, why_of(error))
+    }
+}
+
+priv fn why_of(error: str) -> str {
+    match error {
+        "stopped" => "the owner stopped it"
+        "restarted" => "bbot ended several times while it was at work, and part of it may be done"
+        "busy" => "bbot had too much to do"
+        "no channel" => "the channel is gone"
+        _ => error.clone()
+    }
+}
+
+/// The turn in which the agent heard what came of a card is over, or the card is gone without one.
+pub fn Errand.hear_card(mut e: Errand, card: str, answer: str, cards: Vec<str>) {
+    for j in mut e.jobs {
+        if !(j.step is .Waiting) || !j.cards.contains(card) { continue }
+        j.cards.retain { c => c != card }
+        for c in cards { if !j.cards.contains(c) { j.cards.push(c.clone()) } }
+        j.text = answer.clone()
+    }
+}
+
+/// Lets go on what waits for nothing any more. Who made the request gets no turn for what the owner stopped.
+pub fn Errand.settle(mut e: Errand) {
+    // Who asks is always before who is asked, so one round is enough.
+    for back in 0..e.jobs.len() {
+        let at = e.jobs.len() - 1 - back
+        if !(e.jobs[at].step is .Waiting) || !e.jobs[at].cards.is_empty() || e.has_open(at) { continue }
+        let news = e.answers(at, 0)
+        if news.is_empty() {
+            let text = e.jobs[at].text.clone()
+            e.finish(at, .Done, text)
+        } else if at == 0 && news.all({ j => j.end is .Stopped }) {
+            e.finish(0, .Stopped, "")
+        } else {
+            e.jobs[at].step = .Ready
+        }
+    }
+}
+
+/// What has to follow once the errands are saved.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    /// bbot is asked for the turn of a job, for the first time or once more.
+    Turn { errand: u64, job: u64, again: bool }
+    Held { errand: u64 }
+    /// It has come to its end since the last time.
+    Closed { errand: u64 }
+}
+
+/// Goes on with all of them, with `most` new turns at most. `is_over` says whether the turn of a folder
+/// has ended, and `is_here` whether somebody still works where they did.
+pub fn advance(mut errands: Vec<Errand>, now: i64, limits: Limits, most: u64, taken: [u64], is_over: |str| -> bool, is_here: |Job| -> bool) -> Vec<Next> {
+    let out: Vec<Next> = []
+    // Until then they count for the limit of the hour.
+    errands.retain { e => !e.closed || e.starts.any({ t => t > now.saturating_sub(HOUR) }) }
+    for e in mut errands {
+        // From the last one, so that the others hear of it in the same round.
+        for back in 0..e.jobs.len() {
+            let at = e.jobs.len() - 1 - back
+            if !(e.jobs[at].step is .Over) && !is_here(e.jobs[at]) { e.finish(at, .Failed, "${e.jobs[at].name} does not work for the owner any more") }
+        }
+        e.settle()
+    }
+    let slots = Slots.of(errands, now, taken)
+    for n in 0..errands.len() {
+        for i in 0..errands[n].jobs.len() {
+            let j = errands[n].jobs[i]
+            let is_first = j.turn <= 1 && !is_over(j.folder)
+            if j.step is .Ready && !is_first && out.len() < most && slots.has(j.channel, limits) {
+                errands[n].begin(i, now, mut slots)
+                out.push(.Turn { errand: n, job: i, again: false })
+            } else if j.step is .Ready && slots.is_hour_full(limits) && !errands[n].held {
+                errands[n].held = true
+                out.push(.Held { errand: n })
+            } else if j.step is .Asked && !is_first && errands[n].ask_again(i, now) {
+                out.push(.Turn { errand: n, job: i, again: true })
+            }
+        }
+        if errands[n].is_over() && !errands[n].closed {
+            errands[n].closed = true
+            out.push(.Closed { errand: n })
+        }
+    }
+    out
+}
+
+/// The job to which a call in `channel` belongs that the owner did not start. It may have been stopped.
+pub fn find_job(errands: [Errand], channel: u64) -> Option<(u64, u64)> {
+    for n in 0..errands.len() { for i in 0..errands[n].jobs.len() { if errands[n].jobs[i].is_running && errands[n].jobs[i].channel == channel { return .Some((n, i)) } } }
+    // One that waits for a card has a turn to hear of it.
+    for n in 0..errands.len() { for i in 0..errands[n].jobs.len() { if errands[n].jobs[i].step is .Waiting && !errands[n].jobs[i].cards.is_empty() && errands[n].jobs[i].channel == channel { return .Some((n, i)) } } }
+    .None
+}

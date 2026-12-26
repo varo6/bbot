@@ -29,6 +29,7 @@ pub struct Desk {
     pub shared: Book = Book {}
     pub cards: Vec<Card> = []
     pub places: Places = Places {}
+    pub office: Office = Office {}
     /// Only for the pages. They are changed in `plan_store.blood`.
     pub routines: Vec<Routine> = []
     /// Files that could not be read.
@@ -110,6 +111,7 @@ priv fn load(root: str) -> Desk needs { std.sys.Fs, std.sys.Clock } {
     // It is only a copy, and the next look at the channels makes another.
     let old: Vec<str> = []
     desk.places = read_json<Places>("$root/channels.json", mut old) ?? Places {}
+    desk.office = load_office(root, mut desk.damaged)
     desk
 }
 
@@ -129,6 +131,7 @@ priv fn save(root: str, before: Desk, after: Desk) needs { std.sys.Fs } fails { 
         if after.members.any({ m => m.id == old.id }) { continue }
         std.sys.Fs.remove("$root/members/${old.id}.json") catch { e => if !(e.kind is .NotFound) { fail trouble("$root/members", e) } }
     }
+    save_office(root, before.office, after.office)?
     // After what they allow: a press that is cut off here can be made again.
     for c in after.cards {
         let id = c.offer.id()
@@ -163,6 +166,7 @@ priv fn write_notes(root: str, desk: Desk) needs { std.sys.Fs } fails { Wrong } 
     if !desk.damaged.is_empty() { return }
     let wanted: Vec<(u64, str)> = []
     for m in desk.members { if m.is_here() && m.channel != 0 { wanted.push((m.channel, make_note(.Some(m.clone()), desk.shared, desk.today))) } }
+    for note in desk.team_notes() { wanted.push(note.clone()) }
     let general = desk.places.general()
     if general != 0 && (!desk.shared.entries.is_empty() || !wanted.is_empty()) { wanted.push((general, make_note(.None, desk.shared, desk.today))) }
     for entry in (try std.sys.Fs.list("$root/notes")).ok() ?? [] {
@@ -179,12 +183,13 @@ pub fn change_desk<R>(ctx: sdk.Context, change: |mut Desk| -> R fails E) -> R ne
     let root = ctx.data_dir.clone()
     if root.is_empty() { fail wrong("BBOT_PLUGIN_DATA is not set: run this through bbot") }
     for folder in ["members", "cards", "past", "runs", "notes"] { make_folder("$root/$folder")? }
+    for folder in OFFICE_FOLDERS { make_folder("$root/$folder")? }
     let lock = std.sys.Fs.lock_path_within("$root/crew", std.time.seconds(LOCK_SECONDS)) catch {
         e => fail if e.kind is .TimedOut { wrong("nothing was changed: another change is still being made. Try again in a minute") } else { trouble(root, e) }
     }
     defer lock.release()
     let desk = load(root)
-    let before = Desk { members: desk.members.clone(), shared: desk.shared.clone(), cards: desk.cards.clone(), places: desk.places.clone() }
+    let before = Desk { members: desk.members.clone(), shared: desk.shared.clone(), cards: desk.cards.clone(), places: desk.places.clone(), office: desk.office.clone() }
     let result = change(mut desk)?
     save(root, before, desk)?
     if desk.cards.any({ c => c.told && !c.is_open() }) { prune(root, desk.now) }

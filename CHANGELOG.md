@@ -9,7 +9,7 @@ Each section is published as the notes of its GitHub release and in the updates 
 
 ### Plugins
 
-- New: **crew**, a team of assistants. Say “I want someone who takes care of my invoices”, and they get a channel, a job and a memory of their own. Before they send, buy, delete or publish anything, you see the exact command with buttons. They also work by themselves, at the times you say or when there is a new mail, release or change on a page.
+- New: **crew**, a team of assistants. Say “I want someone who takes care of my invoices”, and they get a channel, a job and a memory of their own. Before they send, buy, delete or publish anything, you see the exact command with buttons. They hand work to each other, share a channel as a team, learn skills that you approve, and can be given to others as a file. They also work by themselves, at the times you say or when there is a new mail, release or change on a page.
 - A plugin can say things in any channel, put buttons under them and replace a message when you press one.
 - A plugin can give work to the agents, also in the background, and hears how each turn ended, even if bbot restarts in between. At most two such turns run at once, apart from yours.
 - A plugin can know the channel it is used in, keep notes for the agent of one channel, and know how long you have been silent.

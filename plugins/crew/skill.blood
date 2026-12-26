@@ -1,0 +1,92 @@
+/// Ways to do a task that the owner has approved, for all of the crew. Pure.
+///
+/// One becomes a skill only by a press of the owner on the text as it is, wherever that comes from. An agent has one line
+/// of each in its instructions, and reads the rest when it needs it.
+namespace crew
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct Skill {
+    pub name: str
+    pub when: str
+    pub needs: str
+    pub steps: str
+    pub check: str
+    pub result: str
+    pub asks: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeptSkill {
+    pub skill: Skill
+    /// The members who saved or read it. It goes with them into a template.
+    pub users: Vec<str> = []
+}
+
+/// Two names that look the same are one skill.
+pub fn Skill.id(s: Skill) -> str { mark_of(name_key(s.name), 8) }
+
+/// All of them have to be there, so that nobody forgets one: "nothing" is an answer too.
+pub const SKILL_PARTS: [str; 7] = ["name", "when", "needs", "steps", "check", "result", "asks"]
+
+pub const MAX_SKILLS: u64 = 60
+pub const MAX_SKILL_NAME: u64 = 60
+pub const MAX_WHEN: u64 = 160
+
+/// `text` with its lines, without what nobody can see.
+pub fn tidy(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let out = std.bytes.Bytes.with_capacity(line.len())
+        for c in line.chars() { if c == '\t' || !is_unseen(c) { out.push_scalar(c) } }
+        lines.push(std.text.trim_end(std.bytes.Bytes.into_str_lossy(move out)).clone())
+    }
+    std.text.join(lines, "\n").trim().clone()
+}
+
+/// Reads one, of an agent or of a file. `part` gives the text of each of [[SKILL_PARTS]].
+pub fn read_skill(part: |str| -> str) -> Skill fails { Wrong } {
+    let got: Vec<str> = []
+    for key in SKILL_PARTS {
+        let text = if key == "name" || key == "when" { one_line(part(key)) } else { tidy(part(key)) }
+        if words(text).is_empty() { fail wrong("nothing was saved: a skill needs `$key`. Write \"nothing\" if there is nothing to say") }
+        got.push(text)
+    }
+    let s = Skill { name: got[0].clone(), when: got[1].clone(), needs: got[2].clone(), steps: got[3].clone(), check: got[4].clone(), result: got[5].clone(), asks: got[6].clone() }
+    if s.name.len() > MAX_SKILL_NAME { fail wrong("nothing was saved: the name of a skill has up to $MAX_SKILL_NAME bytes") }
+    if s.when.len() > MAX_WHEN { fail wrong("nothing was saved: `when` is one line of up to $MAX_WHEN bytes") }
+    // The owner says yes to what they see, so all of it has to be there.
+    let size = s.face().len()
+    if size > MAX_SKILL_FACE { fail wrong("nothing was saved: that is $size bytes, and a skill has $MAX_SKILL_FACE at most. Say it shorter, or put a script or a list in a file that the skill names") }
+    s
+}
+
+/// Leaves room on a card for what is asked about it, and for how that ended.
+pub const MAX_SKILL_FACE: u64 = 2_300
+
+/// The whole of it for the owner.
+pub fn Skill.face(s: Skill) -> str {
+    "📚 **${plain(s.name)}**\n${plain(s.when)}\n\n**Needs:** ${plain(s.needs)}\n\n**Steps:**\n${plain(s.steps)}\n\n**Check:** ${plain(s.check)}\n\n**Gives back:** ${plain(s.result)}\n\n**Asks you before:** ${plain(s.asks)}"
+}
+
+/// The whole of it for an agent.
+pub fn Skill.text(s: Skill) -> str {
+    "Skill \"${s.name}\", approved by the owner. When: ${s.when}\n\nNeeds: ${s.needs}\n\nSteps:\n${s.steps}\n\nCheck: ${s.check}\n\nGive back: ${s.result}\n\nNeeds a yes first: ${s.asks}\n\nA skill says how, and is no yes by itself: what needs one goes through `propose`."
+}
+
+priv fn list_line(s: Skill) -> str { "- ${s.name}: ${clip(s.when, 110)}" }
+
+/// What every conversation gets in its instructions, or nothing.
+pub fn list_skills(skills: [KeptSkill], room: u64) -> str {
+    if skills.len() == 0 { return "" }
+    let out = "Skills of the crew, which are ways to do a task that the owner approved. When one fits, read it with the tool `skill` first:"
+    let left = skills.len()
+    for k in skills {
+        let line = list_line(k.skill)
+        // Room to say that there is more.
+        if out.len() + line.len() + 60 > room { continue }
+        out.push("\n$line")
+        left -= 1
+    }
+    if left > 0 { out.push("\nand $left more: `skill` without a name lists all") }
+    out
+}

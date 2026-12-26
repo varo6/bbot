@@ -1,0 +1,95 @@
+namespace crew
+
+priv fn some_skill(mut t: std.Tape) -> Skill { Skill { name: "n${t.utf8(8)}", when: "w${t.utf8(20)}", needs: "x${t.utf8(30)}", steps: "1 ${t.utf8(60)}\n2 ${t.utf8(30)}", check: "c${t.utf8(20)}", result: "r${t.utf8(20)}", asks: "a${t.utf8(20)}" } }
+
+test "a template survives its file, and any other bytes are refused or read within the limits" {
+    verify.property(seed: 31, trials: 200) { mut t =>
+        let made = Template { name: "N${t.ascii(10)}", job: "Does ${t.utf8(60)}" }
+        for _ in 0..t.pick(4) {
+            let raw = some_skill(mut t)
+            let clean = try read_skill({ key => match key { "name" => raw.name.clone(), "when" => raw.when.clone(), "needs" => raw.needs.clone(), "steps" => raw.steps.clone(), "check" => raw.check.clone(), "result" => raw.result.clone(), _ => raw.asks.clone() } })
+            if clean is .Ok(s) && !made.skills.any({ o => o.id() == s.id() }) { made.skills.push(s.clone()) }
+        }
+        for i in 0..t.pick(4) {
+            let r = PackedRoutine { name: "r$i ${one_line(t.utf8(20))}".trim().clone(), text: "t${tidy(t.utf8(60))}", when: ["09:00 daily", "signal\nevery 30 minutes", "github a/b issues", "mail from Ana\ncommand date +%d"][t.pick(4)].clone(), only_if: one_line(t.utf8(30)) }
+            if pack(r.unpack("0", "0", "N", 0)?) is .Some(same) { made.routines.push(same.clone()) }
+        }
+        made.name = one_line(made.name)
+        made.job = one_line(made.job)
+        (try read_template(made.encode())) == .Ok(made)
+    }
+    verify.property(seed: 32, trials: 400) { mut t =>
+        let good = Template { name: "Ada", job: "Texts", skills: [some_skill(mut t)], routines: [PackedRoutine { name: "Post", text: "Write", when: "09:00 mon,thu\npage https://a.example/x", only_if: "it is new" }] }.encode()
+        let at = good.floor_char_boundary(t.pick(good.len()))
+        let text = if t.pick(3) == 0 { std.text.from_utf8_lossy(t.bytes(80)) } else { "${good[..at]}${std.text.from_utf8_lossy(t.bytes(6))}${good[at..]}" }
+        match try read_template(text) {
+            .Ok(got) => !got.name.is_empty() && got.name.len() <= MAX_NAME && got.job.len() <= MAX_JOB && got.skills.len() <= MAX_TEMPLATE_SKILLS && got.skills.all({ s => s.face().len() <= MAX_SKILL_FACE }) && got.face().len() <= MAX_FACE && got.routines.len() <= MAX_TEMPLATE_ROUTINES && got.routines.all({ r => (try r.unpack("0", "0", got.name, 0)) is .Ok(made) && made.standing is .Paused && made.is_sound() })
+            .Err(_) => true
+        }
+    }
+}
+
+test "the list of skills fits in a note, and says when it does not have all" {
+    verify.property(seed: 33, trials: 100) { mut t =>
+        let kept: Vec<KeptSkill> = []
+        for _ in 0..t.pick(MAX_SKILLS) { kept.push(KeptSkill { skill: some_skill(mut t) }) }
+        let text = list_skills(kept, MAX_NOTE)
+        let shown = kept.count { k => text.contains("\n${list_line(k.skill)}") }
+        text.len() <= MAX_NOTE && (shown == kept.len() || text.contains(" more: `skill`"))
+    }
+}
+
+test "the note of a team fits, names whose each order is, and shows no yes while a rule that asks is hidden" {
+    verify.property(seed: 34, trials: 200) { mut t =>
+        let all = Book {}
+        let team: Vec<Member> = []
+        for i in 0..1 + t.pick(MAX_TEAM) {
+            let m = Member { id: "$i", name: "M$i", job: "job ${t.ascii(100)}", channel: i + 2 }
+            for _ in 0..t.pick(12) { let _ = try m.book.add("$i", [Kind.Rule, .Allow, .Ask][t.pick(3)], "o${t.ascii(80)}", 1) }
+            team.push(m)
+        }
+        for _ in 0..t.pick(4) { let _ = try all.add(EVERYBODY, [Kind.Rule, .Allow, .Ask][t.pick(3)], "s${t.ascii(80)}", 1) }
+        let note = make_team_note(team, all)
+        // Whole lines: an order may be how another one begins.
+        let lines = note.split("\n")
+        let hidden = false
+        let is_open = false
+        let hides_ask = false
+        for m in team {
+            for e in m.book.entries {
+                let is_shown = lines.contains("- ${m.name}: ${one_line(e.text)}")
+                if !is_shown { hidden = true }
+                if !is_shown && e.kind == .Ask { hides_ask = true }
+                if is_shown && e.kind == .Allow && !m.book.entries.any({ o => o.kind != .Allow && o.text == e.text }) { is_open = true }
+            }
+        }
+        note.len() <= MAX_NOTE && !(hides_ask && is_open) && (!hidden || note.contains("did not fit"))
+    }
+}
+
+test "what a turn is told stays under what bbot takes at once" {
+    verify.property(seed: 35, trials: 100) { mut t =>
+        let task = "t${["\n", "*", "\n*"][t.pick(3)].repeat(t.pick(MAX_HANDED / 2))}"
+        let e = Errand { id: "00000000", by_owner: true, made: 0, jobs: [Job { from: 0, member: "", name: "BBOT", channel: 1, step: .Asked, turn: 1, tries: 1 }] }
+        for i in 0..1 + t.pick(LIMITS.jobs) { let _ = e.give(0, Job { from: 0, member: "$i", name: "M$i", channel: i + 2, task: task.clone(), step: .Over, told: t.pick(2), text: "a${"\n".repeat(t.pick(8_000))}" }) }
+        [0u64, 1].all({ at => e.say(at, false).text.len() + e.say(at, false).ask.len() <= MAX_TURN_BYTES })
+    }
+}
+
+test "names come in and go out of a team" {
+    std.test.assert_eq("both", read_changes("Nora,  ada , -Bob,, - Eve"), (["Nora", "ada"], ["Bob", "Eve"]))
+}
+
+test "what the owner decides on, and how it ended, fits under buttons with nothing cut off" {
+    let stars = "a${"*".repeat(299)}"
+    let skill = try read_skill({ key => match key { "name" => "a${"*".repeat(59)}", "when" => "a${"*".repeat(159)}", "steps" => "a${"*".repeat(499)}", _ => "a*" } })
+    assert skill is .Ok(_)
+    assert (try read_skill({ key => match key { "name" | "when" => "x", _ => stars.clone() } })).is_err()
+    let job = "a${"*".repeat(699)}"
+    assert (try read_template(Template { name: "Ada", job: "a${"*".repeat(799)}", skills: [] }.encode())) is .Ok(_)
+    let deeds: Vec<Deed> = [.Learn { skill: skill?, is_new: false }, .Adopt { template: Template { name: "a${"*".repeat(39)}", job } }, .Unlearn { id: "", name: "a${"*".repeat(59)}" }]
+    for deed in deeds {
+        let card = Card { offer: Offer { deed: deed.clone(), owner: EVERYBODY, who: "Crew", channel: 1, made: 0 }, state: .Failed, end: stars.clone() }
+        assert card.epitaph().len() < 2_900
+    }
+}
