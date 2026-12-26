@@ -126,7 +126,7 @@ test "an account that cannot be is refused, and nothing repeats a password in th
         for i in 0..9u64 { let _ = command(both(), "add n$i a@n$i.co i.co s.co") }
         assert command(both(), "add last a@last.co i.co s.co").contains("10 mail accounts already")
         std.sys.write_text("/data/accounts.json", r#"{"accounts":[{"name":"work","draft":{}},{"name":"work","draft":{}}]}"#)?
-        assert call(both(), "accounts", "{}").starts_with("ERROR /data/accounts.json is damaged.")
+        assert call(both(), "accounts", "{}").starts_with("ERROR /data/accounts.json is damaged. Repair it, or delete it and add the accounts again. Each will need its password again")
         std.sys.write_text("/data/accounts.json", r#"{"accounts":[{"name":"SECRET"#)?
         assert call(both(), "accounts", "{}").starts_with("ERROR /data/accounts.json is damaged.")
         // It is left for the owner to repair.
@@ -266,12 +266,68 @@ test "an account is removed with its password, which goes first" {
         assert call(both(), "remove", r#"{"account":"work"}"#).starts_with("Removed work")
         assert std.sys.Fs.read_text("/asked")? == "bbot plugin config mail unset password.work\n"
         // The one in the settings goes the same way, setting by setting.
-        std.sys.Fs.remove("/asked")?
         let renamed = context("$OLD_ACCOUNT,\"account\":\"personal\"")
         let _ = call(renamed, "add", r#"{"account":"main","email":"ada@other.com","imap_host":"imap.other.com","smtp_host":"smtp.other.com"}"#)
+        std.sys.Fs.remove("/asked")?
         assert call(renamed, "remove", r#"{"account":"personal"}"#).contains("imap_host could not be deleted")
         // `account` was not unset before `imap_host`, so `personal` did not turn into a second `main`.
         assert std.sys.Fs.read_text("/asked")? == "bbot plugin config mail unset password\nbbot plugin config mail unset email\nbbot plugin config mail unset imap_host\n"
+        // A password may have come after this run read the settings, so bbot is asked all the same.
+        std.sys.Fs.remove("/asked")?
+        assert call(context(""), "remove", r#"{"account":"main"}"#).starts_with("Removed main")
+        assert std.sys.Fs.read_text("/asked")? == "bbot plugin config mail unset password.main\n"
+    }
+}
+
+/// bbot with settings to keep, in `/config.json`. It deletes the one it is asked to, unless `/busy` is
+/// there, and leaves in `/then` the list of accounts as it was at that moment.
+priv layer Keeper: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/busy")? { return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "io error\n" } }
+        std.sys.Fs.write_atomic("/then", (try std.sys.Fs.read_text("/data/accounts.json")).ok() ?? "")?
+        let kept = (try std.sys.Fs.read_text("/config.json")).ok() ?? "{}"
+        let settings: Map<str, str> = (try std.json.decode<Map<str, str>>(kept)).ok() ?? Map.new()
+        let _ = settings.remove(cmd.args[cmd.args.len() - 1])
+        std.sys.Fs.write_atomic("/config.json", std.json.encode(settings))?
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotFound, path: "" } }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// What a run of the plugin that starts now is given.
+priv fn settings_now() -> sdk.Context needs { std.sys.Fs } { sdk.Context.for_test((try std.sys.Fs.read_text("/config.json")).ok() ?? "{}") }
+
+test "a new account never sends a password that was kept under its name" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Keeper, std.sys.Random.Fixed, std.tasks.PoolTasks, Fake } {
+        prepare()?
+        let mail = r#"{"account":"work","to":"bob@x.org","subject":"hi","body":"hello"}"#
+        let elsewhere = ADD_WORK.replace("work.com", "other.com")
+        // However it got there: the list of accounts was lost, the password came before the account, or
+        // a removal ended half way.
+        std.sys.write_text("/config.json", "{$WORK_PASSWORD}")?
+        let said = call(settings_now(), "add", elsewhere)
+        assert said.starts_with("Added work (ada@other.com). A password was kept under its name from before. It was deleted") && !said.contains("swordfish")
+        assert said.contains("One thing is left: the mail account work is not set up yet. Missing: password.work.")
+        // It went before the account was there to use it.
+        assert std.sys.Fs.read_text("/then")? == "" && std.sys.Fs.read_text("/config.json")? == "{}"
+        assert call(settings_now(), "send", mail).contains("Missing: password.work") && !std.sys.Fs.exists("/sent")?
+        // The one that is given now is for this account.
+        std.sys.write_text("/config.json", r#"{"password.work":"given"}"#)?
+        assert call(settings_now(), "send", mail).starts_with("Sent to bob@x.org") && std.sys.Fs.read_text("/sent")?.starts_with("smtp.other.com ada@other.com given\n")
+        // A name or a mailbox that is taken costs no account its password.
+        for input in [elsewhere, elsewhere.replace("Work", "two"), elsewhere.replace("Work", "my mail")] {
+            assert call(settings_now(), "add", input).starts_with("ERROR ") && settings_now().config_json.contains("given")
+        }
+        // When bbot cannot delete it, there is no account.
+        std.sys.write_text("/config.json", r#"{"password.home":"old"}"#)?
+        std.sys.write_text("/busy", "")?
+        assert command(settings_now(), "add home ada@home.com imap.home.com smtp.home.com") == "ERROR the setting password.home could not be deleted, so nothing was added. Try again. What bbot said: io error"
+        assert !call(settings_now(), "accounts", "{}").contains("home")
     }
 }
 

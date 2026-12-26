@@ -80,8 +80,8 @@ pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> str needs { Ho
         "accounts" => accounts_tool(ctx, input)?
         "add" => {
             only_fields(input, ["account", "email", "imap_host", "smtp_host", "username", "imap_port", "smtp_port", "name"])?
-            let account = add_account(ctx, argument(input, "account"), Draft.read(input.value))?
-            "Added ${account.show()}. ${next_step(account)}"
+            let added = add_account(ctx, argument(input, "account"), Draft.read(input.value))?
+            "Added ${added.account.show()}. ${next_step(added)}"
         }
         "remove" => {
             only_fields(input, ["account"])?
@@ -97,10 +97,14 @@ pub fn run_tool(ctx: sdk.Context, name: str, input: sdk.Input) -> str needs { Ho
     }
 }
 
-/// What is left to do after an account was added.
-priv fn next_step(account: Account) -> str {
-    let fault = account.fault()
-    if fault.is_empty() { "Its password is set already. To see whether it works, list its messages." } else { "One thing is left: $fault" }
+/// What is left to do after an account was added, which is always its password.
+priv fn next_step(added: Added) -> str {
+    let forgot = if added.forgot {
+        "A password was kept under its name from before. It was deleted, because nobody can say that it was given for these servers. "
+    } else {
+        ""
+    }
+    "${forgot}One thing is left: ${added.account.fault()}"
 }
 
 priv fn accounts_tool(ctx: sdk.Context, input: sdk.Input) -> str needs { std.sys.Fs } fails { Fault } {
@@ -261,8 +265,8 @@ pub fn run_command(ctx: sdk.Context, text: str) -> str needs { Host } fails { Fa
                 // The word too many may be a password, so none of them is repeated.
                 fail wrong("write it like this: `/mail add NAME EMAIL IMAP_HOST SMTP_HOST`, without the password: bbot asks for that afterwards. If you have just sent it, delete your message. For other ports or another user name, ask your agent")
             }
-            let account = add_account(ctx, words[1], Draft { email: words[2].clone(), imap_host: words[3].clone(), smtp_host: words[4].clone() })?
-            "✅ Added **${plain_markdown(account.name)}**. ${next_step(account)}"
+            let added = add_account(ctx, words[1], Draft { email: words[2].clone(), imap_host: words[3].clone(), smtp_host: words[4].clone() })?
+            "✅ Added **${plain_markdown(added.account.name)}**. ${next_step(added)}"
         }
         "remove" => {
             if words.len() != 2 { fail wrong("write it like this: `/mail remove NAME`") }

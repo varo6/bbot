@@ -30,7 +30,7 @@ read -rs P && printf '%s' "$P" | bbot plugin config mail set password.work; unse
 
 **Never send a password without having pressed that button.** It would go to the agent. No tool and no command of this plugin takes one. Send `/mail` to see whether the account works.
 
-`/mail accounts` lists your accounts, and `/mail remove work` forgets one together with its password. To change an account, remove it and add it again. You can have 10.
+`/mail accounts` lists your accounts, and `/mail remove work` forgets one together with its password. To change an account, remove it and add it again. You can have 10. A new account always starts without a password, also when one was left under its name: bbot deletes that one, because it may have been given for other servers.
 
 ## App passwords
 
