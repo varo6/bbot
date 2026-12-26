@@ -2,7 +2,7 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
-## Next
+## 0.1.15
 
 - An answer with a very long line of unclosed Markdown markers, such as minified code, no longer stalls the message while it is written.
 - An update has fifteen minutes to download instead of one, so it no longer fails on a slow connection.
