@@ -2,7 +2,7 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
-## Next
+## 0.2.0
 
 - Your chat with bbot has channels, in a sidebar of Telegram. **🩸 BBOT** is the one where everything starts, and your conversation goes on there. **UPDATES** has the news of versions, which you can now also put off for three days or skip.
 - Make channels of your own, each with a conversation apart from the others: "make a channel for my mail and tell me there", "rename this one", "put this picture on Ideas", "what did I ask you in Work?", "delete Work". A channel is only deleted once you confirm it.
