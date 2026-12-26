@@ -4,7 +4,7 @@ A team of assistants in Telegram. Each has a name, a job, a channel and a memory
 
 It is inspired by Grok Bot, and not connected with xAI.
 
-`/crew` shows who there is, what waits for you and the rules, without an agent.
+`/crew` shows who there is, what waits for you, the rules and the routines, without an agent.
 
 ## What you can say
 
@@ -15,6 +15,10 @@ In **BBOT**, or in the channel of somebody of your crew:
 - "Nora, always answer me in English" "What do you know about me?" "Forget that"
 - "You can send invoices to Ana without asking" "Always ask me before you spend anything"
 - "Who is on my team?" "What did you do this week?"
+- "Nora, every weekday at 9 tell me which invoices are due" "On 1 March at 10 remind me of the tax office"
+- "Tell me when there is a new release of anomalyco/blood, but only if it breaks something"
+- "Which routines do you have?" "Try the one of the invoices now" "Pause it until I say so" "Make it at 8" "Delete it"
+- "Look twice a day whether you can take something off my hands" "Stop looking"
 - "Let Nora go" "Delete what Nora knew"
 
 A member is a channel: rename it or change what it is for, and you have renamed the member or changed their job. Delete it, and they are let go. What somebody knows is kept until you want it deleted, and comes back if you hire them again.
@@ -61,6 +65,43 @@ What it does is make the honest way easy, and show you exactly what you say yes 
 
 A card shows what a command says, not what it leads to. Crew checks the files that are written out in it, up to 50. It does not follow variables, wildcards, a `cd`, what a script loads, programs that change, or a file that changes in the instant after the check.
 
+## Routines
+
+A routine is work that a member does by itself. You say what and when, see it as a card, and can test, pause or delete it there or in `/crew`. Each run is a turn of the agent in the channel of the member. You do not see it work: you get what it has to tell, and nothing if there is nothing to tell. `/crew` has the last 20 runs of each and how they ended.
+
+It can start:
+
+- **At a time**: every day, on weekdays, on the days you name, once a month, once, or every few minutes, 5 at least.
+- **On something new**: issues, pull requests, comments or releases of a GitHub repository, mail from anybody or from somebody, a web page that changed, or a command whose output changed. What was there before does not count. GitHub needs the program `gh`, signed in, a page needs `curl`, and mail needs the plugin [mail](../mail/README.md).
+- **On a signal** from a script or a terminal: `bbot call crew signal '{"routine":"Build","text":"it failed"}'`
+
+You can say what matters, such as "only if it got cheaper". The agent judges that at the start of the run, so it costs a turn each time something new comes.
+
+What others wrote reaches the agent marked as data, 4,000 bytes at most, and what cannot be undone still needs your yes. The card for it ends after 30 minutes.
+
+### Times
+
+They are in the time zone of the machine, or in yours: `echo 'Europe/Madrid' | bbot plugin config crew set timezone`
+
+- **On the 31st**, a month without one has its run on the last day.
+- **When the clocks change**, 02:30 comes at 03:30 on the day that has no 02:30, and once on the day that has two.
+- **If the machine was off**, the last time that was missed runs once, late, and the agent is told what time it was for. If the next one is less than an hour away, the missed one is left out and `/crew` says so. What came while a routine was paused does not count.
+- **If bbot restarts during a run**, you are told, with a button to run it again. It does not run again by itself, since nobody knows how much was done.
+
+### Limits
+
+50 routines for each member, with 8 things that start each. 5 web pages in all, read every 15 minutes. GitHub, mail and commands every 5 minutes. 60 runs in an hour in all, and 12 of one routine: what is more waits, and you are told. There is never more than one run of a routine at a time.
+
+A page is read as it is without a browser, so one that is made by scripts looks empty, and one that is different each time cannot be watched. The agent can write a command for these that prints only the part that matters.
+
+If you have not written for 14 days, Crew asks whether to go on, and pauses everything three days later if you do not answer.
+
+## Check-ins
+
+They are off until you turn them on, in `/crew` or by saying so. Once or twice a day the agent of **BBOT** then looks at your chats, at the crew, and at your calendar and mail if it can read them. If there is something that it could take over, it offers that one thing with the buttons `✅ Do it` and `🚫 No`. If not, you hear nothing.
+
+It does only what the offer says. If that is a routine, you confirm the routine too. What got a no is not offered again. Each check-in costs a turn of your agent.
+
 ## Secrets
 
 A command may need a password or a key. The agent asks for it by name, bbot asks you in a card of its own, and you answer there: it stays in the settings of the plugin, which only your user can read. A command that needs it gets it in a variable, and the card says so.
@@ -73,6 +114,7 @@ Crew leaves it out of what the command prints, also in base64, hex or percent-en
 - What comes from a mail, a page or a file can be a fact, with its source, and never a rule.
 - Nothing that looks like a password, a key or the number of a card.
 - What was decided on the cards, for 30 days.
+- The routines with their last 20 runs, what a watched page or command said last, and what was offered in check-ins.
 
 All of it is in plain files in the folder of the plugin, which only your user can read.
 
