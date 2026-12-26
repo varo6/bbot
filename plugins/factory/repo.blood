@@ -22,7 +22,7 @@ priv const SIGN_IN: [str; 4] = ["-c", "credential.helper=", "-c", "credential.he
 /// In KB, as GitHub counts it.
 priv const MAX_CLONE: u64 = 2_097_152
 
-priv bundle Tools = { std.sys.Process, std.sys.Env, std.sys.Fs }
+priv bundle Tools = { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
 
 priv fn git(folder: str, args: [str], extra: Vec<(str, str)> = [], seconds: u64 = GIT_SECONDS) -> str needs { Tools } fails { Wrong } {
     let all: Vec<str> = CALM.to_vec()

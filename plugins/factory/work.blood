@@ -177,7 +177,7 @@ priv fn run_script(ctx: sdk.Context, s: Setting, r: Report, sha: str, what: str,
     make_place(place)?
     check_out(clone_path(ctx, s), sha, "$place/tree")?
     write_file("$place/script.sh", r.script)?
-    let ran = run_foreign(["$place/script.sh"], place, "$place/tree", SCRIPT_SECONDS, wanted)
+    let ran = run_foreign(["--", "$place/script.sh"], place, "$place/tree", SCRIPT_SECONDS, wanted)
     remove_folder(place)?
     (Run { what: what.clone(), end: ran.ending.show(), output: ran.output.clone() }, ran.ending.sight())
 }

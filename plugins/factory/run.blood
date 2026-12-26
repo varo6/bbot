@@ -92,7 +92,7 @@ pub struct Outcome { pub ending: Ending, pub output: str = "" }
 /// The size of a folder in KB, or 0 if nobody can say.
 pub fn folder_size(path: str) -> u64 needs { std.sys.Process } {
     let cmd = std.sys.command("du")
-    for a in ["-sk", path.clone()] { std.sys.arg(mut cmd, a) }
+    for a in ["-sk", "--", path.clone()] { std.sys.arg(mut cmd, a) }
     std.sys.timeout(mut cmd, 30 * SECOND)
     let out = (try std.sys.Process.run_status(cmd)).ok() ?? return 0
     (try std.num.parse_u64(std.text.split_whitespace(out.stdout).get_cloned(0) ?? "")).ok() ?? 0
@@ -114,6 +114,7 @@ pub fn run_foreign(args: [str], place: str, tree: str, seconds: u64, wanted: || 
     let tail = std.bytes.Bytes.new()
     let bytes = std.bytes.Bytes.new()
     let is_open = true
+    let was_cut = false
     let ending: Option<Ending> = .None
     let until = end
     let next_look = begin + WANTED_EVERY * SECOND
@@ -130,7 +131,10 @@ pub fn run_foreign(args: [str], place: str, tree: str, seconds: u64, wanted: || 
                     let room = std.num.min<u64>(MAX_HEAD.saturating_sub(head.len()), bytes.len())
                     head.push_bytes(bytes.view_of()[..room])
                     tail.push_bytes(bytes.view_of()[room..])
-                    if tail.len() > 16 * MAX_TAIL { tail = std.bytes.Bytes.from_vec(tail.view_of()[tail.len() - MAX_TAIL..].to_vec()) }
+                    if tail.len() > 16 * MAX_TAIL {
+                        tail = std.bytes.Bytes.from_vec(tail.view_of()[tail.len() - MAX_TAIL..].to_vec())
+                        was_cut = true
+                    }
                     bytes.clear()
                 }
                 .Err(e) => if !(e.kind is .TimedOut) { is_open = false }
@@ -159,9 +163,10 @@ pub fn run_foreign(args: [str], place: str, tree: str, seconds: u64, wanted: || 
     }
     child.abort()
     kill_strays(place)
-    if tail.len() > MAX_TAIL {
+    if was_cut || tail.len() > MAX_TAIL {
         head.push_str("\n[…]\n")
-        head.push_bytes(tail.view_of()[tail.len() - MAX_TAIL..])
+        let from = tail.len().saturating_sub(MAX_TAIL)
+        head.push_bytes(tail.view_of()[from..])
     } else {
         head.push_bytes(tail.view_of())
     }
@@ -171,13 +176,25 @@ pub fn run_foreign(args: [str], place: str, tree: str, seconds: u64, wanted: || 
 
 priv fn is_inside(path: str, root: str) -> bool { path == root || path.starts_with("$root/") }
 
+/// Whether `mark` starts an entry in a NUL-separated `/proc/$pid/environ` buffer.
+priv fn has_env_prefix(vars: [u8], mark: [u8]) -> bool {
+    let from: u64 = 0
+    while from < vars.len() {
+        let at = std.bytes.find(vars, from, vars.len(), mark)
+        if at >= vars.len() { return false }
+        if at == 0 || vars[at - 1] == 0 { return true }
+        from = at + 1
+    }
+    false
+}
+
 /// The processes that work in `root` or below it, by the output of `lsof -Fpn`.
 priv fn read_lsof(out: str, root: str) -> Vec<u64> {
     let found: Vec<u64> = []
     let pid: u64 = 0
     for line in out.split("\n") {
         if line.starts_with("p") { pid = (try std.num.parse_u64(line[1..])).ok() ?? 0 }
-        if line.starts_with("n") && pid != 0 && is_inside(line[1..], root) { found.push(pid) }
+        if line.starts_with("n") && pid != 0 && is_inside(line[1..], root) && !found.contains(pid) { found.push(pid) }
     }
     found
 }
@@ -203,36 +220,44 @@ priv fn find_strays(folder: str, root: str) -> Vec<u64> needs { std.sys.Fs, std.
             continue
         }
         let vars = (try std.sys.Fs.read_regular_bounded("/proc/$pid/environ", 1_048_576)).ok() ?? continue
-        if std.bytes.find(vars.view_of(), 0, vars.len(), mark) < vars.len() { out.push(pid) }
+        if has_env_prefix(vars.view_of(), mark) { out.push(pid) }
     }
     out
 }
 
 /// Ends every process that works in `folder`, whoever started it there.
-pub fn kill_strays(folder: str) needs { std.sys.Fs, std.sys.Process } {
+pub fn kill_strays(folder: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let root = (try std.sys.Fs.resolve(folder)).ok() ?? return
     let own = std.sys.Process.pid().to_u64()
-    // One can start another while they are listed.
-    for _ in 0u64..5u64 {
+    // One can start another while they are listed; pause briefly so the kernel reaps killed ones.
+    for pass in 0u64..5u64 {
         let found = false
         for pid in find_strays(folder, root) { if pid != own && (try std.sys.Process.kill(pid, std.sys.SIGKILL)) is .Ok(_) { found = true } }
         if !found { return }
+        if pass < 4 { std.time.sleep(std.time.millis(20)) }
     }
 }
 
-priv fn make_writable(folder: str) needs { std.sys.Fs } {
+priv fn make_writable(folder: str) needs { std.sys.Fs, std.sys.Process } {
     let changed: Result<(), std.sys.IoError> = try {
         let fd = std.sys.Fs.open(folder, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.set_file_mode(fd, 0o700u32)?
     }
-    // Then removing it fails, and says why.
-    if changed is .Err(_) { return }
+    if changed is .Err(_) {
+        // An unreadable (0o000) directory cannot be opened with O_RDONLY; chmod only verified non-symlink dirs.
+        let info = (try std.sys.Fs.lstat(folder)).ok() ?? return
+        if !(info.kind is .Dir) { return }
+        let cmd = std.sys.command("chmod")
+        for a in ["700", "--", folder.clone()] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 10 * SECOND)
+        if !((try std.sys.Process.run_status(cmd)).ok() is .Some(out) && out.status == (.Code { code: 0 })) { return }
+    }
     for entry in (try std.sys.Fs.list(folder)).ok() ?? [] { if entry.kind is .Dir { make_writable("$folder/${entry.name}") } }
 }
 
-/// Removes a folder of the factory with all in it, also when a build left it read-only.
-pub fn remove_folder(path: str) needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+/// Removes a folder of the factory with all in it, also when a build left it read-only or unreadable.
+pub fn remove_folder(path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
     if !((try std.sys.Fs.lstat(path)).ok() is .Some(_)) { return }
     kill_strays(path)
     if (try std.sys.Fs.remove_tree(path)) is .Ok(_) { return }

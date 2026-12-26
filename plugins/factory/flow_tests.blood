@@ -350,12 +350,27 @@ test "what a script starts ends with it, and it gets no passwords and no more ti
             let cred = run_foreign(["-c", "printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill"], place, "$place/tree", 20, { => true })
             assert !(cred.ending.show() == PASSED) && !is_there("${tmp.path()}/cred-leaked")
             let begin = std.sys.Clock.now()
-            let slow = run_foreign(["-c", "echo begun; (cd / && setsid sleep 40) & sleep 40"], place, "$place/tree", 1, { => true })
-            assert slow.ending is .TooLong && slow.output.contains("begun") && find_strays(place, place).is_empty()
+            let stray_cmd = if std.os.target() is .MacOs { "echo begun; perl -MPOSIX -e 'if (!fork) { setsid; exec \"sleep\", \"40\" }'; sleep 40" } else { "echo begun; (cd / && setsid sleep 40) & sleep 40" }
+            let slow = run_foreign(["-c", stray_cmd], place, "$place/tree", 1, { => true })
+            let root = std.sys.Fs.resolve(place)?
+            assert slow.ending is .TooLong && slow.output.contains("begun") && find_strays(place, root).is_empty()
             assert run_foreign(["-c", "sleep 40"], place, "$place/tree", 30, { => false }).ending is .Dropped
             assert std.sys.Clock.now() - begin < 20_000_000_000
             let loud = run_foreign(["-c", "yes | head -c 300000; echo end"], place, "$place/tree", 20, { => true })
-            assert loud.output.len() < 9_000 && loud.output.ends_with("end\n") && loud.ending.show() == PASSED
+            assert loud.output.len() < 9_000 && loud.output.contains("\n[…]\n") && loud.output.ends_with("end\n") && loud.ending.show() == PASSED
+
+            // Unreadable (0o000) directories left by a build are still removed, without touching symlink targets outside.
+            let outside = "${tmp.path()}/outside"
+            put(outside, "keep")?
+            let locked = "${tmp.path()}/locked"
+            std.sys.Fs.make_dir_all("$locked/sub")?
+            put("$locked/sub/file", "x")?
+            std.sys.Fs.symlink(outside, "$locked/link")?
+            let ch = std.sys.command("chmod")
+            for a in ["000", "--", "$locked/sub"] { std.sys.arg(mut ch, a) }
+            assert (try std.sys.Process.run_status(ch)).ok() is .Some(out) && out.status == (.Code { code: 0 })
+            remove_folder(locked)?
+            assert !is_there(locked) && read(outside) == "keep"
         }
     }
 }

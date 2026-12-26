@@ -108,6 +108,11 @@ test "nobody is called by a pull request, and its script cannot end its block" {
 test "variables that look like a password stay away from scripts" {
     for name in ["GH_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "OPENAI_API_KEY", "DOCKER_AUTH_CONFIG", "npm_config_password", "SSH_AUTH_SOCK", "SSH_ASKPASS", "DBUS_SESSION_BUS_ADDRESS", "GPG_AGENT_INFO", "NETRC", "BBOT_TURN", "GIT_DIR", "X_PAT"] { assert !is_harmless(name) }
     for name in ["PATH", "HOME", "LANG", "GOPATH", "CARGO_HOME", "KEYBOARD"] { assert is_harmless(name) }
+    assert read_lsof("p12\nn/a/b\nn/a/b\np15\nn/other\n", "/a") == [12]
+    let mark = std.bytes.of_str("TMPDIR=/p/")
+    assert has_env_prefix(std.bytes.of_str("TMPDIR=/p/tmp\0A=1"), mark)
+    assert has_env_prefix(std.bytes.of_str("A=1\0TMPDIR=/p/tmp\0"), mark)
+    assert !has_env_prefix(std.bytes.of_str("OLD_TMPDIR=/p/tmp\0"), mark)
 }
 
 test "every message has buttons that bbot takes" {
