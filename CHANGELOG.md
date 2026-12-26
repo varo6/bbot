@@ -2,14 +2,15 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
-## Unreleased
+## 0.1.14
 
 - When a plugin needs a password, a token or an API key, the agent can have bbot ask you for it in the chat. Press the button and write it: bbot saves it in the plugin and deletes your message, and neither the agent nor the model gets to see it. Telegram does, so the message also tells you how to set it in a terminal instead.
 - `/secret` shows what bbot is asking you for, if anything, so you can tell a real request from a false one.
+- A release now has one archive with all the plugins for each system, instead of a file for each plugin.
 
 ### Plugins
 
-- mail 0.2.0: several accounts, each with a short name such as personal or work. Add them by asking or with `/mail add`, see them with `/mail accounts` and forget one with `/mail remove`. Results and notices say which account a message is in, a reply always leaves from the account that received it, and a new message says which one it leaves from. The account you had goes on working without doing anything.
+- mail 0.2.0: several accounts, each with a short name such as personal or work. Add them by asking or with `/mail add`, see them with `/mail accounts` and forget one with `/mail remove`. Results and notices say which account a message is in, a reply always leaves from the account that received it, and a new message says which one it leaves from. bbot can ask you for the password of each in the chat. The account you had goes on working without doing anything.
 
 ## 0.1.13
 
