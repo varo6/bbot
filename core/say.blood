@@ -1,0 +1,179 @@
+/// What a plugin says by itself, in one channel or several: texts, buttons, and work for the agents.
+namespace core
+
+pub const MAX_SAY: u64 = 16
+/// All the texts of one reply together.
+pub const MAX_SAY_BYTES: u64 = 65_536
+/// Buttons stand under what they are about, so it has to fit in one message.
+pub const MAX_CARD_BYTES: u64 = 3_000
+pub const MAX_BUTTON_ROWS: u64 = 8
+pub const MAX_ROW_BUTTONS: u64 = 4
+/// Telegram takes 64, and the name of the plugin and the channel are in there too.
+pub const MAX_BUTTON_DATA: u64 = 24
+pub const MAX_BUTTON_LABEL: u64 = 40
+pub const MAX_REF: u64 = 64
+/// Telegram slows a bot down that says more, and with it everything else that bbot has to say.
+pub const MAX_SAID_IN_MINUTE: u64 = 30
+
+@derive(std.Json, Eq, Show)
+pub struct SayButton { pub text: str, pub data: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Say {
+    /// Nothing is where the plugin was asked, or where it speaks.
+    @std.Json(omit_empty)
+    pub channel: Option<u64> = .None
+    pub text: str = ""
+    @std.Json(omit_empty)
+    pub buttons: Vec<Vec<SayButton>> = []
+    /// Takes the place of the message whose button was pressed.
+    pub replace: bool = false
+    /// Starts a turn, and `ref` is how the plugin knows its answer.
+    pub ask: str = ""
+    pub ref: str = ""
+    /// The turn shows nothing in the chat.
+    pub quiet: bool = false
+}
+
+priv const SAY_FIELDS: [str; 7] = ["channel", "text", "buttons", "replace", "ask", "ref", "quiet"]
+
+/// Reads the `say` of a reply.
+pub fn parse_say(v: std.json.Value) -> Vec<Say> fails { ProtocolError } {
+    let .List { items } = v else { fail ProtocolError { message: "reply field 'say' must be an array, got ${value_kind_name(v)}" } }
+    // Before anything is made of it: a reply may have a megabyte of them.
+    if items.len() > MAX_SAY { fail ProtocolError { message: "'say' has more than $MAX_SAY entries" } }
+    for i in 0..items.len() {
+        let .Object { keys, .. } = items.get(i) else { fail ProtocolError { message: "say[$i] must be an object" } }
+        for j in 0..keys.len() {
+            if !SAY_FIELDS.any({ f => f == keys.get(j) }) { fail ProtocolError { message: "unknown field '${clip(keys.get(j), 40)}' in say[$i] (allowed: ${std.text.join(SAY_FIELDS.to_vec(), ", ")})" } }
+        }
+    }
+    let read = std.json.decode<Vec<Say>>(std.json.encode(v)) catch { e => fail ProtocolError { message: "'say' cannot be read: ${e.format()}" } }
+    check_say(move read)?
+}
+
+/// Refuses what cannot be done as it is, and cleans the labels.
+priv fn check_say(move list: Vec<Say>) -> Vec<Say> fails { ProtocolError } {
+    let size: u64 = 0
+    let i: u64 = 0
+    for s in mut list {
+        size += s.text.len() + s.ask.len()
+        if say_flaw(s) is .Some(why) { fail ProtocolError { message: "say[$i]: $why" } }
+        for row in mut s.buttons {
+            for b in mut row {
+                b.text = button_label(b.text)
+                if b.text.is_empty() { fail ProtocolError { message: "say[$i]: a button has no text" } }
+            }
+        }
+        i += 1
+    }
+    if size > MAX_SAY_BYTES { fail ProtocolError { message: "the texts of 'say' have more than $MAX_SAY_BYTES bytes" } }
+    list
+}
+
+priv fn say_flaw(s: Say) -> Option<str> {
+    let has_text = !s.text.trim().is_empty()
+    let has_ask = !s.ask.trim().is_empty()
+    if !has_text && !has_ask { return .Some("it needs a 'text' or an 'ask'") }
+    if has_ask && !is_short_line(s.ref, MAX_REF) { return .Some("an 'ask' needs a 'ref' of 1 to $MAX_REF bytes, by which you know its answer") }
+    if !has_ask && (!s.ref.is_empty() || s.quiet) { return .Some("'ref' and 'quiet' go with an 'ask'") }
+    if s.replace && (s.channel.is_some() || !has_text) { return .Some("'replace' needs a 'text', and is where the button was") }
+    if (s.replace || !s.buttons.is_empty()) && s.text.len() > MAX_CARD_BYTES { return .Some("a text with buttons has $MAX_CARD_BYTES bytes at most") }
+    if s.buttons.is_empty() { return .None }
+    if !has_text { return .Some("buttons need a 'text'") }
+    if s.buttons.len() > MAX_BUTTON_ROWS || s.buttons.any({ r => r.is_empty() || r.len() > MAX_ROW_BUTTONS }) { return .Some("there can be $MAX_BUTTON_ROWS rows of 1 to $MAX_ROW_BUTTONS buttons") }
+    if s.buttons.any({ r => r.any({ b => !is_short_line(b.data, MAX_BUTTON_DATA) }) }) { return .Some("the 'data' of a button has 1 to $MAX_BUTTON_DATA bytes") }
+    .None
+}
+
+priv fn is_short_line(text: str, max: u64) -> bool { !text.is_empty() && text.len() <= max && !has_control_byte(text) }
+
+/// One line in which every sign shows. The words may be those of a mail or a page.
+priv fn button_label(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() { if is_unseen(c) { out.push(" ") } else { std.text.push_char(mut out, c) } }
+    clip(out.trim(), MAX_BUTTON_LABEL)
+}
+
+/// Text with buttons under it begins with whose they are. bbot asks for secrets and deletes channels with
+/// buttons of its own, and a plugin must not be able to pass for it.
+pub fn plugin_card(plugin: str, text: str) -> str { "From the plugin **$plugin**:\n\n$text" }
+
+priv const PLUGIN_BUTTON: str = "p:"
+
+/// What Telegram gives back when a button is pressed. The channel is in it because Telegram says nothing
+/// but the number of an old message.
+@derive(Eq, Show)
+pub struct PluginButton { pub plugin: str, pub channel: u64, pub data: str }
+
+pub fn PluginButton.encode(b: PluginButton) -> str {
+    let full = "$PLUGIN_BUTTON${b.plugin}:${b.channel}:${b.data}"
+    if full.len() <= 64 { full } else { "$PLUGIN_BUTTON${b.plugin}:0:${b.data}" }
+}
+
+pub fn PluginButton.decode(text: str) -> Option<PluginButton> {
+    if !text.starts_with(PLUGIN_BUTTON) { return .None }
+    let name = PLUGIN_BUTTON.len()
+    let first = text.find_from(":", name) ?? return .None
+    let second = text.find_from(":", first + 1) ?? return .None
+    let channel = (try std.num.parse_u64(text[first + 1..second])).ok() ?? return .None
+    let b = PluginButton { plugin: text[name..first].clone(), channel, data: text[second + 1..].clone() }
+    if is_valid_plugin_name(b.plugin) && is_short_line(b.data, MAX_BUTTON_DATA) { .Some(b) } else { .None }
+}
+
+pub fn Say.keyboard(s: Say, plugin: str, channel: u64) -> Vec<Vec<InlineButton>> {
+    let out: Vec<Vec<InlineButton>> = []
+    for row in s.buttons {
+        out.push(row.map { b => InlineButton { text: b.text.clone(), callback_data: PluginButton { plugin: plugin.clone(), channel, data: b.data.clone() }.encode() } })
+    }
+    out
+}
+
+// --- Presses ---
+
+/// Messages whose presses are remembered. A second press comes within seconds.
+priv const MAX_PRESSED: u64 = 64
+
+/// `done` once the message has shown its outcome and has no buttons any more.
+@derive(Copy, Eq, Show)
+priv struct Pressed { chat: i64, message: i64, done: bool }
+
+/// Keeps a second press from reaching a plugin that has not answered the first. It is not saved: a press
+/// that a killed bbot forgot can then be made again.
+@derive(Eq, Show)
+pub struct Presses { priv list: Vec<Pressed> = [] }
+
+/// Returns why a press does not count, or nothing.
+pub fn Presses.begin(mut p: Presses, chat: i64, message: i64) -> str {
+    for m in p.list { if m.chat == chat && m.message == message { return if m.done { "That was decided already." } else { "I am on it." } } }
+    if p.list.len() >= MAX_PRESSED { let _ = (try p.list.remove(0)).ok() }
+    p.list.push(Pressed { chat, message, done: false })
+    ""
+}
+
+/// The plugin has answered. Unless the message is `done`, it can be pressed again.
+pub fn Presses.end(mut p: Presses, chat: i64, message: i64, done: bool) {
+    p.list.retain { m => done || m.chat != chat || m.message != message }
+    for m in mut p.list { if m.chat == chat && m.message == message { m.done = true } }
+}
+
+// --- Too much ---
+
+/// What each plugin said in the minute that began at `since`.
+@derive(Eq, Show)
+priv struct Talk { plugin: str, since: i64, said: u64 }
+
+@derive(Eq, Show)
+pub struct Talks { priv list: Vec<Talk> = [] }
+
+/// Counts one more message of a plugin, and returns how many it has this minute.
+pub fn Talks.count(mut t: Talks, plugin: str, now: i64) -> u64 {
+    t.list.retain { k => now >= k.since && now - k.since < 60 }
+    for k in mut t.list {
+        if k.plugin != plugin { continue }
+        k.said += 1
+        return k.said
+    }
+    t.list.push(Talk { plugin: plugin.clone(), since: now, said: 1 })
+    1
+}

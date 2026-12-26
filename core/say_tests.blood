@@ -1,0 +1,91 @@
+namespace core
+
+priv fn says(json: str) -> Vec<Say> fails { ProtocolError } { decode_reply("{\"say\":$json}")?.say }
+
+priv fn refusal(json: str) -> str { match try says(json) { .Ok(_) => "", .Err(e) => e.message } }
+
+test "a plugin says several things in several places" {
+    let said = says(r#"[{"channel":4,"text":"Publish it?","buttons":[[{"text":" Yes ","data":"yes:1"},{"text":"No","data":"no:1"}]]},{"ask":"Look","ref":"look-1","quiet":true},{"text":"Done","replace":true}]"#)?
+    assert said.len() == 3 && said[0].channel == .Some(4) && said[0].buttons == [[SayButton { text: "Yes", data: "yes:1" }, SayButton { text: "No", data: "no:1" }]]
+    assert said[1] == Say { ask: "Look", ref: "look-1", quiet: true } && said[2].replace && said[2].channel is .None
+    assert says("[]")?.is_empty()
+}
+
+test "what cannot be done is refused with the reason, and nothing of it is done" {
+    let cases: Vec<(str, str)> = [
+        (r#"{}"#, "must be an array")
+        (r#"["x"]"#, "say[0] must be an object")
+        (r#"[{"text":"a"},{"text":"a","buton":[]}]"#, "unknown field 'buton' in say[1]")
+        (r#"[{"channel":4}]"#, "needs a 'text' or an 'ask'")
+        (r#"[{"channel":-4,"text":"a"}]"#, "cannot be read")
+        (r#"[{"text":1}]"#, "cannot be read")
+        (r#"[{"text":"a","text":"b"}]"#, "")
+        (r#"[{"ask":"a"}]"#, "needs a 'ref'")
+        (r#"[{"ask":"a","ref":"a\nb"}]"#, "needs a 'ref'")
+        (r#"[{"text":"a","ref":"b"}]"#, "go with an 'ask'")
+        (r#"[{"text":"a","quiet":true}]"#, "go with an 'ask'")
+        (r#"[{"text":"a","replace":true,"channel":2}]"#, "'replace' needs")
+        (r#"[{"ask":"a","ref":"b","buttons":[[{"text":"a","data":"b"}]]}]"#, "buttons need a 'text'")
+        (r#"[{"text":"a","buttons":[[]]}]"#, "rows of 1 to 4")
+        (r#"[{"text":"a","buttons":[[{"text":"a","data":""}]]}]"#, "'data' of a button")
+        (r#"[{"text":"a","buttons":[[{"text":"a","data":"1234567890123456789012345"}]]}]"#, "'data' of a button")
+        (r#"[{"text":"a","buttons":[[{"text":" \u200b\u202e ","data":"a"}]]}]"#, "a button has no text")
+    ]
+    for (json, why) in cases {
+        let got = refusal(json)
+        if got.is_empty() || !got.contains(why) { std.test.fail_msg("$json: '$got' is not '$why'") }
+    }
+    assert refusal("[${std.text.join(Vec.filled(MAX_SAY + 1, "{\"text\":\"a\"}"), ",")}]").contains("more than 16")
+    assert refusal("[{\"text\":\"${"x".repeat(MAX_SAY_BYTES)}\"},{\"text\":\"y\"}]").contains("more than 65536 bytes")
+    assert refusal("[{\"text\":\"${"x".repeat(MAX_CARD_BYTES + 1)}\",\"buttons\":[[{\"text\":\"a\",\"data\":\"b\"}]]}]").contains("3000 bytes at most")
+}
+
+test "property: arbitrary entries never trap, and what gets through can be shown" {
+    verify.property(seed: 505, trials: 400) { mut t =>
+        let label = std.json.encode(t.utf8(60))
+        let data = std.json.encode(t.utf8(30))
+        let json = "[{\"text\":${std.json.encode(t.utf8(40))},\"ref\":$data,\"ask\":${std.json.encode(t.utf8(9))},\"channel\":${t.int_span(-2, 9)},\"buttons\":[[{\"text\":$label,\"data\":$data}]]}]"
+        let _ = try decode_reply_bytes(t.bytes(200).view_of())
+        let said = (try says(json)).ok() ?? return true
+        said.all { s => s.keyboard("a-plugin-with-the-longest-name-ok", 1).all { row => row.all { b =>
+            b.callback_data.len() <= 64 && !b.text.is_empty() && b.text.split("\n").len() == 1 && !b.text.contains("\u{202E}")
+        } } }
+    }
+}
+
+test "property: a button comes back as it was sent" {
+    verify.property(seed: 506, trials: 400) { mut t =>
+        let data = t.utf8(MAX_BUTTON_DATA)
+        let b = PluginButton { plugin: "crm-${"x".repeat(t.pick(28))}", channel: t.pick(9_999), data }
+        let _ = PluginButton.decode(t.utf8(64))
+        let _ = PluginButton.decode("p:${t.utf8(64)}")
+        if !is_short_line(b.data, MAX_BUTTON_DATA) { return PluginButton.decode(b.encode()) is .None }
+        b.encode().len() <= 64 && PluginButton.decode(b.encode()) == .Some(b)
+    }
+}
+
+test "buttons of bbot are no buttons of a plugin" {
+    for text in ["secret:1:ok", "channel:2:yes", "p:", "p:a", "p:a:1", "p:a:1:", "p:A:1:x", "p:a:-1:x", "p:a:x:x", "p::1:x"] { assert PluginButton.decode(text) is .None }
+    assert PluginButton.decode("p:a:1:x:y") == .Some(PluginButton { plugin: "a", channel: 1, data: "x:y" })
+    // A channel with a number that is too long is left out rather than the button.
+    assert PluginButton { plugin: "a".repeat(32), channel: 123_456, data: "x".repeat(24) }.encode().len() <= 64
+}
+
+test "a second press waits for the first, and one after the outcome says so" {
+    let p = Presses {}
+    assert p.begin(1, 5) == "" && p.begin(1, 5) == "I am on it." && p.begin(2, 5) == ""
+    p.end(1, 5, false)
+    assert p.begin(1, 5) == ""
+    p.end(1, 5, true)
+    assert p.begin(1, 5) == "That was decided already."
+    for i in 0i64..200 { let _ = p.begin(3, i) }
+    assert p.list.len() == MAX_PRESSED
+}
+
+test "a plugin that talks too much is counted for a minute" {
+    let t = Talks {}
+    for i in 1..40u64 { assert t.count("a", 100) == i }
+    assert t.count("b", 100) == 1 && t.count("a", 160) == 1
+    // The clock can go back.
+    assert t.count("a", 5) == 1
+}

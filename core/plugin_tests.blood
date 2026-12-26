@@ -71,6 +71,9 @@ test "parse_manifest gives precise actionable errors" {
         (r#"{"api":1,"name":"a","version":"1","run":["./a"],"tools":[{"name":"t","input":{"x":123}}]}"#, "tools[0].input.x"),
         (r#"{"api":1,"name":"a","version":"1","run":["./a"],"config":[{"key":"bad key"}]}"#, "config[0].key"),
         (r#"{"api":1,"name":"a","version":"1","run":["./a"],"extra":true}"#, "extra"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"needs_bbot":"say"}"#, "needs_bbot"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"needs_bbot":["say",1]}"#, "needs_bbot[1]"),
+        (r#"{"api":1,"name":"a","version":"1","run":["./a"],"needs_bbot":["say","teleport"]}"#, "needs_bbot"),
         (r#"{"api":1,"api":1,"name":"a","version":"1","run":["./a"]}"#, "api"),
     ]
     for pair in cases {
@@ -111,6 +114,21 @@ test "name validators enforce exact character classes and bounds" {
     assert !is_valid_config_key("")
     assert !is_valid_config_key("1key")
     assert !is_valid_config_key("bad key")
+}
+
+test "a plugin says which pieces of bbot it needs, and hears what to do about one that is not there" {
+    let m = parse_manifest(r#"{"api":1,"needs_bbot":["say","silent","say"],"name":"a","version":"1","run":["./a"]}"#)?
+    assert m.needs_bbot == ["say", "silent"] && m.uses("say") && !m.uses("channel")
+    let later = (try parse_manifest(r#"{"api":1,"needs_bbot":["teleport"],"name":"a","version":"1","run":["./a"]}"#)).err()
+    assert later is .Some(e) && e.message == "this plugin needs 'teleport', which this bbot does not have. Update bbot first"
+}
+
+test "a request has only what there is to say, so the plugins of before get the bytes of before" {
+    let old = PluginRequest { kind: .Command, name: "go", text: "a", chat: 7 }
+    assert encode_request(old) == r#"{"api":1,"kind":"command","name":"go","text":"a","chat":7,"input":{}}"#
+    assert encode_reply(PluginReply { text: "a" }) == r#"{"text":"a","ask":"","error":""}"#
+    let new = PluginRequest { kind: .Answer, name: "r", channel: .Some(ChannelRef { id: 4, name: "Nora" }), silent: .Some(60) }
+    assert encode_request(new) == r#"{"api":1,"kind":"answer","name":"r","text":"","chat":0,"input":{},"channel":{"id":4,"name":"Nora"},"silent":60,"error":""}"#
 }
 
 test "protocol request and reply encode and decode cleanly" {
@@ -325,10 +343,12 @@ test "property: reply round-trips over arbitrary utf8 fields" {
 
 test "property: request round-trips over arbitrary utf8 fields and kinds" {
     verify.property(seed: 404, trials: 250) { mut t =>
-        let kind: RequestKind = match t.pick(4) {
+        let kind: RequestKind = match t.pick(6) {
             0 => .Check
             1 => .Command
             2 => .Tool
+            3 => .Button
+            4 => .Answer
             _ => .Tick
         }
         let req = PluginRequest {
@@ -338,6 +358,9 @@ test "property: request round-trips over arbitrary utf8 fields and kinds" {
             text: t.utf8(64),
             chat: t.int_span(-100_000, 100_000),
             input: empty_json_object(),
+            channel: if t.pick(2) == 0 { .None } else { .Some(ChannelRef { id: t.pick(9), name: t.utf8(20) }) },
+            silent: if t.pick(2) == 0 { .None } else { .Some(t.pick(99_999)) },
+            error: if kind is .Answer { t.utf8(20) } else { "" },
         }
         let encoded = encode_request(req)
         match try decode_request(encoded) {
