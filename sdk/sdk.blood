@@ -28,6 +28,8 @@ pub enum Kind {
     Command
     Tool
     Tick
+    Button
+    Answer
 }
 
 pub fn Kind.as_str(k: Kind) -> str {
@@ -36,6 +38,8 @@ pub fn Kind.as_str(k: Kind) -> str {
         .Command => "command"
         .Tool => "tool"
         .Tick => "tick"
+        .Button => "button"
+        .Answer => "answer"
     }
 }
 
@@ -45,6 +49,8 @@ pub fn Kind.parse(s: str) -> Option<Kind> {
         "command" => .Some(.Command)
         "tool" => .Some(.Tool)
         "tick" => .Some(.Tick)
+        "button" => .Some(.Button)
+        "answer" => .Some(.Answer)
         _ => .None
     }
 }
@@ -110,6 +116,13 @@ pub fn Input.get_bool(input: Input, key: str) -> Option<bool> {
     }
 }
 
+/// A channel of the owner. `id` stays when it gets another name.
+@derive(std.Json, Eq, Show)
+pub struct Channel {
+    pub id: u64
+    pub name: str = ""
+}
+
 /// Incoming event delivered by bbot on stdin.
 @derive(Eq, Show)
 pub struct Request {
@@ -119,6 +132,12 @@ pub struct Request {
     pub text: str = ""
     pub chat: i64 = 0
     pub input: Input = Input.empty()
+    /// Where it happened, for a plugin with `"needs_bbot": ["channel"]`.
+    pub channel: Option<Channel> = .None
+    /// Seconds since the owner last wrote or pressed something, in a tick, with `"needs_bbot": ["silent"]`.
+    pub silent: Option<u64> = .None
+    /// Why an answer has no text.
+    pub error: str = ""
 }
 
 pub fn Request.check() -> Request {
@@ -137,12 +156,50 @@ pub fn Request.tick() -> Request {
     Request { kind: .Tick }
 }
 
+pub fn Request.button(data: str, chat: i64 = 0) -> Request {
+    Request { kind: .Button, name: data.clone(), chat }
+}
+
+pub fn Request.answer(ref: str, text: str, error: str = "") -> Request {
+    Request { kind: .Answer, name: ref.clone(), text: text.clone(), error: error.clone() }
+}
+
+/// One button under a text. `data` has 24 bytes at most and comes back when the owner presses it.
+@derive(std.Json, Eq, Show)
+pub struct Button {
+    pub text: str
+    pub data: str
+}
+
+/// One thing that a plugin says or asks for, in the channel it names or else where it was asked.
+/// It takes `"needs_bbot": ["say"]` in `plugin.json`.
+@derive(std.Json, Eq, Show)
+pub struct Say {
+    @std.Json(omit_empty)
+    pub channel: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub text: str = ""
+    /// Rows of buttons.
+    @std.Json(omit_empty)
+    pub buttons: Vec<Vec<Button>> = []
+    /// Takes the place of the message whose button was pressed.
+    pub replace: bool = false
+    /// Starts a turn, whose end comes as an answer to `ref`.
+    @std.Json(omit_empty)
+    pub ask: str = ""
+    @std.Json(omit_empty)
+    pub ref: str = ""
+    /// Nothing of the turn shows in the chat.
+    pub quiet: bool = false
+}
+
 /// Reply written back to bbot on stdout.
 @derive(Eq, Show)
 pub struct Reply {
     pub text: str = ""
     pub ask: str = ""
     pub error: str = ""
+    pub say: Vec<Say> = []
 }
 
 /// Empty reply signaling success with nothing to send.
@@ -165,6 +222,11 @@ pub fn Reply.err(message: str) -> Reply {
     Reply { error: message.clone() }
 }
 
+/// Reply saying several things, or in several channels.
+pub fn Reply.say(say: Vec<Say>) -> Reply {
+    Reply { say: say.clone() }
+}
+
 /// Execution context for a plugin invocation: preloaded config, data folder, and `bbot` binary path.
 @derive(Eq, Show)
 pub struct Context {
@@ -172,6 +234,9 @@ pub struct Context {
     pub config_json: str = "{}"
     pub data_dir: str = ""
     pub bbot_bin: str = "bbot"
+    /// From the request, filled in by `dispatch`.
+    pub channel: Option<Channel> = .None
+    pub silent: Option<u64> = .None
 }
 
 /// Builds a synthetic `Context` for unit tests without touching host environment variables.
@@ -270,6 +335,9 @@ pub service Plugin {
     fn command(_ctx: Context, name: str, _text: str) -> Reply { Reply.err("unknown command: ${name}") }
     fn tool(_ctx: Context, name: str, _input: Input) -> Reply { Reply.err("unknown tool: ${name}") }
     fn tick(_ctx: Context) -> Reply { Reply.ok() }
+    fn button(_ctx: Context, data: str) -> Reply { Reply.err("unknown button: ${data}") }
+    /// The turn asked for as `ref` is over. `error` says why there is no `text`, or is empty.
+    fn answer(_ctx: Context, _ref: str, _text: str, _error: str) -> Reply { Reply.ok() }
 }
 
 /// Decodes one JSON plugin request from UTF-8 text.
@@ -291,6 +359,9 @@ pub fn decode_request(text: str) -> Request fails { Error } {
     let body_text: str = ""
     let chat: i64 = 0
     let input: Input = Input.empty()
+    let channel: Option<Channel> = .None
+    let silent: Option<u64> = .None
+    let err: str = ""
 
     for i in 0..m {
         let k = keys.get(i)
@@ -338,6 +409,23 @@ pub fn decode_request(text: str) -> Request fails { Error } {
                 }
                 input = Input { value: val.clone() }
             }
+            "channel" => {
+                channel = .Some(std.json.decode<Channel>(std.json.encode(val)) catch {
+                    _ => fail Error { message: "request field 'channel' must have an 'id' and a 'name'" }
+                })
+            }
+            "silent" => {
+                let .Some(v) = val.as_u64() else {
+                    fail Error { message: "request field 'silent' must be a count of seconds" }
+                }
+                silent = .Some(v)
+            }
+            "error" => {
+                let .Str { value } = val else {
+                    fail Error { message: "request field 'error' must be a string" }
+                }
+                err = value.clone()
+            }
             _ => {}
         }
     }
@@ -348,7 +436,7 @@ pub fn decode_request(text: str) -> Request fails { Error } {
     let .Some(kind_val) = kind else {
         fail Error { message: "missing request field 'kind'" }
     }
-    Request { api: api_val, kind: kind_val, name, text: body_text, chat, input }
+    Request { api: api_val, kind: kind_val, name, text: body_text, chat, input, channel, silent, error: err }
 }
 
 /// Decodes one JSON plugin request from raw stdin bytes without trapping on invalid UTF-8.
@@ -368,6 +456,11 @@ pub fn encode_reply(reply: Reply) -> str {
     out.push_str(std.json.encode(reply.ask))
     out.push_str(",\"error\":")
     out.push_str(std.json.encode(reply.error))
+    // A bbot from before this field refuses it, also when it is empty.
+    if !reply.say.is_empty() {
+        out.push_str(",\"say\":")
+        out.push_str(std.json.encode(reply.say))
+    }
     out.push_byte('}')
     std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{}"
@@ -376,11 +469,14 @@ pub fn encode_reply(reply: Reply) -> str {
 
 /// Dispatches `req` to the active `Plugin` layer.
 pub fn dispatch(ctx: Context, req: Request) -> Reply needs { Plugin } {
+    let full = Context { channel: req.channel.clone(), silent: req.silent, ..ctx.clone() }
     match req.kind {
-        .Check => Plugin.check(ctx)
-        .Command => Plugin.command(ctx, req.name, req.text)
-        .Tool => Plugin.tool(ctx, req.name, req.input)
-        .Tick => Plugin.tick(ctx)
+        .Check => Plugin.check(full)
+        .Command => Plugin.command(full, req.name, req.text)
+        .Tool => Plugin.tool(full, req.name, req.input)
+        .Tick => Plugin.tick(full)
+        .Button => Plugin.button(full, req.name)
+        .Answer => Plugin.answer(full, req.name, req.text, req.error)
     }
 }
 

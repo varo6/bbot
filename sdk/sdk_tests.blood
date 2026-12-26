@@ -114,3 +114,46 @@ test "dispatch and serve_bytes route check, command, tool and tick through Plugi
         assert !dispatch(ctx, Request.tool("nope", Input.empty())).error.is_empty()
     }
 }
+
+/// Asks the owner before it publishes a text, in the channel where the text was written, and has an
+/// agent write one if the owner has been silent for a day.
+priv layer Publisher: Plugin {
+    fn command(_ctx: Context, _name: str, text: str) -> Reply {
+        Reply.say([Say { text: "Publish this?\n\n$text", buttons: [[Button { text: "Publish", data: "yes" }, Button { text: "No", data: "no" }]] }])
+    }
+
+    fn button(ctx: Context, data: str) -> Reply {
+        let place = if ctx.channel is .Some(c) { " in ${c.name}" } else { "" }
+        Reply.say([Say { text: if data == "yes" { "✅ Published$place." } else { "Not published." }, replace: true }])
+    }
+
+    fn tick(ctx: Context) -> Reply {
+        if (ctx.silent ?? 0) < 86_400 { return Reply.ok() }
+        Reply.say([Say { channel: .Some(4), ask: "Write a short text", ref: "daily", quiet: true }])
+    }
+
+    fn answer(_ctx: Context, ref: str, text: str, error: str) -> Reply {
+        if !error.is_empty() { return Reply.err("$ref: $error") }
+        Reply.say([Say { channel: .Some(4), text: text.clone() }])
+    }
+}
+
+test "a plugin with buttons and turns of its own handles each event through its layer" {
+    provide { Publisher } {
+        let ctx = Context.for_test()
+        assert serve_bytes(ctx, r#"{"api":1,"kind":"command","name":"publish","text":"Hi","chat":7,"input":{}}"#) == "{\"text\":\"\",\"ask\":\"\",\"error\":\"\",\"say\":[{\"text\":\"Publish this?\\n\\nHi\",\"buttons\":[[{\"text\":\"Publish\",\"data\":\"yes\"},{\"text\":\"No\",\"data\":\"no\"}]],\"replace\":false,\"quiet\":false}]}\n"
+        let pressed = decode_request(r#"{"api":1,"kind":"button","name":"yes","text":"","chat":7,"input":{},"channel":{"id":4,"name":"Nora"}}"#)?
+        assert dispatch(ctx, pressed) == Reply.say([Say { text: "✅ Published in Nora.", replace: true }])
+        assert dispatch(ctx, Request.button("no")) == Reply.say([Say { text: "Not published.", replace: true }])
+
+        assert dispatch(ctx, Request { silent: .Some(60), ..Request.tick() }) == Reply.ok() && dispatch(ctx, Request.tick()) == Reply.ok()
+        let asked = dispatch(ctx, decode_request(r#"{"api":1,"kind":"tick","silent":90000}"#)?)
+        assert asked.say == [Say { channel: .Some(4), ask: "Write a short text", ref: "daily", quiet: true }]
+        assert dispatch(ctx, Request.answer("daily", "A text")) == Reply.say([Say { channel: .Some(4), text: "A text" }])
+        assert dispatch(ctx, Request.answer("daily", "", "stopped")) == Reply.err("daily: stopped")
+        for bad in [r#"{"api":1,"kind":"tick","channel":4}"#, r#"{"api":1,"kind":"tick","silent":-1}"#, r#"{"api":1,"kind":"answer","error":1}"#] { assert (try decode_request(bad)).is_err() }
+    }
+    provide { MinimalPlugin } {
+        assert !dispatch(Context.for_test(), Request.button("x")).error.is_empty() && dispatch(Context.for_test(), Request.answer("x", "")) == Reply.ok()
+    }
+}
