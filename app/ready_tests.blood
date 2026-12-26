@@ -235,3 +235,28 @@ test "what a killed install left behind does not stop the next one" {
         assert store.install_ready("remind")?.active_version == 1
     }
 }
+
+test "ready_batch and install_ready_in_child preserve successes, typed errors and helper failures" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-ready-child-")?
+        defer tmp.close() ?? ()
+        let store = ready_store(tmp.path())
+        place_old(store)?
+        publish(pack(manifest_of("remind", ready_version()), r#"{"error":"needs a program"}"#)?)
+        let raw = ready_batch(store, std.json.encode([ReadyWant { name: "remind", active: .Some(1) }, ReadyWant { name: "mail" }].to_vec()))?
+        let out = std.json.decode<Vec<ReadyOutcome>>(raw)?
+        assert out.len() == 2 && out[0].error is .Some(.CheckFailed { detail }) && detail == "needs a program"
+        assert out[1].error is .Some(.Download { name, .. }) && name == "mail"
+
+        let helper = tmp.join("fake-bbot")?
+        write_executable(helper, "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '${raw}'\n")?
+        let got = install_ready_in_child(store, helper, [ReadyWant { name: "remind", active: .Some(1) }, ReadyWant { name: "mail" }])
+        assert got.len() == 2 && got[0].1 is .Err(.CheckFailed { detail }) && detail == "needs a program"
+        assert got[1].1 is .Err(.Download { name, .. }) && name == "mail"
+
+        let broken = tmp.join("broken-bbot")?
+        write_executable(broken, "#!/bin/sh\necho 'helper boom' >&2\nexit 1\n")?
+        let failed = install_ready_in_child(store, broken, [ReadyWant { name: "remind" }])
+        assert failed.len() == 1 && failed[0].1 is .Err(.Download { detail, .. }) && detail == "helper boom"
+    }
+}

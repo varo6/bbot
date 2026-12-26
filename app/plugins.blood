@@ -131,7 +131,7 @@ pub struct PluginSurvey {
 }
 
 /// Typed errors for every plugin management and invocation failure mode.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub enum PluginError {
     InvalidName { name: str }
     NotFound { name: str }

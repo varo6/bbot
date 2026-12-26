@@ -410,17 +410,17 @@ priv fn work_tasks(store: PluginStore, bbot: str, jobs: std.sync.Channel<TaskJob
                 let _ = events.send(.Updated { result, at })
             }
             .Add { name, at } => {
-                let result = try store.install_ready(name, .Only { active: .None })
-                let _ = events.send(.Added { name, result, at })
+                for (got, result) in move install_ready_in_child(store, bbot, [ReadyWant { name }]) {
+                    let _ = events.send(.Added { name: got, result, at })
+                }
                 let _ = events.send(.Answered)
             }
             .UpdatePlugins { at } => {
                 let updates = find_offers((try store.survey()).ok() ?? PluginSurvey {}).updates
                 if updates.is_empty() { let _ = events.send(.Say { at, text: "Your plugins are up to date." }) }
-                let archive: Vec<u8> = []
-                for u in updates {
-                    let result = try store.install_ready_from(mut archive, u.name, .Only { active: .Some(u.active) })
-                    let _ = events.send(.Added { name: u.name.clone(), result, at })
+                let wants = updates.map { u => ReadyWant { name: u.name.clone(), active: .Some(u.active) } }
+                for (name, result) in move install_ready_in_child(store, bbot, wants) {
+                    let _ = events.send(.Added { name, result, at })
                 }
                 let _ = events.send(.Answered)
             }

@@ -240,7 +240,7 @@ priv fn plugin_command(store: PluginStore, args: Vec<str>)
     fails { Failure }
 {
     let name = arg(args, 2)
-    if name.is_empty() && arg(args, 1) != "list" { fail Failure { message: USAGE.trim() } }
+    if name.is_empty() && arg(args, 1) != "list" && arg(args, 1) != "ready-batch" { fail Failure { message: USAGE.trim() } }
     try {
         match arg(args, 1) {
             "new" => print("Created ${store.new_plugin(name)?}")
@@ -252,6 +252,7 @@ priv fn plugin_command(store: PluginStore, args: Vec<str>)
                 let missing = missing_settings(store, p)?
                 if !missing.is_empty() { print("It still needs these settings: ${std.text.join(missing, ", ")}") }
             }
+            "ready-batch" => print(ready_batch(store, read_stdin()?)?)
             "list" => {
                 let seen = store.survey()?
                 let offers = find_offers(seen)

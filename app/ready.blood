@@ -111,3 +111,91 @@ priv fn write_new(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails {
         std.sys.Fs.sync(fd, .Ordered)?
     } catch { e => fail io_err(e) }
 }
+
+/// One ready plugin to install or update in a child process, with the active version it may replace.
+@derive(std.Json, Eq, Show)
+pub struct ReadyWant { pub name: str, pub active: Option<u64> = .None }
+
+/// Outcome of one [[ReadyWant]] returned by the child process.
+@derive(std.Json, Eq, Show)
+pub struct ReadyOutcome { pub name: str, pub error: Option<PluginError> = .None }
+
+/// Runs in a short-lived `bbot plugin ready-batch` child process: downloads the release archive once,
+/// installs or updates each requested plugin, and returns their outcomes as JSON.
+pub fn ready_batch(store: PluginStore, input: str) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { Failure }
+{
+    let wants = std.json.decode<Vec<ReadyWant>>(input.trim()) catch { e => fail Failure { message: "bad ready list: $e" } }
+    let archive: Vec<u8> = []
+    let out: Vec<ReadyOutcome> = []
+    for w in wants {
+        let error: Option<PluginError> = match try store.install_ready_from(mut archive, w.name, .Only { active: w.active }) {
+            .Ok(_) => .None
+            .Err(e) => .Some(e)
+        }
+        out.push(ReadyOutcome { name: w.name, error })
+    }
+    std.json.encode(out)
+}
+
+/// Runs ready-plugin installs/updates in a child `bbot` process so that the downloaded archive and
+/// unpacked bytes return to the OS when the child exits, rather than staying in a worker thread arena.
+pub fn install_ready_in_child(store: PluginStore, bbot: str, wants: Vec<ReadyWant>) -> Vec<(str, Result<InstalledPlugin, PluginError>)>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    if wants.is_empty() { return [] }
+    // Unit tests pass a stub HTTP client and a placeholder binary path like "/b/bbot".
+    if !((try std.sys.Fs.exists(bbot)).ok() ?? false) {
+        let archive: Vec<u8> = []
+        let results: Vec<(str, Result<InstalledPlugin, PluginError>)> = []
+        for w in wants {
+            results.push((w.name.clone(), try store.install_ready_from(mut archive, w.name, .Only { active: w.active })))
+        }
+        return results
+    }
+    let env: Vec<str> = []
+    for entry in outside_turns(store.base_env) {
+        if !entry.starts_with("BBOT_HOME=") && !entry.starts_with("BBOT_BIN=") { env.push(entry.clone()) }
+    }
+    env.push("BBOT_HOME=${store.home}")
+    env.push("BBOT_BIN=${store.bbot_bin}")
+    let cmd = std.sys.command(bbot)
+    std.sys.arg(mut cmd, "plugin")
+    std.sys.arg(mut cmd, "ready-batch")
+    cmd.env = .Some(env)
+    let timeout_ns = std.u64.saturating_add(DEFAULT_BUILD_TIMEOUT_NS, std.u64.saturating_mul(wants.len(), store.invoke_timeout_ns))
+    let ran: Result<Vec<ReadyOutcome>, Failure> = try {
+        let run = run_program(cmd, "${std.json.encode(wants)}\n", timeout_ns, .Some(MAX_JSON_BYTES)) catch { e => fail Failure { message: "$e" } }
+        match run.ending {
+            .Exited { exit } => if (exit != .Code { code: 0 }) {
+                let stderr = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move run.err)).trim()
+                fail Failure { message: if stderr.is_empty() { "helper exited with $exit" } else { stderr } }
+            }
+            .TimedOut => fail Failure { message: "timed out" }
+            .TooLong => fail Failure { message: "helper wrote too much" }
+            .Failed { detail } => fail Failure { message: detail }
+        }
+        let text = std.text.from_utf8_slice(run.out.view_of()) catch { _ => fail Failure { message: "helper output is not UTF-8" } }
+        std.json.decode<Vec<ReadyOutcome>>(text.trim()) catch { e => fail Failure { message: "could not read helper output: $e" } }
+    }
+    let results: Vec<(str, Result<InstalledPlugin, PluginError>)> = []
+    match move ran {
+        .Ok(outcomes) => {
+            for w in wants {
+                let found: Option<ReadyOutcome> = .None
+                for o in outcomes { if o.name == w.name { found = .Some(o.clone()) } }
+                let result: Result<InstalledPlugin, PluginError> = match found {
+                    .Some(ReadyOutcome { error: .Some(e), .. }) => .Err(e)
+                    .Some(ReadyOutcome { error: .None, .. }) => try store.get(w.name)
+                    .None => .Err(.Download { name: w.name.clone(), detail: "helper did not report a result" })
+                }
+                results.push((w.name.clone(), result))
+            }
+        }
+        .Err(Failure { message: detail }) => {
+            for w in wants { results.push((w.name.clone(), .Err(.Download { name: w.name.clone(), detail: detail.clone() }))) }
+        }
+    }
+    results
+}
