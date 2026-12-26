@@ -415,7 +415,6 @@ test "expired unseen cards expire on see, non-run cards leave no run lock, delet
             let allow_card = call(s.ctx, "remember", r#"{"kind":"allow","text":"Send receipts","member":"Nora"}"#).say[0]
             let allow_id = button(allow_card, "yes:")[4..].clone()
             assert press(s.ctx, "yes:$allow_id").text.starts_with("✅ Done.")
-            std.time.sleep(std.time.millis(150))
             assert !std.sys.Fs.exists("${s.home}/plugins/crew/data/runs/.$allow_id.lock")?
 
             // 3. Deleting Nora's channel directly cancels her waiting cards (including one proposed from BBOT).
