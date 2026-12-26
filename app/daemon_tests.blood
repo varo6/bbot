@@ -13,7 +13,12 @@ priv linear struct Rig {
 priv fn rig(home: str, channel: i64 = 0) -> Rig {
     let turns = std.sync.Channel.unbounded<TurnJob>()
     let tasks = std.sync.Channel.unbounded<TaskJob>()
-    let q = Queues { turns: turns.sink(), tasks: tasks.sink(), stopped: std.sync.Shared.new_mutex(no_turns()) }
+    let q = Queues {
+        turns: turns.sink()
+        tasks: tasks.sink()
+        stopped: std.sync.Shared.new_mutex(no_turns())
+        topics: std.sync.Shared.new_mutex(TopicDirectory {})
+    }
     let d = Daemon {
         home: home.clone(), bbot: "/b/bbot", user_home: home.clone()
         config: Config { token: "1:T", owner: 42, channel }
@@ -24,10 +29,11 @@ priv fn rig(home: str, channel: i64 = 0) -> Rig {
 
 priv fn Rig.close(move r: Rig) {
     let Rig { q, turns, tasks, .. } = move r
-    let Queues { turns: a, tasks: b, stopped } = move q
+    let Queues { turns: a, tasks: b, stopped, topics } = move q
     std.sync.Sink.release(move a)
     std.sync.Sink.release(move b)
     std.sync.Shared.release_mutex(move stopped)
+    std.sync.Shared.release_mutex(move topics)
     std.sync.Channel.release(move turns)
     std.sync.Channel.release(move tasks)
 }
@@ -329,6 +335,7 @@ test "what was asked for survives a daemon that was killed, in the chat it was m
             for c in next.d.state.chats {
                 next.d.turns.push(core.ChatState { session: c.session.clone() })
                 next.d.rests.push([])
+                next.d.reply_at.push(Place { chat: c.chat, thread: if c.thread == 0 { .None } else { .Some(c.thread) } })
             }
             resume_asked(mut next.d, next.q)
             let c = next.d.state.chats[1]
@@ -762,10 +769,10 @@ test "the first start offers to recommend plugins or build one, and only the fir
         let dir = std.r#test.TempDir.with_prefix("bbot-daemon-")?
         defer dir.close() ?? ()
         let r = rig(dir.path())
-        start(mut r.d)
+        start(mut r.d, r.q)
         assert r.sent().contains("recommend a few to start with?") && r.sent().contains("[recommend]")
         r.d.outbox.clear()
-        start(mut r.d)
+        start(mut r.d, r.q)
         assert !r.sent().contains("[recommend]")
         r.message(1, "/start")
         assert r.sent().contains("[recommend]")
@@ -795,7 +802,7 @@ test "after bbot was updated the owner gets one button for the plugins it has la
         let r = rig(dir.path())
         let placed = try place_old(r.d.store)
         assert placed is .Ok(_)
-        greet_version(mut r.d)
+        greet_version(mut r.d, r.q)
         assert r.sent().contains("**remind** ${ready_version()}. [plugins:update]")
         r.close()
     }
@@ -1058,6 +1065,7 @@ test "a secret written before a restart, or too late, still reaches no agent" {
             for c in next.d.state.chats {
                 next.d.turns.push(core.ChatState { session: c.session.clone() })
                 next.d.rests.push([])
+                next.d.reply_at.push(Place { chat: c.chat, thread: if c.thread == 0 { .None } else { .Some(c.thread) } })
             }
             assert next.d.state.secrets.armed
             if !in_time {
@@ -1305,6 +1313,229 @@ test "broken waiting requests are skipped at once, /secret notices a removed plu
         on_event(mut r.d, r.q, in_group(3, "/secret"))
         assert r.d.state.secrets.open is .None
         assert r.sent().contains("to -100: ${core.NO_SECRET_OPEN}") && !r.sent().contains("The request is in your private chat")
+        r.close()
+    }
+}
+
+priv fn Rig.run_channel(r: Rig, chat: u64, turn: u64, args: [str]) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let env = std.sys.EnvPatch.new().set("BBOT_TURN", turn_path(r.d, chat, turn)) catch { std.Malformed { .. } => return "bad name" }
+    provide { std.sys.Env.Overlay(move env) } {
+        let failed: Option<str> = try { channel_command(r.d.store, args)?; .None } catch { e => .Some(e.message) }
+        failed ?? ""
+    }
+}
+
+priv fn channel_rig(home: str) -> Rig needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let r = rig(home)
+    let _ = r.d.state.channels.step(.Start { supported: true })
+    let _ = r.d.state.channels.step(.TopicCreated { channel_id: 1, thread: 10 })
+    save_config(home, r.d.config) ?? ()
+    save_state(home, r.d.state) ?? ()
+    std.sync.Shared.with_mutex(r.q.topics) { mut td => td.sync(r.d.config.owner, r.d.state.channels, false) }
+    r
+}
+
+test "BBOT and off-topic share one conversation and answer where each message was written" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-ch-")?
+        defer dir.close() ?? ()
+        let r = channel_rig(dir.path())
+
+        // Write off-topic (thread None) -> starts turn 1 on chat 0, answers at thread None.
+        on_event(mut r.d, r.q, .Incoming {
+            update: core.Update { update_id: 1, kind: .Message, chat_id: 42, sender_id: .Some(42), message_id: .Some(1), text: "offtopic" }
+            file: ""
+        })
+        let t1 = r.next_turn()
+        assert t1 is .Some(j) && j.chat == 0 && j.at == Place { chat: 42, thread: .None } && j.request.system.contains(core.GENERAL_NAME)
+        on_event(mut r.d, r.q, .Began { chat: 0, turn: 1, session: "s-shared", told: "" })
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1, at: Place { chat: 42, thread: .None }, reply: "ans1" })
+
+        // Write in BBOT topic (thread 10) -> SAME chat 0 and SAME session "s-shared", answers at thread 10.
+        on_event(mut r.d, r.q, .Incoming {
+            update: core.Update { update_id: 2, kind: .Message, chat_id: 42, thread_id: .Some(10), sender_id: .Some(42), message_id: .Some(2), text: "in bbot" }
+            file: ""
+        })
+        let t2 = r.next_turn()
+        assert t2 is .Some(j) && j.chat == 0 && j.at == Place { chat: 42, thread: .Some(10) } && j.request.session == "s-shared"
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 2, at: Place { chat: 42, thread: .Some(10) }, reply: "ans2" })
+
+        // Channel history is 0600 and recorded both owner messages and bbot answers.
+        let hpath = channel_history_path(dir.path(), 1)
+        let hmode = match try std.sys.Fs.stat(hpath) { .Ok(s) => s.mode % 0o1000, .Err(_) => 0u16 }
+        assert hmode == 0o600
+        let hist = read_channel_history(dir.path(), 1)
+        assert hist.len() == 4
+        assert hist[0].from == "owner" && hist[0].text == "offtopic"
+        assert hist[1].from == "bbot" && hist[1].text == "ans1"
+        assert hist[2].from == "owner" && hist[2].text == "in bbot"
+        assert hist[3].from == "bbot" && hist[3].text == "ans2"
+        r.close()
+    }
+}
+
+test "an agent can create a channel and send, ask and set picture in the same turn; ask is depth-bounded" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-ch-")?
+        defer dir.close() ?? ()
+        let r = channel_rig(dir.path())
+
+        on_event(mut r.d, r.q, .Incoming {
+            update: core.Update { update_id: 1, kind: .Message, chat_id: 42, thread_id: .Some(10), sender_id: .Some(42), message_id: .Some(1), text: "make Mail and check it" }
+            file: ""
+        })
+        let _ = r.next_turn()
+
+        assert r.run_channel(0, 1, ["new", "Mail", "--icon", "💬", "--purpose", "Handle email", "--picture", "work"]) == ""
+        assert r.run_channel(0, 1, ["send", "Mail", "Welcome to Mail"]) == ""
+        assert r.run_channel(0, 1, ["ask", "Mail", "Summarize unread"]) == ""
+        assert r.run_channel(0, 1, ["ask", "BBOT", "loop"]).contains("already in channel")
+        assert r.run_channel(0, 1, ["delete", "BBOT"]).contains("cannot be deleted")
+
+        on_event(mut r.d, r.q, .Ended { chat: 0, turn: 1 })
+        let job = r.tasks.try_recv()
+        assert job is .Ok(.CreateTopic { channel_id: 2, name: "Mail", picture: .Url { url }, .. }) && url.ends_with("/work.webp")
+
+        on_event(mut r.d, r.q, .TopicCreated { channel_id: 2, result: .Ok((20, "emoji-1", 99)), reply_at: .Some(Place { chat: 42, thread: .Some(10) }) })
+        assert r.sent().contains("Created channel") && r.sent().contains("Welcome to Mail")
+
+        let mail_turn = r.next_turn()
+        assert mail_turn is .Some(j) && j.at == Place { chat: 42, thread: .Some(20) }
+        assert mail_turn is .Some(j) && core.is_channel_ask_prompt(j.request.prompt) && j.request.system.contains("Purpose: Handle email")
+
+        let mail_chat = if mail_turn is .Some(j) { j.chat } else { 1 }
+        assert r.run_channel(mail_chat, 1, ["ask", "BBOT", "ping back"]).contains("cannot ask another channel")
+        r.close()
+    }
+}
+
+test "deleting a busy channel stops its agent, rescues waiting messages, returns plugins to BBOT and removes history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-ch-")?
+        defer dir.close() ?? ()
+        let r = channel_rig(dir.path())
+        let _ = r.d.state.channels.step(.CreateCustom { name: "Work", icon: "", purpose: "", plugins: ["mail"] })
+        let _ = r.d.state.channels.step(.TopicCreated { channel_id: 2, thread: 25 })
+        save_state(dir.path(), r.d.state) ?? ()
+
+        on_event(mut r.d, r.q, .Incoming {
+            update: core.Update { update_id: 1, kind: .Message, chat_id: 42, thread_id: .Some(25), sender_id: .Some(42), message_id: .Some(1), text: "first" }
+            file: ""
+        })
+        let _ = r.next_turn()
+        on_event(mut r.d, r.q, .Incoming {
+            update: core.Update { update_id: 2, kind: .Message, chat_id: 42, thread_id: .Some(25), sender_id: .Some(42), message_id: .Some(2), text: "do not lose me" }
+            file: ""
+        })
+        assert (try std.sys.Fs.exists(channel_history_path(dir.path(), 2))).ok() == .Some(true)
+
+        r.press(3, "ch:askdel:2")
+        assert r.sent().contains("[ch:del:2]")
+        r.press(4, "ch:del:2")
+
+        assert is_stopped(r.q.stopped, TurnKey { chat: 0, turn: 1 })
+        assert r.d.state.channels.find_by_id(2).is_none()
+        assert r.d.state.channels.route_plugin("mail") == .Topic { channel_id: 1, thread: 10 }
+        assert (try std.sys.Fs.exists(channel_history_path(dir.path(), 2))).ok() == .Some(false)
+        let out = r.sent()
+        assert out.contains("Deleted channel **Work**") && out.contains("mail") && out.contains("do not lose me")
+        assert r.tasks.try_recv() is .Ok(.DeleteTopic { thread: 25, .. })
+        r.close()
+    }
+}
+
+test "UPDATES channel is created lazily with Update, Later and Skip buttons" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-ch-")?
+        defer dir.close() ?? ()
+        let r = channel_rig(dir.path())
+        let current = core.SemVer { major: 0, minor: 1, patch: 0 }
+        let latest = core.Release { tag: "v9.0.0", version: core.SemVer { major: 9, minor: 0, patch: 0 }, notes: "New stuff.", assets: [] }
+
+        on_event(mut r.d, r.q, .Checked { result: .Ok(app.update.UpdateCheck { current: current.clone(), latest: latest.clone(), available: true }), asked: .None })
+        assert r.tasks.try_recv() is .Ok(.CreateTopic { channel_id: 2, name: "UPDATES", .. })
+        on_event(mut r.d, r.q, .TopicCreated { channel_id: 2, result: .Ok((30, "e-upd", 5)), reply_at: .None })
+
+        let out = r.sent()
+        assert out.contains("bbot v9.0.0") && out.contains("[update]") && out.contains("[update:later:v9.0.0]") && out.contains("[update:skip:v9.0.0]")
+
+        r.press(1, "update:skip:v9.0.0")
+        assert saved(dir.path()).update_skip == "v9.0.0"
+        r.d.outbox.clear()
+        r.d.state.announced = ""
+        on_event(mut r.d, r.q, .Checked { result: .Ok(app.update.UpdateCheck { current: current.clone(), latest: latest.clone(), available: true }), asked: .None })
+        assert r.d.outbox.is_empty()
+        on_event(mut r.d, r.q, .Checked { result: .Ok(app.update.UpdateCheck { current, latest, available: true }), asked: .Some(Place { chat: 42, thread: .Some(10) }) })
+        assert r.sent().contains("bbot v9.0.0")
+
+        r.press(2, "update:later:v9.0.0")
+        assert saved(dir.path()).update_remind_at > wall_seconds()
+        r.close()
+    }
+}
+
+test "a secret typed in any private-chat topic is captured, deleted and never enters channel history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-ch-")?
+        defer dir.close() ?? ()
+        let r = secret_rig(dir.path())?
+        let _ = r.d.state.channels.step(.Start { supported: true })
+        let _ = r.d.state.channels.step(.TopicCreated { channel_id: 1, thread: 10 })
+        let _ = r.d.state.channels.step(.CreateCustom { name: "Mail", icon: "", purpose: "", plugins: ["mail"] })
+        let _ = r.d.state.channels.step(.TopicCreated { channel_id: 2, thread: 20 })
+        save_state(dir.path(), r.d.state) ?? ()
+
+        on_event(mut r.d, r.q, .Incoming {
+            update: core.Update { update_id: 1, kind: .Message, chat_id: 42, thread_id: .Some(20), sender_id: .Some(42), message_id: .Some(1), text: "set up mail" }
+            file: ""
+        })
+        let mail_chat = if r.next_turn() is .Some(j) { j.chat } else { 0 }
+        assert r.ask_secret(mail_chat, 1, ["password", "--why", "imap login"]) == ""
+        r.end(mail_chat, 1)
+        r.press(2, "secret:write:1")
+
+        // Owner writes the secret in BBOT (thread 10) instead of Mail (thread 20).
+        on_event(mut r.d, r.q, .Incoming {
+            update: core.Update { update_id: 3, kind: .Message, chat_id: 42, thread_id: .Some(10), sender_id: .Some(42), message_id: .Some(99), text: "top-secret-pw" }
+            file: ""
+        })
+        assert r.is_set("password")
+        assert r.sent().contains("erase 99 in 42:")
+        for cid in [1u64, 2u64] {
+            for e in read_channel_history(dir.path(), cid) {
+                assert !e.text.contains("top-secret-pw")
+            }
+        }
+        r.close()
+    }
+}
+
+test "installing a plugin with a channel suggestion offers own channel or BBOT buttons and ships channel.webp" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-ch-")?
+        defer dir.close() ?? ()
+        let src = dir.join("src")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_atomic(std.path.join(src, "plugin.json"), r#"{"api":1,"name":"inbox","version":"1.0","run":["sh","-c","cat >/dev/null; echo '{}'"],"channel":{"name":"Inbox","icon":"💬","purpose":"Your inbox"}}"#)?
+        std.sys.Fs.write(std.path.join(src, "channel.webp"), core.general_picture())?
+        let r = channel_rig(dir.path())
+        let _ = r.d.store.install(src) catch { _ => { assert false; return r.close() } }
+
+        on_event(mut r.d, r.q, .Incoming {
+            update: core.Update { update_id: 1, kind: .Message, chat_id: 42, thread_id: .Some(10), sender_id: .Some(42), message_id: .Some(1), text: "/plugins" }
+            file: ""
+        })
+        let out = r.sent()
+        assert out.contains("[ch:plug:own:inbox]") && out.contains("[ch:plug:bbot:inbox]")
+        // Default until pressed is BBOT.
+        assert r.d.state.channels.route_plugin("inbox") == .Topic { channel_id: 1, thread: 10 }
+
+        // Pressing own channel creates Inbox with plugin's channel.webp picture.
+        r.press(1, "ch:plug:own:inbox")
+        let job = r.tasks.try_recv()
+        assert job is .Ok(.CreateTopic { name: "Inbox", picture: .Bytes { data }, .. }) && !data.is_empty()
         r.close()
     }
 }

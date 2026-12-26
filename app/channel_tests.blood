@@ -1,0 +1,92 @@
+namespace app
+
+test "a burst of notices to a vanished topic creates exactly one replacement topic and loses no message" {
+    let gone = stub_ok_json(400, r#"{"ok":false,"error_code":400,"description":"Bad Request: message thread not found"}"#)
+    let created = stub_ok_json(200, r#"{"ok":true,"result":{"message_thread_id":99,"name":"Mail"}}"#)
+    let sent = stub_ok_json(200, r#"{"ok":true,"result":{"message_id":1}}"#)
+    let replies: Vec<http.StubReply> = [
+        gone,     // Notice 1 hits dead thread 20
+        created,  // Single createForumTopic -> thread 99
+        sent.clone(), // Notice 1 resent to thread 99
+        sent.clone(), // Notice 2 resolved straight to thread 99
+        sent,         // Notice 3 resolved straight to thread 99
+    ]
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { ScriptedReplies(replies) } {
+            let bot = Bot.new("1:T").quick()
+            let desk = core.ChannelDesk {}
+            let _ = desk.step(.Start { supported: true })
+            let _ = desk.step(.TopicCreated { channel_id: 1, thread: 10 })
+            let _ = desk.step(.CreateCustom { name: "Mail", icon: "", purpose: "", plugins: [] })
+            let _ = desk.step(.TopicCreated { channel_id: 2, thread: 20 })
+            let dir = std.sync.Shared.new_mutex(TopicDirectory {})
+            let rl = std.sync.Shared.new_mutex(false)
+            let events = std.sync.Channel.unbounded<Event>()
+            std.sync.Shared.with_mutex(dir) { mut td => td.sync(42, desk, false) }
+
+            for text in ["notice 1", "notice 2", "notice 3"] {
+                let resolved = std.sync.Shared.with_mutex(dir) { mut td => td.resolve_place(Place { chat: 42, thread: .Some(20) }) }
+                say_with_recovery(bot, resolved, text, [], false) { old_tid =>
+                    recover_vanished_topic(bot, dir, rl, old_tid, events)
+                }
+            }
+
+            let create_calls: u64 = 0
+            for req in http.ClientStubCtrl.requests() {
+                if req.url.ends_with("/createForumTopic") { create_calls += 1 }
+            }
+            assert create_calls == 1
+            assert events.try_recv() is .Ok(.TopicRecovered { channel_id: 2, old_thread: 20, new_thread: 99, .. })
+            std.sync.Shared.release_mutex(move dir)
+            std.sync.Shared.release_mutex(move rl)
+            std.sync.Channel.release(move events)
+        }
+    }
+}
+
+test "picture validation accepts stock words and valid WebP and falls back to plain text on failure" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("bbot-pic-")?
+        defer dir.close() ?? ()
+        assert resolve_picture_arg("WORK", dir.path())? == "work"
+        let bad = dir.join("bad.txt")?
+        std.sys.write_text(bad, "not an image")?
+        assert (try resolve_picture_arg(bad, dir.path())).is_err()
+        let good = dir.join("ok.webp")?
+        std.sys.Fs.write(good, core.general_picture())?
+        assert resolve_picture_arg(good, dir.path())? == std.sys.Fs.resolve(good)?
+
+        // When sendPhoto fails, send_and_pin_picture falls back to plain caption and never blocks.
+        let replies: Vec<http.StubReply> = [
+            stub_ok_json(400, r#"{"ok":false,"error_code":400,"description":"Bad Request: wrong file identifier"}"#),
+            stub_ok_json(200, r#"{"ok":true,"result":{"message_id":7}}"#),
+        ]
+        provide { ScriptedReplies(replies) } {
+            let res = send_and_pin_picture(Bot.new("1:T").quick(), 42, 20, .Url { url: "https://bbot.ptylabs.dev/channels/work.webp" }, "Work stuff", 0, true)
+            assert res.is_err()
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "bbot send routes by BBOT_PLUGIN env and --to channel name" {
+    let config = Config { token: "1:T", owner: 42 }
+    let desk = core.ChannelDesk {}
+    let _ = desk.step(.Start { supported: true })
+    let _ = desk.step(.TopicCreated { channel_id: 1, thread: 10 })
+    let _ = desk.step(.CreateCustom { name: "Mail", icon: "", purpose: "", plugins: ["mail"] })
+    let _ = desk.step(.TopicCreated { channel_id: 2, thread: 20 })
+    let state = State { channels: desk }
+
+    // Plugin env routes mail -> Mail (20), remind -> BBOT (10).
+    assert resolve_send_target(config, state, "", "mail")? == (42, .Some(20), .Some(2))
+    assert resolve_send_target(config, state, "", "remind")? == (42, .Some(10), .Some(1))
+    // Explicit --to accepts channel names (including BBOT alias, case-insensitively).
+    assert resolve_send_target(config, state, "mail", "")? == (42, .Some(20), .Some(2))
+    assert resolve_send_target(config, state, "BBOT", "")? == (42, .Some(10), .Some(1))
+    // Channels off falls back to single private chat.
+    let off_desk = state.channels.clone()
+    let _ = off_desk.step(.TurnOff)
+    let off_state = State { channels: off_desk }
+    assert resolve_send_target(config, off_state, "", "mail")? == (42, .None, .None)
+}

@@ -29,19 +29,59 @@ pub struct Place { pub chat: i64, pub thread: Option<i64> }
 pub fn say(bot: Bot, at: Place, markdown: str, keyboard: Vec<Vec<core.InlineButton>> = [], wants_reply: bool = false)
     needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
+    say_with_recovery(bot, at, markdown, keyboard, wants_reply) { _ => .None }
+}
+
+/// Like [[say]], but when Telegram answers `message thread not found`, calls `on_vanished(old_thread)`
+/// to recreate or fall back and immediately retries so no message is lost.
+pub fn say_with_recovery(
+    bot: Bot,
+    at: Place,
+    markdown: str,
+    keyboard: Vec<Vec<core.InlineButton>>,
+    wants_reply: bool,
+    on_vanished: (i64) -> Option<i64>,
+)
+    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let target = at
     let parts = core.split_message(markdown)
     let left = parts.len()
     for html in parts {
         left -= 1
-        let sent: Result<(), core.TelegramError> = try deliver() {
-            (try bot.send(at.chat, html, .Some("HTML"), at.thread, if left == 0 { keyboard.clone() } else { [] }, wants_reply)).map { move _ => () }
+        let kb = if left == 0 { keyboard.clone() } else { [] }
+        let recoveries: u64 = 0
+        loop {
+            let sent: Result<(), core.TelegramError> = try deliver() {
+                (try bot.send(target.chat, html, .Some("HTML"), target.thread, kb.clone(), wants_reply)).map { move _ => () }
+            }
+            match sent {
+                .Ok(_) => break
+                .Err(e) => {
+                    if e.is_thread_not_found() && target.thread is .Some(old_tid) && recoveries < 2 {
+                        recoveries += 1
+                        let replacement = on_vanished(old_tid)
+                        if replacement != target.thread {
+                            target = Place { chat: target.chat, thread: replacement }
+                            continue
+                        }
+                    }
+                    return log("could not send a message: ${e.describe()}")
+                }
+            }
         }
-        if sent is .Err(e) { return log("could not send a message: ${e.describe()}") }
     }
 }
 
 /// Deletes a message of the owner that was, or may have been, a secret. Says `text` and whether it is gone.
 pub fn erase(bot: Bot, at: Place, message: i64, text: str) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    erase_with_recovery(bot, at, message, text) { _ => .None }
+}
+
+/// Like [[erase]], recovering if the topic where the confirmation goes vanished.
+pub fn erase_with_recovery(bot: Bot, at: Place, message: i64, text: str, on_vanished: (i64) -> Option<i64>)
+    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
     let erased: Result<(), core.TelegramError> = try deliver() { try bot.delete_message(at.chat, message) }
     let gone = match erased {
         .Ok(_) => "I deleted your message."
@@ -50,7 +90,7 @@ pub fn erase(bot: Bot, at: Place, message: i64, text: str) needs { http.Client, 
             "⚠️ **I could not delete your message.** If it is still there, delete it yourself."
         }
     }
-    say(bot, at, "$text $gone")
+    say_with_recovery(bot, at, "$text $gone", [], false, on_vanished)
 }
 
 /// Calls `send` until Telegram takes the message or refuses it. While Telegram is out of reach there
@@ -100,18 +140,33 @@ pub fn Draft.apply(mut d: Draft, event: core.EngineEvent) {
     if changes { d.changed = true }
 }
 
+pub fn Draft.plain_text(d: Draft) -> str { d.reply.plain_text() }
+
 /// Keeps the chat up to date with `draft` until `over`, and then leaves the final answer there. `bot`
 /// must be a `quick` one.
 pub fn show_turn(bot: Bot, at: Place, draft: std.sync.Mutex<Draft>, over: std.sync.WaitFlag)
     needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
+    show_turn_with_recovery(bot, at, draft, over) { _ => .None }
+}
+
+/// Like [[show_turn]], recovering if the topic vanishes mid-turn.
+pub fn show_turn_with_recovery(
+    bot: Bot,
+    at: Place,
+    draft: std.sync.Mutex<Draft>,
+    over: std.sync.WaitFlag,
+    on_vanished: (i64) -> Option<i64>,
+)
+    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
     let live = Live { at, started: std.sys.Clock.now() }
     loop {
-        refresh_live(mut live, bot, draft)
+        refresh_live_with_recovery(mut live, bot, draft, on_vanished)
         if over.wait_timeout(LOOK_EVERY_NS) { break }
     }
     let parts = draft.with { mut d => d.reply.parts(false) }
-    let shown: Result<(), core.TelegramError> = try live.finish(bot, parts)
+    let shown: Result<(), core.TelegramError> = try live.finish_with_recovery(bot, parts, on_vanished)
     if shown is .Err(e) { log("could not show an answer: ${e.describe()}") }
 }
 
@@ -127,6 +182,12 @@ priv struct Live {
 
 /// Brings the chat up to date if it is time to.
 priv fn refresh_live(mut l: Live, bot: Bot, draft: std.sync.Mutex<Draft>) needs { http.Client, std.sys.Clock } {
+    refresh_live_with_recovery(mut l, bot, draft) { _ => .None }
+}
+
+priv fn refresh_live_with_recovery(mut l: Live, bot: Bot, draft: std.sync.Mutex<Draft>, on_vanished: (i64) -> Option<i64>)
+    needs { http.Client, std.sys.Clock }
+{
     let now = std.sys.Clock.now()
     if now >= l.next_typing {
         let typed: Result<(), core.TelegramError> = try bot.typing(l.at.chat, l.at.thread)
@@ -143,6 +204,14 @@ priv fn refresh_live(mut l: Live, bot: Bot, draft: std.sync.Mutex<Draft>) needs 
     // A reply being written always has something to show, so nothing here means nothing new.
     if parts.is_empty() { return }
     let sent: Result<(), core.TelegramError> = try l.show(bot, parts)
+    if sent is .Err(e) && e.is_thread_not_found() && l.at.thread is .Some(old_tid) {
+        let replacement = on_vanished(old_tid)
+        if replacement != l.at.thread {
+            l.at = Place { chat: l.at.chat, thread: replacement }
+            l.shown.clear()
+            sent = try l.show(bot, parts)
+        }
+    }
     now = std.sys.Clock.now()
     if sent is .Err(e) {
         draft.with { mut d => d.changed = true }
@@ -169,12 +238,30 @@ priv fn Live.back_off(mut l: Live, now: u64, e: core.TelegramError) {
 }
 
 /// Writes the final answer.
-priv fn Live.finish(mut l: Live, bot: Bot, parts: Vec<str>)
+priv fn Live.finish_with_recovery(mut l: Live, bot: Bot, parts: Vec<str>, on_vanished: (i64) -> Option<i64>)
     needs { http.Client, std.sys.Clock, std.tasks.Tasks }
     fails { core.TelegramError }
 {
     let old: Vec<Shown> = if std.sys.Clock.now().saturating_sub(l.started) < REPOST_AFTER_NS { [] } else { std.mem.take(mut l.shown) }
-    deliver() { try l.show(bot, parts) }?
+    let recoveries: u64 = 0
+    loop {
+        let sent: Result<(), core.TelegramError> = try deliver() { try l.show(bot, parts) }
+        match sent {
+            .Ok(_) => break
+            .Err(e) => {
+                if e.is_thread_not_found() && l.at.thread is .Some(old_tid) && recoveries < 2 {
+                    recoveries += 1
+                    let replacement = on_vanished(old_tid)
+                    if replacement != l.at.thread {
+                        l.at = Place { chat: l.at.chat, thread: replacement }
+                        l.shown.clear()
+                        continue
+                    }
+                }
+                fail move e
+            }
+        }
+    }
     for m in old { let _ = try bot.delete_message(l.at.chat, m.id) }
 }
 

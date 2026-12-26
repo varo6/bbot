@@ -37,6 +37,12 @@ pub struct State {
     pub version: str = ""
     /// The secrets that agents asked for, but never what the owner answered.
     pub secrets: core.SecretDesk = core.SecretDesk {}
+    /// Channels (topics) in the owner's private chat.
+    pub channels: core.ChannelDesk = core.ChannelDesk {}
+    /// Release tag the owner chose to skip with "Skip this version".
+    pub update_skip: str = ""
+    /// Unix seconds when "Later" should remind about an available update (0 = none).
+    pub update_remind_at: i64 = 0
 }
 
 @derive(Show)
