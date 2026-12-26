@@ -142,6 +142,25 @@ test "protocol request and reply encode and decode cleanly" {
     }
 }
 
+test "a repeated key is named, first one first, even at the end of the largest reply" {
+    let small = (try decode_reply(r#"{"ask":"a","text":"b","text":"c","ask":"d"}"#)).err()
+    assert small is .Some(e) && e.message == "duplicate field 'text' in reply"
+
+    // Compared one by one with all the keys before it, this takes seconds: see the benchmark.
+    let big = "{"
+    let i: u64 = 0
+    while big.len() < PLUGIN_MAX_REPLY_BYTES - 64 {
+        big.push("\"k${i}\":0,")
+        i += 1
+    }
+    big.push("\"k7\":0}")
+    let far = (try decode_reply(big)).err()
+    assert far is .Some(e) && e.message == "duplicate field 'k7' in reply"
+
+    let input = (try parse_manifest(r#"{"api":1,"name":"a","version":"1","run":["./a"],"tools":[{"name":"t","input":{"x":"1","y":"2","x":"3"}}]}"#)).err()
+    assert input is .Some(e) && e.field == "tools[0].input.x"
+}
+
 test "duplicate command checks catch core and cross-plugin collisions" {
     let m1 = parse_manifest(r#"{"api":1,"name":"alpha","version":"1","run":["./a"],"commands":[{"name":"weather"}]}"#)?
     let m2 = parse_manifest(r#"{"api":1,"name":"beta","version":"1","run":["./b"],"commands":[{"name":"weather"}]}"#)?

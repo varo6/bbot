@@ -302,15 +302,21 @@ priv fn value_kind_name(v: std.json.Value) -> str {
     }
 }
 
-priv fn check_no_dup_keys(keys: buf<str>, count: u64, context: str) fails { ManifestError } {
+/// The first key that an earlier one already used. An object may hold as many keys as fit in the
+/// megabyte bbot reads, so each is looked up in a set and not compared with all those before it.
+priv fn repeated_key(keys: buf<str>, count: u64) -> Option<str> {
+    let seen: Set<str> = Set.with_capacity(count)
     for i in 0..count {
         let k = keys.get(i)
-        for j in 0..i {
-            if keys.get(j) == k {
-                let path = if context.is_empty() { k.clone() } else { "${context}.${k}" }
-                fail manifest_err(path, "duplicate key '${k}'")
-            }
-        }
+        if !seen.insert(k.clone()) { return .Some(k.clone()) }
+    }
+    .None
+}
+
+priv fn check_no_dup_keys(keys: buf<str>, count: u64, context: str) fails { ManifestError } {
+    if repeated_key(keys, count) is .Some(k) {
+        let path = if context.is_empty() { k.clone() } else { "${context}.${k}" }
+        fail manifest_err(path, "duplicate key '${k}'")
     }
 }
 
@@ -677,13 +683,8 @@ pub fn encode_request(req: PluginRequest) -> str {
 }
 
 priv fn proto_check_no_dup_keys(keys: buf<str>, count: u64, what: str) fails { ProtocolError } {
-    for i in 0..count {
-        let k = keys.get(i)
-        for j in 0..i {
-            if keys.get(j) == k {
-                fail ProtocolError { message: "duplicate field '${k}' in ${what}" }
-            }
-        }
+    if repeated_key(keys, count) is .Some(k) {
+        fail ProtocolError { message: "duplicate field '${k}' in ${what}" }
     }
 }
 

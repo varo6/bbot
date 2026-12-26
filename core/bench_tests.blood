@@ -130,3 +130,24 @@ pub fn bench_split_a_line_of_openers(mut b: std.perf.Bencher) -> u64 {
     while b.step() { parts = parts.wrapping_add(split_message(doc, REPLY_PART_LEN).len()) }
     parts
 }
+
+/// A plugin's reply as large as bbot reads, made of fields it does not know.
+priv fn reply_of_many_fields(bytes: u64) -> str {
+    let out = "{"
+    let i: u64 = 0
+    while out.len() < bytes {
+        out.push("\"k${i}\":0,")
+        i += 1
+    }
+    out.push("\"text\":\"\"}")
+    out
+}
+
+pub fn bench_refuse_a_reply_of_many_fields(mut b: std.perf.Bencher) -> u64 {
+    let reply = reply_of_many_fields(PLUGIN_MAX_REPLY_BYTES)
+    let refused: u64 = 0
+    while b.step() {
+        if (try decode_reply(reply)).is_err() { refused = refused.wrapping_add(1) }
+    }
+    refused
+}
