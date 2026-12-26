@@ -58,18 +58,32 @@ pub fn PluginStore.install_ready(store: PluginStore, name: str, over: core.Over 
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
     fails { PluginError }
 {
+    let archive: Vec<u8> = []
+    store.install_ready_from(mut archive, name, over)?
+}
+
+/// As [[PluginStore.install_ready]], for several plugins in a row. One archive holds all the plugins of
+/// a release. `archive` starts empty and keeps it once it has been downloaded, so that the next
+/// plugin does not download it again.
+pub fn PluginStore.install_ready_from(store: PluginStore, mut archive: Vec<u8>, name: str, over: core.Over) -> InstalledPlugin
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { PluginError }
+{
     let .Some(ready) = core.ready_plugin(name) else { fail .NotReady { name: name.clone() } }
     // Installing it twice would make it its own previous version.
     if (try store.get(name)) is .Ok(p) && p.manifest.version == ready.version && is_from_release(p.active_dir) { return p }
 
-    let .Some(asset) = core.plugins_asset(std.os.target(), std.os.host_arch_raw()) else {
-        fail .Download { name: name.clone(), detail: "it has no plugins for this kind of machine" }
+    if archive.is_empty() {
+        let .Some(asset) = core.plugins_asset(std.os.target(), std.os.host_arch_raw()) else {
+            fail .Download { name: name.clone(), detail: "it has no plugins for this kind of machine" }
+        }
+        let base = "${store.releases_url}/v${core.VERSION}"
+        let got = app.update.download("$base/${core.RELEASE_CHECKSUMS_ASSET}", "$base/$asset", asset, core.MAX_PLUGINS_ARCHIVE) catch {
+            e => fail .Download { name: name.clone(), detail: e.describe() }
+        }
+        archive = got.bytes
     }
-    let base = "${store.releases_url}/v${core.VERSION}"
-    let archive = app.update.download("$base/${core.RELEASE_CHECKSUMS_ASSET}", "$base/$asset", asset, core.MAX_PLUGINS_ARCHIVE) catch {
-        e => fail .Download { name: name.clone(), detail: e.describe() }
-    }
-    let files = core.unpack_plugin(archive.bytes.view_of(), name) catch { e => fail .Download { name: name.clone(), detail: e.message } }
+    let files = core.unpack_plugin(archive.view_of(), name) catch { e => fail .Download { name: name.clone(), detail: e.message } }
 
     // Not the folder of the builds, which can be taken for minutes.
     let own_turn = lock_plugins(store, "fetch")?

@@ -396,8 +396,9 @@ priv fn work_tasks(store: PluginStore, bbot: str, jobs: std.sync.Channel<TaskJob
             .UpdatePlugins { at } => {
                 let updates = find_offers((try store.survey()).ok() ?? PluginSurvey {}).updates
                 if updates.is_empty() { let _ = events.send(.Say { at, text: "Your plugins are up to date." }) }
+                let archive: Vec<u8> = []
                 for u in updates {
-                    let result = try store.install_ready(u.name, .Only { active: .Some(u.active) })
+                    let result = try store.install_ready_from(mut archive, u.name, .Only { active: .Some(u.active) })
                     let _ = events.send(.Added { name: u.name.clone(), result, at })
                 }
                 let _ = events.send(.Answered)

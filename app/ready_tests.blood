@@ -17,13 +17,29 @@ priv fn ready_version() -> str {
     match core.ready_plugin("remind") { .Some(p) => p.version.clone(), .None => "" }
 }
 
+priv fn pack_into(mut w: tar.Writer, mut out: Vec<u8>, folder: str, manifest: str, answer: str) fails { tar.Error } {
+    let program = shell(answer)
+    w.write_entry(tar.Header.file("$folder/plugin.json", manifest.len()), std.bytes.of_str(manifest).view_of(), mut out)?
+    w.write_entry(tar.Header { mode: 0o755u32, ..tar.Header.file("$folder/run", program.len()) }, std.bytes.of_str(program).view_of(), mut out)?
+}
+
 /// An archive of plugins with only one in it.
 priv fn pack(manifest: str, answer: str, folder: str = "remind") -> Vec<u8> fails { tar.Error } {
     let out: Vec<u8> = []
     let w = tar.Writer.new()
-    let program = shell(answer)
-    w.write_entry(tar.Header.file("$folder/plugin.json", manifest.len()), std.bytes.of_str(manifest).view_of(), mut out)?
-    w.write_entry(tar.Header { mode: 0o755u32, ..tar.Header.file("$folder/run", program.len()) }, std.bytes.of_str(program).view_of(), mut out)?
+    pack_into(mut w, mut out, folder, manifest, answer)?
+    w.finish(mut out)?
+    std.compress.gzip.compress(out.view_of())
+}
+
+/// An archive with the version that this bbot has ready of each of `names`.
+priv fn pack_ready(names: [str]) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    for name in names {
+        let version = match core.ready_plugin(name) { .Some(p) => p.version.clone(), .None => "" }
+        pack_into(mut w, mut out, name, manifest_of(name, version), "{}")?
+    }
     w.finish(mut out)?
     std.compress.gzip.compress(out.view_of())
 }
@@ -38,11 +54,11 @@ priv fn publish(archive: Vec<u8>, sum: str = "") needs { http.ClientStubCtrl } {
 }
 
 /// Installs what an older release would have, as that bbot did it.
-priv fn place_old(store: PluginStore, answer: str = r#"{"text":"old"}"#) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let root = std.path.join(store.home, "plugins/remind")
+priv fn place_old(store: PluginStore, answer: str = r#"{"text":"old"}"#, name: str = "remind") needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(store.home, "plugins/$name")
     let dir = std.path.join(root, "versions/1")
     std.sys.Fs.make_dir_all(dir)?
-    let manifest = manifest_of("remind", "0.0.1")
+    let manifest = manifest_of(name, "0.0.1")
     std.sys.write_text(std.path.join(dir, "plugin.json"), manifest)?
     write_executable(std.path.join(dir, "run"), shell(answer))?
     let files: Vec<core.PackedFile> = [
@@ -131,6 +147,26 @@ test "an update keeps settings and data, and can be undone and offered again" {
         assert std.sys.Fs.read_text(tmp.join("plugins/remind/data/book")?)? == "mine"
         assert store.rollback("remind")?.active_version == 1
         assert find_offers(store.survey()?).updates == offered
+    }
+}
+
+test "plugins updated in a row share one download of the release" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bbot-ready-")?
+        defer tmp.close() ?? ()
+        let store = ready_store(tmp.path())
+        let names = ["memory", "remind", "watch"]
+        for name in names { place_old(store, "{}", name)? }
+        publish(pack_ready(names)?)
+        http.ClientStubCtrl.clear_requests()
+
+        let archive: Vec<u8> = []
+        for u in find_offers(store.survey()?).updates {
+            assert store.install_ready_from(mut archive, u.name, .Only { active: .Some(u.active) })?.active_version == 2
+        }
+        assert find_offers(store.survey()?).updates.is_empty() && store.list()?.len() == 3
+        // The checksums and the archive, once each.
+        assert http.ClientStubCtrl.request_count() == 2
     }
 }
 
