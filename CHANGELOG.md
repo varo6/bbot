@@ -2,6 +2,21 @@
 
 Each section is published as the notes of its GitHub release and in the updates channel.
 
+## Next
+
+- An answer with a very long line of unclosed Markdown markers, such as minified code, no longer stalls the message while it is written.
+- An update has fifteen minutes to download instead of one, so it no longer fails on a slow connection.
+- Updating several plugins downloads the release once.
+
+### Plugins
+
+- mail 0.2.1: a new account never uses a password that was kept under its name. bbot deletes that one and asks again. What is wrong with an account is told once. Attachments are deleted 30 days after they were saved.
+- calendar 0.2.1: notices no longer go missing after the clock of the machine is set back. A wrong `timezone` is said before a calendar is added, and searching thousands of events is faster.
+- t3code 0.1.1: a machine that does not answer no longer makes the others look silent.
+- remind 0.2.1: a reminder can be removed when the `timezone` setting is wrong.
+- video 0.2.1: a video whose title starts with a dash, such as `--file`, arrives.
+- memory 0.2.2: texts made only of common words are compared correctly.
+
 ## 0.1.14
 
 - When a plugin needs a password, a token or an API key, the agent can have bbot ask you for it in the chat. Press the button and write it: bbot saves it in the plugin and deletes your message, and neither the agent nor the model gets to see it. Telegram does, so the message also tells you how to set it in a terminal instead.
