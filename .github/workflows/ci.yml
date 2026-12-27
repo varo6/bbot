@@ -112,7 +112,8 @@ jobs:
           export BLOOD_DB="$HOME/.blood-store"
           blood build app.main --release --opt z -o "$RUNNER_TEMP/bbot"
           ls -l "$RUNNER_TEMP/bbot"
-          python3 scripts/e2e.py "$RUNNER_TEMP/bbot"
+          blood build e2e.main --release -o "$RUNNER_TEMP/e2e"
+          "$RUNNER_TEMP/e2e" "$RUNNER_TEMP/bbot"
 
       # Each plugin is a package of its own, which the commands above do not see.
       - name: Check the plugins

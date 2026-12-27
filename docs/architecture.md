@@ -22,6 +22,7 @@ Set `BBOT_TELEGRAM_API` to try the daemon against a fake Bot API on the same mac
 | `core` | Types, decoders, state machines, formatting | None (`caps: []`) |
 | `app` | The `bbot` binary: network, processes, files | Yes |
 | `sdk` | Helpers for plugins written in Blood | None (`caps: []`) |
+| `e2e` | Installs a built bbot and talks to it, with a fake Telegram and a stand-in for Claude Code | Yes |
 
 Anything that can be a pure function lives in `core`, where it is covered by property tests and, for state machines, by exhaustive model checking with `verify`.
 

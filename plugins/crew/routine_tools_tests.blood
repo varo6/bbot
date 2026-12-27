@@ -1,5 +1,5 @@
 /// Routines and check-ins from the tool to the end of a run, with programs that are scripts. The
-/// program that looks at places is called here as a function: scripts/e2e.py has it as a process.
+/// program that looks at places is called here as a function: e2e/ has it as a process.
 namespace crew
 
 priv fn prepare_places(home: str) -> (sdk.Context, sdk.Context, std.sys.EnvMap) needs { Host } fails { std.sys.IoError, std.Malformed } {

@@ -1,0 +1,135 @@
+/// Files and processes, with failures that say what was being done.
+namespace e2e
+
+/// How long a poll waits before it looks again.
+pub const LOOK_NS: u64 = 20_000_000
+
+pub const SECOND_NS: u64 = 1_000_000_000
+
+priv const EXECUTABLE: u32 = 493
+
+/// What did not go as it should.
+pub struct Wrong { pub what: str }
+
+pub fn expect(is_well: bool, what: str) fails { Wrong } { if !is_well { fail Wrong { what: what.clone() } } }
+
+pub fn pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(LOOK_NS)) }
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    std.sys.Fs.read_text(path) catch { _ => fail Wrong { what: "there is no text in $path" } }
+}
+
+/// A file that may not be there yet.
+pub fn read_if(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+pub fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { Wrong } { parse(read(path)?)? }
+
+pub fn parse(text: str) -> std.json.Value fails { Wrong } {
+    std.json.Value.parse(text) catch { _ => fail Wrong { what: "this is not JSON: $text" } }
+}
+
+pub fn has_file(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Wrong } {
+    std.sys.Fs.read(path) catch { e => fail Wrong { what: "could not read $path: ${e.kind.message()}" } }
+}
+
+/// Writes a file whole, with the folders above it.
+pub fn write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Wrong } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch { e => fail Wrong { what: "could not write $path: ${e.kind.message()}" } }
+}
+
+pub fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+pub fn write_program(path: str, script: str) needs { std.sys.Fs } fails { Wrong } {
+    write(path, script)?
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, EXECUTABLE)?
+    } catch { e => fail Wrong { what: "could not make a program of $path: ${e.kind.message()}" } }
+}
+
+/// The names in a folder that end like that, in order. None when it is not there.
+pub fn names_in(folder: str, ending: str = "") -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) ?? []
+    [e.name.clone() for e in entries if e.name.ends_with(ending)]
+}
+
+/// The files under `root` in which `wanted` finds something, by their path from there. Links are not followed.
+pub fn files_where(root: str, wanted: |str, [u8]| -> bool) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let folders: Vec<str> = [""]
+    while (try folders.pop()).ok() is .Some(folder) {
+        let entries = std.sys.Fs.list("$root/$folder") ?? []
+        for e in entries {
+            let path = "$folder${e.name}"
+            if e.kind == .Dir { folders.push("$path/") }
+            if e.kind == .File && wanted(path, std.sys.Fs.read("$root/$path") ?? []) { found.push(path) }
+        }
+    }
+    found.sort()
+    found
+}
+
+/// What a program left behind.
+pub struct Ran {
+    pub is_well: bool
+    /// stdout and then stderr.
+    pub text: str
+    pub out: str
+}
+
+pub fn run(argv: Vec<str>, env: Vec<str>, cwd: str = "") -> Ran needs { std.sys.Process } fails { Wrong } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    let done = std.sys.Process.run_status(cmd) catch { e => fail Wrong { what: "could not run ${argv[0]}: ${e.kind.message()}" } }
+    Ran { is_well: done.status == .Code { code: 0 }, text: "${done.stdout}${done.stderr}", out: done.stdout.clone() }
+}
+
+/// Runs what has to work, and returns its stdout without the last line break.
+pub fn must(argv: Vec<str>, env: Vec<str>, cwd: str = "") -> str needs { std.sys.Process } fails { Wrong } {
+    let ran = run(argv, env, cwd)?
+    expect(ran.is_well, "${std.text.join(argv, " ")}: ${ran.text}")?
+    ran.out.trim_end()
+}
+
+/// Whether a process ended. Nobody is 0: that is a process that could not be read.
+pub fn is_gone(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    if (try std.sys.Process.kill(pid, 0)) is .Err(e) && e.code == std.os.ESRCH { return true }
+    // In a container nobody may have collected it.
+    let cmd = std.sys.argv_command(["ps", "-o", "stat=", "-p", "$pid"])
+    cmd.stdout = .Capture
+    let shown = (try std.sys.Process.run_status(cmd)).ok()
+    shown is .Some(s) && s.stdout.trim().starts_with("Z")
+}
+
+/// Waits for `is_so`, and says so.
+pub fn until(what: str, seconds: u64 = 15, is_so: || -> bool fails E) needs { std.sys.Clock, std.sys.Stdio } fails { Wrong, E } {
+    let end = std.sys.Clock.now() + seconds * SECOND_NS
+    while !is_so()? {
+        expect(std.sys.Clock.now() < end, "not in $seconds s: $what")?
+        pause()
+    }
+    say("ok: $what")
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+
+/// The last word of a prompt.
+pub fn last_word(text: str) -> str {
+    let trimmed = text.trim()
+    let from: u64 = 0
+    for i in 0..trimmed.len() { if trimmed.byte(i) == ' ' || trimmed.byte(i) == '\n' { from = i + 1 } }
+    trimmed[from..trimmed.len()].clone()
+}

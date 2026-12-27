@@ -4,7 +4,7 @@
 
 <br>
 
-[![CI](https://img.shields.io/github/actions/workflow/status/varo6/bbot/ci.yml?style=flat-square&label=ci&labelColor=1d0a12)](https://github.com/varo6/bbot/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/varo6/bbot?style=flat-square&color=dc1f3a&labelColor=1d0a12)](https://github.com/varo6/bbot/releases) [![Written in Blood](https://img.shields.io/badge/written%20in-Blood-dc1f3a?style=flat-square&labelColor=1d0a12)](https://github.com/anomalyco/blood) [![License](https://img.shields.io/badge/license-MIT-dc1f3a?style=flat-square&labelColor=1d0a12)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/varo6/bbot?style=flat-square&color=dc1f3a&labelColor=1d0a12)](https://github.com/varo6/bbot/releases) [![Written in Blood](https://img.shields.io/badge/written%20in-Blood-dc1f3a?style=flat-square&labelColor=1d0a12)](https://github.com/anomalyco/blood) [![License](https://img.shields.io/badge/license-MIT-dc1f3a?style=flat-square&labelColor=1d0a12)](LICENSE)
 
 **[Documentation](https://bbot.ptylabs.dev)** · **[Quick start](#quick-start)** · **[Plugins](#plugins)** · **[Write a plugin](docs/plugins.md)** · **[How it works](#how-it-works)** · **[Changelog](CHANGELOG.md)**
 

@@ -1,0 +1,230 @@
+/// One thing each that can go wrong, with a bbot and a Telegram of its own.
+namespace e2e
+
+/// Channels with what the owner had before bbot knew of them.
+priv const OLD_STATE: str = r#"{"offset":0,"version":"0.1.1","chats":[{"chat":42,"thread":0,"session":"legacy-s99","model":"sonnet"}]}"#
+
+priv fn is_welcomed(b: Bed) -> bool { b.has(OUTSIDE, "recommend a few") }
+
+/// What a version without channels left goes on, also after going back to it and forward again.
+pub fn check_old_state(b: Bed) needs { Hands } fails { Wrong } {
+    let version = last_word(must(["${b.home}/bin/bbot", "version"], b.env)?)
+    write("${b.home}/state.json", OLD_STATE)?
+    b.start()?
+    let bbot = b.topic("BBOT")?
+    b.ask("migrated", "you said migrated, sonnet, legacy-s99", topic: bbot, place: bbot)?
+    let updates = b.topic("UPDATES")?
+    until("the update is told in UPDATES") { b.has(updates, "now version $version") }?
+    b.stop()
+    // As the old version writes it, which knows nothing of channels.
+    let state = read_json("${b.home}/state.json")?
+    let kept = [ "\"$key\":${(state.get(key) ?? .Null).encode()}" for key in ["offset", "chats", "announced", "secrets"] ]
+    write("${b.home}/state.json", "{\"version\":\"0.1.1\",${std.text.join(kept, ",")}}")?
+    b.start()?
+    until("the news come once more") { b.telegram({ t => count(t.texts(updates), "now version") }) == 2 }?
+    b.ask("back", "you said back, sonnet, legacy-s99", topic: bbot, place: bbot)?
+    expect(b.topics() == 2, "there are ${b.topics()} topics")?
+}
+
+/// How many of `texts` have `words` in them.
+pub fn count(texts: Vec<str>, words: str) -> u64 { texts.filter({ t => t.contains(words) }).len() }
+
+pub fn Bed.topics(b: Bed) -> u64 { b.telegram { t => t.topics.len() } }
+
+/// Telegram does not know of topics, and bbot works as it did before them.
+pub fn check_refused(b: Bed) needs { Hands } fails { Wrong } {
+    b.telegram { mut t => t.trouble = .NoTopics }
+    b.start()?
+    until("a bot without topics says hello") { is_welcomed(b) }?
+    b.ask("plain", "you said plain", place: OUTSIDE)?
+    b.ask("/channels", "does not let me have channels", place: OUTSIDE)?
+    expect(b.telegram({ t => t.topics.is_empty() && !t.calls.contains("createForumTopic") }), "bbot asked for a topic")?
+}
+
+/// bbot dies when Telegram has made a topic and bbot does not know it yet.
+pub fn check_interrupted(b: Bed) needs { Hands } fails { Wrong } {
+    b.telegram { mut t => t.trouble = .DeathAfterTopic }
+    for _ in 0..4 {
+        b.start()?
+        if b.topics() < 2 { until("bbot died") { is_gone(b.pid()) }? } else { std.sys.Clock.sleep(std.time.seconds(1)) }
+        b.stop()
+    }
+    expect(b.topics() == 2, "there are ${b.topics()} topics")?
+    b.telegram { mut t => t.trouble = .None }
+    b.start()?
+    until("it says hello without a topic") { is_welcomed(b) }?
+    b.ask("/channels", "no place in the sidebar", place: OUTSIDE)?
+    b.ask("ch:on", "Channels are on", button: true)?
+    let ids = b.telegram { t => [x.id for x in t.topics] }
+    expect(ids.len() == 3, "there are ${ids.len()} topics")?
+    let copy = ids[0]
+    b.ask("hello", "is no channel of mine", topic: copy, place: copy)?
+    b.ask("ch:drop:$copy", "removed the topic", button: true, topic: copy, place: ids[2])?
+    until("the copy is gone") { !b.telegram({ t => t.has_topic(copy) }) }?
+}
+
+/// A topic goes away while its agent works and notices arrive.
+pub fn check_gone(b: Bed) needs { Hands } fails { Wrong } {
+    b.start()?
+    let bbot = b.topic("BBOT")?
+    b.ask("CHANNELS_MULTI:\nnew Mail --plugins\nnew Mail\nask Mail 'say hi'", "is ready", topic: bbot, place: bbot)?
+    let mail = b.topic("Mail")?
+    until("the agent of the other channel answers there") { b.has(mail, "you said hi") }?
+    let _ = b.write("SLOW", topic: mail)
+    until("the agent works") { b.seen().any({ s => s.has("SLOW") }) }?
+    b.telegram { mut t => t.drop_topic(mail) }
+    b.ask("CHANNELS_MULTI:\nsend Mail n1\nsend Mail n2\nsend Mail n3", "Noted", topic: bbot)?
+    until("the channel has another topic") { !b.telegram({ t => t.named("Mail").is_empty() }) }?
+    let again = b.telegram({ t => t.named("Mail") })[0]
+    until("notices and answer arrive in it") {
+        let texts = b.telegram { t => t.texts(again) }
+        texts.filter({ t => t == "n1" || t == "n2" || t == "n3" }) == ["n1", "n2", "n3"] && texts.contains("slow answer")
+    }?
+    expect(b.telegram({ t => t.named("Mail").len() }) == 1, "there is more than one topic for Mail")?
+    b.ask("still", "you said still, default, s2", topic: again, place: again)?
+}
+
+/// Telegram asks bbot to wait at the first call of each kind, and everything arrives once.
+pub fn check_slow_telegram(b: Bed) needs { Hands } fails { Wrong } {
+    b.telegram { mut t => t.trouble = .FirstCallWaits }
+    b.start()?
+    let bbot = b.topic("BBOT")?
+    until("a picture, in the end") { !b.telegram({ t => t.photos.is_empty() }) }?
+    b.ask("CHANNELS_MULTI:\nnew Mail --icon 💬\nsend Mail precious", "is ready", topic: bbot, place: bbot)?
+    let mail = b.topic("Mail")?
+    until("the message arrives") { b.telegram({ t => count(t.texts(mail), "precious") }) == 1 }?
+    expect(b.topics() == 2, "there are ${b.topics()} topics")?
+}
+
+/// The owner turns channels off and on, and deletes one.
+pub fn check_off_and_delete(b: Bed) needs { Hands } fails { Wrong } {
+    b.start()?
+    let bbot = b.topic("BBOT")?
+    b.ask("CHANNEL new Work", "is ready", topic: bbot)?
+    let work = b.topic("Work")?
+    b.ask("/channels off", "everything is in this one chat", topic: bbot, place: OUTSIDE)?
+    until("Telegram hides topics") { !b.telegram({ t => t.topics_on }) }?
+    b.ask("single", "you said single, default, s1", place: OUTSIDE)?
+    b.ask("CHANNELS_MULTI:\non\nnew Ideas", "is ready")?
+    expect(b.telegram({ t => t.topics_on && t.topics.len() == 3 }), "channels are not on with three topics")?
+    b.ask("CHANNEL delete Work", "Delete <b>Work</b>?", topic: bbot, place: bbot)?
+    expect(b.telegram({ t => t.has_topic(work) }), "the topic was deleted before the owner said yes")?
+    b.ask("ch:del:2", "is deleted", button: true, topic: bbot, place: bbot)?
+    until("the topic is gone") { !b.telegram({ t => t.has_topic(work) }) }?
+    expect(!has_file("${b.home}/channels/2.json"), "the file of the channel is still there")?
+}
+
+priv fn bell_manifest(needs_bbot: str) -> str {
+    "{\"api\":1,\"needs_bbot\":$needs_bbot,\"name\":\"bell\",\"version\":\"1.0\",\"run\":[\"./run\"],\"every\":15,\"commands\":[{\"name\":\"bell\",\"description\":\"ring\"}],\"tools\":[{\"name\":\"ring\",\"description\":\"ring\",\"input\":{}}]}"
+}
+
+/// What the plugin bell was told of that kind.
+priv fn Bed.bell_told(b: Bed, kind: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let all: Vec<std.json.Value> = []
+    for line in read_if("${b.home}/plugins/bell/data/told").lines() {
+        if (try std.json.Value.parse(line)).ok() is .Some(v) && look(v, "kind") == kind { all.push(v) }
+    }
+    all
+}
+
+priv fn Bed.answers(b: Bed) -> Vec<str> needs { std.sys.Fs } { ["${look(v, "name")} ${look(v, "error")}".trim() for v in b.bell_told("answer")] }
+
+/// How many turns were asked for with exactly this prompt.
+priv fn Bed.prompts(b: Bed, prompt: str) -> u64 needs { std.sys.Fs } { b.seen().filter({ s => s.prompt == prompt }).len() }
+
+/// A plugin says things in a channel, has buttons pressed and gives work to agents, also over the death of bbot.
+pub fn check_pieces(b: Bed) needs { Hands } fails { Wrong } {
+    let source = "${b.root}/bell"
+    b.cast("$source/run", "bell")?
+    write("$source/plugin.json", bell_manifest(r#"["say","teleport"]"#))?
+    let refused = b.bbot(["plugin", "install", source.clone()])?
+    expect(!refused.is_well && refused.text.contains("needs 'teleport', which this bbot does not have. Update bbot first"), refused.text)?
+    write("$source/plugin.json", bell_manifest(r#"["say","channel","silent","fresh"]"#))?
+    let _ = must(["${b.home}/bin/bbot", "plugin", "install", source.clone()], b.env)?
+    b.start()?
+    let bbot = b.topic("BBOT")?
+    b.ask("CHANNELS_MULTI:\nnew Mail\nnew A\nnew B\nnew C\nnew D", "<b>D</b> is ready", topic: bbot)?
+    let mail = b.topic("Mail")?
+    let last = b.topic("D")?
+    let listed = parse(b.bbot(["channel", "list", "--json"])?.out)?
+    expect(look(listed, "on") == "true" && look(listed, "channels.0.id") == "1" && look(listed, "channels.0.name") == "🩸 BBOT" && look(listed, "channels.0.kind") == "general", listed.encode())?
+    expect(look(listed, "channels.1.id") == "2" && look(listed, "channels.1.name") == "Mail" && look(listed, "channels.1.kind") == "", listed.encode())?
+
+    // A card in another channel, whose button is pressed twice at once and then once more.
+    b.ask("/bell card 2", "From the plugin <b>bell</b>:", topic: bbot, place: mail)?
+    let card = b.item("Ring it?")?
+    b.press(card, "Yes", 2)?
+    until("the card is replaced") { b.telegram({ t => t.said.any({ s => s.id == card.id && s.text == "It rang" }) }) }?
+    b.press(card, "Yes")?
+    until("each press is answered") { b.telegram({ t => t.toasts.len() }) == 3 }?
+    let toasts = b.telegram { t => t.toasts.clone() }
+    expect(toasts[0].is_empty() && !toasts[1].is_empty() && toasts[2] == "That was decided already.", std.text.join(toasts, " | "))?
+    let pressed = b.bell_told("button")
+    expect(pressed.len() == 1 && look(pressed[0], "name") == "yes" && look(pressed[0], "channel.id") == "2" && look(pressed[0], "channel.name") == "Mail", "the plugin was told of ${pressed.len()} presses")?
+
+    // Work in the background shows nothing but what the plugin makes of it.
+    let before = b.telegram { t => t.texts(mail).len() }
+    b.ask("/bell look 2 quietly 1 1", "look-0 ended: you said quietly", topic: bbot, place: mail)?
+    expect(b.telegram({ t => t.texts(mail).len() }) == before + 1, "the work in the background showed more than its end")?
+    b.ask("RUN call bell ring", "rung", topic: mail, place: mail)?
+    until("a tool says something when the turn is over") { b.has(mail, "Rung by an agent") }?
+
+    write("${b.home}/plugins/bell/data/notes/2.md", "You are Nora.")?
+    b.ask("who", "you said who", topic: mail)?
+    b.ask("whom", "you said whom", topic: bbot)?
+    let who = b.turn_of("who")?
+    expect(who.has("for this channel:") && who.has("You are Nora."), "the agent was not given the notes")?
+    expect(!b.turn_of("whom")?.has("Nora"), "the agent of another channel was given the notes")?
+
+    // A fresh turn is in a conversation of its own, and that of the channel goes on after it.
+    b.ask("mine", "you said mine, default, s", topic: mail)?
+    let mine = last_word(b.latest(mail))
+    b.ask("/bell fresh 2 review 1 1", "fresh-0 ended: you said review", topic: bbot, place: mail)?
+    expect(last_word(b.latest(mail)) != mine, "a fresh turn was in the conversation of the channel")?
+    b.ask("/bell fresh 2 CHAT_new 1 1", "gave you this work in a conversation of its own", topic: bbot, place: mail)?
+
+    // bbot dies in the middle of a turn that a plugin waits for, with another one in line. It is a fresh
+    // one, and the conversation of the channel is still there.
+    let _ = b.write("/bell fresh 2 SLOW 2 1", topic: bbot)
+    until("the agent works in the background") { b.prompts("SLOW") > 0 }?
+    b.stop()
+    b.start()?
+    until("the plugin hears of both turns") { b.has(mail, "fresh-1 ended: restarted") }?
+    b.ask("still", "you said still, default, $mine", topic: mail)?
+    expect(b.answers() == ["look-0", "fresh-0", "fresh-0", "fresh-0 restarted", "fresh-1 restarted"], std.text.join(b.answers(), ", "))?
+
+    // However much a plugin has in line, the owner is answered at once elsewhere, and next in the same place.
+    let _ = b.write("/bell many 2 SLOW 10 5", topic: bbot)
+    until("ten turns are in line") { b.prompts("SLOW") > 1 }?
+    for (place, topic, most_ms) in [("in BBOT", bbot, 1_500u64), ("in a channel with work in line", last, 1_500), ("in one at work", mail, 6_000)] {
+        let begun = std.sys.Clock.now()
+        b.ask("hello$topic", "you said hello$topic", topic: topic, place: topic)?
+        let ms = (std.sys.Clock.now() - begun) / 1_000_000
+        say("with 10 turns of 2 s in line for 5 channels, the owner waited $ms ms $place")
+        expect(ms < most_ms, "the owner waited $ms ms $place")?
+    }
+    b.ask("/stop", "I stopped what the agent had to do here for <b>bell</b>", topic: last)?
+    until("the plugin hears the end of all of them", 30) {
+        let ended: Set<str> = Set.new()
+        for v in b.bell_told("answer") { let _ = ended.insert(look(v, "name")) }
+        ended.len() == 13
+    }?
+    until("bbot forgets them") { look(read_json("${b.home}/asks.json")?, "asks") == "[]" }?
+    expect(b.answers().len() == 15, "the plugin heard twice of a turn: ${std.text.join(b.answers(), ", ")}")?
+    until("a tick knows how long the owner is silent", 20) { !b.bell_told("tick").is_empty() }?
+    let tick = b.bell_told("tick")[0].clone()
+    expect((std.num.parse_u64(look(tick, "silent")) ?? std.u64.MAX) <= 30 && tick.get_view("channel").is_none(), tick.encode())?
+}
+
+/// The newest message in a topic.
+pub fn Bed.latest(b: Bed, topic: u64) -> str {
+    let texts = b.telegram { t => t.texts(topic) }
+    if texts.is_empty() { "" } else { texts[texts.len() - 1].clone() }
+}
+
+/// The newest turn whose prompt ends in `word`.
+pub fn Bed.turn_of(b: Bed, word: str) -> Seen needs { std.sys.Fs } fails { Wrong } {
+    let found: Option<Seen> = .None
+    for s in b.seen() { if last_word(s.prompt) == word { found = .Some(s.clone()) } }
+    found ?? fail Wrong { what: "no agent was asked $word" }
+}

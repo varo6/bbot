@@ -1,0 +1,192 @@
+/// A bbot of its own with a fake Telegram, in a folder of its own.
+namespace e2e
+
+/// The answer may come anywhere.
+pub const ANYWHERE: u64 = std.u64.MAX
+
+/// What every check may use.
+pub bundle Hands = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+pub struct Bed {
+    /// The home folder of its user.
+    pub root: str
+    /// The folder of bbot.
+    pub home: str
+    /// This program, which plays Claude Code and others too.
+    pub me: str
+    /// Where the fake servers answer.
+    pub url: str
+    pub env: Vec<str>
+    priv state: std.sync.Mutex<Telegram>
+}
+
+pub fn Bed.new(root: str, me: str, url: str, move telegram: Telegram) -> Bed needs { std.sys.Env } {
+    let home = "$root/.bbot"
+    let env: Vec<str> = []
+    for v in std.sys.Env.vars() { env.push("${v.0}=${v.1}") }
+    let path = std.sys.Env.var("PATH") ?? ""
+    env = with_var(env, "HOME", root)
+    env = with_var(env, "BBOT_HOME", home)
+    env = with_var(env, "BBOT_TELEGRAM_API", url)
+    env = with_var(env, "BBOT_API_URL", "$url/latest")
+    env = with_var(env, "PATH", "$root/.local/bin:$path")
+    Bed { root: root.clone(), home, me: me.clone(), url: url.clone(), env, state: std.sync.Mutex.new(move telegram) }
+}
+
+pub fn Bed.close(move b: Bed) {
+    let Bed { state, .. } = move b
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn with_var(env: Vec<str>, name: str, value: str) -> Vec<str> {
+    let out = env.filter({ v => !v.starts_with("$name=") })
+    out.push("$name=$value")
+    out
+}
+
+/// Looks at what Telegram knows, or changes it.
+pub fn Bed.telegram<R>(b: Bed, look: |mut Telegram| -> R from { look }) -> R { std.sync.Mutex.with(b.state, look) }
+
+/// A program at `path` that is this one in the role `who`.
+pub fn Bed.cast(b: Bed, path: str, who: str) needs { std.sys.Fs } fails { Wrong } {
+    write_program(path, "#!/bin/sh\nexec ${std.os.shell_quote(b.me)} play $who ${std.os.shell_quote(b.root)} \"$$@\"\n")?
+}
+
+/// What `bbot setup` leaves once an owner is paired.
+pub fn Bed.configure(b: Bed) needs { std.sys.Fs } fails { Wrong } { write("${b.home}/config.json", "{\"token\":\"$TOKEN\",\"owner\":$OWNER}")? }
+
+/// bbot, run by an agent or by the owner in a terminal.
+pub fn Bed.bbot(b: Bed, args: Vec<str>) -> Ran needs { std.sys.Process } fails { Wrong } {
+    let argv: Vec<str> = ["${b.home}/bin/bbot"]
+    for a in args { argv.push(a.clone()) }
+    run(argv, b.env)?
+}
+
+/// Begins the daemon. Its parent ends at once, so that whoever collects orphans collects it. It says who it
+/// is before it is bbot, because Telegram may have to kill it at its first call.
+pub fn Bed.start(b: Bed) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let _ = must(["rm", "-f", "${b.root}/daemon"], b.env)?
+    let begin = "echo $$$$ > \"$$0/daemon\"; exec \"$$1/bin/bbot\" run"
+    let _ = must(["sh", "-c", "sh -c \"$$2\" \"$$0\" \"$$1\" >> \"$$1/bbot.log\" 2>&1 &", b.root.clone(), b.home.clone(), begin], b.env)?
+    let end = std.sys.Clock.now() + 10 * SECOND_NS
+    while b.pid() == 0 {
+        expect(std.sys.Clock.now() < end, "the daemon did not begin")?
+        pause()
+    }
+}
+
+/// The process of the daemon, or 0.
+pub fn Bed.pid(b: Bed) -> u64 needs { std.sys.Fs } { daemon_of(b.root) }
+
+priv fn daemon_of(root: str) -> u64 needs { std.sys.Fs } { std.num.parse_u64(read_if("$root/daemon").trim()) ?? 0 }
+
+/// Ends the daemon at once, as a crash does, or as `signal` asks.
+pub fn Bed.stop(b: Bed, signal: i32 = std.sys.SIGKILL) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } { kill_daemon(b.root, signal) }
+
+pub fn kill_daemon(root: str, signal: i32 = std.sys.SIGKILL) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let pid = daemon_of(root)
+    if pid == 0 || (try std.sys.Process.kill(pid, signal)).is_err() { return }
+    let end = std.sys.Clock.now() + 10 * SECOND_NS
+    while !is_gone(pid) && std.sys.Clock.now() < end { pause() }
+}
+
+/// Where the owner writes and what they expect.
+@derive(Copy)
+pub struct Ask {
+    pub topic: u64 = OUTSIDE
+    /// Where the answer has to be.
+    pub place: u64 = ANYWHERE
+    /// The text is what a pressed button carries, on the message `card`.
+    pub button: bool = false
+    pub card: u64 = 0
+    pub seconds: u64 = 30
+}
+
+/// The owner writes `text`. Returns how many messages there were before.
+pub fn Bed.write(b: Bed, text: str, how: Ask = Ask {}) -> u64 { b.telegram { mut t => t.write(text, how) } }
+
+priv fn Telegram.write(mut t: Telegram, text: str, how: Ask) -> u64 {
+    let n = t.updates.len() + 1
+    let id = if how.card > 0 { how.card } else { n }
+    let place = if how.topic == OUTSIDE { "" } else { ",\"message_thread_id\":${how.topic},\"is_topic_message\":true" }
+    let message = "\"message_id\":$id,\"chat\":{\"id\":$OWNER,\"type\":\"private\"},\"from\":{\"id\":$OWNER}$place"
+    t.updates.push(if how.button {
+        "{\"update_id\":$n,\"callback_query\":{\"id\":\"$n\",\"from\":{\"id\":$OWNER},\"data\":${quoted(text)},\"message\":{$message}}}"
+    } else { "{\"update_id\":$n,\"message\":{$message,\"text\":${quoted(text)}}}" })
+    t.said.len()
+}
+
+/// Writes `text` and waits for a message with `expected`.
+pub fn Bed.ask(b: Bed, text: str, expected: str, how: Ask = Ask {}) needs { std.sys.Clock, std.sys.Stdio } fails { Wrong } {
+    let before = b.write(text, how)
+    let end = std.sys.Clock.now() + how.seconds * SECOND_NS
+    while !b.telegram({ t => t.said.view_of()[before..].any({ s => s.text.contains(expected) && (how.place == ANYWHERE || s.topic == how.place) }) }) {
+        if std.sys.Clock.now() > end {
+            let got = b.telegram { t => std.text.join([ "in ${s.topic}: ${s.text}" for s in t.said.view_of()[before..] ], "\n") }
+            fail Wrong { what: "'$text' in ${how.topic} was not answered with '$expected' in ${how.place} but with\n$got" }
+        }
+        pause()
+    }
+    say("ok: $text -> $expected")
+}
+
+/// An agent in that topic calls a tool of a plugin. `input` is JSON.
+pub fn Bed.tool(b: Bed, plugin: str, topic: u64, tool: str, input: str, expected: str) needs { std.sys.Clock, std.sys.Stdio } fails { Wrong } {
+    b.ask("RUN call $plugin $tool ${std.os.shell_quote(input)}", expected, topic: topic, place: topic)?
+}
+
+/// The newest topic with that name, once bbot has it too: Telegram has it a moment earlier.
+pub fn Bed.topic(b: Bed, name: str) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Wrong } {
+    let id = OUTSIDE
+    until("there is a topic $name") {
+        let known = read_if("${b.home}/channels.json")
+        for t in b.telegram({ t => t.named(name) }) { if known.contains("\"thread\":$t") || known.contains("\"thread\": $t") { id = t } }
+        id != OUTSIDE
+    }?
+    id
+}
+
+/// The newest message with `text`.
+pub fn Bed.item(b: Bed, text: str, topic: u64 = ANYWHERE, seconds: u64 = 30) -> Said needs { std.sys.Clock, std.sys.Stdio } fails { Wrong } {
+    let found: Option<Said> = .None
+    until("there is a message with '$text'", seconds) {
+        found = b.telegram { t =>
+            let last: Option<Said> = .None
+            for s in t.said { if (topic == ANYWHERE || s.topic == topic) && shown(s.text).contains(text) { last = .Some(s.clone()) } }
+            last
+        }
+        found is .Some(_)
+    }?
+    found ?? fail Wrong { what: "there is no message with '$text'" }
+}
+
+/// What the button with `label` carries.
+pub fn button_of(card: Said, label: str) -> str fails { Wrong } {
+    let keys = parse(card.buttons)?.get("inline_keyboard") ?? .Null
+    for i in 0..keys.len() {
+        for j in 0..(keys.at(i) ?? .Null).len() {
+            if look(keys, "$i.$j.text").contains(label) { return look(keys, "$i.$j.callback_data") }
+        }
+    }
+    fail Wrong { what: "there is no button $label in ${card.text}: ${card.buttons}" }
+}
+
+/// Presses a button so many times at once: bbot hears of all of them together.
+pub fn Bed.press(b: Bed, card: Said, label: str, times: u64 = 1) fails { Wrong } {
+    let data = button_of(card, label)?
+    let how = Ask { topic: card.topic, button: true, card: card.id }
+    b.telegram { mut t => for _ in 0..times { let _ = t.write(data, how) } }
+}
+
+pub fn Bed.has(b: Bed, topic: u64, text: str) -> bool { b.telegram { t => t.said.any({ s => s.topic == topic && s.text.contains(text) }) } }
+
+/// What the agents were given, oldest first.
+pub fn Bed.seen(b: Bed) -> Vec<Seen> needs { std.sys.Fs } {
+    let all: Vec<Seen> = []
+    // The last line may still be on its way.
+    for line in read_if("${b.root}/seen").lines() { if (try std.json.decode<Seen>(line)).ok() is .Some(s) { all.push(s) } }
+    all
+}
+
+/// The prompts with `words` in them.
+pub fn Bed.told(b: Bed, words: str) -> Vec<str> needs { std.sys.Fs } { [s.prompt.clone() for s in b.seen() if s.prompt.contains(words)] }

@@ -1,0 +1,6 @@
+Package {
+    name: "e2e"
+    entry: "e2e.main"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Scheduler]
+}

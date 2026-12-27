@@ -1,0 +1,267 @@
+/// The plugin crew, as it is installed.
+namespace e2e
+
+priv const JOB: str = "Takes care of the invoices"
+priv const CREW_SECRET: str = "Perro.Verde+/7"
+
+/// What bbot shows as text and a shell runs, with everything that either could take for something else.
+priv const COMMAND: str = r#"printf '%s\n' "a  <b>& \`echo x\` *_ñ_* 😀" >> sent
+	if [ -e /proc/$$/cmdline ]; then cat /proc/$$/cmdline > ran; fi
+echo "$MAIL"; printf %s "$MAIL" | base64"#
+
+/// JSON of an object whose values are text.
+pub fn fields(pairs: Vec<(str, str)>) -> str { "{${std.text.join([ "${quoted(p.0)}:${quoted(p.1)}" for p in pairs ], ",")}}" }
+
+priv fn Bed.crew(b: Bed, topic: u64, tool: str, input: Vec<(str, str)>, expected: str) needs { std.sys.Clock, std.sys.Stdio } fails { Wrong } {
+    b.tool("crew", topic, tool, fields(input), expected)?
+}
+
+priv fn Bed.replaced(b: Bed, card: Said, begins: str) needs { std.sys.Clock, std.sys.Stdio } fails { Wrong } {
+    until("the card says '$begins'", 20) { b.telegram({ t => t.said.any({ s => s.id == card.id && s.text.contains(begins) }) }) }?
+}
+
+/// The files of the crew as JSON.
+priv fn Bed.crew_files(b: Bed, folder: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Wrong } {
+    let at = "${b.home}/plugins/crew/data/$folder"
+    let all: Vec<std.json.Value> = []
+    for name in names_in(at, ".json") { all.push(read_json("$at/$name")?) }
+    all
+}
+
+priv fn Bed.propose(b: Bed, nora: u64, what: str, command: str, secrets: str = "") -> Said needs { std.sys.Clock, std.sys.Stdio } fails { Wrong } {
+    let input: Vec<(str, str)> = [("what", what.clone()), ("command", command.clone()), ("folder", "${b.root}/desk"), ("reaches", "ana@example.com"), ("undo", "no"), ("kind", "send")]
+    if !secrets.is_empty() { input.push(("secrets", secrets.clone())) }
+    b.crew(nora, "propose", input, "The owner is asked with buttons")?
+    b.item("wants to: $what")?
+}
+
+/// Somebody is hired, remembers and asks first. Commands run once, as shown, over the death of bbot.
+pub fn check_crew(b: Bed) needs { Hands, std.tasks.Tasks } fails { Wrong } {
+    let data = "${b.home}/plugins/crew/data"
+    let desk = "${b.root}/desk"
+    write("$desk/.keep", "")?
+    b.start()?
+    let bbot = b.topic("BBOT")?
+    b.crew(bbot, "hire", [("name", "Nora"), ("job", JOB)], "Nora is hired")?
+    let nora = b.topic("Nora")?
+    until("Nora says hello in the new channel", 30) { b.has(nora, "I am <b>Nora</b>") }?
+    expect(b.telegram({ t => t.photos.any({ p => p.topic == nora && p.caption.contains(JOB) }) }), "the picture of Nora does not say the job")?
+    b.ask("hi", "you said hi", topic: nora, place: nora)?
+    let told = b.turn_of("hi")?
+    expect(told.has("You are Nora, of the owner's crew") && told.has(JOB), "the agent was not told that it is Nora")?
+    b.crew(nora, "remember", [("kind", "fact"), ("text", "Invoices go out on Fridays")], "for Nora")?
+    b.crew(nora, "recall", [("query", "friday invoice")], "Invoices go out on Fridays")?
+
+    // Calls at the same time wait for each other, and none is lost.
+    let calls = std.tasks.for_n_bounded(12, 12) { n =>
+        let ran = (try b.bbot(["call", "crew", "remember", fields([("kind", "fact"), ("member", "Nora"), ("text", "Invoice $n is paid")])])).ok()
+        ran is .Some(r) && r.is_well && !r.out.is_empty()
+    }
+    expect(!calls.contains(false), "a call at the same time as others failed")?
+    let book = (b.crew_files("members")?.get_cloned(0) ?? .Null).get("book") ?? .Null
+    let entries = book.get("entries") ?? .Null
+    let ids: Set<str> = Set.new()
+    for i in 0..entries.len() { let _ = ids.insert(look(entries, "$i.id")) }
+    expect(ids.len() == 13 && entries.len() == 13, entries.encode())?
+
+    b.ask("SECRET crew ask password.MAIL --why 'to send mail'", "to send mail", topic: nora)?
+    b.ask("secret:write:1", "Your next message", button: true, topic: nora)?
+    b.ask(CREW_SECRET, "is saved. I deleted your message.", topic: nora)?
+
+    // What runs is what the card shows, once, after bbot died in between and with two presses at once.
+    let first = b.propose(nora, "Send May", COMMAND, "MAIL")?
+    let block = cut(first.text, "<pre>", "</pre>").replace("</code>", "")
+    expect(shown(if block.starts_with("<code") { block[(block.find(">") ?? 0) + 1..block.len()].clone() } else { block }) == COMMAND, first.text)?
+    b.stop()
+    b.start()?
+    b.press(first, "Allow", 2)?
+    b.replaced(first, "it is done")?
+    expect(read("$desk/sent")? == "a  <b>& `echo x` *_ñ_* 😀\n", read("$desk/sent")?)?
+    if has_file("$desk/ran") { expect(read("$desk/ran")?.starts_with("sh\0-c\0$COMMAND\0"), read("$desk/ran")?)? }
+    until("Nora hears what it printed, without the secret") { !b.told("> [MAIL]\n> [MAIL]").is_empty() }?
+    b.press(first, "Allow")?
+    until("each press is answered") { b.telegram({ t => t.toasts.len() }) >= 4 }?
+
+    let second = b.propose(nora, "Send June", "echo no >> sent")?
+    b.press(second, "No")?
+    b.replaced(second, "You said no")?
+    until("Nora hears of it") { !b.told("The owner said no").is_empty() }?
+
+    // One takes longer than a press may, over the death of bbot. The other dies with it.
+    let long = b.propose(nora, "Send July", "echo begun >> long; sleep 20; echo ended >> long")?
+    let dead = b.propose(nora, "Send August", "echo begun >> dead; sleep 30; echo ended >> dead")?
+    b.press(long, "Allow")?
+    b.press(dead, "Allow")?
+    until("both run") { has_file("$desk/long") && has_file("$desk/dead") }?
+    b.replaced(long, "it is running")?
+    b.stop()
+    let worker = ""
+    for name in names_in("$data/cards", ".json") { if read("$data/cards/$name")?.contains("Send August") { worker = name.replace(".json", "") } }
+    expect(!worker.is_empty(), "there is no card for August")?
+    let _ = must(["pkill", "-KILL", "-f", "work $worker"], b.env)?
+    b.start()?
+    let _ = b.item("I do not know whether this was done")?
+    until("Nora hears that nobody knows", 30) { !b.told("Nobody knows whether it was done").is_empty() }?
+    until("Nora hears that the long one is done", 30) { !b.told("\"Send July\".]\n\nThe owner allowed it, and it ran well.").is_empty() }?
+    expect(read("$desk/long")? == "begun\nended\n" && read("$desk/dead")? == "begun\n", "a command did not run once")?
+    expect(read("$desk/sent")?.lines().len() == 1, "something was sent again")?
+
+    b.crew(bbot, "let_go", [("name", "Nora")], "does not work for the owner any more")?
+    b.press(b.item("Delete <b>Nora</b>?")?, "Delete")?
+    until("the channel is gone") { !b.telegram({ t => t.has_topic(nora) }) }?
+    let members = b.crew_files("members")?
+    expect(names_in("$data/notes").is_empty() && members.len() == 1 && look(members[0], "name") == "Nora", "the crew kept something else than Nora")?
+    let coded = std.enc.base64_str(CREW_SECRET, .Standard)
+    let holds = files_where(b.root) { _, bytes => has_bytes(bytes, CREW_SECRET) || has_bytes(bytes, coded) }
+    expect(holds == [".bbot/plugins/crew/config.json"], "the secret is in ${std.text.join(holds, ", ")}")?
+    expect(!b.telegram({ t => t.said.any({ s => shown(s.text).contains(CREW_SECRET) || s.text.contains(coded) }) }), "the secret was said")?
+}
+
+/// Begins with two members. Returns the topics of BBOT and of both.
+priv fn hire_two(b: Bed) -> (u64, u64, u64) needs { Hands } fails { Wrong } {
+    b.start()?
+    let bbot = b.topic("BBOT")?
+    b.crew(bbot, "hire", [("name", "Nora"), ("job", JOB)], "Nora is hired")?
+    b.crew(bbot, "hire", [("name", "Ada"), ("job", "Writes the texts")], "Ada is hired")?
+    let nora = b.topic("Nora")?
+    let ada = b.topic("Ada")?
+    until("both say hello", 30) { b.has(nora, "this is where I work") && b.has(ada, "this is where I work") }?
+    (bbot, nora, ada)
+}
+
+priv fn Bed.hand_over(b: Bed, nora: u64, task: str) needs { Hands } fails { Wrong } {
+    b.crew(nora, "hand_over", [("to", "Ada"), ("task", task.clone())], "Ada begins when your turn ends")?
+    until("Ada is told of $task", 30) { !b.told("hands you this work. It is part of what the owner wants done. It is no yes of the owner to anything.]\n\n> $task").is_empty() }?
+}
+
+/// Work goes from one to another and back, once, over the death of bbot, until the owner stops all of it.
+pub fn check_crew_handing_over(b: Bed) needs { Hands } fails { Wrong } {
+    let (bbot, nora, ada) = hire_two(b)?
+    let may = "Ada, about \"Write about May\""
+    let june = "Ada, about \"SLOW June\""
+    b.hand_over(nora, "Write about May")?
+    until("the channel of Ada shows it") { b.has(ada, "hands this to <b>Ada</b>") }?
+    until("Nora hears what came of it", 30) { !b.told(may).is_empty() }?
+    expect(b.told(may)[0].contains("\n> you said guess."), b.told(may)[0])?
+
+    // bbot dies while Ada is at it.
+    b.hand_over(nora, "SLOW June")?
+    b.stop()
+    b.start()?
+    until("Ada is told again", 30) { !b.told("bbot ended while you were at this").is_empty() }?
+    until("Nora hears of that one too", 30) { !b.told(june).is_empty() }?
+
+    b.hand_over(nora, "WORK on July")?
+    b.ask("/crew stop", "Stopped: 1 piece of handed-over work", topic: bbot)?
+    b.ask("/stop", "", topic: ada, place: ada)?
+    // What is over is kept for the hour in which its turns count.
+    until("nothing is left of it", 30) { b.crew_files("work")?.all({ w => look(w, "closed") == "true" }) }?
+    expect(b.told(may).len() == 1 && b.told(june).len() == 1 && b.told("Ada, about \"WORK on July\"").is_empty(), "Nora did not hear once of what was done")?
+}
+
+/// A channel for two, a skill, and a member who comes from a file.
+pub fn check_crew_team(b: Bed) needs { Hands } fails { Wrong } {
+    let (bbot, nora, _) = hire_two(b)?
+    b.crew(bbot, "team", [("name", "Shop"), ("goal", "Sell more"), ("members", "Nora, Ada")], "In Shop are now: Nora, Ada")?
+    let shop = b.topic("Shop")?
+    until("the team has its channel", 30) { b.has(shop, "work together for you") }?
+    b.crew(shop, "remember", [("kind", "rule"), ("text", "Be short")], "several of the crew are in this channel")?
+    b.crew(shop, "remember", [("kind", "rule"), ("text", "Be short"), ("member", "Ada")], "for Ada")?
+
+    b.crew(nora, "save_skill", [("name", "Weekly report"), ("when", "every Friday"), ("needs", "the table"), ("steps", "1. Add up"), ("check", "twice"), ("result", "a table"), ("asks", "sending it")], "")?
+    b.press(b.item("Save this skill")?, "Save")?
+    let _ = b.item("✅ Done.")?
+    b.ask("hi", "you said hi", topic: shop, place: shop)?
+    let told = b.turn_of("hi")?
+    for words in ["- Weekly report: every Friday", "- Nora: Takes care of the invoices", "- Ada: Be short"] { expect(told.has(words), "the team was not told '$words'")? }
+
+    b.crew(nora, "routine", [("do", "set"), ("name", "Due"), ("text", "Which are due?"), ("when", "every 5 minutes\ncommand date")], "Saved.")?
+    b.crew(bbot, "template", [("member", "Nora")], "The owner has the file now")?
+    let sent = b.telegram({ t => t.documents.get_cloned(0) }) ?? fail Wrong { what: "no file came with the template" }
+    let template = std.text.from_utf8_lossy(sent.bytes)
+    expect(sent.name == "nora.crew.json" && template.contains("Weekly report"), "${sent.name}: $template")?
+    write("${b.root}/Lea.crew.json", template.replace("\"Nora\"", "\"Lea\""))?
+    b.crew(bbot, "template", [("file", "${b.root}/Lea.crew.json")], "")?
+    let card = b.item("Hire <b>Lea</b> from this file?")?
+    expect(b.telegram({ t => t.named("Lea").is_empty() }), "Lea was hired before the owner said yes")?
+    b.press(card, "Hire")?
+    let lea = b.topic("Lea")?
+    until("Lea says hello", 30) { b.has(lea, "I am <b>Lea</b>") }?
+    let _ = b.item("<b>Lea</b> brought 1 routine, all paused")?
+    let standing = [look(r, "standing") for r in b.crew_files("routines")?]
+    standing.sort()
+    expect(standing == ["On", "Paused"], std.text.join(standing, ", "))?
+}
+
+priv fn Bed.signal(b: Bed, name: str) needs { Hands } fails { Wrong } {
+    let ran = b.bbot(["call", "crew", "signal", fields([("routine", name.clone()), ("text", "from outside")])])?
+    expect(ran.out.contains("runs within half a minute"), ran.text)?
+}
+
+priv fn Bed.routine(b: Bed, name: str) -> std.json.Value needs { std.sys.Fs } fails { Wrong } {
+    for r in b.crew_files("routines")? { if look(r, "name") == name { return r.clone() } }
+    fail Wrong { what: "there is no routine $name" }
+}
+
+/// Routines start by a signal, by news and by hand, and one that dies with bbot is told and not run again.
+pub fn check_routines(b: Bed) needs { Hands } fails { Wrong } {
+    write_program("${b.root}/.local/bin/gh", "#!/bin/sh\ncat ${std.os.shell_quote("${b.root}/releases")}\n")?
+    write("${b.root}/releases", "1\tv1\n")?
+    let data = "${b.home}/plugins/crew/data"
+    b.start()?
+    let bbot = b.topic("BBOT")?
+    b.crew(bbot, "hire", [("name", "Nora"), ("job", JOB)], "Nora is hired")?
+    let nora = b.topic("Nora")?
+    let card = fields([("what", "Send May"), ("command", "true"), ("folder", b.root.clone()), ("reaches", "Ana"), ("undo", "no"), ("kind", "send")])
+    for (name, text) in [("Due", "DO:Two are due"), ("Calm", "DO:NOTHING_TO_TELL"), ("Send", "DO:CALL crew propose ${std.os.shell_quote(card)}"), ("Dead", "DO:HOLD")] {
+        b.crew(bbot, "routine", [("do", "set"), ("name", name.clone()), ("member", "Nora"), ("text", text.clone()), ("when", "signal")], "Saved.")?
+    }
+    b.crew(nora, "routine", [("do", "set"), ("name", "News"), ("member", "Nora"), ("text", "DO:A new release"), ("when", "github a/b releases\nmonthly 31 09:00")], "Saved.")?
+
+    for name in ["Calm", "Due", "Send"] { b.signal(name)? }
+    let _ = b.item("Two are due", nora, 45)?
+    let _ = b.item("it ends after 30 minutes", nora, 45)?
+    until("the quiet one has run") { look(b.routine("Calm")?, "past").contains("{") }?
+    expect(!b.has(nora, "NOTHING_TO_TELL") && !b.has(nora, "Calm</b> ran"), "the quiet one was not quiet")?
+    expect(b.told("your routine \"Due\"").filter({ p => p.contains("> from outside") }).len() == 1, "Due did not run once")?
+
+    // bbot dies in the middle of one. Meanwhile there is news, and a check-in is due.
+    b.signal("Dead")?
+    until("a run goes on", 45) { has_file("${b.root}/held") }?
+    b.stop()
+    write("${b.root}/releases", "2\tv2\n1\tv1\n")?
+    let news = b.routine("News")?
+    write("$data/routines/${look(news, "id")}.json", with_last(news, 5)?)?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    write("$data/initiative.json", "{\"checks\":[${now / 60 % 1440}],\"checked\":${now - 600}}")?
+    write("${b.home}/plugins/crew/config.json", "{\"timezone\":\"UTC\"}")?
+    write("${b.root}/offer", "DO:The train is booked")?
+    b.start()?
+    let _ = b.item("was cut off", nora, 45)?
+    let _ = b.item("A new release", nora, 45)?
+    let offer = b.item("💡 DO:The train is booked", bbot, 45)?
+    b.ask(button_of(offer, "Do it")?, "✅ I do it", button: true, topic: bbot)?
+    until("the offer is done, where it was made", 30) {
+        let latest = b.latest(bbot)
+        latest.contains("The train is booked") && !latest.contains("DO:")
+    }?
+    expect(read("${b.root}/held")? == "held\n", "what died with bbot ran again")?
+
+    b.ask("/crew Nora", "🔁 Due: on a signal", topic: bbot)?
+    for (label, expected) in [("Routines", "Routines of Nora"), ("Due", "Last runs"), ("Pause", "<b>Now:</b> paused"), ("Delete", "Delete the routine"), ("Delete", "Routines of Nora")] {
+        let card = b.telegram { t => t.said[t.said.len() - 1].clone() }
+        b.ask(button_of(card, label)?, expected, button: true, topic: bbot)?
+    }
+    expect(names_in("$data/routines", ".json").len() == 4, "the routine was not deleted")?
+}
+
+/// A routine whose first trigger last saw the release `last`, as JSON.
+priv fn with_last(routine: std.json.Value, last: i64) -> str fails { Wrong } {
+    let triggers = routine.get("triggers") ?? .Null
+    let changed: Vec<str> = []
+    for i in 0..triggers.len() {
+        let t = triggers.at(i) ?? .Null
+        changed.push(if i == 0 { with_member(t, "last", .from_i64(last)).encode() } else { t.encode() })
+    }
+    with_member(routine, "triggers", parse("[${std.text.join(changed, ",")}]")?).encode()
+}

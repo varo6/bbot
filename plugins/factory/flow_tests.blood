@@ -1,6 +1,6 @@
 /// Whole reports, with git as it is, a repository on this disk and a `gh` that is a script. The turns of
 /// the agents are played here. The programs that the factory starts are called as functions:
-/// scripts/e2e.py has them as processes.
+/// e2e/ has them as processes.
 namespace factory
 
 priv const GH: str = r#"#!/bin/sh

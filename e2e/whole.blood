@@ -1,0 +1,225 @@
+/// The way of a user: install.sh, the first start, channels, plugins, a new version and the service of a Mac.
+namespace e2e
+
+priv const SECRET: str = "/s3cret_*x*"
+
+/// The build leaves a process that bbot has to find by the folder it works in.
+priv const ECHO_MANIFEST: str = r#"{"api":1,"name":"echo","version":"1.0","description":"says it louder","run":["./run"],
+"build":["perl","-MPOSIX","-e","if (!fork) { setsid; open(F, '>', '../../../stray'); print F $$; close F; exec 'sleep', '300' } sleep 1"],
+"commands":[{"name":"echo","description":"echo"}],"tools":[{"name":"shout","description":"shout","input":{"text":"words"}}],"config":[{"key":"password","secret":true}]}"#
+
+pub fn is_mac() -> bool { std.os.target() is .MacOs }
+
+/// The name of this system in a release, such as `linux-x86_64`.
+pub fn host_name() -> str fails { Wrong } {
+    match (std.os.target(), std.os.host_arch_raw()) {
+        (.Linux, .Some(.X86_64)) => "linux-x86_64"
+        (.Linux, .Some(.Aarch64)) => "linux-arm64"
+        (.MacOs, .Some(.Aarch64)) => "macos-arm64"
+        _ => fail Wrong { what: "there is no release for this system" }
+    }
+}
+
+/// The archive of a release that has only remind, played by echo, for when the real ones were not built.
+priv fn stand_in(b: Bed) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let folder = "${b.root}/packed/remind"
+    b.cast("$folder/remind", "echo")?
+    for name in ["plugin.json", "channel.webp"] { write("$folder/$name", read_bytes("plugins/remind/$name")?)? }
+    // Without this setting, macOS adds files of its own.
+    let _ = must(["sh", "-c", "tar -czf ../packed.tar.gz remind/*"], with_var(b.env, "COPYFILE_DISABLE", "1"), "${b.root}/packed")?
+    read_bytes("${b.root}/packed.tar.gz")?
+}
+
+/// Puts a release on the fake server, whose newest version is `newest`.
+priv fn publish(b: Bed, version: str, bbot: [u8], packed: [u8]) fails { Wrong } {
+    let host = host_name()?
+    let sums = "${std.enc.hex_32(std.crypto.sha256(bbot))}  bbot-$host\n${std.enc.hex_32(std.crypto.sha256(packed))}  plugins-$host.tar.gz\n"
+    let latest = b.release("v$version", "")?
+    b.telegram { mut t => t.files = [
+        ("latest", latest.view_of().to_vec())
+        ("bbot-$host", bbot.to_vec())
+        ("SHA256SUMS", std.bytes.of_str(sums))
+        ("releases/v$version/SHA256SUMS", std.bytes.of_str(sums))
+        ("releases/v$version/plugins-$host.tar.gz", packed.to_vec())
+    ] }
+}
+
+/// What GitHub says of a release.
+priv fn Bed.release(b: Bed, tag: str, notes: str) -> Vec<u8> fails { Wrong } {
+    let url = b.url
+    let assets = ["{\"name\":\"$name\",\"browser_download_url\":\"$url/$name\"}" for name in ["bbot-${host_name()?}", "SHA256SUMS"]]
+    std.bytes.of_str("{\"tag_name\":\"$tag\",\"body\":${quoted(notes)},\"assets\":[${std.text.join(assets, ",")}]}")
+}
+
+/// Has the agent work, with a process that has a process. Returns the three.
+priv fn start_tree(b: Bed, topic: u64) -> Vec<u64> needs { Hands } fails { Wrong } {
+    let _ = must(["rm", "-f", "${b.root}/tree"], b.env)?
+    b.ask("WORK", "working", topic: topic)?
+    let tree = [std.num.parse_u64(p) ?? 0 for p in read("${b.root}/tree")?.trim().split(" ")]
+    expect(tree.len() == 3 && !tree.contains(0) && !tree.any({ p => is_gone(p) }), "the agent does not work with two processes")?
+    tree
+}
+
+/// The agent asks, the owner answers outside of the topic, and the value is in the settings of the plugin and nowhere else.
+priv fn give_secret(b: Bed, topic: u64) needs { Hands } fails { Wrong } {
+    b.ask("SECRET echo ask password --why 'to shout louder'", "<code>to shout louder</code>", topic: topic)?
+    b.ask("secret:write:1", "Your next message", button: true, topic: topic)?
+    b.ask(SECRET, "is saved. I deleted your message.")?
+    expect(b.telegram({ t => t.deleted == [t.updates.len()] }), "the message with the secret was not the one deleted")?
+    until("a new turn goes on") { b.seen().any({ s => s.has("it is saved. You do not get to see it") }) }?
+    b.ask("SECRET echo", "password = ***", topic: topic)?
+    let holds = files_where(b.root) { _, bytes => has_bytes(bytes, SECRET) }
+    expect(holds == [".bbot/plugins/echo/config.json"], "the secret is in ${std.text.join(holds, ", ")}")?
+    expect(!b.telegram({ t => t.said.any({ s => s.text.contains(SECRET) }) }), "the secret was said")?
+}
+
+/// A plugin may miss a program on this machine, and then says so. What it may not do is fail to run.
+priv fn install_by_name(b: Bed, name: str) needs { Hands } fails { Wrong } {
+    let ran = b.bbot(["plugin", "install", name.clone()])?
+    let text = ran.text.trim()
+    expect(ran.is_well || (text.starts_with("plugin check failed: ") && !text.contains("crashed") && !text.contains("timed out")), text)?
+    say("ok: plugin install $name -> $text")
+}
+
+priv fn Bed.has_photo(b: Bed, topic: u64) -> bool { b.telegram { t => t.photos.any({ p => p.topic == topic }) } }
+
+/// `packed` is the archive of the plugins of a release, or nothing.
+pub fn check_whole(b: Bed, built: str, packed: str) needs { Hands } fails { Wrong } {
+    let version = last_word(must([built.clone(), "version"], b.env)?)
+    let plugins = if packed.is_empty() { stand_in(b)? } else { read_bytes(packed)? }
+    publish(b, version, read_bytes(built)?, plugins)?
+    b.cast("${b.root}/echo/run", "echo")?
+    write("${b.root}/echo/plugin.json", ECHO_MANIFEST)?
+    say(must(["sh", "install.sh"], b.env)?)
+    b.configure()?
+    if is_mac() { b.load_service()? } else { b.start()? }
+
+    // The first start turns topics on and makes BBOT, in red and with its picture.
+    let bbot = b.topic("BBOT")?
+    expect(b.telegram({ t => t.topics_on && t.sidebar_on && !t.users_make_topics }), "topics are not set as they should")?
+    expect(b.telegram({ t => t.topics.any({ x => x.id == bbot && x.name == "🩸 BBOT" && x.color == RED }) }), "the topic of BBOT is not red or has another name")?
+    until("its picture is there") { b.has_photo(bbot) }?
+    until("a new bbot offers to recommend plugins in BBOT") { b.has(bbot, "recommend a few") }?
+    b.ask("recommend", "Good ones to start with", button: true, topic: bbot, place: bbot)?
+
+    // BBOT and what is outside of every topic are one conversation, and each answers where it was asked.
+    b.ask("hello", "you said hello, default, s1", place: OUTSIDE)?
+    b.ask("again", "you said again, default, s1", topic: bbot, place: bbot)?
+
+    // A second channel has a conversation of its own.
+    b.ask("CHANNELS_MULTI:\nnew Mail --icon 💬 --purpose 'Handle email' --picture work\nsend Mail 'Mail is ready'", "is ready", topic: bbot)?
+    let mail = b.topic("Mail")?
+    expect(b.telegram({ t => t.topics.any({ x => x.id == mail && x.icon == "53201" }) }), "Mail has another icon")?
+    until("Mail has the picture of the site") { b.telegram({ t => t.photos.any({ p => p.topic == mail && p.link == "https://bbot.ptylabs.dev/channels/work.webp" }) }) }?
+    until("Mail has what was sent in the same turn") { b.has(mail, "Mail is ready") }?
+    b.ask("inbox", "you said inbox, default, s2", topic: mail, place: mail)?
+    let picture = "${b.root}/custom.webp"
+    write(picture, read_bytes("core/assets/general.webp")?)?
+    b.ask("CHANNEL picture Mail ${std.os.shell_quote(picture)}", "has its new picture", topic: bbot)?
+    until("Mail shows the new picture") { b.telegram({ t => t.photos.filter({ p => p.topic == mail }).len() }) == 2 }?
+    b.ask("CHANNEL read Mail --last 5", "Mail is ready", topic: bbot)?
+
+    // A topic that the owner deleted in Telegram comes back once.
+    b.telegram { mut t => t.drop_topic(mail) }
+    b.ask("CHANNEL send Mail 'after delete'", "after delete", topic: bbot)?
+    let again = b.topic("Mail")?
+    until("the message is in the new topic") { b.has(again, "after delete") }?
+    expect(b.telegram({ t => t.named("Mail").len() }) == 1, "Mail has more than one topic")?
+
+    // Plugins: one of the owner's own, and one of the release with a channel of its own.
+    b.ask("INSTALL", "LOUD HI", topic: bbot)?
+    b.ask("/echo again", "LOUD AGAIN", topic: bbot, place: bbot)?
+    give_secret(b, bbot)?
+    let stray = std.num.parse_u64(read("${b.root}/stray")?.trim()) ?? 0
+    until("what the build left behind is gone") { stray > 0 && is_gone(stray) }?
+    b.ask("/plugins", "Ready to install", topic: bbot)?
+    b.ask("add:remind", "New plugin", button: true, topic: bbot)?
+    until("remind is offered a channel") { b.telegram({ t => t.said.any({ s => s.buttons.contains("ch:own:remind") }) }) }?
+    b.ask("ch:own:remind", "is ready", button: true, topic: bbot)?
+    let reminders = b.topic("Reminders")?
+    until("Reminders has the picture of the plugin") { b.telegram({ t => t.photos.any({ p => p.topic == reminders && p.has_file }) }) }?
+    // What a plugin sends with `bbot send` goes to its channel.
+    let _ = must(["${b.home}/bin/bbot", "send", "Drink water"], with_var(b.env, "BBOT_PLUGIN", "remind"))?
+    until("what the plugin sends is in Reminders") { b.has(reminders, "Drink water") }?
+    // A command is answered where it was written.
+    if packed.is_empty() { b.ask("/reminders again", "LOUD AGAIN", topic: bbot, place: bbot)? } else {
+        b.ask("/reminders", "remind", topic: bbot, place: bbot)?
+        for name in names_in("plugins") { install_by_name(b, name)? }
+    }
+
+    // A restart keeps channels and conversations, and finds a new version.
+    if !is_mac() {
+        b.stop(std.os.SIGTERM)
+        expect(is_gone(b.pid()), "bbot did not end when it was asked to")?
+        let newest = b.release("v9.9.9", "Shiny update.")?
+        b.telegram { mut t => for i in 0..t.files.len() { if t.files[i].0 == "latest" { t.files[i].1 = newest.clone() } } }
+        b.start()?
+        let updates = b.topic("UPDATES")?
+        until("UPDATES shows its picture") { b.has_photo(updates) }?
+        until("the news have the buttons Update, Later and Skip") {
+            b.telegram { t => t.said.any({ s => s.topic == updates && s.text.contains("v9.9.9") && s.buttons.contains("later") && s.buttons.contains("skip") }) }
+        }?
+        b.ask("skip", "about the next version", button: true, topic: updates)?
+        b.ask("restarted", "you said restarted, default, s1", topic: bbot, place: bbot)?
+    }
+
+    // The owner stops an agent with a command or a word, and all that it started ends.
+    let first = start_tree(b, bbot)?
+    b.ask("/stop", "Stopped", topic: bbot)?
+    until("/stop ended the agent and what it started") { first.all({ p => is_gone(p) }) }?
+    b.ask("CHAT engine gemini", "There is no agent", topic: bbot)?
+    b.ask("CHAT model opus --then 'how are you'", "you said you, opus", topic: bbot)?
+    let second = start_tree(b, bbot)?
+    b.ask("Para!", "Stopped", topic: bbot)?
+    until("a word stopped the agent too") { second.all({ p => is_gone(p) }) }?
+    b.ask("para mañana", "you said mañana, opus", topic: bbot)?
+
+    let pid = if is_mac() { service_pid(b.env)? } else { b.pid() }
+    say("idle memory, KiB: ${must(["ps", "-o", "rss=", "-p", "$pid"], b.env)?.trim()}")
+    if is_mac() { check_service(b, bbot, pid)? }
+}
+
+/// launchd starts bbot again when it dies, and ends its agents with it.
+priv fn check_service(b: Bed, bbot: u64, pid: u64) needs { Hands } fails { Wrong } {
+    let _ = must(["kill", "-KILL", "$pid"], b.env)?
+    until("launchd started it again") {
+        let now = service_pid(b.env)?
+        now != 0 && now != pid
+    }?
+    b.ask("back", "you said back", topic: bbot)?
+    let log = "${b.home}/bbot.log"
+    let mode = std.sys.Fs.stat(log)?.mode catch { e => fail Wrong { what: "there is no log: ${e.kind.message()}" } }
+    expect(mode & 511 == 384, "the mode of the log is not 0600")?
+    let is_dated = read(log)?.lines().any { l =>
+        let words = l.split(" ")
+        words.len() == 5 && words[0].len() >= 19 && words[0].byte(4) == '-' && words[0].byte(10) == 'T' && words[1] == "bbot" && l.ends_with(" is running")
+    }
+    expect(is_dated, "the log does not say when bbot began")?
+    let tree = start_tree(b, bbot)?
+    let _ = must(["launchctl", "bootout", service_name(b.env)?], b.env)?
+    until("the agent ended with the service") { tree.all({ p => is_gone(p) }) }?
+}
+
+priv fn domain(env: Vec<str>) -> str needs { std.sys.Process } fails { Wrong } { "gui/${must(["id", "-u"], env)?}" }
+
+pub fn service_name(env: Vec<str>) -> str needs { std.sys.Process } fails { Wrong } { "${domain(env)?}/bbot" }
+
+/// The process of the service on a Mac, or 0.
+pub fn service_pid(env: Vec<str>) -> u64 needs { std.sys.Process } fails { Wrong } {
+    std.num.parse_u64(cut(run(["launchctl", "print", service_name(env)?], env)?.out, "\n\tpid = ", "\n")) ?? 0
+}
+
+/// A service does not get the environment of whoever loads it.
+priv fn Bed.load_service(b: Bed) needs { std.sys.Process } fails { Wrong } {
+    let _ = must(["launchctl", "setenv", "BBOT_TELEGRAM_API", b.url.clone()], b.env)?
+    let _ = must(["launchctl", "bootstrap", domain(b.env)?, "${b.root}/Library/LaunchAgents/bbot.plist"], b.env)?
+}
+
+/// Whatever is left of the service.
+pub fn unload_service(env: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
+    // Mostly there is nothing left, and then launchctl says so, which is as good.
+    try {
+        let _ = run(["launchctl", "bootout", service_name(env)?], env)?
+        let _ = run(["launchctl", "unsetenv", "BBOT_TELEGRAM_API"], env)?
+    } catch { Wrong { what } => std.sys.Stdio.eprintln(what) }
+}

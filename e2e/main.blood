@@ -1,0 +1,184 @@
+/// Installs a built bbot with install.sh and talks to it through a fake Bot API:
+///
+///     e2e BBOT [DIR]
+///
+/// DIR has what scripts/pack-plugins.sh made, to install each plugin by name. Without it, a stand-in plays
+/// remind, and crew and factory are built here. Another plays Claude Code. On a Mac launchd runs the daemon,
+/// as it does for a user. Everything is in temporary folders, and nothing leaves the machine.
+///
+/// Each check is a process of its own, `e2e check NAME ROOT BBOT PLUGINS`, so that one that fails takes
+/// nothing along. And `e2e play WHO ROOT` is what bbot runs instead of Claude Code and others.
+namespace e2e
+
+priv const PLAIN: Vec<str> = ["old state", "refused", "interrupted", "gone", "slow telegram", "off and delete", "pieces"]
+priv const WITH_CREW: Vec<str> = ["crew", "routines", "handing over", "team"]
+priv const WITH_FACTORY: Vec<str> = ["factory", "gate"]
+priv const WHOLE: str = "whole"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let role = args.get_cloned(0) ?? ""
+        if role == "play" && args.len() >= 3 { return play(args[1], args[2], args.slice(3, args.len())) }
+        let failed: Option<Wrong> = try {
+            if role == "check" && args.len() == 5 { check(args[1], args[2], args[3], args[4])? } else if args.len() == 1 || args.len() == 2 {
+                check_all(args[0], args.get_cloned(1) ?? "")?
+            } else { fail Wrong { what: "usage: e2e BBOT [DIR]" } }
+            .None
+        } catch { e => .Some(e) }
+        if failed is .Some(e) {
+            std.sys.Stdio.eprintln(e.what)
+            return 1
+        }
+        0
+    }
+}
+
+priv fn host_env() -> Vec<str> needs { std.sys.Env } { ["${v.0}=${v.1}" for v in std.sys.Env.vars()] }
+
+/// All the small checks at once, because most of their time is spent waiting, and then the whole one alone.
+priv fn check_all(bbot: str, packed: str) needs { Hands, std.tasks.Tasks } fails { Wrong } {
+    let env = host_env()
+    if is_mac() { expect(service_pid(env)? == 0, "a bbot is already running on this Mac")? }
+    let built = resolved(bbot)?
+    let archive = if packed.is_empty() { "" } else { resolved("$packed/plugins-${host_name()?}.tar.gz")? }
+    let folder = "${resolved(std.sys.temp_dir())?}/bbot-built-${std.sys.Process.pid()}"
+    write("$folder/.keep", "")?
+    defer remove(folder)
+    if !archive.is_empty() { let _ = must(["tar", "-xzf", archive.clone(), "-C", folder.clone()], env)? }
+    let failed: Vec<str> = []
+    let place = Place { bbot: built, folder: folder.clone(), temp: resolved(std.sys.temp_dir())?, env }
+    scope {
+        let plain = fork { run_checks(PLAIN, place, folder) }
+        let crew = fork { check_plugin("crew", WITH_CREW, place, !archive.is_empty()) }
+        let factory = fork { check_plugin("factory", WITH_FACTORY, place, !archive.is_empty()) }
+        for t in [std.tasks.Task.join_ok(move plain), std.tasks.Task.join_ok(move crew), std.tasks.Task.join_ok(move factory)] { for name in t { failed.push(name.clone()) } }
+    }
+    for name in run_checks([WHOLE], place, archive) { failed.push(name.clone()) }
+    expect(failed.is_empty(), "failed: ${std.text.join(failed, ", ")}")?
+    say("all is well")
+}
+
+/// Where the checks run.
+priv struct Place {
+    /// The program that is tried.
+    bbot: str
+    /// The plugins as they are installed.
+    folder: str
+    temp: str
+    env: Vec<str>
+}
+
+priv bundle Runner = { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+priv fn check_plugin(plugin: str, names: Vec<str>, place: Place, is_packed: bool) -> Vec<str> needs { Runner, std.tasks.Tasks } {
+    if prepare(plugin, place, is_packed) { run_checks(names, place, place.folder) } else { ["the build of $plugin"] }
+}
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    let full = std.sys.Fs.resolve(path) catch { _ => fail Wrong { what: "there is no $path" } }
+    expect(has_file(full), "there is no $path")?
+    full
+}
+
+/// Runs checks at the same time. Returns the names of those that failed.
+priv fn run_checks(names: Vec<str>, place: Place, plugins: str) -> Vec<str> needs { Runner, std.tasks.Tasks } {
+    let results = std.tasks.for_n_bounded(names.len(), names.len()) { i => run_check(names[i], place, plugins) }
+    [names[i].clone() for i in 0..names.len() if !results[i]]
+}
+
+/// Runs a check as a process, and cleans up after it however it ended.
+priv fn run_check(name: str, place: Place, plugins: str) -> bool needs { Runner } {
+    // A name that needs care in a shell, in XML and in the output of lsof.
+    let begin = if name == WHOLE { "bbot é & " } else { "bbot-${name.replace(" ", "-")}-" }
+    let root = "${place.temp}/$begin${std.sys.Process.pid()}"
+    let begun = std.sys.Clock.now()
+    let ran = try { run([std.sys.Process.self_path() ?? "", "check", name.clone(), root.clone(), place.bbot.clone(), plugins.clone()], place.env)? } catch {
+        Wrong { what } => Ran { is_well: false, text: what, out: "" }
+    }
+    if name == WHOLE && is_mac() { unload_service(place.env) }
+    kill_daemon(root)
+    let log = if ran.is_well { "" } else { "--- bbot.log\n${read_if("$root/.bbot/bbot.log")}" }
+    say("== $name: ${if ran.is_well { "ok" } else { "FAILED" }} in ${(std.sys.Clock.now() - begun) / SECOND_NS} s\n${ran.text}$log")
+    remove(root)
+    ran.is_well
+}
+
+/// What a plugin had begun may still write for a moment.
+priv fn remove(folder: str) needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..250 {
+        if (try std.sys.Fs.remove_tree(folder)).is_ok() && !has_file(folder) { return }
+        pause()
+    }
+}
+
+/// The files of a plugin as they are installed: from the archive of a release, or built here.
+priv fn prepare(name: str, place: Place, is_packed: bool) -> bool needs { Runner } {
+    let at = "${place.folder}/$name"
+    try {
+        if !is_packed {
+            let source = "${place.folder}/source-$name"
+            // CI names the store of this repository in it, and bbot leaves it out too when it builds a plugin.
+            let env = place.env.filter({ v => !v.starts_with("BLOOD_DB=") })
+            let _ = must(["cp", "-R", "plugins/$name", source.clone()], env)?
+            let _ = must(["rm", "-rf", "$source/.blood"], env)?
+            let _ = must(["blood", "pkg", "fetch"], env, source)?
+            let _ = must(["mkdir", at.clone()], env)?
+            let _ = must(["blood", "build", "--release", "-o", "$at/$name"], env, source)?
+            for file in ["channel.webp", "plugin.json"] { write("$at/$file", read_bytes("$source/$file")?)? }
+        }
+        write("$at/plugin.json", without(read_json("$at/plugin.json")?, ["build", "test"]).encode())?
+        true
+    } catch {
+        Wrong { what } => {
+            say("== the build of $name: FAILED\n$what")
+            false
+        }
+    }
+}
+
+/// One check, in a process of its own that ends with it.
+priv fn check(name: str, root: str, bbot: str, plugins: str) needs { Hands, std.sys.Net, std.tasks.Tasks } fails { Wrong } {
+    let me = std.sys.Process.self_path() catch { _ => fail Wrong { what: "this program does not know where it is" } }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => fail Wrong { what: "could not listen" } }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let b = Bed.new(root, me, "http://127.0.0.1:$port", Telegram {})
+    scope {
+        let serving = fork { serve(b, listener) }
+        let failed: Option<str> = try {
+            b.cast("$root/.local/bin/claude", "claude")?
+            if name == WHOLE { check_whole(b, bbot, plugins)? } else { check_small(b, name, bbot, plugins)? }
+            .None
+        } catch { Wrong { what } => .Some(what) }
+        if failed is .Some(what) { std.sys.Stdio.eprintln("FAILED: $what") }
+        // The server has connections that nobody ends.
+        std.sys.Process.exit(if failed is .Some(_) { 1 } else { 0 })
+        std.tasks.Task.cancel(move serving)
+    }
+    std.sys.Net.close_quiet(move listener)
+    b.close()
+}
+
+priv fn check_small(b: Bed, name: str, bbot: str, plugins: str) needs { Hands, std.tasks.Tasks } fails { Wrong } {
+    b.configure()?
+    let _ = must(["mkdir", "${b.home}/bin"], b.env)?
+    let _ = must(["ln", "-s", bbot.clone(), "${b.home}/bin/bbot"], b.env)?
+    let plugin = if WITH_CREW.contains(name) { "crew" } else if WITH_FACTORY.contains(name) { "factory" } else { "" }
+    if !plugin.is_empty() { let _ = must(["${b.home}/bin/bbot", "plugin", "install", "$plugins/$plugin"], b.env)? }
+    match name {
+        "old state" => check_old_state(b)?
+        "refused" => check_refused(b)?
+        "interrupted" => check_interrupted(b)?
+        "gone" => check_gone(b)?
+        "slow telegram" => check_slow_telegram(b)?
+        "off and delete" => check_off_and_delete(b)?
+        "pieces" => check_pieces(b)?
+        "crew" => check_crew(b)?
+        "routines" => check_routines(b)?
+        "handing over" => check_crew_handing_over(b)?
+        "team" => check_crew_team(b)?
+        "factory" => check_factory(b)?
+        "gate" => check_factory_gate(b)?
+        _ => fail Wrong { what: "there is no check $name" }
+    }
+}

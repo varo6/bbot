@@ -1,6 +1,6 @@
 /// The tools, the pages, the buttons and the tick, with a `bbot` that is a script. What it is asked
 /// is in `asked`, and the channels it lists are in `list`. The program that runs a command is called
-/// here as a function: scripts/e2e.py has it as a process.
+/// here as a function: e2e/ has it as a process.
 namespace crew
 
 priv const BBOT: str = r#"#!/bin/sh

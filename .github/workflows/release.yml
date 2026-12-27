@@ -117,6 +117,8 @@ jobs:
           if [ -n "$CPU" ]; then export BLOOD_CPU="$CPU"; fi
           mkdir -p dist
           blood build app.main --release --opt z -o "dist/bbot-${{ matrix.host }}"
+          # Tries the files on a system without Blood, and is not published.
+          blood build e2e.main --release -o "dist/e2e-${{ matrix.host }}"
           ls -l dist
 
       - name: Test, build and pack the plugins
@@ -161,8 +163,8 @@ jobs:
 
       - run: |
           set -euo pipefail
-          chmod 0755 "dist/bbot-${{ matrix.host }}"
-          python3 scripts/e2e.py "dist/bbot-${{ matrix.host }}" dist
+          chmod 0755 "dist/bbot-${{ matrix.host }}" "dist/e2e-${{ matrix.host }}"
+          "dist/e2e-${{ matrix.host }}" "dist/bbot-${{ matrix.host }}" dist
 
   # Nothing is published unless every system has its binary and all its plugins, and they work.
   publish:

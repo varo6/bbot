@@ -1,0 +1,162 @@
+/// The bytes that go between bbot and the fake servers. It shares no code with bbot, so that a mistake
+/// there cannot hide itself here.
+namespace e2e
+
+/// A request whose body may still be on its way.
+@derive(Eq, Show)
+pub struct Head {
+    pub method: str
+    pub path: str
+    /// `Content-Type`, or nothing.
+    pub kind: str
+    /// Where the body begins, and how long it is.
+    pub body: u64
+    pub length: u64
+}
+
+@derive(Eq, Show)
+pub struct Upload {
+    pub field: str
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+/// What a method of the Bot API was given, from JSON or from a form, as text either way.
+pub struct Call {
+    priv texts: Vec<(str, str)> = []
+    pub uploads: Vec<Upload> = []
+}
+
+/// The field `key`, or nothing.
+pub fn Call.text(c: Call, key: str) -> str {
+    for t in c.texts { if t.0 == key { return t.1.clone() } }
+    ""
+}
+
+pub fn Call.number(c: Call, key: str) -> u64 { std.num.parse_u64(c.text(key)) ?? 0 }
+
+pub fn Call.has(c: Call, key: str) -> bool { c.texts.any({ t => t.0 == key }) }
+
+/// Where `needle` is in `bytes` at `from` or later.
+pub fn find_bytes(bytes: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if from > bytes.len || needle.len == 0 { return .None }
+    let at = std.bytes.find(bytes, from, bytes.len, needle)
+    if at < bytes.len { .Some(at) } else { .None }
+}
+
+pub fn has_bytes(bytes: [u8], needle: [u8]) -> bool { find_bytes(bytes, needle, 0) is .Some(_) }
+
+/// The head of the request that `bytes` begins with, once all of it is there.
+pub fn read_head(bytes: [u8]) -> Option<Head> {
+    let .Some(end) = find_bytes(bytes, "\r\n\r\n", 0) else { return .None }
+    let lines = std.text.from_utf8_lossy(bytes[0..end]).split("\r\n")
+    let first = (lines.get_cloned(0) ?? "").split(" ")
+    let head = Head { method: first.get_cloned(0) ?? "", path: first.get_cloned(1) ?? "", kind: "", body: end + 4, length: 0 }
+    for line in lines {
+        let colon = line.find(":") ?? continue
+        let value = line[colon + 1..line.len()].trim()
+        match lower(line[0..colon]) {
+            "content-length" => head.length = std.num.parse_u64(value) ?? 0
+            "content-type" => head.kind = value
+            _ => {}
+        }
+    }
+    .Some(head)
+}
+
+priv fn lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() { std.text.push_scalar(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out
+}
+
+/// The fields in the body of a call.
+pub fn read_call(kind: str, body: [u8]) -> Call {
+    if kind.starts_with("multipart/form-data") { return read_form(cut(kind, "boundary=", ";"), body) }
+    let call = Call {}
+    let value = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => return call }
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { call.texts.push((keys[i].clone(), value_text(values[i]))) }
+    }
+    call
+}
+
+priv fn read_form(boundary: str, body: [u8]) -> Call {
+    let call = Call {}
+    let mark = "--${boundary}"
+    let .Some(first) = find_bytes(body, mark, 0) else { return call }
+    let at = first + mark.len()
+    // The content of a file may end in line breaks of its own: only the one before the mark is not of it.
+    while find_bytes(body, "\r\n$mark", at) is .Some(end) {
+        let part = body[at..end]
+        at = end + mark.len() + 2
+        let .Some(gap) = find_bytes(part, "\r\n\r\n", 0) else { continue }
+        let head = std.text.from_utf8_lossy(part[0..gap])
+        let content = part[gap + 4..part.len]
+        let field = cut(head, " name=\"", "\"")
+        if head.contains("filename=\"") {
+            call.uploads.push(Upload { field, name: cut(head, "filename=\"", "\""), bytes: content.to_vec() })
+        } else { call.texts.push((field, std.text.from_utf8_lossy(content))) }
+    }
+    call
+}
+
+/// What stands in `text` after the first `begin`, up to `end` or to the end of `text`. Nothing without `begin`.
+pub fn cut(text: str, begin: str, end: str) -> str {
+    let from = (text.find(begin) ?? return "") + begin.len()
+    let to = text.find_from(end, from) ?? text.len()
+    text[from..to].clone()
+}
+
+/// Text as it is, and anything else as JSON.
+pub fn value_text(v: std.json.Value) -> str { v.as_str() ?? v.encode() }
+
+/// What is at `path` in `v`, such as `result.0.name`. Nothing when it is not there.
+pub fn look(v: std.json.Value, path: str) -> str {
+    let steps = path.split(".")
+    loop (at: std.json.Value = v.clone(), i: u64 = 0) {
+        let .Some(step) = steps.get_cloned(i) else { break value_text(at) }
+        let next = if at.is_array() { at.at(std.num.parse_u64(step) ?? std.u64.MAX) ?? break "" } else { at.get(step) ?? break "" }
+        continue(next, i + 1)
+    }
+}
+
+/// `text` as JSON has it, with its quotes.
+pub fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// Text in Telegram's HTML with its characters as they are shown. The tags stay.
+pub fn shown(html: str) -> str {
+    html.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&amp;", "&")
+}
+
+/// An answer to a request.
+pub fn response(status: u64, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len + 64)
+    out.push_str("HTTP/1.1 $status -\r\nContent-Length: ${body.len}\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// `v` with `value` as its member `key`, in the place of the one it had.
+pub fn with_member(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let is_there = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let is_it = keys[i] == key
+            is_there = is_there || is_it
+            out.push(keys[i], if is_it { value } else { values[i] })
+        }
+    }
+    if !is_there { out.push(key, value) }
+    out.finish()
+}
+
+/// `v` without some of its members.
+pub fn without(v: std.json.Value, dropped: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if !dropped.contains(keys[i]) { out.push(keys[i], values[i]) } }
+    }
+    out.finish()
+}

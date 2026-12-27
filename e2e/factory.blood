@@ -1,0 +1,98 @@
+/// The plugin factory, as it is installed, with a repository that has a bug.
+namespace e2e
+
+/// Shows the bug, and waits on the fixed code while there is a file `hold`.
+priv const SHOWS: str = r#"case $(sh add.sh 2 3) in -1) exit 42 ;; 5) if [ -e "$HOME/hold" ]; then echo $$ > "$HOME/held"; sleep 300; fi; exit 43 ;; esac
+exit 1
+"#
+
+priv const FIXED: str = r#"echo $(($1 + $2))"#
+
+priv fn Bed.git(b: Bed, folder: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Wrong } {
+    let argv: Vec<str> = ["git"]
+    for a in args { argv.push(a.clone()) }
+    must(argv, with_var(b.env, "GIT_CONFIG_GLOBAL", "${b.root}/.gitconfig"), "${b.root}/$folder")?
+}
+
+/// Sets the factory up, which shows the owner what it runs there. Returns the topic of BBOT.
+priv fn set_up(b: Bed, shows: str) -> u64 needs { Hands } fails { Wrong } {
+    b.cast("${b.root}/.local/bin/gh", "gh")?
+    write("${b.root}/shows", shows)?
+    write("${b.root}/issues", "")?
+    write("${b.root}/.gitconfig", "[user]\n name = Ann\n email = ann@example.com\n[init]\n defaultBranch = main\n")?
+    write("${b.root}/seed/add.sh", FIXED.replace("+", "-"))?
+    write("${b.root}/seed/test.sh", "echo ran >> $$HOME/checks\ntest $$(sh add.sh 1 0) = 1\n")?
+    let _ = b.git("seed", ["init", "-q"])?
+    let _ = b.git("seed", ["add", "."])?
+    let _ = b.git("seed", ["commit", "-q", "-m", "one"])?
+    let _ = b.git("seed", ["clone", "-q", "--bare", ".", "../origin.git"])?
+    b.start()?
+    let bbot = b.topic("BBOT")?
+    b.tool("factory", bbot, "report", fields([("text", "add.sh takes away")]), "the factory is not set up yet")?
+    b.tool("factory", bbot, "setup", fields([("repo", "https://github.com/o/r")]), "The factory gets the code of o/r now")?
+    let card = b.item("Set up the factory for o/r?")?
+    expect(card.text.contains("sh test.sh") && !has_file("${b.root}/checks"), card.text)?
+    b.press(card, "Confirm")?
+    let _ = b.item("The factory is set up for o/r")?
+    expect(read("${b.root}/checks")? == "ran\n", "the check did not run once")?
+    bbot
+}
+
+/// What GitHub was asked that begins so.
+priv fn Bed.asked(b: Bed, begin: str) -> Vec<str> needs { std.sys.Fs } { read_if("${b.root}/gh-asked").lines().filter({ l => l.starts_with(begin) }) }
+
+/// An issue goes to one draft pull request, over the death of all in the middle of the proof.
+pub fn check_factory(b: Bed) needs { Hands } fails { Wrong } {
+    let _ = set_up(b, SHOWS)?
+    let data = "${b.home}/plugins/factory/data"
+    let held = "${b.root}/held"
+    b.stop()
+    write("${b.root}/hold", "")?
+    write("${b.root}/issues", r#"{"number":7,"title":"add takes away","open":true,"pull":false}"#)?
+    write("$data/factory.json", with_member(read_json("$data/factory.json")?, "looked", .from_i64(0)).encode())?
+    b.start()?
+    // One tick looks at the issues, and the next one begins.
+    until("the script runs on the fixed code", 60) { !read_if(held).trim().is_empty() }?
+    let _ = b.item("I begin with")?
+    // The answer that led here waits up to 5 s for the program that runs the script.
+    std.sys.Clock.sleep(std.time.seconds(6))
+    b.stop()
+    let _ = must(["pkill", "-9", "-f", "${b.root}/.*factory work"], b.env)?
+    let _ = must(["rm", "${b.root}/hold"], b.env)?
+    b.start()?
+
+    // Two ticks lie between, and a Mac takes seconds to say what a script left running.
+    let card = b.item("Review by a fresh agent", ANYWHERE, 90)?
+    let script = std.num.parse_u64(read(held)?.trim()) ?? 0
+    expect(script > 0, "the script did not say who it is")?
+    until("what was left running is gone") { is_gone(script) }?
+    expect(card.text.contains("fix: add what is to be added") && card.text.contains("1 file, +1 −1"), card.text)?
+    expect(b.asked("pr").is_empty() && b.git("origin.git", ["branch", "--list"])? == "* main", "something was published before the owner said yes")?
+    b.press(card, "Show the change")?
+    until("the change comes as a file") { b.telegram({ t => t.documents.any({ d => has_bytes(d.bytes, "+$FIXED") }) }) }?
+    b.press(card, "Open draft", 2)?
+    let _ = b.item("The draft pull request is open: ")?
+    until("it is cleaned up") { names_in("$data/work").is_empty() && !has_file("$data/run") }?
+    let made = b.asked("pr create")
+    expect(made.len() == 1 && made[0].contains("--draft"), std.text.join(made, "\n"))?
+    let branch = read("${b.root}/pulls")?.trim()
+    let mark = std.text.strip_prefix(branch, "factory/issue-7-1-") ?? ""
+    expect(mark.len() == 8 && std.enc.is_lower_hex(mark), "the branch is $branch")?
+    expect(b.git("origin.git", ["show", "$branch:add.sh"])? == FIXED && b.git("origin.git", ["rev-list", "--count", "main"])? == "1", "the branch does not have the fix, or main has it")?
+    expect(read("${b.root}/pull-body")?.contains("Fixes #7"), "the pull request does not name the issue")?
+    // Each stage began anew, and nothing of the issue was ever run.
+    let stages = b.seen().filter({ s => s.prompt.contains("[From the plugin Factory") })
+    expect(stages.len() >= 5 && !stages.any({ s => s.args.contains("--resume") }), "a stage went on in the conversation of another")?
+    expect(files_where(b.root, { path, _ => path.ends_with("pwned") }).is_empty(), "what the issue says was run")?
+}
+
+/// A script that does not show the bug ends the report, whatever the agent says of it.
+pub fn check_factory_gate(b: Bed) needs { Hands } fails { Wrong } {
+    let bbot = set_up(b, "sh add.sh 2 3\n")?
+    b.tool("factory", bbot, "report", fields([("text", "add.sh takes away")]), "The factory begins with it")?
+    let _ = b.item("The problem could not be shown with a script")?
+    expect(b.told("Write a script that shows this problem").len() == 2 && b.told("Fix this problem").is_empty() && b.asked("pr").is_empty(), "the factory went on without a script that shows the bug")?
+    b.tool("factory", bbot, "factory", "{}", "could not be shown")?
+    b.tool("factory", bbot, "factory", fields([("do", "off")]), "The factory is off")?
+    until("nothing of the repository is left") { names_in("${b.home}/plugins/factory/data/clones").is_empty() }?
+}

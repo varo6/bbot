@@ -1,0 +1,249 @@
+/// The fake servers: the Bot API as far as bbot uses it, and the files of one release.
+namespace e2e
+
+pub const TOKEN: str = "1:TEST"
+pub const OWNER: u64 = 42
+
+/// Outside of every topic.
+pub const OUTSIDE: u64 = 0
+
+/// Telegram asks for less, so that a daemon that ends does not leave a call open for long.
+priv const MAX_POLL_SECONDS: u64 = 5
+
+pub const RED: u64 = 16478047
+priv const COLORS: [u64; 6] = [7322096, 16766590, 13338331, 9367192, 16749490, RED]
+priv const ICONS: str = r#"[{"emoji":"💬","custom_emoji_id":"53201"},{"emoji":"📆","custom_emoji_id":"53202"},{"emoji":"📝","custom_emoji_id":"53203"},{"emoji":"💻","custom_emoji_id":"53204"},{"emoji":"🤖","custom_emoji_id":"53205"},{"emoji":"⚡️","custom_emoji_id":"53206"}]"#
+
+/// What goes wrong at Telegram.
+@derive(Copy, Eq)
+pub enum Trouble {
+    None
+    /// It does not know of topics.
+    NoTopics
+    /// bbot dies when a topic was made, before it hears of it.
+    DeathAfterTopic
+    /// The first call of each kind has to wait.
+    FirstCallWaits
+}
+
+pub struct Topic {
+    pub id: u64
+    pub name: str
+    pub color: u64
+    pub icon: str
+}
+
+/// A message as it was sent, or as an edit left it.
+pub struct Said {
+    pub id: u64
+    pub topic: u64
+    pub text: str
+    /// `reply_markup` as JSON, or nothing.
+    pub buttons: str
+}
+
+pub struct Photo {
+    pub topic: u64
+    /// Nothing for one that came as a file.
+    pub link: str
+    pub has_file: bool
+    pub caption: str
+}
+
+pub struct Telegram {
+    pub trouble: Trouble = .None
+    pub topics_on: bool = false
+    pub sidebar_on: bool = false
+    pub users_make_topics: bool = false
+    pub topics: Vec<Topic> = []
+    priv made: u64 = 0
+    /// Updates as JSON. The first has the id 1.
+    pub updates: Vec<str> = []
+    pub said: Vec<Said> = []
+    pub deleted: Vec<u64> = []
+    pub photos: Vec<Photo> = []
+    pub documents: Vec<Upload> = []
+    /// What a pressed button showed.
+    pub toasts: Vec<str> = []
+    pub calls: Vec<str> = []
+    /// Files by their path, without the first slash.
+    pub files: Vec<(str, Vec<u8>)> = []
+}
+
+pub fn Telegram.has_topic(t: Telegram, id: u64) -> bool { t.topics.any({ x => x.id == id }) }
+
+/// The topics with `name` in theirs, oldest first.
+pub fn Telegram.named(t: Telegram, name: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for x in t.topics { if x.name.contains(name) { ids.push(x.id) } }
+    ids
+}
+
+pub fn Telegram.texts(t: Telegram, topic: u64) -> Vec<str> {
+    let texts: Vec<str> = []
+    for s in t.said { if s.topic == topic { texts.push(s.text.clone()) } }
+    texts
+}
+
+pub fn Telegram.drop_topic(mut t: Telegram, id: u64) { t.topics.retain({ x => x.id != id }) }
+
+priv struct Refusal { code: u64, text: str, wait: u64 = 0 }
+
+priv fn no_topic() -> Refusal { Refusal { code: 400, text: "Bad Request: message thread not found" } }
+
+/// Carries out a call and returns its `result` as JSON.
+priv fn Telegram.answer(mut t: Telegram, method: str, call: Call) -> str fails { Refusal } {
+    let first = !t.calls.contains(method)
+    t.calls.push(method.clone())
+    if t.trouble == .FirstCallWaits && first && method != "getUpdates" { fail Refusal { code: 429, text: "Too Many Requests: retry after 1", wait: 1 } }
+    let topic = call.number("message_thread_id")
+    match method {
+        "getMe" => "{\"id\":9,\"username\":\"test_bot\",\"first_name\":\"T\",\"has_topics_enabled\":${t.topics_on},\"has_topic_sidebar\":${t.sidebar_on},\"allows_users_to_create_topics\":${t.users_make_topics}}"
+        "getForumTopicIconStickers" => ICONS
+        "setMySettings" => {
+            if t.trouble == .NoTopics { fail Refusal { code: 404, text: "Not Found" } }
+            if call.has("has_topics_enabled") { t.topics_on = call.text("has_topics_enabled") == "true" }
+            if call.has("has_topic_sidebar") { t.sidebar_on = call.text("has_topic_sidebar") == "true" }
+            if call.has("allows_users_to_create_topics") { t.users_make_topics = call.text("allows_users_to_create_topics") == "true" }
+            "true"
+        }
+        "createForumTopic" => {
+            let name = call.text("name")
+            let icon = call.text("icon_custom_emoji_id")
+            let color = call.number("icon_color")
+            if t.trouble == .NoTopics { fail Refusal { code: 400, text: "Bad Request: FORUM_NOT_SUPPORTED" } }
+            if !t.topics_on { fail Refusal { code: 400, text: "Bad Request: the chat is not a forum" } }
+            if name.is_empty() || is_longer(name, 128) { fail Refusal { code: 400, text: "Bad Request: TOPIC_NAME_INVALID" } }
+            if call.has("icon_color") && !COLORS.any({ c => c == color }) { fail Refusal { code: 400, text: "Bad Request: ICON_COLOR_INVALID" } }
+            if !icon.is_empty() && !ICONS.contains(quoted(icon)) { fail Refusal { code: 400, text: "Bad Request: PREMIUM_ACCOUNT_REQUIRED" } }
+            t.made += 1
+            let id = 99 + t.made
+            t.topics.push(Topic { id, name: name.clone(), color, icon })
+            "{\"message_thread_id\":$id,\"name\":${quoted(name)}}"
+        }
+        "editForumTopic" => {
+            let .Some(i) = t.topics.find_index({ x => x.id == topic }) else { fail Refusal { code: 400, text: "Bad Request: TOPIC_ID_INVALID" } }
+            if call.has("name") { t.topics[i].name = call.text("name") }
+            if call.has("icon_custom_emoji_id") { t.topics[i].icon = call.text("icon_custom_emoji_id") }
+            "true"
+        }
+        "deleteForumTopic" => {
+            if !t.has_topic(topic) { fail Refusal { code: 400, text: "Bad Request: TOPIC_ID_INVALID" } }
+            t.drop_topic(topic)
+            "true"
+        }
+        "getUpdates" => {
+            let from = std.num.max(call.number("offset"), 1) - 1
+            let new: Vec<str> = if from < t.updates.len() { t.updates.slice(from, t.updates.len()) } else { [] }
+            "[${std.text.join(new, ",")}]"
+        }
+        "sendMessage" => {
+            if topic != OUTSIDE && !t.has_topic(topic) { fail no_topic() }
+            let id = t.said.len() + 1
+            t.said.push(Said { id, topic, text: call.text("text"), buttons: call.text("reply_markup") })
+            "{\"message_id\":$id}"
+        }
+        "editMessageText" => {
+            let id = call.number("message_id")
+            let place = OUTSIDE
+            for s in t.said { if s.id == id { place = s.topic } }
+            if place != OUTSIDE && !t.has_topic(place) { fail no_topic() }
+            t.said.push(Said { id, topic: place, text: call.text("text"), buttons: call.text("reply_markup") })
+            "{\"message_id\":$id}"
+        }
+        "answerCallbackQuery" => {
+            t.toasts.push(call.text("text"))
+            "true"
+        }
+        "sendPhoto" => {
+            if topic != OUTSIDE && !t.has_topic(topic) { fail no_topic() }
+            t.photos.push(Photo { topic, link: call.text("photo"), has_file: call.uploads.any({ u => u.field == "photo" && !u.bytes.is_empty() }), caption: call.text("caption") })
+            "{\"message_id\":${t.said.len() + t.photos.len() + 1000}}"
+        }
+        "sendDocument" => {
+            for u in call.uploads { if u.field == "document" { t.documents.push(u.clone()) } }
+            "{\"message_id\":${t.documents.len() + 5000}}"
+        }
+        "deleteMessage" => {
+            t.deleted.push(call.number("message_id"))
+            "true"
+        }
+        _ => "true"
+    }
+}
+
+priv fn is_longer(text: str, most: u64) -> bool {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n > most
+}
+
+/// How many connections are served at a time. bbot keeps a few open, and each `bbot` of an agent has its own.
+priv const SERVERS: u64 = 24
+
+/// Answers whoever connects to `listener`, for as long as this process lives.
+pub fn serve(b: Bed, listener: std.os.Fd) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let servers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..SERVERS {
+            servers.push(fork {
+                while !std.tasks.scope_cancelled() {
+                    // Whoever gave up before it was their turn is nobody's loss.
+                    let .Ok(peer) = move try std.sys.Net.accept(listener) else { continue }
+                    // A connection that breaks is how a daemon that was killed ends.
+                    let _ = try talk(b, peer)
+                    std.sys.Net.close_quiet(move peer)
+                }
+            })
+        }
+        for s in move servers { let _ = std.tasks.Task.join(move s) }
+    }
+}
+
+/// Answers the requests of one connection, one after another.
+priv fn talk(b: Bed, peer: std.os.Fd) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let head = loop {
+            if read_head(bytes.view_of()) is .Some(h) && bytes.len() - h.body >= h.length { break h }
+            if std.sys.Net.recv(peer, mut bytes)? == 0 { return }
+        }
+        let end = head.body + head.length
+        let call = read_call(head.kind, bytes.view_of()[head.body..end])
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(bytes.view_of()[end..bytes.len()])
+        bytes = move rest
+        std.sys.Net.send(peer, respond(b, head, call).view_of())?
+    }
+}
+
+priv fn respond(b: Bed, head: Head, call: Call) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let api = "/bot$TOKEN/"
+    if !head.path.starts_with(api) {
+        let wanted = std.text.strip_prefix(head.path, "/") ?? ""
+        let file: Option<Vec<u8>> = b.telegram { t =>
+            for f in t.files { if f.0 == wanted { return .Some(f.1.clone()) } }
+            .None
+        }
+        return if file is .Some(f) { response(200, f) } else { response(404, "") }
+    }
+    let method = head.path[api.len()..head.path.len()].clone()
+    if method == "getUpdates" { await_update(b, call) }
+    let done: Result<str, Refusal> = b.telegram { t => try t.answer(method, call) }
+    if method == "createForumTopic" && done.is_ok() && b.telegram({ t => t.trouble == .DeathAfterTopic }) { b.stop() }
+    match done {
+        .Ok(result) => response(200, "{\"ok\":true,\"result\":$result}")
+        .Err(r) => {
+            let more = if r.wait > 0 { ",\"parameters\":{\"retry_after\":${r.wait}}" } else { "" }
+            response(r.code, "{\"ok\":false,\"error_code\":${r.code},\"description\":${quoted(r.text)}$more}")
+        }
+    }
+}
+
+priv fn await_update(b: Bed, call: Call) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + std.num.min(call.number("timeout"), MAX_POLL_SECONDS) * SECOND_NS
+    let offset = call.number("offset")
+    while std.sys.Clock.now() < end && b.telegram({ t => t.updates.len() < offset || t.updates.is_empty() }) {
+        pause()
+    }
+}

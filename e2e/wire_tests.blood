@@ -1,0 +1,62 @@
+namespace e2e
+
+test "a request is read once its head is there" {
+    let raw = "POST /bot1:T/sendMessage HTTP/1.1\r\nHost: x\r\ncontent-LENGTH: 13\r\nContent-Type: application/json\r\n\r\n{\"text\":\"hi\"}"
+    let bytes: [u8] = raw
+    let .Some(head) = read_head(bytes) else { assert false; return }
+    assert head.method == "POST" && head.path == "/bot1:T/sendMessage" && head.kind == "application/json" && head.length == 13
+    assert read_call(head.kind, bytes[head.body..bytes.len]).text("text") == "hi"
+    for end in 0..head.body { assert read_head(bytes[0..end]).is_none() }
+}
+
+test "a call has the same fields from JSON and from a form" {
+    let json = read_call("application/json", r#"{"chat_id":42,"text":"a \"b\"","on":true,"reply_markup":{"k":[1]}}"#)
+    assert json.number("chat_id") == 42 && json.text("text") == "a \"b\"" && json.text("on") == "true" && json.text("reply_markup") == r#"{"k":[1]}"#
+    assert !json.has("nothing") && json.text("nothing") == ""
+
+    let form = read_call("multipart/form-data; boundary=XX", "--XX\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n42\r\n--XX\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"p.webp\"\r\nContent-Type: image/webp\r\n\r\n\r\nraw\r\n\r\n--XX--\r\n")
+    assert form.number("chat_id") == 42
+    assert form.uploads == [Upload { field: "photo", name: "p.webp", bytes: std.bytes.of_str("\r\nraw\r\n") }]
+}
+
+test "a form gives back whatever file is in it" {
+    verify.property(seed: 7, trials: 300) { mut t =>
+        let content = t.vec<u8>(60, { mut t => t.draw<u8>() })
+        let body = std.bytes.of_str("--b\r\nContent-Disposition: form-data; name=\"document\"; filename=\"f\"\r\n\r\n")
+        for b in content { body.push(b) }
+        for b in std.bytes.of_str("\r\n--b--\r\n") { body.push(b) }
+        // A file that has the mark in it is one that a client would choose another mark for.
+        has_bytes(content, "\r\n--b") || read_call("multipart/form-data; boundary=b", body).uploads == [Upload { field: "document", name: "f", bytes: content }]
+    }
+}
+
+test "no bytes make the readers trap" {
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let words: Vec<str> = ["--b", "\r\n", "\r\n\r\n", "name=\"", "filename=\"", "\"", ":", "{", "}", "Content-Length: 18446744073709551615", " "]
+        let raw: Vec<u8> = []
+        for _ in 0..t.pick(20) {
+            if t.pick(3) == 0 { raw.push(t.draw<u8>()) } else { for b in std.bytes.of_str(words[t.pick(words.len())]) { raw.push(b) } }
+        }
+        let _ = read_head(raw)
+        let _ = read_call("multipart/form-data; boundary=b", raw)
+        let _ = read_call("multipart/form-data", raw)
+        let _ = read_call("application/json", raw)
+        true
+    }
+}
+
+test "what is deep in JSON is found, and nothing else" {
+    let v = std.json.Value.parse(r#"{"a":[{"b":"x"},{"b":2}]}"#)?
+    assert look(v, "a.0.b") == "x" && look(v, "a.1.b") == "2" && look(v, "a.2.b") == "" && look(v, "a.x") == "" && look(v, "c") == ""
+}
+
+test "the text between two others" {
+    assert cut("a [b] c", "[", "]") == "b" && cut("a [b", "[", "]") == "b" && cut("a", "[", "]") == ""
+    assert shown("a &lt;b&gt; &amp;amp;") == "a <b> &amp;"
+}
+
+test "a member is put in its place, or at the end" {
+    let v = std.json.Value.parse(r#"{"a":1,"b":2}"#)?
+    assert with_member(v, "a", .from_i64(5)).encode() == r#"{"a":5,"b":2}"# && with_member(v, "c", .from_i64(5)).encode() == r#"{"a":1,"b":2,"c":5}"#
+    assert without(v, ["a", "x"]).encode() == r#"{"b":2}"#
+}
